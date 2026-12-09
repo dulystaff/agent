@@ -1,0 +1,46 @@
+name: Feedback on the design
+description: Tell us what worked, what broke, and what we got wrong. Dulystaff is at the design stage, so this is the most useful thing you can send.
+title: "Feedback: "
+labels: ["feedback"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time. Short and concrete is best: "I tried X, it broke because Y".
+        Please leave out personal data, client names, tokens and real transcripts. This repo is public.
+  - type: textarea
+    id: setup
+    attributes:
+      label: Your setup
+      description: How do you run coding agents today? For example Claude Code by hand, scheduled jobs, a home-made harness, a hosted agent. Solo or team?
+      placeholder: Solo developer. Claude Code in two terminals, plus a nightly script that triages issues.
+    validations:
+      required: true
+  - type: textarea
+    id: worked
+    attributes:
+      label: What worked
+      description: What in your setup works well and should not be lost?
+    validations:
+      required: false
+  - type: textarea
+    id: broke
+    attributes:
+      label: What didn't work
+      description: What broke, cost you time, or made you stop trusting the agent?
+    validations:
+      required: false
+  - type: textarea
+    id: wants
+    attributes:
+      label: What you'd want from Dulystaff
+      description: What would make you install it? What would you need on day one?
+    validations:
+      required: false
+  - type: textarea
+    id: wrong
+    attributes:
+      label: Anything we got wrong
+      description: A decision, a default, a risk we missed, a spike you expect to fail. Link the doc if you can.
+    validations:
+      required: false

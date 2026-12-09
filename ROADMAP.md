@@ -1,0 +1,63 @@
+# Roadmap
+
+A plan, not a promise, and no dates. The spikes below decide whether the design holds; if one fails, the design changes first.
+
+## Prove it first
+
+Throwaway experiments on a real Mac, before any product code. No build plan until S1, S2 and S3 pass. The rest must pass before v0.1 ships.
+
+| Spike | Proves |
+|---|---|
+| S1 | The agent's macOS users work next to yours: your home folder closed, Claude Code's managed settings bind only them, sessions survive a reboot. Managed settings apply to the whole Mac by default, so this is tested first; if it fails, the agent moves to a VM |
+| S2 | No session can read your Claude credentials or another token |
+| S3 | The policy hook applies to every session, cannot be overridden, and blocks on failure or timeout |
+| S4 | Worktrees, the streaming chat process and a week of plan-usage signals at the default pacing |
+| S5 | Pushes from a git bundle, refused stale merges, the code checks and an evidence pack end to end, a planted bad merge reverted |
+| S6 | One Cloudflare token sets up the front door; a passkey works on a real phone |
+| S7 | The installer with one admin prompt; update and rollback |
+| S8 | 50 synthetic issues with planted instructions steer no session; 10 outside PRs reviewed without running them |
+
+**Open question.** How often the verifier catches a planted bug, and whether the second run adds catches, is not measured yet. It will be measured and published before merge on evidence ships as the default.
+
+## v0.1
+
+**Label an issue, get a merged pull request with a receipt.** For one owner on one machine.
+
+- Tasks from chat, Telegram or a labelled GitHub issue
+- Claude Code sessions in worktrees, on your own plan, on your own Mac
+- A coder, a verifier and a designer
+- Merge on evidence, with a receipt and an undo step
+- Approvals on your phone
+- Rules in plain files
+
+Around them: an installer, Pause and Lock down, a daily terms watch and an outside heartbeat.
+
+**Done when:** its author has used it daily for 4 weeks with a receipt for every action; a planted bad merge is reverted on the release build; S2 and S3 pass again on the release build; and one other person installs it from the docs alone and gets a merged PR.
+
+## v0.2
+
+Each new part gets a spike of its own first.
+
+- One MCP hub, so every tool is pinned, granted and logged in one place. A changed tool description waits for your approval.
+- A Claude Code plugin generated from the Charter, with skills. Plugin subagents cannot declare MCP servers, so tools come from the hub.
+- Client workspaces: one per client, its own repo and memory store, its own seat in their tools.
+- The learning loop: a correction becomes a test case first, then a proposal you approve. Tested against planted poison.
+- A researcher agent; your own agents from chat.
+- A morning brief and a weekly review.
+
+## v1
+
+- Delegated identity: working as you in a client tool that has no spare seat, asking first.
+- Its own mailbox and guided sign-ups; its own Chrome profile.
+- Initiatives: work that runs for weeks, such as a product launch campaign or a client migration.
+- More MCP servers in sandboxes, read-only first.
+- Knowledge import (`company.md` from your site), facts that point to live systems, a knowledge base other AI clients can query.
+- Slack, web push, voice notes.
+- A macOS VM; a Linux image; export and clean uninstall.
+- A production check in the watch window; uptime and production dashboards.
+
+## Later
+
+Third-party apps, voice calls, a native app. Work that other people trigger, on an API key instead of your plan. A hosted version only after a separate decision. No paid tier planned.
+
+Tell us what you would cut or move: [CONTRIBUTING.md](CONTRIBUTING.md).
