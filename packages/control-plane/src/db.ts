@@ -49,11 +49,17 @@ export function tx<T>(db: Db, fn: () => T): T {
     afterCommitQueue.delete(db); // first: a ROLLBACK that throws must not leave the queue for the next commit
     try {
       if (db.isTransaction) db.exec('ROLLBACK'); // the function may have ended it already
-    } catch (r) { // the function's own error is the one to raise
+    } catch (r) { // the function's own error is the one to raise, so nothing below may throw out of here
       const err = r as { name?: unknown; errcode?: unknown } | undefined;
-      process.stderr.write(`tx: ROLLBACK failed: ${err?.name} (SQLite errcode ${err?.errcode})\n`); // never the message: it may hold text from outside
-      // Fail closed: closing rolls the open transaction back on disk, and every later use throws, instead of joining a transaction that never commits.
-      if (db.isTransaction) db.close();
+      try {
+        process.stderr.write(`tx: ROLLBACK failed: ${err?.name} (SQLite errcode ${err?.errcode})\n`); // never the message: it may hold text from outside
+      } catch { /* a broken stderr must not hide the error, or skip the close below */ }
+      // Fail closed. Observed on node:sqlite (db.test.ts): close() does not throw with a transaction open and statements live. It finalizes
+      // every statement, even one half way through its rows, and rolls the transaction back on disk. Every later use of the database or a
+      // statement then throws ERR_INVALID_STATE, instead of joining a transaction that never commits.
+      try {
+        if (db.isTransaction) db.close();
+      } catch { /* nothing more can be done: the ROLLBACK failure is logged above */ }
     }
     throw e;
   }

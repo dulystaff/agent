@@ -1,0 +1,129 @@
+import type { AgentState } from '@dulystaff/contract';
+import type { Bus } from './bus.ts';
+import { afterCommit, getState, setState, tx, type Db } from './db.ts';
+import type { Decisions } from './decisions.ts';
+import { LockedError } from './errors.ts';
+import type { EntryKind, Ledger } from './ledger.ts';
+import type { Notices } from './notices.ts';
+import type { Clock, Guard, GuardAction, RunnerPort } from './ports.ts';
+
+export interface ControlDeps {
+  db: Db; decisions: Decisions; ledger: Ledger; notices: Notices; bus: Bus; clock: Clock; agentName: string; ownerName: string;
+  runner: Pick<RunnerPort, 'stopAll'>;
+  pace: () => number | null; // Task 17's paceNow, bound to the weekly share and the clock
+  sessionsRunning: () => number; // from the queue
+}
+
+export interface Control extends Guard {
+  pause(by: 'owner' | 'token_revoked'): Promise<void>;
+  lockDown(): Promise<void>;
+  resume(): Promise<void>; // a tap, no Face ID
+  openRelease(): number; // the Face ID card that ends Lock down
+  state(): AgentState;
+  publishState(): void;
+  tick(): void; // saves the active time so far; the timers call it every ACTIVE_TICK_MS
+  activeNow(): number; // milliseconds the agent has been running: not paused, not locked down, not down
+}
+
+// 0 running, 1 paused, 2 locked down. Locked down always includes paused.
+type Level = 0 | 1 | 2;
+// The kill paths table (docs/design.md, "The front door"): the strictest level at which each action still runs. A Record, so a new action must be placed here.
+const OPEN_UNTIL: Record<GuardAction, Level> = {
+  start_step: 0, github_write: 0,
+  github_read: 1, charter_fetch: 1, terms_fetch: 1,
+  ledger_repo: 2, // the deploy key: the copy, the heartbeat, the chain check
+};
+
+// Pause, Lock down and the clock that stops with them. The state lives in the database, so a restart keeps it. A call that publishes
+// does so after its transaction commits (a state event for a row that is rolled back would be a lie).
+export function createControl(deps: ControlDeps): Control {
+  const { db, decisions, ledger, bus, clock, notices, runner } = deps;
+  const iso = () => new Date(clock.now()).toISOString();
+  const level = (): Level => (getState<boolean>(db, 'locked_down') ? 2 : getState<boolean>(db, 'paused') ? 1 : 0);
+
+  // Time is counted from the last tick, only while running. A new control starts from now, so the time the process was down is never counted.
+  // shortcut: a gap between ticks counts in full (a sleeping machine looks like a slow tick); upgrade if the host can sleep.
+  const activeNow = () => {
+    const since = Date.parse(getState<string>(db, 'active_tick_at')!);
+    return (getState<number>(db, 'active_ms') ?? 0) + (level() === 0 ? Math.max(0, clock.now() - since) : 0); // a clock that moves back adds nothing
+  };
+  const tick = () => tx(db, () => { setState(db, 'active_ms', activeNow()); setState(db, 'active_tick_at', iso()); });
+  setState(db, 'active_tick_at', iso());
+
+  const publishState = () => afterCommit(db, () => bus.publish('state', control.state()));
+
+  // One entry in the ledger for what the owner (or a rule) did to the agent's state.
+  const receipt = (kind: Extract<EntryKind, 'owner' | 'system'>, what: string, undo: string) => ledger.append({ task: null, kind, status: 'done', settles: null, body: {
+    what, whoDecided: kind === 'owner' ? `${deps.ownerName}, by tap` : 'A rule: GitHub access was revoked', decidedBy: kind === 'owner' ? 'owner' : 'rule',
+    repo: null, agent: null, evidence: [], cost: null, undo, model: null, charter: null, base: null, head: null,
+  } });
+
+  // Runs inside the transaction of the Face ID approval. Releasing acts at once, so it uses the approval up here: left approved, the card
+  // would be the one openRelease finds at the next Lock down, and a second Release could never be approved. The agent stays paused.
+  decisions.on('release', (_card, approval) => {
+    setState(db, 'locked_down', false);
+    decisions.markUsed(approval.id);
+    publishState();
+    decisions.republishQuestions(); // the clock waits for Resume, so the site gets each question's deadline again from the active clock
+  });
+
+  const control: Control = {
+    allows: (action) => OPEN_UNTIL[action] >= level(),
+    // A repeat is not an error and changes nothing, but it asks the runner again: a stop that failed the first time is then tried again.
+    async pause(by) {
+      tx(db, () => {
+        if (level() > 0) return;
+        tick(); // counts the time up to now, before the clock stops
+        setState(db, 'paused', true); setState(db, 'pause_reason', by);
+        if (by === 'owner') receipt('owner', `Paused: ${deps.agentName} starts no new work`, 'Resume with a tap');
+        else receipt('system', `Paused: ${deps.agentName}'s GitHub access was revoked`, 'Resume with a tap, once access is back');
+        publishState();
+      });
+      await runner.stopAll(by === 'owner' ? 'pause' : 'token_revoked'); // after the state is saved: if the runner cannot be reached, the agent is paused anyway
+    },
+    async lockDown() {
+      tx(db, () => {
+        if (level() === 2) return; // a second sweep would end the session the owner signed in with to release
+        tick();
+        if (level() === 0) { setState(db, 'paused', true); setState(db, 'pause_reason', 'owner'); } // already paused: its reason stays
+        setState(db, 'locked_down', true);
+        db.prepare('UPDATE sessions SET ended_at = ? WHERE ended_at IS NULL').run(iso());
+        receipt('owner', `Locked down: ${deps.agentName} is paused and every site session has ended`, 'Release with Face ID, then Resume with a tap');
+        publishState();
+      });
+      await runner.stopAll('lockdown');
+    },
+    async resume() {
+      tx(db, () => {
+        if (level() === 2) throw new LockedError('locked down: release it with Face ID first');
+        if (level() === 0) return;
+        tick(); // still paused here, so this only moves the clock's mark to now: the pause is not counted
+        setState(db, 'paused', false); setState(db, 'pause_reason', null);
+        receipt('owner', `Resumed: ${deps.agentName} may start work again`, 'Pause with a tap');
+        publishState();
+        decisions.republishQuestions();
+      });
+    },
+    openRelease: () => decisions.open({
+      kind: 'release', taskId: null, head: null, action: { release: 'lock down' },
+      shows: {
+        title: 'Release Lock down',
+        why: `Lock down ended every site session and stopped ${deps.agentName}'s work. Releasing it needs Face ID. ${deps.agentName} stays paused until you tap Resume.`,
+        options: [], evidence: [], risk: [], cost: null, undo: 'Lock down again with a tap', links: [], githubReviewNeeded: false,
+      },
+    }),
+    state() {
+      const lv = level();
+      const usage = getState<{ used: number; resetsAt: string }>(db, 'plan_usage');
+      const pace = deps.pace();
+      return {
+        agentName: deps.agentName, paused: lv > 0, lockedDown: lv === 2, pauseReason: lv > 0 ? getState<'owner' | 'token_revoked'>(db, 'pause_reason') : null,
+        sessionsRunning: deps.sessionsRunning(), claudeSignedIn: getState<boolean>(db, 'claude_signed_in'), tunnelConnected: getState<boolean>(db, 'tunnel_connected'),
+        heartbeatAt: getState<string>(db, 'heartbeat_at'), planWeek: usage && pace !== null ? { used: usage.used, pace, resetsAt: usage.resetsAt } : null,
+        notices: notices.open(),
+      };
+    },
+    publishState, tick, activeNow,
+  };
+  return control;
+}
