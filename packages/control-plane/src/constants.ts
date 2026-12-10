@@ -40,3 +40,6 @@ export const TERMS_DIFF_LINES = 20; // the most added lines, and the most remove
 export const TERMS_MAX_REDIRECTS = 5; // a terms page may redirect this many times, each hop over https
 export const TERMS_LINE_CHARS = 300; // a listed line in a terms_changed notice is cut at this length
 export const TERMS_MAX_BYTES = 2 * 1024 * 1024; // the most bytes of one terms page body; a larger one fails the fetch
+
+// Task 12: the ledger copy
+export const LEDGER_BEHIND_NOTICE_MS = 15 * 60_000; // proposed: when LedgerCopy.behindSince() is this old, the startup task raises a notice

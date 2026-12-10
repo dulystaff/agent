@@ -1,9 +1,16 @@
-// The copy of the ledger off the machine: `ledger.jsonl` in the private ledger repo, one `ledger.lineOf(row)` per line. The file on the
-// remote is the cursor, so nothing is kept locally to say what was pushed. The copy is only ever added to: where it disagrees with the
-// local ledger, nothing is written, a notice is raised, and neither side is changed.
+// The copy of the ledger off the machine: `ledger.jsonl` in the private ledger repo, one `ledger.lineOf(row)` per line. The copy is only
+// ever added to: where it disagrees with the local ledger, nothing is written, a notice is raised, and neither side is changed.
+//
+// What shows that the copy was changed is the remote's history, not anything kept here. The database and the deploy key belong to one
+// user, so one actor can change both: cut the copy back and cut the ledger to match, delete the copy, or rewrite lines and re-hash the
+// local chain. Each of those is a commit that took lines out of `ledger.jsonl`, and the history keeps it. A run reads the history on its
+// first push and on every check, and a copy with such a commit in it is not pushed over.
+// Limit: a forced push can still rewrite the remote's history and take that commit with it. Only branch protection on the ledger repo's
+// main (no force pushes, no deletion) stops that.
 import type { Ledger, ReceiptRow } from './ledger.ts';
 import type { LedgerRepo } from './ledger-repo.ts';
 import type { Notices } from './notices.ts';
+import type { Clock } from './ports.ts';
 
 const FILE = 'ledger.jsonl';
 type Bad = { seq: number; why: string };
@@ -11,15 +18,19 @@ export type CopyCheck = { ok: true } | { ok: false; seq: number; why: string };
 export interface LedgerCopy {
   // Adds the entries the copy lacks. Returns without a change when the remote cannot be reached or refuses (the next call tries again).
   push(): Promise<void>;
-  // The whole copy against the local ledger, then the local chain. Entries not pushed yet are fine. Rejects when the copy cannot be read.
+  // The whole copy against the local ledger, the history of the copy, then the local chain. Entries not pushed yet are fine.
+  // Rejects when the copy or its history cannot be read. seq is 0 when no single entry is meant (a commit took lines out of the copy).
   check(): Promise<CopyCheck>;
+  // When the first push failed that no good push has followed, in this run; null when the copy is not behind. A refusal by a guard
+  // counts, a disagreement does not (it raises its own notice). The startup task raises a notice after LEDGER_BEHIND_NOTICE_MS.
+  behindSince(): string | null;
 }
 
-export function createLedgerCopy(deps: { ledger: Ledger; repo: LedgerRepo; notices: Notices }): LedgerCopy {
+export function createLedgerCopy(deps: { ledger: Ledger; repo: LedgerRepo; notices: Notices; clock?: Clock }): LedgerCopy {
   const { ledger, repo, notices } = deps;
-  // The most entries the copy has held in this run. A copy shorter than that was cut back, and is not filled in again.
-  // shortcut: kept in memory, so a copy cut back while the control plane was down looks like one that is behind, and the next push fills it in; upgrade: save it in the state table.
-  let held = 0;
+  const clock = deps.clock ?? { now: Date.now };
+  let behind: string | null = null;
+  let historyRead = false; // this run has read the history of the copy, and no commit in it took lines out
   const lineOf = (row: ReceiptRow): string | null => { try { return ledger.lineOf(row); } catch { return null; } }; // a stored body that is not JSON
 
   // The first place the copy and the local ledger disagree, or null. `all`: every line; otherwise the last one only, which is enough to
@@ -32,35 +43,49 @@ export function createLedgerCopy(deps: { ledger: Ledger; repo: LedgerRepo; notic
       if (row === undefined) return { seq, why: 'the copy has an entry the ledger lacks' };
       if (lines[seq - 1] !== lineOf(row)) return { seq, why: 'differs from the copy' };
     }
-    if (lines.length < held) return { seq: lines.length + 1, why: 'the copy is shorter than what was pushed' };
-    held = lines.length;
     return null;
   };
+  const cutBy = (commits: string[]): Bad | null => (commits.length === 0 ? null : { seq: 0, why: `commit ${commits[0]!.slice(0, 7)} took lines out of the copy` });
   const raise = (b: Bad): Bad => {
-    notices.raise('ledger_copy_differs', 'copy', `The ledger copy in your ledger repo and the ledger on this machine disagree at entry ${b.seq}: ${b.why}. Neither was changed.`);
+    notices.raise('ledger_copy_differs', 'copy', b.seq > 0
+      ? `The ledger copy in your ledger repo and the ledger on this machine disagree at entry ${b.seq}: ${b.why}. Neither was changed.`
+      : `The ledger copy in your ledger repo was cut back, rewritten or deleted: ${b.why}. Nothing was pushed over it.`);
     return b;
   };
+  const failed = () => { behind ??= new Date(clock.now()).toISOString(); };
 
   return {
     async push() {
-      const r: { bad: Bad | null; last: number } = { bad: null, last: 0 };
+      if (!historyRead) {
+        const commits = await repo.removals(FILE);
+        if (commits === null) return failed();
+        const cut = cutBy(commits);
+        if (cut) { raise(cut); return; } // each push reads the history again until it is clean, so the copy stays refused
+        historyRead = true;
+      }
+      const r: { bad: Bad | null } = { bad: null };
       const done = await repo.write((read): Record<string, string> => {
         const copy = read(FILE) ?? '';
-        r.bad = disagree(copy, false); r.last = 0;
+        r.bad = disagree(copy, false);
         if (r.bad) return {};
         const rows = ledger.rowsAfter(copy.split('\n').length - 1); // the lines in the copy: it ends in a newline, or is empty
         const lines = rows.map(lineOf);
         const cut = lines.indexOf(null);
         if (cut >= 0) { r.bad = { seq: rows[cut]!.seq, why: 'the local entry cannot be read' }; return {}; }
-        r.last = rows.at(-1)?.seq ?? 0;
         return rows.length === 0 ? {} : { [FILE]: copy + lines.map((l) => l + '\n').join('') };
       }, 'Ledger: new entries'); // the message names no entry and holds no text of one: a body goes in the file only
       if (r.bad) raise(r.bad);
-      else if (done) held = Math.max(held, r.last);
+      else if (done) behind = null;
+      else failed();
     },
     async check() {
       const bad = disagree((await repo.read(FILE)) ?? '', true);
       if (bad) return { ok: false, ...raise(bad) };
+      const commits = await repo.removals(FILE);
+      if (commits === null) throw new Error('ledger copy: the history of the copy cannot be read now');
+      const cut = cutBy(commits);
+      if (cut) return { ok: false, ...raise(cut) };
+      historyRead = true;
       notices.clear('ledger_copy_differs', 'copy');
       const v = ledger.verify();
       if (!v.ok) {
@@ -70,5 +95,6 @@ export function createLedgerCopy(deps: { ledger: Ledger; repo: LedgerRepo; notic
       notices.clear('ledger_broken', 'chain');
       return { ok: true };
     },
+    behindSince: () => behind,
   };
 }

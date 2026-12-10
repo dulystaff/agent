@@ -1,7 +1,7 @@
 // Files in the owner's private ledger repo, written with the repo's deploy key. A bare clone and no working tree: no checkout, and so no
 // filter or hook, ever runs. A commit is built from objects and pushed by its hash, and no local branch is moved, so only the remote's
 // main says what is done. A crash at any point leaves a loose object that nothing points to, and the next write starts again from the remote.
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Config } from './config.ts';
 import { git, GitError, type GitOptions } from './git.ts';
@@ -9,12 +9,17 @@ import type { Log } from './log.ts';
 import type { Guard } from './ports.ts';
 
 export interface LedgerRepo {
-  // The file as it is on the remote's main now; null when there is none. Throws when the remote cannot be read.
+  // The file as it is on the remote's main now; null when there is none, or when the repo has no main yet. Throws when the remote cannot be read.
   read(path: string): Promise<string | null>;
   // `change` gets a reader of the files on the remote's main and returns the files to write, whole. It may run more than once, so it
   // must give the same answer each time. False when nothing was written: the guard said no, the remote could not be reached, or the push
-  // was refused (the remote moved). The next write starts again from the remote.
+  // was refused (the remote moved, or someone made main first). The next write starts again from the remote. A repo with no main gets one:
+  // the first write makes a root commit, and creating a branch is not a forced push.
   write(change: (read: (path: string) => string | null) => Record<string, string>, message: string): Promise<boolean>;
+  // The commits on main's first-parent line that took lines out of `path` (cut it back, rewrote a line, or deleted it), oldest first.
+  // Null when the remote cannot be read now. This history is the mark that tells a copy that was cut back from one that is behind.
+  // Limit: a forced push can still rewrite the remote's history and take the evidence with it. Only branch protection on the ledger repo's main stops that.
+  removals(path: string): Promise<string[] | null>;
 }
 
 interface Item { mode: string; type: string; sha: string }
@@ -51,14 +56,29 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
   let tail: Promise<unknown> = Promise.resolve();
   const serial = <T>(fn: () => Promise<T>): Promise<T> => { const p = tail.then(fn); tail = p.catch(() => {}); return p; };
 
+  // The clone is only a cache, and the remote is the truth. A git step on the clone that fails means the clone is damaged (a crash, a full
+  // disk, a stray edit): it is removed, and the next call makes a new one.
+  const wipe = () => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* it cannot be removed now: the next call tries again, and the error that led here goes up */ } };
+  const local = (args: string[], extra: Partial<GitOptions> = {}): Promise<string> =>
+    git(args, { ...o(), ...extra }).catch((e: unknown) => { if (e instanceof GitError) wipe(); throw e; });
+
   // Fetches main by URL: no remote-tracking ref is written, so a crash cannot leave a lock file behind that blocks the next fetch.
-  async function fetchBase(): Promise<{ base: string; files: Map<string, Item> }> {
+  // base is null when the remote answers and has no main. A fetch that fails is told apart by ls-remote: no answer, and the remote is away
+  // (the clone is fine, the error goes up); an answer with a main, and the clone is what failed (it is removed, and the error goes up).
+  async function fetchBase(): Promise<{ base: string | null; files: Map<string, Item> }> {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    if (!existsSync(join(dir, 'HEAD'))) await git(['init', '--bare', '-b', 'main', '.'], o());
-    await git(['fetch', '--no-tags', '--', url, 'main'], o());
-    const base = (await git(['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], o())).trim();
+    if (!existsSync(join(dir, 'HEAD'))) await local(['init', '--bare', '-b', 'main', '.']);
+    try {
+      await git(['fetch', '--no-tags', '--', url, 'main'], o());
+    } catch (e) {
+      if (!(e instanceof GitError)) throw e;
+      if ((await git(['ls-remote', '--heads', '--', url, 'main'], o())).trim() === '') return { base: null, files: new Map() };
+      wipe();
+      throw e;
+    }
+    const base = (await local(['rev-parse', '--verify', 'FETCH_HEAD^{commit}'])).trim();
     const files = new Map<string, Item>();
-    for (const rec of (await git(['ls-tree', '-r', '-z', base], o())).split('\0')) {
+    for (const rec of (await local(['ls-tree', '-r', '-z', base])).split('\0')) {
       const m = /^(\d+) (\w+) ([0-9a-f]+)\t([^]*)$/.exec(rec);
       if (m) files.set(m[4]!, { mode: m[1]!, type: m[2]!, sha: m[3]! });
     }
@@ -66,19 +86,40 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
   }
   const textOf = async (files: Map<string, Item>, path: string): Promise<string | null> => {
     const f = files.get(path);
-    return f?.type === 'blob' ? git(['cat-file', 'blob', f.sha], o()) : null;
+    return f?.type === 'blob' ? local(['cat-file', 'blob', f.sha]) : null;
   };
   // Trees bottom up, through mktree. --missing: a submodule's commit is not in this clone, and is left as it was.
   const treeOf = async (d: Dir): Promise<string> => {
     const lines: string[] = [];
     for (const [name, v] of d) lines.push(v instanceof Map ? `040000 tree ${await treeOf(v)}\t${name}\0` : `${v.mode} ${v.type} ${v.sha}\t${name}\0`);
-    return (await git(['mktree', '-z', '--missing'], { ...o(), input: lines.join('') })).trim();
+    return (await local(['mktree', '-z', '--missing'], { input: lines.join('') })).trim();
   };
 
   return {
     read: (path) => serial(async () => {
       if (!guard.allows('ledger_repo')) throw new Error('ledger repo: not allowed now');
       return textOf((await fetchBase()).files, path);
+    }),
+    removals: (path) => serial(async () => {
+      if (!guard.allows('ledger_repo')) return null;
+      try {
+        const { base } = await fetchBase();
+        if (base === null) return [];
+        // --numstat: the second number is the lines a commit took out. A rewritten line is one out and one in. A binary file shows '-'.
+        const out = await local(['log', '--first-parent', '--no-renames', '--numstat', '--format=%H', base, '--', path], { env: { GIT_LITERAL_PATHSPECS: '1' } });
+        const found: string[] = [];
+        let sha = '';
+        for (const line of out.split('\n')) {
+          if (/^[0-9a-f]{40,64}$/.test(line)) { sha = line; continue; }
+          const taken = /^(?:\d+|-)\t(\d+|-)\t/.exec(line)?.[1];
+          if (taken !== undefined && taken !== '0' && !found.includes(sha)) found.push(sha);
+        }
+        return found.reverse();
+      } catch (e) {
+        if (!(e instanceof GitError)) throw e;
+        log.warn('ledger repo: the history of a file could not be read', { error: e.message });
+        return null;
+      }
     }),
     write: (change, message) => serial(async () => {
       if (!guard.allows('ledger_repo')) return false;
@@ -97,12 +138,12 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
         let changed = false;
         for (const [p, content] of Object.entries(changes)) {
           checkPath(p);
-          const sha = (await git(['hash-object', '-w', '--no-filters', '--stdin'], { ...o(), input: content })).trim();
+          const sha = (await local(['hash-object', '-w', '--no-filters', '--stdin'], { input: content })).trim();
           put(root, p, { mode: '100644', type: 'blob', sha });
           if (files.get(p)?.sha !== sha) changed = true;
         }
         if (!changed) return true;
-        const commit = (await git(['commit-tree', await treeOf(root), '-p', base, '-m', message], { ...o(), env: asAgent })).trim();
+        const commit = (await local(['commit-tree', await treeOf(root), ...(base === null ? [] : ['-p', base]), '-m', message], { env: asAgent })).trim();
         await git(['push', '--', url, `${commit}:refs/heads/main`], o()); // a refused push throws; the commit is left unreferenced
         return true;
       } catch (e) {
