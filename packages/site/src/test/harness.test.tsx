@@ -122,12 +122,12 @@ describe('the fixtures', () => {
   });
   it('hold the two tasks', () => {
     const { task13, task15 } = fixtures;
-    expect(task13.plan!.steps).toHaveLength(6);
+    expect(task13.plan!.steps.map((s) => s.name)).toEqual(['plan', 'coder', 'code_checks', 'verifier_1', 'verifier_2', 'designer_review', 'pr', 'ci', 'merge', 'watch']); // the control plane's order
     expect(task13.plan!.firstNeedsYou).toBe('merge');
     expect(task13.task.pr).toBe(13);
     expect(task15.task.pr).toBeNull();
     expect(task15.task.branch).toBe(`agent/15-${'x'.repeat(200)}`);
-    expect(task15.steps).toHaveLength(1);
+    expect(task15.steps).toHaveLength(2);
     expect(task15.progress.length).toBeGreaterThan(0);
   });
 });
