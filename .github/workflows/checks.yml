@@ -28,3 +28,5 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run -w @dulystaff/site build
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npm run -w @dulystaff/site e2e
