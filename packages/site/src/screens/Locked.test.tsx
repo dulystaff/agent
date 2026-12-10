@@ -6,7 +6,7 @@ import { resetPrompting } from '../components/ApprovalSheet';
 import { approveWithPasskey, type PasskeyOutcome } from '../passkey';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
-import { renderWithApp } from '../test/render';
+import { expectBusyKeepsFocus, renderWithApp } from '../test/render';
 import { Locked } from './Locked';
 
 vi.mock('../passkey', () => ({ approveWithPasskey: vi.fn() }));
@@ -127,16 +127,19 @@ it('Not now closes the sheet and leaves the site locked down', async () => {
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Not now' }));
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(vi.mocked(approveWithPasskey)).not.toHaveBeenCalled();
-  expect(releaseButton().disabled).toBe(false); // and it can be opened again
+  await waitFor(() => expect(releaseButton().getAttribute('aria-disabled')).toBeNull());
+  fireEvent.click(releaseButton()); // and it can be opened again
+  await waitFor(() => expect(names(api).filter((n) => n === 'release')).toHaveLength(2));
+  expect(await screen.findByRole('dialog')).toBeTruthy();
 });
 it('Release cannot be tapped twice while the card is being opened', async () => {
   let open!: (v: { decisionId: number }) => void;
   const api = releasingApi({ release: () => new Promise((resolve) => { open = resolve; }) });
   renderWithApp(<Locked />, { api });
   await screen.findByText(fixtures.today.headline);
+  releaseButton().focus();
   fireEvent.click(releaseButton());
-  expect(releaseButton().getAttribute('aria-disabled')).toBe('true');
-  expect(releaseButton().disabled).toBe(false); // a disabled button drops keyboard focus in the browser, so the sheet could not give it back
+  expectBusyKeepsFocus(releaseButton()); // so the sheet can give focus back to it
   fireEvent.click(releaseButton());
   expect(names(api).filter((n) => n === 'release')).toHaveLength(1);
   act(() => open({ decisionId: fixtures.releaseDecision.id }));
@@ -148,8 +151,10 @@ it('a Release the server refused says so, and nothing opens', async () => {
   fireEvent.click(releaseButton());
   expect((await screen.findByRole('alert')).textContent).toBe('Something went wrong. Release did not happen.');
   expect(screen.queryByRole('dialog')).toBeNull();
-  expect(releaseButton().disabled).toBe(false);
   await waitFor(() => expect(names(api)).toEqual(['today', 'release', 'today'])); // a 401 changes what the whole site shows, so Today loads again
+  await waitFor(() => expect(releaseButton().getAttribute('aria-disabled')).toBeNull());
+  fireEvent.click(releaseButton()); // it can be tried again
+  await waitFor(() => expect(names(api).filter((n) => n === 'release')).toHaveLength(2));
 });
 it('a Release with no answer does not claim it did not happen', async () => {
   renderWithApp(<Locked />, { api: lockedApi({ release: () => Promise.reject(new ApiError('down', 0)) }) });

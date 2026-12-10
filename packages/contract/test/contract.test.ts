@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { EVENT_NAMES, ROUTES, STATUS, paths } from '@dulystaff/contract';
+import { EVENT_NAMES, ROUTES, SITE_CSP, STATUS, paths } from '@dulystaff/contract';
 import type { Agent, AgentState, DecisionCard, Iso, LedgerQuery, ReceiptView, RunningRow, Signal, TaskDetail } from '@dulystaff/contract';
 
 // The binding spec: the route table and the event list in docs/design.md, "The site's API".
@@ -61,4 +61,9 @@ test('statuses and paths the site acts on', () => {
   assert.equal(paths.decision(7), '/decisions/7');
   assert.equal(paths.task(3), '/tasks/3');
   assert.equal(paths.setup, '/setup');
+});
+test('the site policy loads nothing from another origin, runs nothing inline and has no data: URLs; frame-ancestors is left to the header', () => {
+  assert.match(SITE_CSP, /^default-src 'none'; /);
+  assert.doesNotMatch(SITE_CSP, /unsafe-|data:|\*|https?:|frame-ancestors/);
+  for (const d of SITE_CSP.split('; ').slice(1)) assert.match(d, /^[a-z-]+ '(self|none)'$/);
 });

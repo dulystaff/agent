@@ -1,5 +1,5 @@
 // A stand-in for the control plane, for the end-to-end flows and `npm run dev`. Test code, not product code.
-// `node e2e/stub-server.ts <port>` serves dist/ (build first) under the site's policy, and the contract's routes under /api/ from one
+// `node e2e/stub-server.ts <port>` serves dist/ (build first) under the contract's SITE_CSP, and the contract's routes under /api/ from one
 // in-memory world cloned from the fixtures. It never redirects. Set STUB_DEV=1 (the `stub` script does) to also accept WebAuthn from
 // Vite's dev server on port 5173; the flows' stub accepts only its own origin.
 // WebAuthn: it checks the challenge it issued (once), the ceremony type, the origin, the rp ID hash and the user-verified flag in the
@@ -14,7 +14,7 @@ import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { extname, join, normalize } from 'node:path';
 import {
-  ROUTES, STATUS, type AgentState, type Api, type DecisionCard, type ErrorCode, type PasskeyView, type Route, type TaskDetail, type TaskSummary,
+  ROUTES, SITE_CSP, STATUS, type AgentState, type Api, type DecisionCard, type ErrorCode, type PasskeyView, type Route, type TaskDetail, type TaskSummary,
   type WebAuthnJSON,
 } from '@dulystaff/contract';
 import { fixtures } from '../src/test/fixtures.ts';
@@ -28,9 +28,6 @@ const PENDING_PASSKEY_MS = 10 * 60_000; // the control plane's: how long a new p
 const BAD_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u; // the control plane's: control and invisible characters, line and paragraph separators
 const dist = join(import.meta.dirname, '..', 'dist');
 const page = readFileSync(join(dist, 'index.html'));
-// The policy the page carries in its meta tag, plus frame-ancestors, which only a header can carry.
-const csp = /http-equiv="Content-Security-Policy" content="([^"]+)"/.exec(page.toString())?.[1];
-if (!csp) throw new Error('dist/index.html has no Content-Security-Policy meta tag');
 const TYPES: Record<string, string> = { '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' };
 
 type Body = Record<string, unknown>; // untrusted JSON: each handler checks what it reads
@@ -342,7 +339,7 @@ const HOOKS: Record<string, (body: Body) => unknown> = {
 
 // Every path outside /api/ and /__test/ is the site: an /assets/ file, or the page itself (so /tasks/13 loads it too).
 function serveStatic(path: string, res: ServerResponse) {
-  res.setHeader('content-security-policy', `${csp}; frame-ancestors 'none'`);
+  res.setHeader('content-security-policy', `${SITE_CSP}; frame-ancestors 'none'`); // as the control plane sends it: only a header can carry frame-ancestors
   if (!path.startsWith('/assets/')) return res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(page);
   try {
     const file = readFileSync(join(dist, normalize(path))); // normalize keeps a leading-slash path under dist

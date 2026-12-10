@@ -5,7 +5,7 @@ import { ApiError } from '../api';
 import css from '../app.css?raw';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
-import { grabApp, renderWithApp } from '../test/render';
+import { expectBusyKeepsFocus, grabApp, renderWithApp } from '../test/render';
 import { TopBar } from './TopBar';
 
 afterEach(() => history.replaceState(null, '', '/'));
@@ -125,9 +125,9 @@ it('Pause cannot be pressed twice while it is on its way', async () => {
   const api = fakeApi({ pause: () => new Promise<void>((resolve) => { done = resolve; }) });
   renderWithApp(<TopBar />, { api });
   const pause = await screen.findByRole('button', { name: 'Pause' }) as HTMLButtonElement;
+  pause.focus();
   fireEvent.click(pause);
-  expect(pause.getAttribute('aria-disabled')).toBe('true');
-  expect(pause.disabled).toBe(false); // a disabled button drops keyboard focus in the browser, and Resume takes its place
+  expectBusyKeepsFocus(pause); // and Resume takes its place in the same element
   fireEvent.click(pause);
   act(() => done());
   await waitFor(() => expect(pause.getAttribute('aria-disabled')).toBeNull());
@@ -139,7 +139,9 @@ it('a Pause the server refused says so, loads Today again, and can be tried agai
   fireEvent.click(await screen.findByRole('button', { name: 'Pause' }));
   expect((await screen.findByRole('alert')).textContent).toBe('The site is locked down. Pause did not happen.');
   expect(names(api)).toEqual(['today', 'pause', 'today']); // a 423 changes what the whole site shows
-  expect((screen.getByRole('button', { name: 'Pause' }) as HTMLButtonElement).disabled).toBe(false);
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Pause' }).getAttribute('aria-disabled')).toBeNull());
+  fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
+  await waitFor(() => expect(names(api).filter((n) => n === 'pause')).toHaveLength(2)); // tried again
 });
 it('a Pause with no answer does not claim it did not happen', async () => {
   renderWithApp(<TopBar />, { api: fakeApi({ pause: () => Promise.reject(new ApiError('down', 0)) }) });
@@ -211,10 +213,10 @@ it('Resume cannot be pressed twice while it is on its way', async () => {
   const api = pausedApi({ resume: () => new Promise<void>((resolve) => { done = resolve; }) });
   renderWithApp(<TopBar />, { api });
   const resume = await screen.findByRole('button', { name: 'Resume' }) as HTMLButtonElement;
+  resume.focus();
   fireEvent.click(resume);
   fireEvent.click(resume);
-  expect(resume.getAttribute('aria-disabled')).toBe('true');
-  expect(resume.disabled).toBe(false); // a disabled button drops keyboard focus in the browser
+  expectBusyKeepsFocus(resume);
   act(() => done());
   await waitFor(() => expect(names(api).filter((n) => n === 'today')).toHaveLength(2));
   expect(names(api).filter((n) => n === 'resume')).toHaveLength(1);
@@ -256,11 +258,14 @@ it('the pill region stays in the tree when empty, and a phone gets 44 px targets
 it('on a phone the Passkeys link keeps a 44 px target without making the status line 44 px tall', () => {
   expect(css).not.toMatch(/\.status a[^{}]*\{[^}]*min-height/); // a 44 px box in the line made the bar up to 130 px tall
   expect(css).toMatch(/\.status\{[^}]*font:400 11px\/1\.5 /); // a 16.5 px line...
-  expect(css).toMatch(/\.status a\{[^}]*padding-block:14px;margin-block:-14px/); // ...and 14 px above and below: a 44.5 px target in no extra room
+  // ...and 21 px above and 7 px below: a 44.5 px target in no extra room, which ends at the bar's bottom edge (6 px of padding and the
+  // 1 px rule), so it takes no tap meant for the page below the bar.
+  expect(css).toMatch(/\.status a\{[^}]*padding-block:21px 7px;margin-block:-21px -7px/);
+  expect(css).toMatch(/\.top-in\{[^}]*padding:6px [^}]* 6px /);
 });
 it('on a phone the padded Passkeys link cannot take a tap meant for Pause, Resume or Lock down', () => {
-  // The link's target reaches 14 px above its line, past the 6 px gap to the row with the stop buttons, and a later flex
-  // item paints on top. So the stop buttons paint above it, and nothing in the status line paints above them.
+  // The link's target reaches 21 px above its line, into the row with the stop buttons when the status is one line, and a later
+  // flex item paints on top. So the stop buttons paint above it, and nothing in the status line paints above them.
   expect(css).toMatch(/\.top-in\{[^}]*gap:6px 10px/);
   expect(css).toMatch(/\.kill\{[^}]*position:relative;z-index:1[;}]/);
   expect(css).not.toMatch(/\.status[^{}]*\{[^}]*(z-index|position:(relative|absolute|fixed|sticky))/);

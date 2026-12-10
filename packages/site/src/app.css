@@ -77,6 +77,7 @@ h2{font:700 16px/1.3 var(--sans);font-stretch:92%}
 .btn.quiet{border-color:transparent;background:none;color:var(--ink-2);padding-inline:8px}
 .btn.quiet:hover{color:var(--ink);text-decoration:underline}
 .btn.sm{min-height:36px;padding:6px 10px;font-size:13px}
+[aria-disabled="true"]{border-style:dashed;background-clip:padding-box;cursor:progress} /* busy, dashed while it runs, the brand's mark for work under way. Not disabled, which drops keyboard focus; no colour changes, so contrast holds */
 .acts{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .flag{background:var(--flag);color:var(--on-flag);font:500 10.5px/1.6 var(--mono);letter-spacing:.06em;text-transform:uppercase;white-space:nowrap;
   padding:3px 15px 3px 8px;clip-path:polygon(0 0,calc(100% - 9px) 0,100% 50%,calc(100% - 9px) 100%,0 100%)}
@@ -98,8 +99,9 @@ select{font:400 13px/1.3 var(--mono)}
 .top{position:sticky;top:0;z-index:5;background:var(--sheet);border-bottom:1px solid var(--rule)}
 .top-in{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;max-width:1200px;margin-inline:auto;
   padding:6px max(var(--pad),env(safe-area-inset-right,0px)) 6px max(var(--pad),env(safe-area-inset-left,0px))} /* a phone: 6+44+6+33+6+1 = 96 px with the status on two lines */
-.plate{display:inline-flex;align-items:center;gap:8px;color:var(--ink);font:800 17px/1 var(--sans);font-stretch:92%;text-decoration:none}
+.plate{display:inline-flex;align-items:center;gap:8px;flex:1 1 0;min-width:0;max-width:max-content;color:var(--ink);font:800 17px/1 var(--sans);font-stretch:92%;text-decoration:none}
 .plate svg{width:24px;height:24px}
+.plate span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap} /* a long agent name is cut, so it never wraps the bar */
 .mk-stub{fill:var(--blue)} .mk-body{fill:var(--ink)}
 .nav{display:none}
 .pill:empty{position:absolute} /* the live region for the Paused pill stays in the tree and takes no room: no display trick, which can drop its role */
@@ -109,7 +111,7 @@ select{font:400 13px/1.3 var(--mono)}
 .top-in>.note{order:6;flex-basis:100%}
 .wide{display:none}
 @media (max-width:899px){.kill .btn.sm,.plate{min-height:44px} /* a thumb: the bar's controls reach 44 px */
-  .status a{display:inline-flex;align-items:center;padding-block:14px;margin-block:-14px}} /* 44 px to tap, no taller a line */
+  .status a{display:inline-flex;align-items:center;padding-block:21px 7px;margin-block:-21px -7px}} /* 44 px to tap, no taller a line, none of it below the bar */
 .tabs{position:fixed;inset:auto 0 0;z-index:5;display:flex;background:var(--sheet);border-top:1px solid var(--rule);padding-bottom:env(safe-area-inset-bottom,0px)}
 .tabs a{flex:1;display:flex;justify-content:center;align-items:center;gap:6px;min-height:52px;color:var(--ink-3);font-size:13px;font-weight:500;text-decoration:none}
 .tabs a[aria-current],.nav a[aria-current]{color:var(--ink);font-weight:700}

@@ -60,7 +60,7 @@ export function TopBar() {
     <>
       <header className="top">
         <div className="top-in">
-          <Link to={href.today} className="plate"><Mark />{state.agentName}</Link>
+          <Link to={href.today} className="plate"><Mark /><span>{state.agentName}</span></Link>
           {/* The live region is always there, so a pill that arrives is announced. */}
           <span className="pill" role="status">{state.paused && <span className="st line"><Icon name="pause" />Paused</span>}</span>
           <nav className="nav" aria-label="Main">{places}</nav>
