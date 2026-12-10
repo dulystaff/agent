@@ -12,25 +12,48 @@ export const dbFile = (stateDir: string): string => join(stateDir, 'control-plan
 // `file` is a path, or ':memory:' for tests. The schema is applied on every open.
 export function openDb(file: string): Db {
   const db = new DatabaseSync(file);
-  db.exec(`PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
+  // recursive_triggers: INSERT OR REPLACE deletes the old row, and without it that delete skips the receipts_no_delete trigger.
+  db.exec(`PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON; PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
   db.exec(schema);
   return db;
 }
 
+// Callbacks waiting for the open transaction of a database to commit.
+const afterCommitQueue = new WeakMap<Db, (() => void)[]>();
+
+// Runs `fn` once the transaction that is open now has committed (at once when none is open), and never when it rolls back.
+// For what must not be seen before it is true: an event about a row, for one. A callback that throws is dropped, not raised: the
+// commit is done and the callbacks after it still run. Needs `tx`: a BEGIN made by hand never runs its queue.
+export function afterCommit(db: Db, fn: () => void): void {
+  if (!db.isTransaction) return runCallback(fn);
+  const queue = afterCommitQueue.get(db) ?? [];
+  queue.push(fn);
+  afterCommitQueue.set(db, queue);
+}
+
+function runCallback(fn: () => void): void {
+  try { fn(); } catch (e) { process.stderr.write(`afterCommit: a callback failed: ${(e as Error).name}\n`); } // the name only: a message may hold text from outside
+}
+
 // BEGIN IMMEDIATE takes the write lock up front, so two writers wait for each other instead of failing on commit.
-// A call inside another tx joins it: it commits or rolls back with the outer one.
+// A call inside another tx joins it: it commits or rolls back with the outer one, and its afterCommit callbacks wait for the outer commit.
 export function tx<T>(db: Db, fn: () => T): T {
   if (db.isTransaction) return fn();
   db.exec('BEGIN IMMEDIATE');
+  let result: T;
   try {
-    const result = fn();
+    result = fn();
     if (result instanceof Promise) throw new Error('tx: the function must be synchronous, or the transaction commits before it finishes');
     db.exec('COMMIT');
-    return result;
   } catch (e) {
     db.exec('ROLLBACK');
+    afterCommitQueue.delete(db);
     throw e;
   }
+  const queue = afterCommitQueue.get(db) ?? []; // outside the try: nothing a callback does can roll back what is committed
+  afterCommitQueue.delete(db);
+  for (const fn of queue) runCallback(fn);
+  return result;
 }
 
 // The only keys any task writes. A new key is added here, by the task that needs it.
