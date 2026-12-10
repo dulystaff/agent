@@ -1,0 +1,67 @@
+// The module seams, types only. The runner-link plan implements RunnerPort and BranchPublisher and calls RunnerEvents.
+import type { Sha, StepName } from '@dulystaff/contract';
+
+export interface Clock { now(): number }
+export type GuardAction = 'start_step' | 'github_read' | 'github_write' | 'ledger_repo' | 'charter_fetch' | 'terms_fetch';
+export interface Guard { allows(action: GuardAction): boolean }
+
+export type Effect =
+  | { kind: 'open_issue'; repo: string; title: string; body: string }
+  | { kind: 'comment'; repo: string; issue: number; body: string } // on an issue or a PR
+  | { kind: 'close_issue'; repo: string; issue: number }
+  | { kind: 'open_pr'; repo: string; branch: string; base: string; title: string; body: string }
+  | { kind: 'update_pr'; repo: string; pr: number; body: string }
+  | { kind: 'check_run'; repo: string; head: Sha; name: string; conclusion: 'success' | 'failure' | 'neutral' | 'skipped'; summary: string } // the only effect made with the check-run App; every other one uses Otto's token
+  | { kind: 'update_branch'; repo: string; pr: number; expectedHead: Sha }
+  | { kind: 'merge'; repo: string; pr: number; sha: Sha }
+  | { kind: 'revert'; repo: string; pr: number }
+  | { kind: 'push_branch'; repo: string; ref: string; force: boolean }; // judged by policy here; pushed by the runner-link plan
+export interface MergeFacts { evidencePass: boolean; failing: string[]; irreversible: string[]; testsWeakened: boolean;
+  firstMerge: boolean; askingAfterRevert: boolean; mergeMode: 'do' | 'ask'; cleanRevert: boolean }
+export interface EffectContext { taskId: number | null; what: string; undo: string; evidence?: string[]; approvalId?: number;
+  merge?: MergeFacts; model?: string | null; base?: Sha | null; head?: Sha | null }
+export type EffectResult =
+  | { status: 'done'; receipt: number; data: { number?: number; url?: string; sha?: string; nodeId?: string } }
+  | { status: 'needs_approval'; rule: string }
+  | { status: 'refused'; receipt: number; rule: string; nearest: string }
+  | { status: 'failed'; receipt: number; error: string }
+  | { status: 'held'; reason: 'paused' | 'locked_down' };
+export interface Effects { perform(effect: Effect, ctx: EffectContext): Promise<EffectResult> }
+
+// The runner-link plan adds model, effort, tools, the inbound bundle and the policy table to StartStep.
+export interface StartStep { stepId: number; taskId: number; step: StepName; fromCommit: Sha | null; prompt: string;
+  budget: { maxPlanShare: number; maxMinutes: number } }
+export type StopWhy = 'stop' | 'pause' | 'lockdown' | 'token_revoked';
+
+// A repo's .dulystaff/repo.yaml, read from the base commit (docs/design.md, "Repos in v0.1"). Commands and paths, never policy.
+// Task 8's parser produces it; it is declared here so RunChecks can carry it before that task exists.
+export type PathKey = 'tests' | 'docs' | 'ui' | 'manifests' | 'lockfiles' | 'migrations' | 'auth';
+export interface RepoFile { test: string; newTests: string | null; docsBuild: string | null; preview: string | null; designTokens: string | null;
+  paths: Record<PathKey, string[]> }
+// repoFile: the commands and paths the code checks run with. The runner never reads the file itself.
+export interface RunChecks { taskId: number; base: Sha; head: Sha; refactor: boolean; designer: boolean; repoFile: RepoFile }
+
+export interface RunnerPort {
+  startStep(m: StartStep): Promise<void>; // a second start for a running step starts nothing
+  stopStep(stepId: number, why: StopWhy): Promise<void>;
+  stopAll(why: StopWhy): Promise<void>;
+  status(): Promise<{ running: number[]; signedIn: boolean | null }>;
+  runChecks(m: RunChecks): Promise<void>;
+  cleanup(taskId: number): Promise<void>;
+}
+export type StepOutcome = 'done' | 'question' | 'failed' | 'stopped' | 'over_budget';
+export interface CheckResult { name: string; pass: boolean; detail: string }
+export interface RunnerEvents {
+  stepStarted(stepId: number, sessionId: string): void;
+  // A commit of the step is on GitHub. The queue stores it as the step's last pushed commit (steps.last_pushed), where a restart
+  // continues from. The runner-link plan calls this after its push succeeds, never on the runner's own report.
+  committed(stepId: number, commit: Sha): void;
+  progress(stepId: number, at: string, tool: string, target: string): void;
+  usage(used: number, resetsAt: string): void;
+  unknownAction(stepId: number, tool: string): void;
+  stepEnded(e: { stepId: number; outcome: StepOutcome; report: string; lastCommit: Sha | null; planShare: number | null }): void;
+  // files: changed paths, used only to decide whether the designer runs; policy reads the diff from GitHub
+  checksEnded(e: { taskId: number; head: Sha; checks: CheckResult[]; testsWeakened: boolean; files: string[] }): void;
+  login(signedIn: boolean, until: string | null): void;
+}
+export interface BranchPublisher { publish(taskId: number, branch: string): Promise<{ head: Sha }> } // push from a verified bundle

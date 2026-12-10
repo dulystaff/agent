@@ -1,0 +1,116 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { dbFile, getState, openDb, setState, tx, type StateKey } from '../src/db.ts';
+import { insertTask, markTask, tempDb } from './helpers/db.ts';
+import { email } from './helpers/example.ts';
+import { tempDir } from './helpers/tmp.ts';
+
+test('the schema has every table', () => {
+  const names = tempDb().prepare("select name from sqlite_master where type='table'").all().map((r) => r['name']);
+  for (const t of ['tasks', 'steps', 'decisions', 'approvals', 'passkeys', 'receipts', 'sessions', 'repos', 'state', 'merges', 'notices', 'alerts'])
+    assert.ok(names.includes(t), t);
+});
+
+test('a step records the last commit pushed to GitHub, for recovery', () => {
+  const cols = tempDb().prepare('pragma table_info(steps)').all().map((r) => r['name']);
+  assert.ok(cols.includes('last_pushed'));
+});
+
+test('one open task per issue', () => {
+  const db = tempDb();
+  insertTask(db, { repo: 'a/b', issue: 1, state: 'planning' });
+  assert.throws(() => insertTask(db, { repo: 'a/b', issue: 1, state: 'planning' }), /UNIQUE/);
+  markTask(db, 1, 'done');
+  insertTask(db, { repo: 'a/b', issue: 1, state: 'planning' });
+});
+
+test('tasks without an issue are not limited, and another repo may use the same issue number', () => {
+  const db = tempDb();
+  insertTask(db, { repo: 'a/b', issue: null, state: 'planning' });
+  insertTask(db, { repo: 'a/b', issue: null, state: 'planning' });
+  insertTask(db, { repo: 'a/b', issue: 1, state: 'planning' });
+  insertTask(db, { repo: 'a/c', issue: 1, state: 'planning' });
+});
+
+test('receipts are append-only', () => {
+  const db = tempDb();
+  db.prepare("INSERT INTO receipts (at, kind, status, body, prev_hash, hash) VALUES ('2026-12-10T14:00:00.000Z', 'x', 'done', '{}', '0', '1')").run();
+  assert.throws(() => db.prepare("UPDATE receipts SET status = 'failed'").run(), /append-only/);
+  assert.throws(() => db.prepare('DELETE FROM receipts').run(), /append-only/);
+});
+
+test('a file database runs in WAL mode, with foreign keys on and a 5 second busy timeout', () => {
+  const db = openDb(join(tempDir('db'), 'cp.db'));
+  assert.equal(db.prepare('pragma journal_mode').get()?.['journal_mode'], 'wal');
+  assert.equal(db.prepare('pragma foreign_keys').get()?.['foreign_keys'], 1);
+  assert.equal(db.prepare('pragma busy_timeout').get()?.['timeout'], 5000);
+  assert.throws(() => db.prepare("INSERT INTO steps (task, step, state) VALUES (99, 'coder', 'queued')").run(), /FOREIGN KEY/);
+});
+
+test('the database file is <stateDir>/control-plane.db, and reopening keeps the data', () => {
+  const stateDir = tempDir('state');
+  assert.equal(dbFile(stateDir), join(stateDir, 'control-plane.db'));
+  const first = openDb(dbFile(stateDir));
+  setState(first, 'paused', true);
+  first.close();
+  assert.equal(getState(openDb(dbFile(stateDir)), 'paused'), true);
+});
+
+test('tx commits and returns what its function returns', () => {
+  const db = tempDb();
+  assert.equal(tx(db, () => { setState(db, 'paused', true); return 7; }), 7);
+  assert.equal(getState(db, 'paused'), true);
+});
+
+test('tx rolls back when its function throws', () => {
+  const db = tempDb();
+  assert.throws(() => tx(db, () => { setState(db, 'paused', true); throw new Error('boom'); }), /boom/);
+  assert.equal(getState(db, 'paused'), null);
+  assert.equal(db.isTransaction, false);
+});
+
+test('a nested tx joins the outer one: the outer rollback undoes the inner write', () => {
+  const db = tempDb();
+  assert.throws(() => tx(db, () => {
+    tx(db, () => setState(db, 'paused', true));
+    assert.equal(db.isTransaction, true);
+    throw new Error('outer fails');
+  }), /outer fails/);
+  assert.equal(getState(db, 'paused'), null);
+  tx(db, () => tx(db, () => setState(db, 'paused', false)));
+  assert.equal(getState(db, 'paused'), false);
+});
+
+test('tx refuses an async function and rolls back, because it would commit before the function finishes', () => {
+  const db = tempDb();
+  assert.throws(() => tx(db, (() => { setState(db, 'paused', true); return Promise.resolve(1); }) as unknown as () => number), /synchronous/);
+  assert.equal(getState(db, 'paused'), null);
+  assert.equal(db.isTransaction, false);
+});
+
+test('state holds JSON values, and a key never set is null', () => {
+  const db = tempDb();
+  assert.equal(getState(db, 'owner'), null);
+  const owner = { githubId: 101, accessEmail: email('alex'), name: 'Alex' };
+  setState(db, 'owner', owner);
+  assert.deepEqual(getState(db, 'owner'), owner);
+  setState(db, 'owner', { ...owner, name: 'Sam' });
+  assert.deepEqual(getState<{ name: string }>(db, 'owner')?.name, 'Sam');
+  setState(db, 'terms:https://example.com/terms', { hash: 'abc', lines: 3 });
+  assert.deepEqual(getState(db, 'terms:https://example.com/terms'), { hash: 'abc', lines: 3 });
+});
+
+test('the state keys are a closed list that includes the WebAuthn user ID', () => {
+  const db = tempDb();
+  setState(db, 'webauthn_user_id', 'AAAAAAAAAAAAAAAAAAAAAA');
+  assert.equal(getState(db, 'webauthn_user_id'), 'AAAAAAAAAAAAAAAAAAAAAA');
+  assert.throws(() => setState(db, 'made_up' as StateKey, 1), /unknown state key made_up/);
+  assert.throws(() => getState(db, 'made_up' as StateKey), /unknown state key made_up/);
+  // @ts-expect-error a key outside the list does not compile
+  assert.throws(() => setState(db, 'other', 1), /unknown state key/);
+});
+
+test('setState refuses undefined, which JSON cannot hold', () => {
+  assert.throws(() => setState(tempDb(), 'paused', undefined), /undefined/);
+});

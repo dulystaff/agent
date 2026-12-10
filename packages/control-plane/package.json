@@ -1,0 +1,16 @@
+{
+  "name": "@dulystaff/control-plane",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "bin": { "dulystaff-admin": "src/admin.ts" },
+  "dependencies": {
+    "@dulystaff/contract": "*",
+    "@simplewebauthn/server": "14.2.0",
+    "yaml": "2.9.1"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json"
+  }
+}

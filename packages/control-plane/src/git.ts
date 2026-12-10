@@ -1,0 +1,65 @@
+// The only way the control plane runs git. Repos hold data from outside, so nothing in a repo may decide what runs.
+import { spawn } from 'node:child_process';
+import { GIT_OUTPUT_LIMIT } from './constants.ts';
+import { redact } from './log.ts';
+
+export class GitError extends Error {
+  code: number; // git's exit code; -1 when git did not start, was killed, or printed too much
+  stderr: string; // redacted
+  constructor(subcommand: string, code: number, stderr: string) {
+    const safe = redact(stderr, []);
+    super(`git ${subcommand} failed (${code}): ${safe.trim()}`);
+    this.name = 'GitError';
+    this.code = code;
+    this.stderr = safe;
+  }
+}
+
+// Set first on every call: no hook runs, no fsmonitor command runs, and every write is flushed to disk.
+const SETTINGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.fsync=all'];
+const SAFE_PATH = /^[\w@%+=:,./-]+$/; // a key or known hosts path goes into a shell command line, so it holds no space, quote or metacharacter
+
+export interface GitOptions { cwd: string; sshKey?: string; knownHosts?: string; env?: Record<string, string>; input?: string }
+
+// Runs `git <args>` in `o.cwd` and resolves with its stdout, unchanged. The first argument is the subcommand, so no caller can
+// pass its own -c over the settings above. The environment is built here: nothing of the process's own reaches git, only `o.env`.
+// A push never forces: no --force flag of any kind, and no + refspec. (Fetching with a + refspec is normal and allowed.)
+export function git(args: string[], o: GitOptions): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const sub = args[0];
+    if (!sub || sub.startsWith('-')) throw new Error('git: the first argument must be the subcommand');
+    if (sub === 'push') {
+      const bad = args.slice(1).find((a) => a.startsWith('--force') || /^-[A-Za-z0-9]*f[A-Za-z0-9]*$/.test(a) || a.startsWith('+'));
+      if (bad) throw new Error(`git: a push never forces (${bad})`);
+    }
+    if (o.sshKey !== undefined && o.knownHosts === undefined) throw new Error('git: sshKey needs knownHosts, because the host is always checked');
+    const ssh: Record<string, string> = {};
+    if (o.sshKey !== undefined && o.knownHosts !== undefined) {
+      for (const p of [o.sshKey, o.knownHosts]) if (!SAFE_PATH.test(p)) throw new Error('git: the ssh key and known hosts paths may not hold spaces, quotes or shell characters');
+      ssh['GIT_SSH_COMMAND'] = `ssh -i ${o.sshKey} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${o.knownHosts}`;
+    }
+    const env = {
+      ...(process.env['PATH'] ? { PATH: process.env['PATH'] } : {}), LC_ALL: 'C', // C: git's messages stay in English
+      ...o.env,
+      GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', ...ssh, // not for the caller to change
+    };
+    const child = spawn('git', [...SETTINGS, ...args], { cwd: o.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const out: Buffer[] = []; const err: Buffer[] = [];
+    let size = 0; let tooBig = false;
+    const keep = (into: Buffer[]) => (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > GIT_OUTPUT_LIMIT) { tooBig = true; child.kill('SIGKILL'); } else into.push(chunk);
+    };
+    child.stdout.on('data', keep(out));
+    child.stderr.on('data', keep(err));
+    child.stdin.on('error', () => {}); // git may exit before it reads its input
+    child.stdin.end(o.input ?? '');
+    child.on('error', (e) => reject(new GitError(sub, -1, e.message)));
+    child.on('close', (code, signal) => {
+      const stderr = Buffer.concat(err).toString('utf8');
+      if (tooBig) reject(new GitError(sub, -1, `output over ${GIT_OUTPUT_LIMIT} bytes`));
+      else if (code === 0) resolve(Buffer.concat(out).toString('utf8'));
+      else reject(new GitError(sub, code ?? -1, signal ? `${stderr}\nkilled by ${signal}` : stderr));
+    });
+  });
+}
