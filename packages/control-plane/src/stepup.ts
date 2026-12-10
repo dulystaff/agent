@@ -1,12 +1,12 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { STATUS, type ApproveRequest, type Sha, type WebAuthnJSON } from '@dulystaff/contract';
+import type { ApproveRequest, Sha, WebAuthnJSON } from '@dulystaff/contract';
 import { generateAuthenticationOptions } from '@simplewebauthn/server';
 import type { Config } from './config.ts';
 import { CHALLENGE_MS } from './constants.ts';
 import { tx, type Db } from './db.ts';
 import { PROOF, type DecisionRow, type Decisions } from './decisions.ts';
-import { HttpError, NotFoundError, ProofError, StaleError } from './errors.ts';
-import { LIVE_SESSION, type Passkeys } from './passkeys.ts';
+import { NotFoundError, ProofError, StaleError } from './errors.ts';
+import { LIVE_SESSION, sessionEnded, type Passkeys } from './passkeys.ts';
 import type { Clock } from './ports.ts';
 
 export interface StepUp {
@@ -65,7 +65,7 @@ export function createStepUp(deps: {
       tx(db, () => { // checked again here, for what may have changed during the awaits above (a slow GitHub read, say)
         if (open.get(key) !== c) throw new ProofError('this challenge was used or replaced: try again');
         if (clock.now() - c.at > CHALLENGE_MS) throw new ProofError('the challenge has expired: try again'); // decisions cannot see it: its own challenge opens below
-        if (!liveSession.get(sessionId, new Date(clock.now()).toISOString())) throw new HttpError(STATUS.session, 'session', 'this session has ended: sign in again'); // Lock down, say
+        if (!liveSession.get(sessionId, new Date(clock.now()).toISOString())) throw sessionEnded(); // Lock down, say
         if (decisions.get(decisionId)?.nonce !== c.cardNonce) throw new StaleError('this card has changed since the challenge: reload it');
         passkeys.recordUse(passkeyId, counter);
         // The card's challenge is opened with the nonce that was signed and used at once, so the approval keeps that nonce as evidence.

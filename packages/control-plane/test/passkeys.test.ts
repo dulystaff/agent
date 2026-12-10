@@ -376,6 +376,8 @@ test('S8: the setup link adds at once while a stolen session holds a waiting add
   assert.ok((await w.signIn(phone)).sessionId > 0);
   await assert.rejects(w.faceId(held.decisionId), StaleError);
   assert.deepEqual(names(), ["Alex's phone", 'New phone']);
+  await assert.rejects(w.addLater(soft(), 'Laptop', stolen.sessionId), is401, 'the ended session cannot open another card');
+  assert.deepEqual(w.decisions.openCards(), []);
 });
 
 test('a name an active passkey has, or one that folds to it, is refused with 409', async () => {

@@ -73,6 +73,8 @@ function checkName(v: unknown): string {
 
 // A session that still counts (sessions s JOIN passkeys p): not ended, not expired, its passkey not revoked. Shared with sessions.ts.
 export const LIVE_SESSION = 's.ended_at IS NULL AND s.expires_at > ? AND p.revoked_at IS NULL';
+// For a session that ended while its request was on the way (Lock down, a setup-link add). Shared with stepup.ts.
+export const sessionEnded = () => new HttpError(STATUS.session, 'session', 'this session has ended: sign in again');
 
 // The library accepts crossOrigin: true when no top origin is given, so a page framed by another site is refused here. Unreadable counts as framed.
 function framed(response: unknown): boolean {
@@ -242,6 +244,7 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
         counter: c.counter, session: sessionId!, expiresAt: new Date(clock.now() + PENDING_PASSKEY_MS).toISOString() };
       sweep(); // on its own, so a refusal below does not roll a dead card back onto Today
       return tx(db, () => {
+        if (!liveSession.get(sessionId!, iso())) throw sessionEnded(); // its card would be dead at once
         checkNoneWaiting(); // never a second card, and never a replaced one
         // A key ground to the code of an earlier card, under a lookalike name, would read exactly like it, and the owner's device showed
         // that code (the reviews' S7 and S7c). A real device makes a new credential, with a new code, each time.
