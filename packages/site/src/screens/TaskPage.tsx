@@ -161,7 +161,7 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
   // a PR number, and whether the task is merging or done. CI and the watch have no field, so they are not reported.
   const own = (name: PlanStepName): RowState => {
     if (name === 'ci' || name === 'watch') return 'unreported';
-    if (name === 'pr') return task.pr !== null ? 'done' : 'queued';
+    if (name === 'pr') return task.pr !== null ? 'done' : task.state === 'merging' || task.state === 'done' ? 'unreported' : 'queued'; // a PR must exist by then
     if (name === 'merge') return task.state === 'done' ? 'done' : task.state === 'merging' ? (halted ? 'stopped' : 'running') : 'queued';
     return 'queued'; // a step that has not been queued yet
   };
@@ -175,9 +175,9 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
   });
   const first = plan?.firstNeedsYou ? rows.findIndex((r) => r.name === plan.firstNeedsYou) : -1;
 
-  let now = rows.findIndex((r) => r.state === 'running');
-  if (now < 0) now = rows.findIndex((r) => r.state !== 'done' && r.state !== 'unreported'); // a row that is not reported is not the current step
-  const step = rows.length ? `step ${now < 0 ? rows.length : now + 1} of ${rows.length}` : '';
+  const running = rows.findIndex((r) => r.state === 'running');
+  const next = running >= 0 ? running : rows.findIndex((r) => r.state !== 'done' && r.state !== 'unreported'); // a row that is not reported is not the current step
+  const step = rows.length ? `step ${next < 0 ? rows.length : next + 1} of ${rows.length}` : '';
   const ing = (word: string) => (step ? `${word}, ${step}` : word); // Running, step 5 of 6
   const on = (word: string) => (step ? `${word} at ${step}` : word); // Stopped at step 5 of 6
   const pill = task.state === 'done' ? { text: 'Done', cls: 'st line m-ok' }
@@ -186,7 +186,9 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
     : halted ? { text: on(`${halted[0]!.toUpperCase()}${halted.slice(1)}`), cls: 'st line m-stop' }
     : task.state === 'planning' ? { text: 'Planning', cls: 'st live m-run' }
     : task.state === 'waiting' ? { text: ing('Waiting on you'), cls: 'st line m-todo' }
-    : { text: ing(task.state === 'merging' ? 'Merging' : 'Running'), cls: 'st live m-run' };
+    : task.state === 'merging' ? { text: ing('Merging'), cls: 'st live m-run' }
+    // Working with no run going: CI may be what runs, and the page cannot see it, so it names no step, only how many are done.
+    : { text: running >= 0 || !rows.length ? ing('Running') : `Running, ${rows.filter((r) => r.state === 'done').length} of ${rows.length} steps done`, cls: 'st live m-run' };
 
   const fine = [task.issue !== null && `#${task.issue}`, task.repo, SOURCE[task.source]].filter(Boolean).join(', ');
 

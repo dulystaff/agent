@@ -132,14 +132,15 @@ it('the verifiers are done and the designer is next: the PR and the merge have n
   expect(marks()).toEqual(['m-ok', 'm-ok', 'm-ok', 'm-ok', 'm-ok', 'm-run', 'm-todo', '', 'm-todo', '']);
   expect(screen.getByText('Running, step 6 of 10')).toBeTruthy();
 });
-it('the PR is open: it is done, CI is not reported, and the count passes it by', async () => {
+it('the PR is open and nothing runs: the pill counts the steps that are done, and names none as current', async () => {
   const task = t13();
   finishLate(task);
   show(13, withTask(task)); // task.pr is 13
   await screen.findAllByRole('listitem', { name: /^Step / });
   expect(texts().slice(5)).toEqual(['Done 09:40. Can be undone.', 'Done. Can be undone.', NONE, 'Not started. Needs you. Can be undone.', NONE]);
   expect(marks().slice(5)).toEqual(['m-ok', 'm-ok', '', 'm-todo', '']);
-  expect(screen.getByText('Running, step 9 of 10')).toBeTruthy(); // nothing runs: the first that is not done, and CI (step 8) is neither done nor next
+  expect(screen.getByText('Running, 7 of 10 steps done')).toBeTruthy(); // CI may be what runs, and the page cannot see it: the merge (step 9) has not started
+  expect(screen.queryByText(/^Running, step/)).toBeNull();
 });
 it('merging: the PR is done, the merge is running, CI and the watch are not reported', async () => {
   const task = t13();
@@ -164,15 +165,42 @@ it('merging while CI is still pending: CI is not reported, never done', async ()
   expect(screen.getByText('CI').nextElementSibling!.textContent).toBe('pending'); // the gate still waits for it
   expect(screen.getByText('Merging, step 9 of 10')).toBeTruthy();
 });
-it('merging with no PR number: the page does not claim a PR it has no number for', async () => {
+it('merging with no PR number: a PR must exist by now, and the page has no number for it, so it is not reported', async () => {
   const task = t13();
   finishLate(task);
   task.task.state = 'merging';
   task.task.pr = null;
   show(13, withTask(task));
   await screen.findAllByRole('listitem', { name: /^Step / });
+  expect(texts()[6]).toBe(NONE);
+  expect(marks().slice(6)).toEqual(['', '', 'm-run', '']);
+});
+it('done with no PR number: the PR is not reported either', async () => {
+  const task = t13();
+  finishLate(task);
+  task.task.state = 'done';
+  task.task.pr = null;
+  show(13, withTask(task));
+  await screen.findAllByRole('listitem', { name: /^Step / });
+  expect(texts()[6]).toBe(NONE);
+});
+it('before the merge, with no PR number, the PR has not started', async () => {
+  const task = t13();
+  task.task.pr = null;
+  show(13, withTask(task));
+  await screen.findAllByRole('listitem', { name: /^Step / });
   expect(texts()[6]).toBe(WAIT);
-  expect(marks().slice(6)).toEqual(['m-todo', '', 'm-run', '']);
+});
+it('a running step is named in the pill, whatever else is not reported', async () => {
+  show(13); // verifier run 1 runs, and the PR is open
+  expect(await screen.findByText('Running, step 4 of 10')).toBeTruthy();
+  expect(screen.queryByText(/steps done/)).toBeNull();
+});
+it('the pill names the run that is going, not an earlier row that has not started', async () => {
+  const task = t13();
+  stepOf(task, 'code_checks').state = 'queued'; // sent back, say, while the verifier runs
+  show(13, withTask(task));
+  expect(await screen.findByText('Running, step 4 of 10')).toBeTruthy();
 });
 it('merging while paused: the merge reads as stopped, not running', async () => {
   const task = t13();
@@ -203,6 +231,8 @@ it('a revert has only CI and the merge: CI is not reported, the merge has not st
   show(13, withTask(task));
   await screen.findAllByRole('listitem', { name: /^Step / });
   expect(texts()).toEqual([NONE, 'Not started. Needs you. Can be undone.']);
+  expect(screen.getByText('Running, 0 of 2 steps done')).toBeTruthy(); // not "step 2 of 2": the merge has not started, and CI is not reported
+  expect(screen.queryByText(/Running, step/)).toBeNull();
 });
 it('marks the first step that needs you, and says each step that does', async () => {
   const task = t13();
