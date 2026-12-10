@@ -19,6 +19,7 @@ export const CHARTER_REFRESH_MS = 5 * 60_000;
 export const REPOS_REFRESH_MS = 10 * 60_000;
 export const DAY_MS = 86_400_000; // terms watch, chain check against the copy
 export const ACTIVE_TICK_MS = 5_000;
+export const ACTIVE_GAP_MAX_MS = 2 * ACTIVE_TICK_MS; // the most one gap between ticks adds to the active clock: a longer gap (a sleep, a suspend, a clock jump) counts as down
 export const PACE_SLACK = 0.1; // open point 1
 export const LOGIN_WARN_MS = 7 * DAY_MS; // proposed: warn before the Claude login ends
 export const OTTO_TOKEN_WARN_MS = 14 * DAY_MS; // proposed: a notice this long before Otto's token ends (the design says 14 days)
