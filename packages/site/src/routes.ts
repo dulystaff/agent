@@ -1,0 +1,59 @@
+import { useMemo, useSyncExternalStore } from 'react';
+
+export type Route =
+  | { name: 'today' } | { name: 'new' } | { name: 'ledger'; seq?: number }
+  | { name: 'task'; id: number } | { name: 'decision'; id: number }
+  | { name: 'passkeys' } | { name: 'setup'; token: string } | { name: 'missing' };
+
+const MISSING: Route = { name: 'missing' };
+const num = (s: string | undefined) => (s !== undefined && /^\d+$/.test(s) && Number.isSafeInteger(Number(s)) ? Number(s) : undefined);
+
+// `path` is location.pathname. `hash` is location.hash and matters only on /setup, whose one-time token
+// lives in the fragment (/setup#<token>), so it never reaches the server, the tunnel or their logs.
+export function parseRoute(path: string, hash = ''): Route {
+  const [a, b, ...rest] = path.split('/').filter(Boolean);
+  if (rest.length) return MISSING;
+  if (a === undefined) return { name: 'today' };
+  if (a === 'new' && b === undefined) return { name: 'new' };
+  if (a === 'passkeys' && b === undefined) return { name: 'passkeys' };
+  if (a === 'ledger') return b === undefined ? { name: 'ledger' } : num(b) === undefined ? MISSING : { name: 'ledger', seq: num(b) };
+  if (a === 'tasks') return num(b) === undefined ? MISSING : { name: 'task', id: num(b)! };
+  if (a === 'decisions') return num(b) === undefined ? MISSING : { name: 'decision', id: num(b)! };
+  if (a === 'setup' && b === undefined && hash.length > 1) {
+    try { return { name: 'setup', token: decodeURIComponent(hash.slice(1)) }; } catch { return MISSING; } // a broken %-escape
+  }
+  return MISSING;
+}
+
+export const href = {
+  today: '/', new: '/new', passkeys: '/passkeys',
+  ledger: (seq?: number) => (seq === undefined ? '/ledger' : `/ledger/${seq}`),
+  task: (id: number) => `/tasks/${id}`,
+  decision: (id: number) => `/decisions/${id}`,
+};
+
+const where = () => location.pathname + location.hash; // a string, so the snapshot is stable between changes
+
+function subscribe(cb: () => void) {
+  window.addEventListener('popstate', cb);
+  window.addEventListener('hashchange', cb);
+  return () => {
+    window.removeEventListener('popstate', cb);
+    window.removeEventListener('hashchange', cb);
+  };
+}
+
+// In-app navigation: pushState fires no event, so announce the change the way the back button does.
+// `replace` swaps the current history entry instead of adding one: Setup uses it to scrub /setup#<token> after the token is used.
+export function navigate(to: string, opts: { replace?: boolean } = {}) {
+  if (opts.replace) history.replaceState(null, '', to); else history.pushState(null, '', to);
+  window.dispatchEvent(new PopStateEvent('popstate'));
+}
+
+export function useRoute(): Route {
+  const at = useSyncExternalStore(subscribe, where);
+  return useMemo(() => {
+    const i = at.indexOf('#'); // a path never holds a literal '#': it is %23
+    return i < 0 ? parseRoute(at) : parseRoute(at.slice(0, i), at.slice(i));
+  }, [at]);
+}
