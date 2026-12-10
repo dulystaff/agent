@@ -171,7 +171,7 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
   function sweep(): void {
     for (const c of cards()) {
       const why = whyDead(c);
-      if (why) decisions.close(c.id, why);
+      if (why) decisions.close(c.id);
     }
   }
   // Lock down ends every session, then publishes the state: the cards those sessions left waiting close then, not at the next sweep.
@@ -226,7 +226,7 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
           // review's S8), every site session ends, the stolen one too (the recovering owner has none), and the ledger says so. There is still
           // never more than one card. A refusal below rolls all of it back.
           const dropped = cards().filter((d) => d.act.passkey === 'add');
-          for (const d of dropped) decisions.close(d.id, 'replaced by a setup-link add');
+          for (const d of dropped) decisions.close(d.id); // replaced by a setup-link add
           const ended = Number(endSessions.run(iso()).changes);
           checkNameFree(name);
           setState(db, 'setup_token', null);

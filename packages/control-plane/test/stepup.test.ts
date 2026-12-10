@@ -283,7 +283,7 @@ test('a tap card, a closed card and a card that does not exist are refused', asy
   const signed = w.auth.sign(await w.step.challenge(id, w.sid));
   await assert.rejects(approve(q, signed), ProofError);
   await assert.rejects(approve(999, signed), NotFoundError);
-  w.decisions.close(id, 'stopped');
+  w.decisions.close(id);
   await assert.rejects(approve(id, signed), StaleError);
   assert.equal(w.count('approvals'), 0);
 });
