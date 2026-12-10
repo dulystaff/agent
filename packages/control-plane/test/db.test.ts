@@ -177,11 +177,11 @@ test('a callback that throws cannot undo the commit, fail the tx, or stop the ca
   assert.deepEqual(ran, ['after the throw']);
 });
 
-test('a ROLLBACK that throws still drops the queued callbacks', () => {
+test('a transaction that ended early still drops the queued callbacks, and its own error is kept', () => {
   const db = tempDb();
   const ran: string[] = [];
-  // The function ends the transaction itself, so the ROLLBACK in tx's catch throws "no transaction is active".
-  assert.throws(() => tx(db, () => { afterCommit(db, () => ran.push('stale')); db.exec('ROLLBACK'); throw new Error('boom'); }));
+  // The function ends the transaction itself, so a second ROLLBACK would throw "no transaction is active" over its error.
+  assert.throws(() => tx(db, () => { afterCommit(db, () => ran.push('stale')); db.exec('ROLLBACK'); throw new Error('boom'); }), /boom/);
   tx(db, () => setState(db, 'paused', true));
   assert.deepEqual(ran, []);
 });

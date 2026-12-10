@@ -1,6 +1,6 @@
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { AnswerRequest, DecisionCard, DecisionKind } from '@dulystaff/contract';
+import type { AnswerRequest, DecisionCard, DecisionKind, Option } from '@dulystaff/contract';
 import { createBus, type BusEvent } from '../src/bus.ts';
 import { canonical, sha256hex } from '../src/canonical.ts';
 import { CHALLENGE_MS, DAY_MS } from '../src/constants.ts';
@@ -14,6 +14,7 @@ import { approveFaceId, insertSession, insertTask, planOk, question, release, te
 const H1 = 'a'.repeat(40);
 const H2 = 'b'.repeat(40);
 const merge = (pr: number): OpenInput => ({ kind: 'merge_approval', taskId: null, head: H1, action: { merge: pr }, shows: { ...release().shows, title: `Merge PR #${pr} into main` } });
+const passkeyChange = (): OpenInput => ({ kind: 'passkey_change', taskId: null, head: null, action: { add: 'passkey' }, shows: { ...release().shows, title: 'Add a passkey' } });
 
 let db: Db, clock: FakeClock, ledger: Ledger, d: Decisions;
 let active: number, handlerCalls: number, events: BusEvent[], sid: number, pk: number;
@@ -204,11 +205,39 @@ test('a question without a default or a deadline is refused, and so is a deadlin
   assert.equal(count('decisions'), 0);
 });
 
+test('a card whose text is not text is refused, never a crash', () => {
+  const q = question(); const [a, b] = q.shows.options as [Option, Option];
+  const bad = [
+    { ...q, deadline: { ...q.deadline!, instruction: 5 } },
+    { ...q, deadline: { ...q.deadline!, undo: null } },
+    { ...q, shows: { ...q.shows, options: [{ ...a, label: 7 }, b] } },
+    { ...q, shows: { ...q.shows, options: [{ ...a, instruction: undefined }, b] } },
+    { ...q, shows: { ...q.shows, options: [a, { ...b, id: 2 }] } },
+    { ...q, shows: { ...q.shows, options: [null, a] } },
+    { ...q, shows: { ...q.shows, options: 'a, b' } },
+    { ...q, shows: { ...q.shows, title: 3 } },
+    { ...q, shows: { ...q.shows, why: {} } },
+  ] as unknown as OpenInput[];
+  for (const [n, i] of bad.entries()) assert.throws(() => d.open(i), BadRequestError, `case ${n}`);
+  assert.equal(count('decisions'), 0);
+  const id = d.open(q); const nonce = d.get(id)!.nonce;
+  assert.throws(() => d.refresh(id, { shows: bad[2]!.shows }), BadRequestError);
+  assert.equal(d.get(id)!.nonce, nonce);
+});
+
 test('a refresh cannot take away a question\'s default option', () => {
   const id = d.open(question()); const nonce = d.get(id)!.nonce;
   const onlyB = question().shows.options.filter((o) => o.id === 'b');
   assert.throws(() => d.refresh(id, { shows: { ...question().shows, options: onlyB } }), BadRequestError);
   assert.equal(d.get(id)!.nonce, nonce);
+});
+
+test('a refresh cannot give a card the action of another live card', () => {
+  const a = d.open(merge(9)); d.open(merge(10)); const nonce = d.get(a)!.nonce;
+  assert.throws(() => d.refresh(a, { action: { merge: 10 } }), BadRequestError);
+  assert.equal(d.get(a)!.nonce, nonce); assert.equal(d.get(a)!.action_hash, sha256hex(canonical({ merge: 9 })));
+  d.refresh(a, { action: { merge: 9 } }); // its own action is fine
+  assert.notEqual(d.get(a)!.nonce, nonce);
 });
 
 test('the default applies once at the deadline, and is recorded as the default, not as your answer', () => {
@@ -237,6 +266,21 @@ test('an approval never comes due, and the default is never applied to one', () 
   const p = d.open(planOk());
   assert.deepEqual(d.due(), []); assert.throws(() => d.applyDefault(p), BadRequestError);
   nothingHappened(p);
+  // even with a deadline written into the row: only a question ever has a default
+  db.prepare("UPDATE decisions SET deadline_active_ms = 0, default_option = 'ok', default_instruction = 'x', default_undo = 'y' WHERE id = ?").run(p);
+  assert.deepEqual(d.due(), []); assert.throws(() => d.applyDefault(p), BadRequestError);
+  nothingHappened(p);
+  const q = d.open(question()); db.prepare('UPDATE decisions SET deadline_active_ms = NULL WHERE id = ?').run(q); // and a question that lost its deadline
+  assert.throws(() => d.applyDefault(q), BadRequestError);
+  nothingHappened(q);
+});
+
+test('a question opened later counts its deadline from the active clock at that moment', () => {
+  active = 5 * 3_600_000;
+  const id = d.open(question({ afterMs: 3_600_000 }));
+  assert.deepEqual(d.due(), []);
+  assert.equal(d.card(d.get(id)!).deadline!.at, new Date(clock.now() + 3_600_000).toISOString());
+  active += 3_600_000; assert.deepEqual(d.due(), [id]);
 });
 
 test('the deadline moves later while the active clock is stopped', () => {
@@ -258,22 +302,51 @@ test('republishing sends every open question again with its later deadline, and 
 
 // ---- Face ID approvals
 
-test('a Face ID approval records the signed response, runs the handler, closes the card and says who approved', () => {
+test('a Face ID approval records the signed response, runs the handler, leaves Waiting on you and says who approved', () => {
   const id = d.open(release()); events.length = 0;
   const a = approvalById(approveFaceId(d, id));
   assert.deepEqual([a.method, a.signed_response, a.passkey, a.action_hash, a.used_at], ['face_id', '{"test":"signed response"}', pk, d.get(id)!.action_hash, null]);
-  assert.equal(d.get(id)!.state, 'answered'); assert.equal(handlerCalls, 1);
+  assert.equal(d.get(id)!.state, 'approved'); assert.equal(handlerCalls, 1); assert.deepEqual(d.openCards(), []);
   assert.equal(JSON.parse(last().body).whoDecided, 'Alex, with Face ID'); assert.equal(JSON.parse(last().body).decidedBy, 'owner');
   assert.deepEqual(decisionEvents(), [{ id, closed: true }]);
+});
+
+test('a handler that acts at once marks its approval used, and the card moves on to answered', () => {
+  d.on('release', (_card, a) => { handlerCalls++; d.markUsed(a.id); });
+  const id = d.open(release()); const a = approveFaceId(d, id);
+  assert.equal(handlerCalls, 1); assert.ok(approvalById(a).used_at);
+  assert.equal(d.get(id)!.state, 'answered'); assert.ok(d.get(id)!.closed_at);
+  assert.notEqual(d.open(release()), id); // the next release is a new card
+});
+
+test('a Face ID approval nothing has used yet is voided when its card is closed', () => {
+  const id = d.open(passkeyChange()); const a = approveFaceId(d, id);
+  assert.equal(d.get(id)!.state, 'approved'); assert.equal(d.unusedApproval(id)?.id, a);
+  d.close(id, 'the task stopped');
+  assert.equal(d.get(id)!.state, 'closed');
+  assert.equal(d.unusedApproval(id), null);
+  assert.throws(() => d.markUsed(a), StaleError);
+  assert.equal(approvalById(a).used_at, null);
 });
 
 test('a merge approval stays approved and unused for the gate, out of Waiting on you', () => {
   const id = d.open(merge(9)); const a = approveFaceId(d, id);
   assert.equal(d.get(id)!.state, 'approved'); assert.deepEqual(d.openCards(), []);
   assert.equal(d.unusedApproval(id)?.id, a);
-  assert.equal(d.open(merge(9)), id); // the gate asking again finds the same card
+  assert.equal(d.open(merge(9)), id); // the gate asking again for the same head finds the same card, still approved
+  assert.equal(d.unusedApproval(id)?.id, a);
   d.markUsed(a);
+  assert.equal(d.unusedApproval(id), null); assert.equal(d.get(id)!.state, 'answered');
+});
+
+test('asking again for a new head brings the card back with a new nonce, and the old approval no longer counts', () => {
+  const id = d.open(merge(9)); const a = approveFaceId(d, id); const nonce = d.get(id)!.nonce; events.length = 0;
+  assert.equal(d.open({ ...merge(9), head: H2 }), id);
+  const row = d.get(id)!;
+  assert.deepEqual([row.state, row.head], ['open', H2]); assert.notEqual(row.nonce, nonce);
   assert.equal(d.unusedApproval(id), null);
+  assert.throws(() => d.markUsed(a), StaleError);
+  assert.deepEqual(decisionEvents(), [d.card(row)]);
 });
 
 test('an approval is used once', () => {
@@ -358,7 +431,28 @@ test('Face ID cannot answer a tap card, and a tap card gets no challenge', () =>
   nothingHappened(id);
 });
 
+test('the proof comes from the code\'s own table, not from the copy stored in the row', () => {
+  const r = d.open(release()); db.prepare("UPDATE decisions SET proof = 'tap' WHERE id = ?").run(r);
+  assert.throws(() => tap(r, 'ok'), ProofError);
+  assert.equal(d.card(d.get(r)!).proof, 'face_id');
+  nothingHappened(r);
+  const q = d.open(question()); db.prepare("UPDATE decisions SET proof = 'face_id' WHERE id = ?").run(q);
+  assert.throws(() => d.newChallengeNonce(q), ProofError);
+  db.prepare('UPDATE decisions SET challenge_used = 0 WHERE id = ?').run(q);
+  assert.throws(() => d.acceptVerifiedApproval(q, verified(d.get(q)!.nonce)), ProofError);
+  nothingHappened(q);
+});
+
 // ---- handlers run inside the approval's transaction
+
+test('a tap card with no handler is refused before anything is written', () => {
+  const bare = createDecisions(db, ledger, createBus(), clock, 'Alex', () => active);
+  const q = bare.open(question());
+  assert.throws(() => bare.answer(q, { nonce: bare.get(q)!.nonce, head: null, choice: 'a' }, sid), /no handler/);
+  active = 3_600_000;
+  assert.throws(() => bare.applyDefault(q), /no handler/);
+  nothingHappened(q);
+});
 
 test('a handler that throws rolls the approval back and publishes nothing', () => {
   d.on('release', () => { throw new Error('no'); });
@@ -374,7 +468,7 @@ test('a handler that throws rolls the approval back and publishes nothing', () =
   // nothing was used up: once the handler works, the same card can still be approved
   d.on('release', () => { handlerCalls++; });
   approveFaceId(d, r);
-  assert.equal(handlerCalls, 1); assert.equal(d.get(r)!.state, 'answered');
+  assert.equal(handlerCalls, 1); assert.equal(d.get(r)!.state, 'approved');
 });
 
 test('an answer, an approval, a refresh or a close in a transaction that rolls back never reaches the site', () => {

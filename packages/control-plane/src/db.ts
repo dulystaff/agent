@@ -47,7 +47,7 @@ export function tx<T>(db: Db, fn: () => T): T {
     db.exec('COMMIT');
   } catch (e) {
     afterCommitQueue.delete(db); // first: a ROLLBACK that throws must not leave the queue for the next commit
-    db.exec('ROLLBACK');
+    if (db.isTransaction) db.exec('ROLLBACK'); // the function may have ended it already; then a ROLLBACK would hide its error
     throw e;
   }
   const queue = afterCommitQueue.get(db) ?? []; // outside the try: nothing a callback does can roll back what is committed

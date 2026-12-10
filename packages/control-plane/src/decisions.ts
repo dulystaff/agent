@@ -19,8 +19,8 @@ export type Shows = Pick<DecisionCard, 'title' | 'why' | 'options' | 'evidence' 
 export interface QuestionDefault { afterMs: number; optionId: string; instruction: string; undo: string }
 export interface OpenInput { kind: DecisionKind; taskId: number | null; shows: Shows; action: unknown; head: Sha | null; deadline?: QuestionDefault }
 
-// open: in Waiting on you. approved: a merge approval waiting for the gate to use it. answered: decided, and its handler ran.
-// closed: ended without an answer.
+// open: in Waiting on you. approved: Face ID given, and nothing has used the approval yet (markUsed moves it on).
+// answered: decided and used. closed: ended without an answer, or before its approval was used.
 export type DecisionState = 'open' | 'approved' | 'answered' | 'closed';
 
 // A row of `decisions`, as stored. `shows` and `action` are JSON text; `nonce_at` is epoch ms, when the current nonce was made.
@@ -56,6 +56,14 @@ export interface Decisions {
 }
 
 const newNonce = () => randomBytes(32).toString('base64url');
+const isText = (v: unknown): v is string => typeof v === 'string';
+const filled = (v: unknown) => isText(v) && v.trim() !== '';
+
+// Card text comes from a model's report or from GitHub: check its types here, so bad input is a refusal and never a crash.
+function checkShows(s: Shows): void {
+  if (!isText(s.title) || !isText(s.why) || !Array.isArray(s.options) || !s.options.every((o) => isText(o?.id) && isText(o?.label) && isText(o?.instruction)))
+    throw new BadRequestError('a card needs text for its title, its reason and each option');
+}
 
 // Cards in Waiting on you and the approvals that answer them. A tap answers a question or a plan; everything else needs Face ID.
 // An approval counts only for the nonce, action hash and head its card had when it was given. It never logs: a nonce, a signed
@@ -64,7 +72,7 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
   const iso = () => new Date(clock.now()).toISOString();
   const handlers = new Map<DecisionKind, Handler>();
   const byId = db.prepare('SELECT * FROM decisions WHERE id = ?');
-  const live = db.prepare("SELECT id FROM decisions WHERE kind = ? AND action_hash = ? AND state IN ('open', 'approved')");
+  const live = db.prepare("SELECT * FROM decisions WHERE kind = ? AND action_hash = ? AND state IN ('open', 'approved')");
   const taskQuestion = db.prepare("SELECT 1 FROM decisions WHERE task = ? AND kind = 'question' AND state = 'open'");
   const insert = db.prepare(`INSERT INTO decisions (task, kind, shows, proof, action, action_hash, head, nonce, nonce_at, state, opened_at,
     deadline_active_ms, default_option, default_instruction, default_undo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)`);
@@ -77,13 +85,14 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
   const openRows = db.prepare("SELECT * FROM decisions WHERE state = 'open' ORDER BY id");
   const openForTask = db.prepare("SELECT * FROM decisions WHERE state = 'open' AND task = ? ORDER BY id");
   const openQuestions = db.prepare("SELECT * FROM decisions WHERE state = 'open' AND kind = 'question' ORDER BY id");
-  const dueIds = db.prepare("SELECT id FROM decisions WHERE state = 'open' AND deadline_active_ms <= ? ORDER BY id"); // only a question has one
+  const dueIds = db.prepare("SELECT id FROM decisions WHERE state = 'open' AND kind = 'question' AND deadline_active_ms <= ? ORDER BY id");
   const insertApproval = db.prepare(`INSERT INTO approvals (decision, method, choice, instruction, action_hash, head, nonce, passkey, signed_response,
     session, checked_at, used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const approvalById = db.prepare('SELECT * FROM approvals WHERE id = ?');
   const VALID = "a.used_at IS NULL AND d.state <> 'closed' AND a.nonce = d.nonce AND a.action_hash = d.action_hash AND a.head IS d.head";
   const unused = db.prepare(`SELECT a.* FROM approvals a JOIN decisions d ON d.id = a.decision WHERE a.decision = ? AND ${VALID} ORDER BY a.id DESC LIMIT 1`);
   const use = db.prepare(`UPDATE approvals AS a SET used_at = ? WHERE a.id = ? AND EXISTS (SELECT 1 FROM decisions d WHERE d.id = a.decision AND ${VALID})`);
+  const usedUp = db.prepare("UPDATE decisions SET state = 'answered', closed_at = ? WHERE state = 'approved' AND id = (SELECT decision FROM approvals WHERE id = ?)");
   const repoOf = db.prepare('SELECT repo FROM tasks WHERE id = ?');
 
   const get = (id: number) => (byId.get(id) as unknown as DecisionRow | undefined) ?? null;
@@ -95,10 +104,12 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
     return row;
   };
 
-  // Records a decision on an open card, in the caller's transaction: the approval, its ledger entry, the handler, then the card's new state.
-  // A tap or a default is used by its handler now; a Face ID approval is used by whatever acts on it, with markUsed.
+  // Records a decision on an open card, in the caller's transaction: the approval, its ledger entry, the card's new state, then the handler.
+  // A tap or a default is used by its handler now, and its card is answered. A Face ID approval leaves its card approved until whatever
+  // acts on it calls markUsed (the handler itself, for an action taken at once), so a close or a refresh before then voids it.
   type Given = Pick<ApprovalRow, 'method' | 'choice' | 'instruction' | 'passkey' | 'signed_response' | 'session'>;
   function decide(row: DecisionRow, a: Given, entry: { what: string; whoDecided: string; decidedBy: DecidedBy; undo: string }): number {
+    if (PROOF[row.kind] === 'tap' && !handlers.has(row.kind)) throw new Error(`no handler for ${row.kind} cards: the answer would do nothing`);
     const at = iso();
     const id = Number(insertApproval.run(row.id, a.method, a.choice, a.instruction, row.action_hash, row.head, row.nonce, a.passkey, a.signed_response,
       a.session, at, a.method === 'face_id' ? null : at).lastInsertRowid);
@@ -108,27 +119,44 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
       ...entry, repo: task ? String(task['repo']) : null, agent: null, evidence: shows.evidence.map((e) => `${e.name}: ${e.result}`), cost: shows.cost,
       model: null, charter: null, base: null, head: row.head, data: { decision: row.id, approval: id, method: a.method, choice: a.choice, instruction: a.instruction },
     } });
+    const faceId = a.method === 'face_id';
+    setState.run(faceId ? 'approved' : 'answered', faceId ? null : at, row.id);
     handlers.get(row.kind)?.(row, approvalById.get(id) as unknown as ApprovalRow);
-    const waitsForGate = row.kind === 'merge_approval';
-    setState.run(waitsForGate ? 'approved' : 'answered', waitsForGate ? null : at, row.id);
     afterCommit(db, () => bus.publish('decision', { id: row.id, closed: true } satisfies Closed));
     return id;
+  }
+
+  // A live card's new content: always a new nonce, and back to open, so any approval given before is void. Call it inside a tx.
+  function refreshRow(row: DecisionRow, c: { shows?: Shows; head?: Sha | null; action?: unknown }): void {
+    const shows = c.shows ?? showsOf(row);
+    checkShows(shows);
+    if (row.default_option !== null && !shows.options.some((o) => o.id === row.default_option)) throw new BadRequestError("a question's default must stay one of its options");
+    const action = c.action === undefined ? row.action : canonical(c.action);
+    const hash = sha256hex(action);
+    const other = live.get(row.kind, hash) as unknown as DecisionRow | undefined;
+    if (other && other.id !== row.id) throw new BadRequestError('another open card has this action already');
+    change.run(JSON.stringify(shows), c.head === undefined ? row.head : c.head, action, hash, newNonce(), clock.now(), row.id);
+    publishCard(row.id);
   }
 
   const decisions: Decisions = {
     db,
     open(i) {
       const d = i.deadline;
+      checkShows(i.shows);
       if (i.kind === 'question') {
         if (!d || !Number.isSafeInteger(d.afterMs) || d.afterMs < QUESTION_DEADLINE_MIN_MS || d.afterMs > QUESTION_DEADLINE_MAX_MS
-          || !i.shows.options.some((o) => o.id === d.optionId) || !d.instruction.trim() || !d.undo.trim())
+          || !i.shows.options.some((o) => o.id === d.optionId) || !filled(d.instruction) || !filled(d.undo))
           throw new BadRequestError('a question needs a default option with its instruction and undo, and a deadline in the allowed range');
       } else if (d !== undefined) throw new BadRequestError('only a question has a deadline: an approval never times out');
       const action = canonical(i.action); // throws on what is not JSON, before anything is written
       const actionHash = sha256hex(action);
       return tx(db, () => {
-        const same = live.get(i.kind, actionHash);
-        if (same) return Number(same['id']);
+        const same = live.get(i.kind, actionHash) as unknown as DecisionRow | undefined;
+        if (same) {
+          if (same.head !== i.head) refreshRow(same, { shows: i.shows, head: i.head }); // a new push needs a new approval
+          return same.id;
+        }
         if (i.kind === 'question' && i.taskId !== null && taskQuestion.get(i.taskId)) throw new BadRequestError('this task has a question card already: its questions go on that card');
         const id = Number(insert.run(i.taskId, i.kind, JSON.stringify(i.shows), PROOF[i.kind], action, actionHash, i.head, newNonce(), clock.now(), iso(),
           d ? active() + d.afterMs : null, d?.optionId ?? null, d?.instruction ?? null, d?.undo ?? null).lastInsertRowid);
@@ -140,11 +168,7 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
       tx(db, () => {
         const row = get(id);
         if (!row || (row.state !== 'open' && row.state !== 'approved')) throw new StaleError('this card is no longer open');
-        const shows = c.shows ?? showsOf(row);
-        if (row.default_option !== null && !shows.options.some((o) => o.id === row.default_option)) throw new BadRequestError("a question's default must stay one of its options");
-        const action = c.action === undefined ? row.action : canonical(c.action);
-        change.run(JSON.stringify(shows), c.head === undefined ? row.head : c.head, action, sha256hex(action), newNonce(), clock.now(), id);
-        publishCard(id);
+        refreshRow(row, c);
       });
     },
     close(id) {
@@ -154,14 +178,14 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
     card(row) {
       const deadline = row.deadline_active_ms === null ? null
         : { at: new Date(clock.now() + row.deadline_active_ms - active()).toISOString(), optionId: row.default_option!, undo: row.default_undo! };
-      return { id: row.id, taskId: row.task, kind: row.kind, proof: row.proof, ...showsOf(row), deadline, nonce: row.nonce, head: row.head, openedAt: row.opened_at };
+      return { id: row.id, taskId: row.task, kind: row.kind, proof: PROOF[row.kind], ...showsOf(row), deadline, nonce: row.nonce, head: row.head, openedAt: row.opened_at };
     },
     openCards: () => (openRows.all() as unknown as DecisionRow[]).map((r) => decisions.card(r)),
     forTask: (taskId) => (openForTask.all(taskId) as unknown as DecisionRow[]).map((r) => decisions.card(r)),
     answer(id, req, sessionId) {
       tx(db, () => {
         const row = openRow(id);
-        if (row.proof !== 'tap') throw new ProofError('this card needs Face ID');
+        if (PROOF[row.kind] !== 'tap') throw new ProofError('this card needs Face ID'); // the code's table, never the stored copy
         if (req.nonce !== row.nonce || req.head !== row.head) throw new StaleError('this card has changed: reload it');
         const shows = showsOf(row);
         const option = shows.options.find((o) => o.id === req.choice);
@@ -175,7 +199,7 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
     applyDefault(id) {
       tx(db, () => {
         const row = openRow(id);
-        if (row.deadline_active_ms === null) throw new BadRequestError('only a question has a default: an approval never times out');
+        if (row.kind !== 'question' || row.deadline_active_ms === null) throw new BadRequestError('only a question has a default: an approval never times out');
         if (row.deadline_active_ms > active()) throw new BadRequestError('this question is not due yet');
         const shows = showsOf(row);
         const option = shows.options.find((o) => o.id === row.default_option)!; // open and refresh keep it one of the options
@@ -189,7 +213,7 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
     acceptVerifiedApproval(id, a) {
       return tx(db, () => {
         const row = openRow(id);
-        if (row.proof !== 'face_id') throw new ProofError('this card is answered with a tap');
+        if (PROOF[row.kind] !== 'face_id') throw new ProofError('this card is answered with a tap');
         if (a.nonce !== row.nonce) throw new StaleError('this card has changed since the challenge: reload it');
         if (row.challenge_used !== 0) throw new ProofError('no challenge is open for this card');
         if (clock.now() - row.nonce_at > CHALLENGE_MS) throw new ProofError('the challenge has expired');
@@ -202,12 +226,15 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
     on(kind, handler) { handlers.set(kind, handler); },
     unusedApproval: (id) => (unused.get(id) as unknown as ApprovalRow | undefined) ?? null,
     markUsed(approvalId) {
-      if (use.run(iso(), approvalId).changes === 0) throw new StaleError('this approval was used already, or its card has changed since');
+      tx(db, () => {
+        if (use.run(iso(), approvalId).changes === 0) throw new StaleError('this approval was used already, or its card has changed since');
+        usedUp.run(iso(), approvalId);
+      });
     },
     newChallengeNonce(id) {
       return tx(db, () => {
         const row = openRow(id);
-        if (row.proof !== 'face_id') throw new ProofError('this card is answered with a tap');
+        if (PROOF[row.kind] !== 'face_id') throw new ProofError('this card is answered with a tap');
         const nonce = newNonce();
         challenge.run(nonce, clock.now(), id);
         return { nonce, actionHash: row.action_hash };
