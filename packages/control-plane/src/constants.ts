@@ -33,3 +33,9 @@ export const LEDGER_PAGE_MAX = 200; // and the most a page may hold
 
 export const DB_BUSY_TIMEOUT_MS = 5_000; // how long SQLite waits for a lock before it fails
 export const GIT_OUTPUT_LIMIT = 64 * 1024 * 1024; // the most stdout or stderr one git call may return
+
+// Task 14: the terms watch
+export const TERMS_FETCH_TIMEOUT_MS = 30_000; // one page fetch, redirects included, gives up after this
+export const TERMS_DIFF_LINES = 20; // the most added lines, and the most removed lines, one terms_changed notice lists
+export const TERMS_MAX_REDIRECTS = 5; // a terms page may redirect this many times, each hop over https
+export const TERMS_LINE_CHARS = 300; // a listed line in a terms_changed notice is cut at this length
