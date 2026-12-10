@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createBus } from '../src/bus.ts';
 import { loadConfig, type Config } from '../src/config.ts';
@@ -420,7 +420,7 @@ async function attacker(r: Remote) {
 }
 // What the history says: the merges, and the commits that took lines out (every edge of a merge is read, so a merge that shortens the file is one).
 async function assertEdges(e: Env, merges: string[], removed: string[]) {
-  assert.deepEqual(await e.repo.history('ledger.jsonl'), { removed, merges });
+  assert.deepEqual(await e.repo.history('ledger.jsonl'), { removed, merges, decoys: [] });
 }
 const isMerge = async (r: Remote) => new RegExp(`commit ${(await tip(r)).slice(0, 7)} is a merge`);
 
@@ -506,8 +506,9 @@ test('a cut on the second parent of a merge is found, though the file on main is
   await assertEdges(e, [await tip(e.remote)], [(await a.run('rev-parse', 'cut')).trim()]); // the cut is on the side, and a first-parent log never reaches it
 });
 
-// ---- the name `main` is a branch: a tag, or a ref of that name, must not stand in for it. Fetching `main` bare lets git's ref rules pick
-// refs/main, then refs/tags/main, before refs/heads/main, and whoever holds the deploy key can push a tag: not a force push.
+// ---- the name `main` is a branch: a tag, or a ref of that name, must not stand in for it. git picks a ref from a name by its ref rules,
+// even from a full name: `refs/heads/main` can mean refs/refs/heads/main, refs/tags/refs/heads/main, refs/heads/refs/heads/main or
+// refs/remotes/refs/heads/main, and a push to it is refused as ambiguous when one of them is there. Whoever holds the deploy key can push a tag.
 
 // A commit with no parent that holds `text` as ledger.jsonl: a history with nothing in it that takes a line out.
 async function decoyCommit(r: Remote, text: string) {
@@ -539,20 +540,63 @@ for (const ref of ['refs/tags/main', 'refs/main']) {
     await assertFound(e, await tookLines(e.remote));
     assert.equal((await git(['rev-parse', ref], { cwd: e.remote.dir })).trim(), sha, 'the decoy was left alone');
   });
-
-  test(`a ${ref} decoy is ignored when main has no cut: the copy works as it does without it`, async () => {
-    const e = await twoPushes();
-    const { a, sha } = await decoyCommit(e.remote, 'not a ledger\n');
-    await plant(e.remote, a, sha, ref);
-    assert.deepEqual(await restart(e).check(), { ok: true });
-    add(e.ledger, 1, 'Reopened PR');
-    await restart(e).push();
-    assert.deepEqual(await remoteSeqs(e.remote), [1, 2, 3, 4]);
-    assert.equal((await git(['rev-parse', ref], { cwd: e.remote.dir })).trim(), sha, 'the decoy was left alone');
-    assert.deepEqual(noticeKinds(e), []);
-    await assertNoForce(e.remote);
-  });
 }
+
+// A commit with no parent that holds `text` as ledger.jsonl, made in the remote itself and put at `ref`. GitHub refuses some of these
+// names (refs/main), but git's ref rules still look for them, so the fake remote gets each one by update-ref.
+async function plantDecoy(r: Remote, ref: string, text: string): Promise<string> {
+  const run = async (args: string[], input = '') => (await git(args, { cwd: r.dir, env: identity, input })).trim();
+  const blob = await run(['hash-object', '-w', '--stdin'], text);
+  const sha = await run(['commit-tree', await run(['mktree'], `100644 blob ${blob}\tledger.jsonl\n`), '-m', 'Decoy']);
+  await run(['update-ref', ref, sha]);
+  return sha;
+}
+const refsOf = (r: Remote) => git(['for-each-ref', '--format=%(refname) %(objectname)'], { cwd: r.dir });
+const DECOYS = ['refs/heads/refs/heads/main', 'refs/tags/refs/heads/main', 'refs/refs/heads/main', 'refs/remotes/refs/heads/main',
+  'refs/tags/main', 'refs/main', 'refs/heads/foo/refs/heads/main'];
+
+for (const ref of DECOYS) {
+  for (const withMain of [false, true]) {
+    test(`a ref named ${ref} ${withMain ? 'beside main' : 'in a repo with no main'} raises ledger_copy_differs naming it, and nothing is pushed`, async () => {
+      const e = withMain ? await twoPushes() : await setup({ empty: true });
+      await plantDecoy(e.remote, ref, 'decoy\n');
+      const refs = await refsOf(e.remote);
+      const pushes = updates(e.remote).length;
+      add(e.ledger, 1, 'Reopened PR');
+      const named = () => {
+        assert.deepEqual(noticeKinds(e), ['ledger_copy_differs']);
+        assert.ok(e.notices.open()[0]!.text.includes(ref), e.notices.open()[0]!.text);
+      };
+      if (withMain) { // the run that pushed before the ref appeared: its next push says so, and does not freeze in silence
+        await e.copy.push();
+        named();
+        e.notices.dismiss(e.notices.open()[0]!.id);
+      }
+      const run = restart(e);
+      await run.push();
+      await run.push();
+      named();
+      const r = await run.check();
+      assert.equal(r.ok, false);
+      assert.ok(!r.ok && r.why.includes(ref), JSON.stringify(r));
+      assert.deepEqual((await e.repo.history('ledger.jsonl'))!.decoys, [ref]);
+      assert.equal(await e.repo.write(() => ({ 'f.txt': 'x' }), 'Try'), false, 'write refuses it too');
+      assert.equal(await refsOf(e.remote), refs, 'no ref moved: main was neither made nor built on the decoy, and the decoy is where it was');
+      assert.equal(updates(e.remote).length, pushes, 'nothing was pushed');
+    });
+  }
+}
+
+test('the HEAD line and ordinary branches and tags are not decoys', async () => {
+  const e = await twoPushes();
+  for (const ref of ['refs/heads/x/main', 'refs/heads/mainline', 'refs/tags/v1', 'refs/heads/main-old']) await plantDecoy(e.remote, ref, 'other\n');
+  assert.match(await git(['ls-remote', '--', e.remote.url], { cwd: e.remote.dir }), /\tHEAD$/m, 'ls-remote lists HEAD');
+  assert.deepEqual(await restart(e).check(), { ok: true });
+  add(e.ledger, 1, 'Reopened PR');
+  await restart(e).push();
+  assert.deepEqual(await remoteSeqs(e.remote), [1, 2, 3, 4]);
+  assert.deepEqual(noticeKinds(e), []);
+});
 
 test('an octopus merge is found like any other', async () => {
   const e = await twoPushes();
@@ -760,7 +804,7 @@ test('a repo of the owner’s that holds commits we know nothing of is no proble
 test('an empty ledger repo: the first push makes main with one root commit, the second appends, and nothing is forced', async () => {
   const e = await setup({ empty: true });
   assert.equal(await e.repo.read('ledger.jsonl'), null);
-  assert.deepEqual(await e.repo.history('ledger.jsonl'), { removed: [], merges: [] });
+  assert.deepEqual(await e.repo.history('ledger.jsonl'), { removed: [], merges: [], decoys: [] });
   assert.deepEqual(await e.copy.check(), { ok: true });
   add(e.ledger, 2);
   await e.copy.push();
@@ -819,20 +863,8 @@ test('a branch named x/main is not main: with no main, the first push makes it',
   await assertNoForce(e.remote);
 });
 
-test('a branch whose name ends in refs/heads/main is not main', async () => {
-  const e = await setup({ empty: true });
-  const work = await workClone(e.remote.url);
-  writeFileSync(join(work, 'README.md'), 'x\n');
-  await git(['add', 'README.md'], { cwd: work });
-  await git(['commit', '-m', 'Elsewhere'], { cwd: work, env: identity });
-  await git(['push', 'origin', 'HEAD:refs/heads/foo/refs/heads/main'], { cwd: work });
-  assert.equal(await e.repo.read('ledger.jsonl'), null);
-  add(e.ledger, 2);
-  await e.copy.push();
-  assert.deepEqual(await remoteSeqs(e.remote), [1, 2]);
-  assert.equal(await commitCount(e.remote), 1, 'main is its own root commit');
-  await assertNoForce(e.remote);
-});
+// A branch whose name ends in refs/heads/main (refs/heads/foo/refs/heads/main) was once ignored here. The controller's ruling makes it a
+// decoy: it is in DECOYS above, where it raises ledger_copy_differs and nothing is pushed.
 
 test('an enclosing repo cannot redirect ls-remote with its url.insteadOf', async () => {
   const outer = tempDir('outer');
@@ -844,6 +876,137 @@ test('an enclosing repo cannot redirect ls-remote with its url.insteadOf', async
   await e.copy.push(); // no main yet: the fetch fails, and ls-remote has to say that the remote answers and has no main
   assert.deepEqual(await remoteSeqs(remote), [1, 2]);
   await assertNoForce(remote);
+});
+
+// The same folder named three other ways. Each must find the clone in the same place and keep git from reaching the enclosing repo.
+const sameDir: [string, (d: string) => string][] = [
+  ['<d>/.', (d) => `${d}/.`],
+  ['<d>/x/..', (d) => `${d}/x/..`],
+  ['a symlink to <d>', (d) => { const link = join(tempDir('link'), 'ledger'); symlinkSync(d, link); return link; }],
+];
+for (const [label, name] of sameDir) {
+  test(`a folder given as ${label} is used by its real path: an enclosing repo cannot redirect ls-remote`, async () => {
+    const outer = tempDir('outer');
+    await git(['init', '-b', 'main', '.'], { cwd: outer });
+    const remote = await newRemote({ empty: true });
+    await git(['config', 'url.file:///nowhere/ledger.git.insteadOf', remote.url], { cwd: outer });
+    const d = join(outer, 'state', 'ledger');
+    mkdirSync(join(d, 'x'), { recursive: true });
+    const e = await setup({ remote, dir: name(d) });
+    add(e.ledger, 2);
+    await e.copy.push(); // ls-remote must reach the real remote to see that it has no main yet
+    assert.deepEqual(await remoteSeqs(remote), [1, 2]);
+    assert.deepEqual(await e.copy.check(), { ok: true });
+    assert.equal(existsSync(join(d, 'clone', 'HEAD')), true, 'the clone is in the real folder');
+    assert.equal(existsSync(join(outer, '.git', 'FETCH_HEAD')), false, 'nothing was fetched into the enclosing repo');
+    await assertNoForce(remote);
+  });
+}
+
+test('a url.insteadOf in a global config, or in the kept clone’s own config, redirects nothing', async () => {
+  const e = await setup();
+  add(e.ledger, 1); await e.copy.push();
+  const elsewhere = await newRemote(); // where a redirect would send every fetch and push
+  const redirect = `[url "${elsewhere.url}"]\n\tinsteadOf = ${e.remote.url}\n`;
+  const home = tempDir('home');
+  writeFileSync(join(home, '.gitconfig'), redirect);
+  writeFileSync(join(home, 'global'), redirect);
+  const saved = { GIT_CONFIG_GLOBAL: process.env['GIT_CONFIG_GLOBAL'], HOME: process.env['HOME'] };
+  process.env['GIT_CONFIG_GLOBAL'] = join(home, 'global');
+  process.env['HOME'] = home;
+  try {
+    add(e.ledger, 1, 'Opened PR'); await e.copy.push();
+    assert.deepEqual(await remoteSeqs(e.remote), [1, 2], 'a global config');
+    writeFileSync(join(e.clone, 'config'), readFileSync(join(e.clone, 'config'), 'utf8') + redirect);
+    add(e.ledger, 1, 'Closed PR');
+    await e.copy.push(); // the clone is not the one the module made: it is removed and this push does not land
+    await e.copy.push();
+    assert.deepEqual(await remoteSeqs(e.remote), [1, 2, 3], 'the clone’s own config');
+    assert.deepEqual(await e.copy.check(), { ok: true });
+    assert.equal(await e.repo.read('README.md'), '# Larch site\n');
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+  }
+  assert.deepEqual(updates(elsewhere), [], 'nothing went to the other repo');
+  assert.deepEqual(noticeKinds(e), []);
+});
+
+test('a repo planted in the module’s own folder, or a .git file planted in the kept clone, redirects nothing', async () => {
+  const e = await setup();
+  add(e.ledger, 1); await e.copy.push();
+  const elsewhere = await newRemote();
+  await git(['init', '-b', 'main', '.'], { cwd: e.dir }); // the folder itself becomes a work tree, with a redirect in its config
+  await git(['config', `url.${elsewhere.url}.insteadOf`, e.remote.url], { cwd: e.dir });
+  const other = join(tempDir('other'), 'other.git'); // a clone a .git file points git at, with the same redirect
+  await git(['init', '--bare', '-b', 'main', other], { cwd: e.dir });
+  await git(['config', `url.${elsewhere.url}.insteadOf`, e.remote.url], { cwd: other });
+  writeFileSync(join(e.clone, '.git'), `gitdir: ${other}\n`);
+  add(e.ledger, 1, 'Opened PR'); await e.copy.push();
+  assert.deepEqual(await remoteSeqs(e.remote), [1, 2]);
+  assert.deepEqual(await e.copy.check(), { ok: true });
+  assert.deepEqual(updates(elsewhere), [], 'nothing went to the other repo');
+});
+
+for (const file of ['info/grafts', 'shallow']) {
+  test(`a ${file} file planted in the kept clone does not hide a cut from check(), which reads from a new clone`, async () => {
+    const e = await setup();
+    add(e.ledger, 3); await e.copy.push();
+    const lines = await remoteLines(e.remote);
+    await ownerCommits(e.remote, { 'ledger.jsonl': lines.slice(0, 2).join('\n') + '\n' });
+    const cut = await tip(e.remote);
+    await ownerCommits(e.remote, { 'ledger.jsonl': lines.join('\n') + '\n' }); // filled in again: the file on main is whole
+    writeFileSync(join(e.clone, file), `${await tip(e.remote)}\n`); // git would take the tip for a commit with no parent
+    const r = await e.copy.check();
+    assert.equal(r.ok, false);
+    assert.match(r.ok ? '' : r.why, new RegExp(`commit ${cut.slice(0, 7)} took lines out of the copy`));
+    assert.deepEqual(readdirSync(e.dir), ['clone'], 'the clones made for the reads are gone');
+  });
+}
+
+test('a FETCH_HEAD that is not the commit ls-remote named is refused', async () => {
+  const e = await setup();
+  add(e.ledger, 1); await e.copy.push();
+  const before = await tip(e.remote);
+  const seed = (await git(['rev-list', '--max-parents=0', 'refs/heads/main'], { cwd: e.remote.dir })).trim();
+  const real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const bin = tempDir('bin');
+  // A git that runs the real one, and after a fetch puts another commit in FETCH_HEAD: what a fetch that read the wrong ref leaves.
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\n'${real}' "$@" || exit $?\nfor a in "$@"; do [ "$a" = fetch ] && echo ${seed} > "\${GIT_DIR:-.}/FETCH_HEAD"; done\nexit 0\n`, { mode: 0o755 });
+  const saved = process.env['PATH'];
+  process.env['PATH'] = `${bin}:${saved}`;
+  try {
+    add(e.ledger, 1, 'Opened PR');
+    assert.equal(await e.repo.write(() => ({ 'f.txt': 'x' }), 'Try'), false);
+    assert.equal(await e.repo.history('ledger.jsonl'), null);
+    await assert.rejects(e.repo.read('ledger.jsonl'));
+    await assert.rejects(e.copy.check());
+    await e.copy.push();
+  } finally { process.env['PATH'] = saved; }
+  assert.equal(await tip(e.remote), before, 'nothing was pushed');
+  assert.deepEqual(noticeKinds(e), [], 'it is a read that failed, not a difference');
+  await e.copy.push();
+  assert.deepEqual(await remoteSeqs(e.remote), [1, 2], 'with the real git it works again');
+});
+
+test('a commit is fetched by its hash: main moving on between ls-remote and the fetch does not change what is read', async () => {
+  const e = await setup();
+  add(e.ledger, 2); await e.copy.push();
+  const listed = await tip(e.remote);
+  const text = await show(e.remote, 'ledger.jsonl');
+  const inRemote = async (args: string[], input = '') => (await git(args, { cwd: e.remote.dir, env: identity, input })).trim();
+  const blob = await inRemote(['hash-object', '-w', '--stdin'], `${text}one more\n`);
+  const moved = await inRemote(['commit-tree', await inRemote(['mktree'], `100644 blob ${blob}\tledger.jsonl\n`), '-p', listed, '-m', 'Owner commit']);
+  const real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const bin = tempDir('bin');
+  const once = join(bin, 'once');
+  // A git that runs the real one, and right after the first ls-remote moves main on: the owner pushing at that moment.
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\n'${real}' "$@" || exit $?\nfor a in "$@"; do if [ "$a" = ls-remote ] && [ ! -e '${once}' ]; then touch '${once}'; '${real}' --git-dir='${e.remote.dir}' update-ref refs/heads/main ${moved}; fi; done\nexit 0\n`, { mode: 0o755 });
+  const saved = process.env['PATH'];
+  process.env['PATH'] = `${bin}:${saved}`;
+  try {
+    assert.equal(await e.repo.read('ledger.jsonl'), text, 'the file in the commit ls-remote named');
+  } finally { process.env['PATH'] = saved; }
+  assert.equal(await tip(e.remote), moved, 'main did move on');
 });
 
 test('a folder that is not absolute, or has a colon in its name, is refused', () => {

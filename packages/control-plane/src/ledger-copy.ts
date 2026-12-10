@@ -5,8 +5,9 @@
 // user, so one actor can change both: cut the copy back and cut the ledger to match, delete the copy, or rewrite lines and re-hash the
 // local chain. Each of those is a commit that took lines out of `ledger.jsonl`, and the history keeps it. Our writer only ever adds a
 // commit on top of the tip, so main is a straight line: a merge in it is a disagreement in itself (a merge -s ours hides a cut from a
-// first-parent log, and is pushed as an ordinary fast-forward). A run reads the history on its first push and on every check, and a copy
-// with a merge or such a commit in it is not pushed over.
+// first-parent log, and is pushed as an ordinary fast-forward). A ref that git could take for main (a tag called main, say) is a
+// disagreement too. A run reads the history on its first push, again after a push that did not land, and on every check, and a copy
+// with a merge, such a commit or such a ref is not pushed over.
 // Limit: a forced push that rewrites the history takes this evidence with it. Only blocking force pushes on the ledger repo's main
 // stops that, and GitHub Free does not offer that for a private personal repo.
 import type { Ledger, ReceiptRow } from './ledger.ts';
@@ -47,26 +48,30 @@ export function createLedgerCopy(deps: { ledger: Ledger; repo: LedgerRepo; notic
     }
     return null;
   };
-  const cutBy = (h: { removed: string[]; merges: string[] }): Bad | null =>
+  const cutBy = (h: { removed: string[]; merges: string[]; decoys: string[] }): Bad | null =>
     h.merges[0] !== undefined ? { seq: 0, why: `commit ${h.merges[0].slice(0, 7)} is a merge, and the ledger repo's main only ever has a straight line of commits` }
-      : h.removed[0] !== undefined ? { seq: 0, why: `commit ${h.removed[0].slice(0, 7)} took lines out of the copy` } : null;
+      : h.removed[0] !== undefined ? { seq: 0, why: `commit ${h.removed[0].slice(0, 7)} took lines out of the copy` }
+        : h.decoys[0] !== undefined ? { seq: 0, why: `the ref ${h.decoys[0]} could stand in for the branch main` } : null;
   const raise = (b: Bad): Bad => {
     notices.raise('ledger_copy_differs', 'copy', b.seq > 0
       ? `The ledger copy in your ledger repo and the ledger on this machine disagree at entry ${b.seq}: ${b.why}. Neither was changed.`
-      : `The ledger copy in your ledger repo was changed after it was written (cut back, rewritten, deleted, or merged over): ${b.why}. Nothing was pushed over it.`);
+      : `The ledger repo was changed after the copy was written: ${b.why}. Nothing was pushed over it.`);
     return b;
   };
   const failed = () => { behind ??= new Date(clock.now()).toISOString(); };
+  // Reads the history of the copy. False when it cannot be read now, or shows a change (the notice is raised, and each push reads the
+  // history again until it is clean, so the copy stays refused).
+  const clean = async (): Promise<boolean> => {
+    const found = await repo.history(FILE);
+    if (found === null) { failed(); return false; }
+    const cut = cutBy(found);
+    if (cut) { raise(cut); return false; }
+    return historyRead = true;
+  };
 
   return {
     async push() {
-      if (!historyRead) {
-        const found = await repo.history(FILE);
-        if (found === null) return failed();
-        const cut = cutBy(found);
-        if (cut) { raise(cut); return; } // each push reads the history again until it is clean, so the copy stays refused
-        historyRead = true;
-      }
+      if (!historyRead && !(await clean())) return;
       const r: { bad: Bad | null } = { bad: null };
       const done = await repo.write((read): Record<string, string> => {
         const copy = read(FILE) ?? '';
@@ -80,7 +85,11 @@ export function createLedgerCopy(deps: { ledger: Ledger; repo: LedgerRepo; notic
       }, 'Ledger: new entries'); // the message names no entry and holds no text of one: a body goes in the file only
       if (r.bad) raise(r.bad);
       else if (done) behind = null;
-      else failed();
+      else { // a write that did not land may have met a ref that stands in for main: the history says, now and not at a later push
+        failed();
+        historyRead = false;
+        await clean();
+      }
     },
     async check() {
       const bad = disagree((await repo.read(FILE)) ?? '', true);
