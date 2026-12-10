@@ -18,6 +18,11 @@ function setPrompting(id: number, on: boolean) {
   for (const watcher of [...watchers]) watcher();
 }
 const watch = (watcher: () => void) => { watchers.add(watcher); return () => void watchers.delete(watcher); };
+// For tests: a test that fails mid-prompt must not leave its card disabled for the tests after it.
+export function resetPrompting() {
+  prompting.clear();
+  for (const watcher of [...watchers]) watcher();
+}
 
 // What the owner sees before Face ID: what will happen, why it waits, each signal, the risk, the cost and the undo.
 // The Face ID button comes last, so the evidence is read first. There is no Reject: "Not now" leaves the card as it is.
@@ -67,7 +72,8 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
     }
     if (outcome === 'done') {
       setApproved(true); // stays disabled: the card is closing
-      void reloadToday().then(() => setPrompting(id, false)); // the approved state must not depend on the caller
+      // The approved state must not depend on the caller, and the flag clears even if the reload rejects (the store reports its own load errors).
+      void reloadToday().finally(() => setPrompting(id, false)).catch(() => {});
       if (mounted.current) {
         try {
           onApproved();

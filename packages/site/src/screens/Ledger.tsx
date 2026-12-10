@@ -1,7 +1,8 @@
 // The Ledger: every receipt, newest first, and the one place to open any of them. /ledger/<seq> opens the page at that receipt.
 import type { Agent, DecidedBy, LedgerQuery, ReceiptView, RepoView } from '@dulystaff/contract';
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
-import { ApiError } from '../api';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Link } from '../components/Link';
+import { UndoButton } from '../components/ReceiptRow';
 import { clock } from '../format';
 import { href, navigate } from '../routes';
 import { useApp } from '../store';
@@ -21,24 +22,11 @@ function query(f: Filters): LedgerQuery {
   return q;
 }
 
-// A plain click moves inside the app without a reload; a modified click (a new tab) is left to the browser.
-function AppLink({ to, className, children }: { to: string; className?: string; children: ReactNode }) {
-  const go = (e: MouseEvent<HTMLAnchorElement>) => {
-    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    e.preventDefault();
-    navigate(to);
-  };
-  return <a href={to} className={className} onClick={go}>{children}</a>;
-}
-
 const Pair = ({ k, cls, children }: { k: string; cls?: string; children: ReactNode }) => (
   <div><dt>{k}</dt><dd className={cls}>{children}</dd></div>
 );
 
 function Row({ r, by, agentName, sel }: { r: ReceiptView; by: number | undefined; agentName: string; sel: boolean }) {
-  const { api } = useApp();
-  const [undo, setUndo] = useState<'idle' | 'busy' | 'done'>('idle');
-  const [error, setError] = useState<string>();
   const agent = r.agent ? agentLabel(r.agent) : agentName;
   const you = r.decidedBy === 'owner';
   const facts: { text: string; title?: string }[] = [];
@@ -46,18 +34,6 @@ function Row({ r, by, agentName, sel }: { r: ReceiptView; by: number | undefined
   if (r.model) facts.push({ text: `Model ${r.model}` });
   if (r.base) facts.push({ text: `Base ${short(r.base)}`, title: r.base });
   if (r.head) facts.push({ text: `Head ${short(r.head)}`, title: r.head });
-
-  async function press() {
-    setUndo('busy');
-    setError(undefined);
-    try {
-      await api.undo(r.seq);
-      setUndo('done');
-    } catch (e) {
-      setUndo('idle');
-      setError(e instanceof ApiError && e.status === 423 ? 'Locked down. Undo is off until you release it.' : 'Undo did not go through. Try again.');
-    }
-  }
 
   return (
     <details className={`lrow${r.reverted ? ' rev' : ''}${sel ? ' sel' : ''}`} id={`r${r.seq}`} open={sel} aria-current={sel ? 'location' : undefined}>
@@ -67,7 +43,7 @@ function Row({ r, by, agentName, sel }: { r: ReceiptView; by: number | undefined
         <span className="c-what">{r.what}</span><span className={`c-who${you ? ' you' : ''}`}>{r.whoDecided}</span><span className="c-undo">{r.undo}</span>
         {r.reverted && (by === undefined
           ? <span className="stamp">Reversed</span> // its revert is not on this page, so there is no number to link
-          : <AppLink to={href.ledger(by)} className="stamp">{`Reversed by No. ${by}`}</AppLink>)}
+          : <Link to={href.ledger(by)} className="stamp">{`Reversed by No. ${by}`}</Link>)}
       </summary>
       <div className="detail">
         <dl className="kv">
@@ -82,12 +58,7 @@ function Row({ r, by, agentName, sel }: { r: ReceiptView; by: number | undefined
         </dl>
         {facts.length > 0 && <p className="fine">{facts.map((f) => <span key={f.text} title={f.title}>{f.text}</span>)}</p>}
         {r.undoable && !r.reverted && (
-          <div className="acts">
-            {undo === 'done'
-              ? <p className="fine">Revert opened. Its receipt shows here when it runs.</p>
-              : <button type="button" className="btn sm" disabled={undo === 'busy'} onClick={() => void press()}>Undo: revert this</button>}
-            {error && <p className="fine" role="alert">{error}</p>}
-          </div>
+          <div className="acts"><UndoButton receipt={r} /></div>
         )}
       </div>
     </details>
@@ -149,7 +120,7 @@ export function Ledger({ seq }: { seq?: number }) {
       <header className="hello">
         <h1>Ledger</h1>
         <p className="fine">Every receipt, newest first. A reversed entry is struck through. Nothing is removed.</p>
-        {seq !== undefined && <AppLink to={href.ledger()} className="back">Newest receipts</AppLink>}
+        {seq !== undefined && <Link to={href.ledger()} className="back">Newest receipts</Link>}
       </header>
 
       <form className="filters" aria-label="Filter receipts" onSubmit={(e) => e.preventDefault()}>

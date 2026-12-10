@@ -1,0 +1,352 @@
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { beforeEach, expect, it, vi } from 'vitest';
+import { ApiError } from '../api';
+import { approveWithPasskey } from '../passkey';
+import { fakeApi } from '../test/fakeApi';
+import { fixtures } from '../test/fixtures';
+import { grabApp, renderWithApp } from '../test/render';
+import { resetPrompting } from './ApprovalSheet';
+import { DecisionCard, foldedLine } from './DecisionCard';
+import { ReceiptRow } from './ReceiptRow';
+
+vi.mock('../passkey', () => ({ approveWithPasskey: vi.fn() }));
+beforeEach(() => { // times are relative to today, so today is fixed
+  vi.mocked(approveWithPasskey).mockReset();
+  resetPrompting();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-12-10T09:13:00Z'));
+});
+
+const receipt = (seq: number) => fixtures.today.doneToday.find((r) => r.seq === seq)!;
+const todayCalls = (api: { calls: { name: string }[] }) => api.calls.filter((c) => c.name === 'today').length;
+
+// ---- questions ----
+it('a question answers with one tap, without an edited instruction', async () => {
+  const { api } = renderWithApp(<DecisionCard decision={fixtures.question14} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Use A' }));
+  await waitFor(() => expect(api.calls.find((c) => c.name === 'answer')?.args).toStrictEqual([14, { nonce: 'n14', head: null, choice: 'A' }]));
+});
+it('answer buttons are disabled while one sends', async () => {
+  let finish!: () => void;
+  const { api } = renderWithApp(<DecisionCard decision={fixtures.question14} />, { api: fakeApi({ answer: () => new Promise<void>((r) => (finish = r)) }) });
+  fireEvent.click(screen.getByRole('button', { name: 'Use A' }));
+  expect(screen.getByRole('button', { name: 'Use B' }).hasAttribute('disabled')).toBe(true);
+  expect(screen.getByRole('button', { name: 'Use A' }).hasAttribute('disabled')).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Use B' }));
+  finish();
+  await waitFor(() => expect(todayCalls(api)).toBe(2)); // reloaded after the answer
+  expect(api.calls.filter((c) => c.name === 'answer')).toHaveLength(1);
+});
+it('a stale answer reloads the card and says so', async () => {
+  const { api } = renderWithApp(<DecisionCard decision={fixtures.question14} />, { api: fakeApi({ answer: () => Promise.reject(new ApiError('stale', 409)) }) });
+  fireEvent.click(screen.getByRole('button', { name: 'Use A' }));
+  const said = await screen.findByText('This card changed. Read it again.');
+  expect(said.getAttribute('role')).toBe('alert');
+  expect(todayCalls(api)).toBe(2);
+  expect(screen.getByRole('button', { name: 'Use B' }).hasAttribute('disabled')).toBe(false); // it can be answered again
+});
+it('says when the site refused the answer, and when it cannot know', async () => {
+  const refuse = renderWithApp(<DecisionCard decision={fixtures.question14} />, { api: fakeApi({ answer: () => Promise.reject(new ApiError('refused', 423)) }) });
+  fireEvent.click(screen.getByRole('button', { name: 'Use A' }));
+  expect(await screen.findByText('The site is locked down. The answer was not sent.')).toBeTruthy();
+  refuse.unmount();
+  renderWithApp(<DecisionCard decision={fixtures.question14} />, { api: fakeApi({ answer: () => Promise.reject(new ApiError('down', 0)) }) });
+  fireEvent.click(screen.getByRole('button', { name: 'Use A' }));
+  expect(await screen.findByText('The machine does not answer. Check Today before you try again.')).toBeTruthy();
+});
+it('a decided card hands back its folded line', async () => {
+  const onDecided = vi.fn();
+  const { api } = renderWithApp(<DecisionCard decision={fixtures.question14} onDecided={onDecided} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Use A' }));
+  await waitFor(() => expect(onDecided).toHaveBeenCalledWith(expect.stringMatching(/^#14 answered: A\. Decided by you, a tap, \d\d:\d\d\.$/)));
+  await waitFor(() => expect(todayCalls(api)).toBe(2)); // the line comes first, then the reload
+});
+it('puts the recommended answer first, in the primary style', () => {
+  renderWithApp(<DecisionCard decision={fixtures.question14} />);
+  expect(screen.getByRole('button', { name: 'Use A' }).className).toContain('pri');
+  expect(screen.getByRole('button', { name: 'Use B' }).className).not.toContain('pri');
+  const [a, b] = fixtures.question14.options;
+  renderWithApp(<DecisionCard decision={{ ...fixtures.question14, options: [{ ...a!, recommended: false }, { ...b!, recommended: true }] }} />);
+  const buttons = screen.getAllByRole('button', { name: /^Use / }).slice(2).map((x) => x.textContent); // the second card
+  expect(buttons).toEqual(['Use B', 'Use A']);
+});
+const describedBy = (el: HTMLElement) => document.getElementById(el.getAttribute('aria-describedby')!)?.textContent;
+it('the buttons of a card are told apart by the card they belong to', () => {
+  renderWithApp(<DecisionCard decision={fixtures.question14} />);
+  expect(describedBy(screen.getByRole('button', { name: 'Use A' }))).toBe(fixtures.question14.title);
+  renderWithApp(<DecisionCard decision={fixtures.approval12} />);
+  expect(describedBy(screen.getByRole('button', { name: /^Approve with/ }))).toBe(fixtures.approval12.title);
+});
+it('a question leaves its reasons for the question page', () => {
+  renderWithApp(<DecisionCard decision={fixtures.question14} />);
+  expect(screen.queryByText(fixtures.question14.why)).toBeNull();
+});
+it('shows the options as a list and links to the question page', () => {
+  const { container } = renderWithApp(<DecisionCard decision={fixtures.question14} />);
+  expect(container.querySelector('dl.opts')!.textContent).toContain('A hidden honeypot field. 1 file, no new dependency.');
+  expect(screen.getByRole('link', { name: /Contact form spam/ }).getAttribute('href')).toBe('/decisions/14');
+  expect(screen.getByRole('link', { name: 'Details, or edit first' }).getAttribute('href')).toBe('/decisions/14');
+});
+it('a question shows its default, its deadline and the undo', async () => {
+  const { container } = renderWithApp(<DecisionCard decision={fixtures.question14} />);
+  expect(await screen.findByText('If you do not answer, Otto uses A at 18:00.')).toBeTruthy();
+  expect(container.textContent).toContain(fixtures.question14.deadline!.undo);
+  expect(container.textContent).not.toContain('No deadline.');
+});
+it.each([
+  ['paused', fixtures.statePaused, 'The deadline waits while Otto is paused.'],
+  ['locked down', fixtures.stateLocked, 'The deadline waits while Otto is locked down.'],
+] as const)('while %s, the deadline waits', async (_name, state, text) => {
+  const { container } = renderWithApp(<DecisionCard decision={fixtures.question14} />, { api: fakeApi({ today: async () => ({ ...fixtures.today, state }) }) });
+  expect(await screen.findByText(text)).toBeTruthy();
+  expect(screen.queryByText(/If you do not answer/)).toBeNull();
+  expect(container.textContent).toContain(fixtures.question14.deadline!.undo); // how to undo the default is still true
+});
+it('uses the agent name from Today', async () => {
+  const state = { ...fixtures.today.state, agentName: 'Tilly' };
+  renderWithApp(<DecisionCard decision={fixtures.question14} />, { api: fakeApi({ today: async () => ({ ...fixtures.today, state }) }) });
+  expect(await screen.findByText('If you do not answer, Tilly uses A at 18:00.')).toBeTruthy();
+});
+
+// ---- plans and approvals ----
+it('a parked plan starts with one tap', async () => {
+  const { api } = renderWithApp(<DecisionCard decision={fixtures.planOk16} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+  await waitFor(() => expect(api.calls.find((c) => c.name === 'answer')?.args[1]).toMatchObject({ choice: fixtures.planOk16.options[0]!.id }));
+  expect(screen.getByText('No deadline. If you do nothing, nothing starts.')).toBeTruthy();
+});
+it('a plan card links to its task and says what the plan is', () => {
+  renderWithApp(<DecisionCard decision={fixtures.planOk16} />);
+  expect(screen.getByRole('link', { name: fixtures.planOk16.title }).getAttribute('href')).toBe('/tasks/16');
+  expect(screen.getByRole('link', { name: 'Read the plan' }).getAttribute('href')).toBe('/tasks/16');
+  expect(screen.getByText(fixtures.planOk16.why)).toBeTruthy();
+});
+it('the Sign here flag is on approval cards only', () => {
+  const { unmount } = renderWithApp(<DecisionCard decision={fixtures.question14} />);
+  expect(screen.queryByText('Sign here')).toBeNull();
+  unmount();
+  const plan = renderWithApp(<DecisionCard decision={fixtures.planOk16} />);
+  expect(screen.queryByText('Sign here')).toBeNull();
+  plan.unmount();
+  renderWithApp(<DecisionCard decision={fixtures.approval12} />);
+  expect(screen.getByText('Sign here')).toBeTruthy();
+});
+it('an approval card opens the sheet, and answers nothing by itself', async () => {
+  const { api } = renderWithApp(<DecisionCard decision={fixtures.approval12} />);
+  fireEvent.click(screen.getByRole('button', { name: /^Approve with/ }));
+  expect(await screen.findByRole('heading', { name: /Evidence pack/ })).toBeTruthy();
+  expect(api.calls.filter((c) => c.name === 'answer')).toHaveLength(0);
+});
+it('an open sheet closes when the site locks down, even for a card drawn on its own', async () => {
+  renderWithApp(<DecisionCard decision={fixtures.approval12} />);
+  fireEvent.click(screen.getByRole('button', { name: /^Approve with/ }));
+  await screen.findByRole('dialog');
+  act(() => grabApp().publish({ type: 'state', data: fixtures.stateLocked }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryAllByRole('button')).toHaveLength(0);
+});
+it('a tap card never opens the sheet', () => {
+  renderWithApp(<DecisionCard decision={fixtures.question14} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Use A' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+it('the sheet shows the live card from Today, and says so when it has closed', async () => {
+  const moved = { ...fixtures.approval12, title: 'Merge PR #12 in larch-shop into main at 7777777' };
+  renderWithApp(<DecisionCard decision={fixtures.approval12} />, { api: fakeApi({ today: async () => ({ ...fixtures.today, waiting: [moved] }) }) });
+  fireEvent.click(screen.getByRole('button', { name: /^Approve with/ }));
+  expect(await screen.findByRole('dialog', { name: moved.title })).toBeTruthy(); // the live card, not the one the row was drawn with
+});
+it('a card that left Today shows "This card has closed." in its sheet', async () => {
+  renderWithApp(<DecisionCard decision={fixtures.approval12} />, { api: fakeApi({ today: async () => ({ ...fixtures.today, waiting: [] }) }) });
+  await waitFor(() => expect(grabApp().today).toBeTruthy());
+  fireEvent.click(screen.getByRole('button', { name: /^Approve with/ }));
+  expect(await screen.findByRole('heading', { name: 'This card has closed.' })).toBeTruthy();
+});
+it('approving with Face ID hands back the folded line and closes the sheet', async () => {
+  vi.mocked(approveWithPasskey).mockResolvedValue('done');
+  const onDecided = vi.fn();
+  const { api } = renderWithApp(<DecisionCard decision={fixtures.approval12} onDecided={onDecided} />);
+  fireEvent.click(screen.getByRole('button', { name: /^Approve with/ }));
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: /^Approve with/ }));
+  await waitFor(() => expect(onDecided).toHaveBeenCalledWith('#12 approved. Decided by you, your passkey, 09:13.'));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  await waitFor(() => expect(todayCalls(api)).toBe(2));
+});
+it('an approval and a plan show no deadline, and never an action at a time', () => {
+  for (const d of [fixtures.approval12, fixtures.planOk16]) {
+    const { container, unmount } = renderWithApp(<DecisionCard decision={d} />);
+    expect(container.textContent).toContain('No deadline.');
+    expect(container.textContent).not.toMatch(/if you do not answer|uses [A-Z] at|expires/i);
+    unmount();
+  }
+});
+it('an approval says why it waits, in its own words', () => {
+  renderWithApp(<DecisionCard decision={fixtures.approval12} />);
+  expect(screen.getByText(fixtures.approval12.why)).toBeTruthy();
+  expect(screen.getByRole('heading', { name: fixtures.approval12.title })).toBeTruthy();
+});
+
+// ---- the stub ----
+it.each([
+  ['a question', fixtures.question14, '#14', 'asked 02:31'],
+  ['an approval', fixtures.approval12, '#12', 'waiting since 02:14'],
+  ['a plan', fixtures.planOk16, '#16', 'plan ready 09:14'],
+] as const)('the stub of %s holds its number and when it opened', (_name, d, ref, when) => {
+  const { container } = renderWithApp(<DecisionCard decision={d} />);
+  const stub = container.querySelector('.stub')!;
+  expect(stub.textContent).toContain(ref);
+  expect(stub.textContent).toContain(when);
+});
+it('a decision with no task still has a stub', () => {
+  const { container } = renderWithApp(<DecisionCard decision={fixtures.releaseDecision} />);
+  expect(container.querySelector('.stub')!.textContent).toContain('Decision');
+  expect(container.querySelector('.stub')!.textContent).toContain('waiting since 09:20');
+});
+
+// ---- read-only ----
+it('read-only: no button, no link, no flag, but the card and its deadline line', async () => {
+  for (const d of [fixtures.question14, fixtures.approval12, fixtures.planOk16]) {
+    const { container, unmount } = renderWithApp(<DecisionCard decision={d} readOnly />);
+    expect(screen.queryAllByRole('button')).toHaveLength(0);
+    expect(container.querySelector('a, select, input, textarea')).toBeNull();
+    expect(screen.queryByText('Sign here')).toBeNull();
+    expect(container.textContent).toContain(d.title);
+    expect(container.querySelector('.slip.wait')).toBeTruthy(); // the same card
+    expect(container.textContent).toContain(d.kind === 'question' ? 'If you do not answer, Otto uses A at 18:00.' : 'No deadline.');
+    if (d.kind === 'question') expect(container.querySelector('dl.opts')!.textContent).toContain(d.options[1]!.label);
+    unmount();
+  }
+});
+it('read-only, a paused question still says the deadline waits', async () => {
+  renderWithApp(<DecisionCard decision={fixtures.question14} readOnly />, { api: fakeApi({ today: async () => ({ ...fixtures.today, state: fixtures.stateLocked }) }) });
+  expect(await screen.findByText('The deadline waits while Otto is locked down.')).toBeTruthy();
+});
+
+// ---- text from the server is text ----
+it('a title that looks like HTML is text', () => {
+  const { container } = renderWithApp(<DecisionCard decision={fixtures.question14} />);
+  expect(container.querySelector('img')).toBeNull();
+  expect(container.textContent).toContain('<img src=x onerror=alert(1)>');
+});
+it('an option, a reason and a deadline note that look like HTML are text', () => {
+  const html = '<img src=x onerror=alert(1)>';
+  const d = {
+    ...fixtures.question14,
+    options: fixtures.question14.options.map((o) => ({ ...o, label: html })),
+    deadline: { ...fixtures.question14.deadline!, undo: html },
+  };
+  const { container } = renderWithApp(<DecisionCard decision={d} />);
+  expect(container.querySelector('img')).toBeNull();
+  const approval = renderWithApp(<DecisionCard decision={{ ...fixtures.approval12, why: html }} />);
+  expect(approval.container.querySelector('img')).toBeNull();
+  expect(approval.container.textContent).toContain(html);
+});
+
+// ---- the folded line, which the question page uses too ----
+it('words the folded lines', () => {
+  expect(foldedLine(fixtures.question14, 'B')).toBe('#14 answered: B. Decided by you, a tap, 09:13.');
+  expect(foldedLine(fixtures.planOk16, 'start')).toBe('#16 answered: Start. Decided by you, a tap, 09:13.');
+  expect(foldedLine(fixtures.approval12)).toBe('#12 approved. Decided by you, your passkey, 09:13.');
+  expect(foldedLine(fixtures.releaseDecision)).toBe('Decision approved. Decided by you, your passkey, 09:13.');
+});
+it('names the device in the folded line of an approval', () => {
+  const agent = vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) Safari');
+  try {
+    expect(foldedLine(fixtures.approval12)).toBe('#12 approved. Decided by you, Face ID, 09:13.');
+  } finally {
+    agent.mockRestore();
+  }
+});
+
+// ---- receipts ----
+it('a receipt has Undo only when a revert can undo it', async () => {
+  const { api, unmount } = renderWithApp(<ReceiptRow receipt={receipt(2321)} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+  await waitFor(() => expect(api.calls.find((c) => c.name === 'undo')?.args).toEqual([2321]));
+  unmount();
+  renderWithApp(<ReceiptRow receipt={receipt(2320)} />);
+  expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+});
+it('Undo is told apart by the receipt it belongs to', () => {
+  renderWithApp(<ReceiptRow receipt={receipt(2321)} />);
+  expect(describedBy(screen.getByRole('button', { name: 'Undo' }))).toBe('Merged PR #11 into main alex/larch-site');
+});
+it('Undo is off while it sends, sends once, then says a revert is open and reloads Today', async () => {
+  let finish!: () => void;
+  const { api } = renderWithApp(<ReceiptRow receipt={receipt(2321)} />, { api: fakeApi({ undo: () => new Promise((r) => (finish = () => r(fixtures.revertTask))) }) });
+  fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+  expect(screen.getByRole('button', { name: 'Undo' }).hasAttribute('disabled')).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+  finish();
+  expect(await screen.findByText('Revert opened.')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull(); // a second tap would open a second revert
+  expect(api.calls.filter((c) => c.name === 'undo')).toHaveLength(1);
+  await waitFor(() => expect(todayCalls(api)).toBe(2));
+});
+it('a failed Undo says so, and can be tried again', async () => {
+  renderWithApp(<ReceiptRow receipt={receipt(2321)} />, { api: fakeApi({ undo: () => Promise.reject(new ApiError('refused', 423)) }) });
+  fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+  const said = await screen.findByText('The site is locked down. Undo did not go through.');
+  expect(said.getAttribute('role')).toBe('alert');
+  expect(screen.getByRole('button', { name: 'Undo' }).hasAttribute('disabled')).toBe(false);
+});
+it('a reversed receipt is struck through, with a stamp to the receipt that reversed it', async () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={receipt(2316)} />);
+  expect(container.querySelector('.t-row.rev')).toBeTruthy();
+  const stamp = await screen.findByRole('link', { name: 'Reversed by No. 2319' }); // the reverting receipt comes from Today
+  expect(stamp.getAttribute('href')).toBe('/ledger/2319');
+  expect(stamp.className).toContain('stamp');
+  expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+});
+it('a receipt that was reversed has no Undo, even if a revert could undo it', () => {
+  renderWithApp(<ReceiptRow receipt={{ ...receipt(2321), reverted: true }} />);
+  expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+});
+it('each reversed receipt links to its own reversal', async () => {
+  const revert = (seq: number, settles: number) => ({ ...receipt(2319), seq, settles });
+  const doneToday = [revert(2330, 2321), revert(2319, 2316), { ...receipt(2321), reverted: true }, receipt(2316)];
+  renderWithApp(<ReceiptRow receipt={{ ...receipt(2316), reverted: true }} />, { api: fakeApi({ today: async () => ({ ...fixtures.today, doneToday }) }) });
+  expect((await screen.findByRole('link', { name: /^Reversed by/ })).textContent).toBe('Reversed by No. 2319');
+  renderWithApp(<ReceiptRow receipt={{ ...receipt(2321), reverted: true }} />, { api: fakeApi({ today: async () => ({ ...fixtures.today, doneToday }) }) });
+  await waitFor(() => expect(screen.getAllByRole('link').map((a) => a.textContent)).toEqual(['Reversed by No. 2319', 'Reversed by No. 2330']));
+});
+it('a reversed receipt whose revert is not on Today has a stamp with no number and no link', async () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={receipt(2316)} />, { api: fakeApi({ today: async () => ({ ...fixtures.today, doneToday: [receipt(2316)] }) }) });
+  await waitFor(() => expect(grabApp().today).toBeTruthy()); // let Today arrive
+  expect(container.querySelector('.stamp')!.textContent).toBe('Reversed');
+  expect(screen.queryByRole('link')).toBeNull();
+});
+it('read-only, a receipt has no Undo and its stamp is text', async () => {
+  const one = renderWithApp(<ReceiptRow receipt={receipt(2321)} readOnly />);
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(one.container.textContent).toContain('No. 2321');
+  one.unmount();
+  const { container } = renderWithApp(<ReceiptRow receipt={receipt(2316)} readOnly />);
+  await waitFor(() => expect(container.querySelector('.stamp')!.textContent).toBe('Reversed by No. 2319'));
+  expect(container.querySelector('a')).toBeNull();
+});
+it('a receipt you decided is in blue', () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={receipt(2320)} />);
+  expect(container.querySelector('.t-row.you')).toBeTruthy();
+  const rule = renderWithApp(<ReceiptRow receipt={receipt(2321)} />);
+  expect(rule.container.querySelector('.t-row.you')).toBeNull();
+});
+it('a receipt shows its number and time, what it did, who decided, and its undo line or its cost', () => {
+  const merged = renderWithApp(<ReceiptRow receipt={receipt(2321)} />);
+  const row = merged.container.querySelector('.t-row')!;
+  expect(row.querySelector('.t-no')!.textContent).toBe('No. 2321 08:41');
+  expect(row.querySelector('b')!.textContent).toBe('Merged PR #11 into main alex/larch-site');
+  expect(row.textContent).toContain('Rule: merge on evidence');
+  expect(row.textContent).toContain('about 1% of plan week'); // it has an Undo button, so the cost
+  merged.unmount();
+  const started = renderWithApp(<ReceiptRow receipt={receipt(2320)} />);
+  expect(started.container.textContent).toContain('Alex, on the site');
+  expect(started.container.textContent).toContain('Stop the task'); // no Undo button, so the undo line
+  expect(started.container.textContent).not.toContain('about 4% of plan week');
+});
+it('a receipt whose text looks like HTML is text', () => {
+  const html = '<img src=x onerror=alert(1)>';
+  const { container } = renderWithApp(<ReceiptRow receipt={{ ...receipt(2321), what: html, whoDecided: html, repo: html }} />);
+  expect(container.querySelector('img')).toBeNull();
+  expect(container.textContent).toContain(html);
+});
