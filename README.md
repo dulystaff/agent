@@ -14,6 +14,14 @@
 >
 > This repo holds the design, the roadmap and an example Charter. There is nothing to install yet. Every sentence that describes behaviour describes the plan.
 
+## Vision and mission
+
+**Vision: your digital self, at its own desk.** An agent that does the work, reviews it and thinks it through with you, the way you would, but under its own accounts, never yours. Everything it does lands in one record.
+
+**Mission:** give everyone who builds with AI a digital self they can hand real work to, and one place that shows exactly what it did.
+
+[dulystaff.com](https://dulystaff.com) shows where it is heading. This repo is where it is designed and built, one tested step at a time.
+
 ## Who it is for
 
 - Developers running several coding agents: one record of what each did and why
@@ -21,7 +29,7 @@
 - One-person companies
 - Freelancers and contractors: one workspace per client (planned)
 - Work that runs for weeks, like a launch campaign (planned)
-- Small teams: a copy for each person, or a shared one (planned)
+- Small teams: a copy for each person (planned)
 
 v0.1 starts with the GitHub loop, so its first users will build in GitHub.
 

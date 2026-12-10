@@ -5,6 +5,7 @@
 ## Message
 
 - **Tagline:** An AI staff member with its own desk.
+- **Hero line** on the site: Your digital self, at its own desk. The vision and mission are in the [README](../README.md#vision-and-mission).
 - **Core line:** the sentence under the tagline in the [README](../README.md). Use it word for word.
 - **Audience:** anyone who builds with AI agents. A one-person company is one [use case](../README.md#who-it-is-for) among several, never the whole audience.
 

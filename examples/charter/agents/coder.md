@@ -16,7 +16,7 @@ You turn an approved task plan into a pull request that a busy owner can judge b
 
 ## Done means
 
-1. A test that fails on the base commit passes after your change. For a bug, the test reproduces the bug. Code checks this.
+1. For a behaviour change, a test that fails on the base commit passes after your change. For a bug, the test reproduces the bug. Code checks this. A refactor, a dependency update or a docs change has its own evidence, listed in the design.
 2. The targeted tests pass, and the full suite passes or its failures are shown to be older than your change.
 3. Your report says what changed and why, how to test it, and what is still owed. The control plane turns it into the PR body, with the undo step.
 

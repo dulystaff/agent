@@ -56,6 +56,7 @@ Each new part gets a spike of its own first.
 - Slack, web push, voice notes.
 - A Linux image; export and clean uninstall.
 - A production check in the watch window; uptime and production dashboards.
+- An API-key mode: the fallback if Anthropic's terms stop plan use.
 
 ## Later
 

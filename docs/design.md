@@ -44,10 +44,19 @@ Dulystaff is a design for an AI staff member you run yourself: an agent at its o
 1. You label an issue.
 2. Otto replies on the issue with a task plan: steps, cost, and the first step that needs you. If you wrote the issue and every step before that one can be undone, it starts at once. If someone else wrote it, its text is data: nothing runs until you reply to OK the plan.
 3. The coder works in its own worktree. The control plane opens a PR. By default, code will stop a task after 3 attempts or 3 CI re-runs and ask in the issue.
-4. Code runs the checks it can compute: a new test must fail on the base commit and pass on the head, no test may be deleted, emptied or marked skipped without your review, CI must pass, and risk fields come from the diff (paths, migrations, lockfiles). The control plane will read the Charter and repo rules from the base commit, never the PR branch, so a PR cannot loosen the rules it is judged by. Two verifier runs judge the rest, and the designer reviews UI changes. Together this is the **evidence pack**. It goes in the PR, and each verdict is a check run.
+4. Code runs the checks it can compute for the kind of change (table below). For a behaviour change, a new test must fail on the base commit and pass on the head. For every kind, no test may be deleted, emptied or marked skipped without your review, CI must pass, and risk fields come from the diff (paths, migrations, lockfiles). The control plane will read the Charter and repo rules from the base commit, never the PR branch, so a PR cannot loosen the rules it is judged by. Two verifier runs judge the rest, and the designer reviews UI changes. Together this is the **evidence pack**. It goes in the PR, and each verdict is a check run.
 5. The merge gate merges when every signal passes, or requests your review.
 6. It watches the checks on main for an hour. A failing signal opens a revert.
 7. Every step writes a receipt, also posted on its PR or issue.
+
+**Evidence by kind of change.** Code sets the kind from the diff. A refactor is the one kind the diff cannot show, so it applies only when the task plan you approved says so.
+
+| Kind | How it is known | Evidence |
+|---|---|---|
+| Behaviour change (the default) | Any change not listed below | A new test fails on the base commit and passes on the head. CI and both verifier runs pass. |
+| Refactor | The approved task plan says refactor | No test file changes. The full suite and CI pass, and both verifier runs confirm the behaviour is unchanged. |
+| Dependency update | Only dependency manifests and lockfiles change | A dependency report (new packages, install scripts, licences), the full suite, CI and both verifier runs. A new install script fails the pack. |
+| Docs only | Only documentation files change | Links and the docs build pass. No verifier runs. |
 
 ## Agents
 
@@ -97,11 +106,12 @@ In v0.1, what Otto knows is in the Charter: `BRAIN.md` (the agent's identity fil
 Dulystaff is not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic PBC. The rules below are design rules, not a compliance claim, and nobody at Anthropic has confirmed this use. The known conflicts with the terms are in [security.md](security.md#risks-you-accept-by-running-it).
 
 - **Only the official `claude` CLI touches your plan.** You sign in yourself, through Anthropic's own page. The app will never read, copy, proxy or refresh the credential, and keeps API keys out of those sessions.
-- **Only you start work on your plan:** an issue you labelled, your replies on it, and the follow-ups of that work, such as a CI failure on its PR.
+- **Only you start work on your plan:** an issue you labelled, your replies on it, and the follow-ups of that work, such as a CI failure on its PR. Later versions add schedules and initiatives that you set up; the work they start counts as yours.
 - **Caps and pacing.** At most 5 sessions at once by default, spread across the week. By default it may use up to 97% of the weekly limit. Your own Claude Code use counts in the same total, so lower that share in `rules.yaml` if you use Claude Code a lot yourself.
 - **When the plan says no,** it pauses until the limit resets. It never retries in a loop and never buys usage credits.
 - **One account.** Never a second account, never someone else's seat.
 - **A terms watch.** Once a day, plain code fetches a few Anthropic pages (the terms, the usage policy and the Claude Code changelog), compares each with the last copy, and notifies you when one changes. It decides nothing on its own.
+- **If the terms stop this use.** The planned fallback is the same loop on an Anthropic API key, paid per use, in place of your plan. The terms watch tells you that a page changed; switching is your decision.
 
 ## Operations
 

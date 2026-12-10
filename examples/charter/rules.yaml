@@ -33,7 +33,7 @@ irreversible_set:
 
 merge:
   evidence_required:                    # every signal must pass on the current PR head
-    - code_checks                       # a new test fails on the base commit and passes on the head; risk fields from the diff
+    - code_checks                       # per kind of change (design.md); for a behaviour change, a new test fails on the base commit and passes on the head; risk fields from the diff
     - ci
     - verifier_run_1
     - verifier_run_2
