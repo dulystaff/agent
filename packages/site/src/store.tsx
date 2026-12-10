@@ -5,10 +5,15 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { ApiError, type Api, type SiteEvent } from './api';
 
 export type StreamStatus = 'open' | 'down';
+// The passkey this tab made and has waiting for Face ID: its card, the name it was given, the passkeys listed before it, and its key
+// code (worked out in the browser). In memory only, so a reload forgets it, and another tab or device never has it.
+export interface StartedAdd { id: number; name: string; had: number[]; keyCode: string }
 export interface AppValue {
   api: Api;
   today?: Today; // the last good Today, kept while a reload fails
   error?: ApiError; // the last load failed; cleared by the next good one
+  startedAdd?: StartedAdd; // the server keeps one waiting add, so at most one
+  setStartedAdd(started?: StartedAdd): void;
   stream: StreamStatus;
   reloadToday(): Promise<void>;
   publish(event: SiteEvent): void;
@@ -28,6 +33,7 @@ export function useApp(): AppValue {
 export function AppProvider({ api, children }: { api: Api; children: ReactNode }) {
   const [today, setToday] = useState<Today>();
   const [error, setError] = useState<ApiError>();
+  const [startedAdd, setStartedAdd] = useState<StartedAdd>();
   const [stream, setStreamState] = useState<StreamStatus>('open'); // the first connect reports 'open' and changes nothing
   const streamNow = useRef<StreamStatus>('open');
   const listeners = useRef(new Set<(event: SiteEvent) => void>());
@@ -86,8 +92,8 @@ export function AppProvider({ api, children }: { api: Api; children: ReactNode }
   useEffect(() => () => clearTimeout(reloadTimer.current), []);
 
   const value = useMemo<AppValue>(
-    () => ({ api, today, error, stream, reloadToday, publish, subscribe, setStream }),
-    [api, today, error, stream, reloadToday, publish, subscribe, setStream],
+    () => ({ api, today, error, startedAdd, setStartedAdd, stream, reloadToday, publish, subscribe, setStream }),
+    [api, today, error, startedAdd, stream, reloadToday, publish, subscribe, setStream],
   );
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }

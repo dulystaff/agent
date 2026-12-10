@@ -1,4 +1,5 @@
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DecisionCard, PasskeyView } from '@dulystaff/contract';
 import { ApiError, type Api } from '../api';
@@ -18,7 +19,7 @@ const addCard = fixtures.passkeyAddDecision; // adds a new passkey
 const KEY_CODE = 'EAE 75A'; // the key code of the passkey the ceremony made, and in the card's title
 const opened = { decisionId: addCard.id, keyCode: KEY_CODE };
 const EXISTS = 'This device already has a passkey for this site. Use another device or a security key.';
-const WAITING = 'A passkey change is already waiting for Face ID on Today. Approve it there before you remove one.';
+const WAITING = 'A passkey change is already waiting for Face ID on Today. Approve it there only if you started it, then remove a passkey.';
 const MAKE = 'Make the passkey';
 
 // Times are relative to now, so now is fixed: 12:00 on 10 December.
@@ -46,7 +47,8 @@ const nameField = () => screen.findByLabelText('Name this passkey') as Promise<H
 const addButton = () => screen.getByRole('button', { name: 'Add a passkey' }) as HTMLButtonElement;
 const callsOf = (api: { calls: { name: string; args: unknown[] }[] }, name: string) => api.calls.filter((c) => c.name === name);
 const registerCall = (n: number) => vi.mocked(registerPasskey).mock.calls[n]!;
-const typeName = async (value: string) => fireEvent.change(await nameField(), { target: { value } });
+// Add waits for the list, so a name is typed once it is there.
+const typeName = async (value: string) => { await screen.findByText(phone.name); fireEvent.change(await nameField(), { target: { value } }); };
 // A prompt that stays open until the test settles it.
 function pending<T>() {
   let settle!: (value: T) => void;
@@ -190,19 +192,38 @@ describe('Remove', () => {
 describe('Add', () => {
   const NOT_ACCEPTED = 'The passkey was not accepted, or it took too long. No passkey was added. Start again with Add a passkey.';
   const ALREADY = 'Nothing was added. This passkey is already added, its name is taken, or another passkey is waiting for approval. Check the list and Today, then start again with Add a passkey.';
-  const WAITING = 'A passkey is already waiting for approval. Approve it on Today, or wait until it expires.';
+  const DEVICE = 'AF7 D0B'; // the key code of a passkey the device made, kept on an error that came after the ceremony
+  const MADE = `Your device just made a passkey with key code ${DEVICE}. `;
+  const WAITING_ELSEWHERE = `${MADE}A passkey is already waiting for approval. Approve it only if you started it and its key code matches this one. If the codes differ, you did not start it: use Lock down, which drops it. Signing out drops only a passkey you started on this device.`;
+  const WAITING_HERE = 'A passkey is already waiting for approval. Review its card, or wait until it expires.';
   const TAKEN = 'That name is already taken. Pick another name.';
   const KEY_LINE = `Your new passkey's key code is ${KEY_CODE}. Approve the card only if it shows the same code.`;
   const BAD_NAME = 'That name was not accepted. Try another name.';
-  const CLOSED = 'That card closed before it was approved. No passkey was added. Start again with Add a passkey.';
+  const CLOSED = 'That card closed or ran out of time, and your list shows no new passkey. Start again with Add a passkey.';
+  const NOT_LISTED = 'Your approval was accepted, but the new passkey is not in the list. Reload the page to check before you try again.';
+  const LEFT = "Your device may keep a passkey this site never saw. You can delete it in your device's passkey settings.";
+  const KEY_FAILED = 'Your device made the passkey, but its key code could not be worked out, so nothing was sent. Start again with Add a passkey.';
+  const REVIEW = 'Review the card';
   const NAME = "Alex's iPad";
   const ipad: PasskeyView = { id: 3, name: NAME, addedAt: '2026-12-10T12:00:00Z', addedHow: 'face_id', lastUsedAt: null };
   let added = false; // Face ID on the add card has activated the new passkey
+  let activated = ipad; // the row it becomes
+  let extra: PasskeyView[] = []; // rows that appear meanwhile, from another session
   beforeEach(() => {
     added = false;
+    activated = ipad;
+    extra = [];
     vi.mocked(approveWithPasskey).mockImplementation(async () => { openCard = undefined; added = true; return 'done'; });
   });
-  const withAdd = (overrides: Partial<Api> = {}) => withCard({ passkeys: async () => structuredClone(added ? [...fixtures.passkeys, ipad] : fixtures.passkeys), ...overrides });
+  const listNow = () => structuredClone([...fixtures.passkeys, ...(added ? [activated] : []), ...extra]);
+  const withAdd = (overrides: Partial<Api> = {}) => withCard({ passkeys: async () => listNow(), ...overrides });
+  // What registerPasskey does to an error that comes after the ceremony: it keeps the key code of the passkey the device made.
+  const after = <E extends Error>(error: E, keyCode = DEVICE) => Object.assign(error, { keyCode });
+  // Every line on the page that says to approve something says when: only if the owner started it.
+  const noBlindApproval = () => {
+    for (const p of document.querySelectorAll('main p')) if (/approve it/i.test(p.textContent ?? '')) expect(p.textContent, p.textContent ?? '').toMatch(/only if/);
+    expect(document.body.textContent).not.toMatch(/Approve it on Today/);
+  };
   // The owner types a name and taps Add; the ceremony made the passkey and the server opened its card.
   async function tapAdd(api = withAdd()) {
     vi.mocked(registerPasskey).mockImplementationOnce(addOpens);
@@ -210,6 +231,15 @@ describe('Add', () => {
     await typeName(NAME);
     fireEvent.click(addButton());
     return view;
+  }
+  const notNow = async () => {
+    fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  };
+  // The page, and somewhere else the owner goes and comes back from: the store keeps what the page started.
+  function Host() {
+    const [here, setHere] = useState(true);
+    return <><button type="button" onClick={() => setHere(!here)}>{here ? 'Leave' : 'Come back'}</button>{here ? <Passkeys /> : <p>Somewhere else</p>}</>;
   }
 
   it('one tap starts the ceremony with the name, and the card the server opens is the sheet', async () => {
@@ -231,15 +261,74 @@ describe('Add', () => {
     expect((await nameField()).value).toBe('');
     expect(callsOf(api, 'passkeys').length).toBe(2);
     expect(addButton().disabled).toBe(true); // empty name
+    expect(grabApp().startedAdd).toBeUndefined();
   });
-  it('claims nothing when the approved passkey is not on the list', async () => {
-    vi.mocked(approveWithPasskey).mockImplementation(async () => { openCard = undefined; return 'done'; }); // nothing was activated
-    await tapAdd();
-    fireEvent.click(await approve());
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(screen.queryByText('Passkey added.')).toBeNull();
-    expect(screen.queryByText(NAME)).toBeNull();
+
+  describe('"Passkey added." is said only when the list shows the new passkey', () => {
+    it('an approval that leaves the list as it was says what is known, and keeps the name', async () => {
+      vi.mocked(approveWithPasskey).mockImplementation(async () => { openCard = undefined; return 'done'; }); // nothing was activated
+      await tapAdd();
+      fireEvent.click(await approve());
+      expect(await screen.findByText(NOT_LISTED)).toBeTruthy();
+      expect(screen.queryByText('Passkey added.')).toBeNull();
+      expect(screen.queryByText(NAME)).toBeNull();
+      expect((await nameField()).value).toBe(NAME);
+    });
+    it('a new passkey with another name, from another session, does not count', async () => {
+      vi.mocked(approveWithPasskey).mockImplementation(async () => { openCard = undefined; extra = [{ ...ipad, id: 4, name: "Alex's watch" }]; return 'done'; });
+      await tapAdd();
+      fireEvent.click(await approve());
+      expect(await screen.findByText(NOT_LISTED)).toBeTruthy();
+      expect(screen.queryByText('Passkey added.')).toBeNull();
+    });
+    it.each([
+      ['lower case', NAME, "ALEX'S IPAD"],
+      ['decomposed letters (NFC)', 'Café', 'Café'],
+    ])('the name matches in %s, as the server compares it', async (_, typed, row) => {
+      activated = { ...ipad, name: row };
+      vi.mocked(registerPasskey).mockImplementationOnce(addOpens);
+      renderWithApp(<Passkeys />, { api: withAdd() });
+      await typeName(typed);
+      fireEvent.click(addButton());
+      fireEvent.click(await approve());
+      expect(await screen.findByText('Passkey added.')).toBeTruthy();
+    });
+    it('a list that cannot be loaded after the approval claims nothing, and the page says the list is missing', async () => {
+      let down = false;
+      vi.mocked(approveWithPasskey).mockImplementation(async () => { openCard = undefined; added = true; down = true; return 'done'; });
+      await tapAdd(withAdd({ passkeys: async () => { if (down) throw new ApiError('down', 0); return listNow(); } }));
+      fireEvent.click(await approve());
+      expect((await screen.findByRole('alert')).textContent).toContain('Could not load your passkeys.');
+      expect(screen.queryByText('Passkey added.')).toBeNull();
+      expect(screen.queryByText(NOT_LISTED)).toBeNull(); // unknown, so not said either way
+    });
   });
+
+  describe('Add waits for the list', () => {
+    it('while the list has not loaded Add is off and nothing starts, by tap or by Enter', async () => {
+      const list = pending<PasskeyView[]>();
+      renderWithApp(<Passkeys />, { api: fakeApi({ passkeys: () => list.promise }) });
+      fireEvent.change(await nameField(), { target: { value: NAME } });
+      expect(addButton().disabled).toBe(true);
+      fireEvent.click(addButton());
+      fireEvent.submit((await nameField()).form!);
+      expect(vi.mocked(registerPasskey)).not.toHaveBeenCalled();
+      await act(async () => list.settle(structuredClone(fixtures.passkeys)));
+      await waitFor(() => expect(addButton().disabled).toBe(false));
+    });
+    it('a list that could not load keeps Add off until Try again loads it', async () => {
+      let fail = true;
+      renderWithApp(<Passkeys />, { api: fakeApi({ passkeys: async () => { if (fail) throw new ApiError('down', 0); return structuredClone(fixtures.passkeys); } }) });
+      fireEvent.change(await nameField(), { target: { value: NAME } });
+      await screen.findByRole('alert');
+      expect(addButton().disabled).toBe(true);
+      fail = false;
+      fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+      await screen.findByText(phone.name);
+      expect(addButton().disabled).toBe(false);
+    });
+  });
+
   it('an answer with no card (the passkey is active already) says it was added, empties the name and loads the list again', async () => {
     vi.mocked(registerPasskey).mockResolvedValueOnce('done');
     const { api } = renderWithApp(<Passkeys />);
@@ -266,29 +355,31 @@ describe('Add', () => {
     renderWithApp(<Passkeys />);
     expect((await nameField()).maxLength).toBe(64);
   });
-  it('Not now approves nothing: the name stays, and the card stays on Today with the key code on the page and Add off', async () => {
+  it('Not now approves nothing: the name stays, and the card stays on Today with the key code on the page, a way back to it, and Add off', async () => {
     await tapAdd();
-    fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    await notNow();
     expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(approveWithPasskey)).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: MAKE })).toBeNull();
     expect(screen.queryByText(CLOSED)).toBeNull(); // the card is still waiting: it did not close
     expect((await nameField()).value).toBe(NAME);
     expect(screen.getByText(KEY_LINE).getAttribute('role')).toBe('status');
-    expect(screen.getByText(WAITING)).toBeTruthy();
-    expect(addButton().disabled).toBe(true); // one waiting add per session: the server would answer 409
+    expect(screen.getByText(WAITING_HERE)).toBeTruthy();
+    expect((screen.getByRole('button', { name: REVIEW }) as HTMLButtonElement).disabled).toBe(false);
+    expect(addButton().disabled).toBe(true); // one waiting add: the server would answer 409
+    noBlindApproval();
     await waitFor(() => expect(grabApp().today?.waiting.map((d) => d.id)).toContain(addCard.id));
   });
-  it('a card that closed before the approval says no passkey was added and to start again', async () => {
+  it('a card that closed before the approval: the list is looked at, and it says no new passkey is there and to start again', async () => {
     vi.mocked(approveWithPasskey).mockImplementation(async () => { openCard = undefined; return 'stale'; }); // the server closed it: 409
-    await tapAdd();
+    const { api } = await tapAdd();
     fireEvent.click(await approve());
     expect(await screen.findByRole('heading', { name: 'This card has closed.' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
     expect((await screen.findByRole('alert')).textContent).toBe(CLOSED);
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1);
+    expect(callsOf(api, 'passkeys').length).toBe(2); // the line came after the list was loaded again
     expect(addButton().disabled).toBe(false);
   });
 
@@ -310,32 +401,38 @@ describe('Add', () => {
       expect(addButton().disabled).toBe(false);
       for (const k of fixtures.passkeys) expect((await removeButton(k) as HTMLButtonElement).disabled).toBe(false);
     });
-    it('keeps them off while the card is open, and on after Not now', async () => {
+    it('keeps them off while the card is open, and Remove on after Not now', async () => {
       await tapAdd();
       await screen.findByRole('dialog', { name: addCard.title });
       expect(addButton().disabled).toBe(true);
       for (const k of fixtures.passkeys) expect((await removeButton(k) as HTMLButtonElement).disabled).toBe(true);
-      fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
-      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      await notNow();
       for (const k of fixtures.passkeys) expect((await removeButton(k) as HTMLButtonElement).disabled).toBe(false); // removing is not blocked by a waiting add
       expect(addButton().disabled).toBe(true); // the card still waits
     });
   });
 
   describe('the key code', () => {
-    it('is shown on the page and in the sheet while the card waits, next to the title that carries the same code', async () => {
+    it('is shown in the sheet and on the page, and only one of the two is a live region', async () => {
       await tapAdd();
       const sheet = await screen.findByRole('dialog', { name: addCard.title });
-      expect(within(sheet).getByText(KEY_LINE)).toBeTruthy(); // under the sheet, where the owner compares
-      expect(screen.getAllByText(KEY_LINE)).toHaveLength(2); // and on the page behind it
+      const inSheet = within(sheet).getByText(KEY_LINE); // under the title, where the owner compares
+      const lines = screen.getAllByText(KEY_LINE);
+      expect(lines).toHaveLength(2); // and on the page behind it
+      const onPage = lines.find((line) => line !== inSheet)!;
+      expect(inSheet.getAttribute('role')).toBe('status');
+      expect(onPage.getAttribute('role')).toBeNull(); // plain text while the sheet is open: announced once
       expect(addCard.title).toContain(`key code ${KEY_CODE}`);
+      await notNow();
+      expect(screen.getByText(KEY_LINE).getAttribute('role')).toBe('status'); // the sheet is gone: the page's line is the live one
     });
     it('is gone once the card is approved, and Add works again', async () => {
       await tapAdd();
       fireEvent.click(await approve());
       await screen.findByText('Passkey added.');
       expect(screen.queryByText(KEY_LINE)).toBeNull();
-      expect(screen.queryByText(WAITING)).toBeNull();
+      expect(screen.queryByText(WAITING_HERE)).toBeNull();
+      expect(screen.queryByRole('button', { name: REVIEW })).toBeNull();
       await typeName('Another');
       expect(addButton().disabled).toBe(false);
     });
@@ -355,30 +452,77 @@ describe('Add', () => {
     });
   });
 
-  describe('one waiting add per session', () => {
+  describe('Review the card', () => {
+    it('reopens the sheet for the waiting card, with the key code, and an approval there adds the passkey', async () => {
+      await tapAdd();
+      await notNow();
+      fireEvent.click(screen.getByRole('button', { name: REVIEW }));
+      const sheet = await screen.findByRole('dialog', { name: addCard.title });
+      expect(within(sheet).getByText(KEY_LINE)).toBeTruthy();
+      expect((screen.getByRole('button', { name: REVIEW }) as HTMLButtonElement).disabled).toBe(true); // one prompt at a time
+      fireEvent.click(await approve());
+      expect(await screen.findByText('Passkey added.')).toBeTruthy();
+      expect(await screen.findByText(NAME)).toBeTruthy();
+      expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1); // no second ceremony
+      expect(screen.queryByRole('button', { name: REVIEW })).toBeNull();
+    });
+    it('is there after the owner closes a sheet that Review opened, and again after Not now', async () => {
+      await tapAdd();
+      await notNow();
+      fireEvent.click(screen.getByRole('button', { name: REVIEW }));
+      await notNow();
+      expect((screen.getByRole('button', { name: REVIEW }) as HTMLButtonElement).disabled).toBe(false);
+      expect(addButton().disabled).toBe(true);
+    });
+    it('is not there when nothing waits', async () => {
+      renderWithApp(<Passkeys />);
+      await screen.findByText(phone.name);
+      expect(screen.queryByRole('button', { name: REVIEW })).toBeNull();
+    });
+    it('is still there when the owner leaves the page and comes back: the key code, Add off, and the card to review', async () => {
+      vi.mocked(registerPasskey).mockImplementationOnce(addOpens);
+      renderWithApp(<Host />, { api: withAdd() });
+      await typeName(NAME);
+      fireEvent.click(addButton());
+      await notNow();
+      fireEvent.click(screen.getByRole('button', { name: 'Leave' }));
+      expect(screen.getByText('Somewhere else')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Come back' }));
+      expect(await screen.findByText(KEY_LINE)).toBeTruthy();
+      expect(screen.getByText(WAITING_HERE)).toBeTruthy();
+      await screen.findByText(phone.name);
+      fireEvent.change(await nameField(), { target: { value: 'Another' } });
+      expect(addButton().disabled).toBe(true);
+      fireEvent.click(screen.getByRole('button', { name: REVIEW }));
+      const sheet = await screen.findByRole('dialog', { name: addCard.title });
+      expect(within(sheet).getByText(KEY_LINE)).toBeTruthy();
+      fireEvent.click(await approve());
+      expect(await screen.findByText('Passkey added.')).toBeTruthy(); // the name was kept by the store, so the list can prove it
+    });
+  });
+
+  describe('one waiting add', () => {
     it('a tap or Enter while the card waits starts nothing', async () => {
       await tapAdd();
-      fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
-      await screen.findByText(WAITING);
+      await notNow();
       fireEvent.click(addButton());
       fireEvent.submit((await nameField()).form!);
       expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1);
     });
-    it('Add is on again when the card leaves Today without an approval here, and the page says it closed', async () => {
+    it('Add is on again when the card leaves Today without an approval here: the list is looked at, and the page says it closed', async () => {
       await tapAdd();
-      fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
-      await screen.findByText(WAITING);
+      await notNow();
       openCard = undefined; // 10 minutes passed, or the session ended: the server closed it
       await act(() => grabApp().reloadToday());
       expect((await screen.findByRole('alert')).textContent).toBe(CLOSED);
       expect(screen.queryByText(KEY_LINE)).toBeNull();
-      expect(screen.queryByText(WAITING)).toBeNull();
+      expect(screen.queryByText(WAITING_HERE)).toBeNull();
+      expect(screen.queryByRole('button', { name: REVIEW })).toBeNull();
       expect(addButton().disabled).toBe(false);
     });
     it('Add is on again when the card was approved on Today, and the page says the passkey was added', async () => {
       const api = (await tapAdd()).api;
-      fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
-      await screen.findByText(WAITING);
+      await notNow();
       openCard = undefined; // approved on Today, in another place
       added = true;
       await act(() => grabApp().reloadToday());
@@ -388,29 +532,95 @@ describe('Add', () => {
       expect(callsOf(api, 'passkeys').length).toBeGreaterThan(1);
       expect(addButton().disabled).toBe(true); // empty name
     });
+    it('a card that expired while a passkey with another name was added from another session is not claimed', async () => {
+      await tapAdd();
+      await notNow();
+      openCard = undefined; // it expired
+      extra = [{ ...ipad, id: 4, name: "Alex's watch" }]; // someone else's passkey, added meanwhile
+      await act(() => grabApp().reloadToday());
+      expect((await screen.findByRole('alert')).textContent).toBe(CLOSED);
+      expect(screen.queryByText('Passkey added.')).toBeNull();
+      expect((await nameField()).value).toBe(NAME); // the name stays, to try again
+    });
   });
 
-  describe('a 409 on adding, with a card already waiting, a name in use or neither', () => {
-    // The server's 409 does not say which; the page knows what Today and the list hold.
-    async function conflict(typed: string, waiting: boolean) {
-      if (waiting) openCard = addCard; // an add card from before this page opened: the page did not start it
-      vi.mocked(registerPasskey).mockRejectedValueOnce(new ApiError('stale', 409));
-      renderWithApp(<Passkeys />, { api: withAdd() });
+  describe('a 409 on adding, with a name in use, a card already waiting, or neither', () => {
+    // The server's 409 does not say which; the page knows what Today and the list hold. The key code of the passkey the device made stays on the error.
+    async function conflict(typed: string, opts: { waiting?: boolean; list?: PasskeyView[] } = {}) {
+      if (opts.waiting) openCard = addCard; // an add card from before this page opened: the page did not start it
+      vi.mocked(registerPasskey).mockRejectedValueOnce(after(new ApiError('stale', 409)));
+      renderWithApp(<Passkeys />, { api: withAdd(opts.list ? { passkeys: async () => structuredClone(opts.list!) } : {}) });
       await screen.findByText(phone.name);
-      if (waiting) await waitFor(() => expect(grabApp().today?.waiting).toHaveLength(1));
+      if (opts.waiting) await waitFor(() => expect(grabApp().today?.waiting).toHaveLength(1));
       await typeName(typed);
       fireEvent.click(addButton());
       return screen.findByRole('alert');
     }
-    it('a card is already waiting: says so, and where to approve it', async () => {
-      expect((await conflict('Security key', true)).textContent).toBe(WAITING);
+    it('a card is already waiting: shows the key code the device made, and to approve it only if the owner started it', async () => {
+      expect((await conflict('Security key', { waiting: true })).textContent).toBe(WAITING_ELSEWHERE);
       expect(addButton().disabled).toBe(false); // not this page's card, so the page cannot tell
+      noBlindApproval();
     });
-    it('the name is one of the passkeys: says the name is taken', async () => {
-      expect((await conflict(` ${phone.name.toLowerCase()} `, false)).textContent).toBe(TAKEN);
+    it('the name is one of the passkeys: says the name is taken, even when a card waits too', async () => {
+      expect((await conflict(` ${phone.name.toLowerCase()} `, { waiting: true })).textContent).toBe(TAKEN);
+      expect((await nameField()).value).toBe(` ${phone.name.toLowerCase()} `);
     });
-    it('neither is known: says what it may be, and to check the list and Today', async () => {
-      expect((await conflict('Security key', false)).textContent).toBe(ALREADY);
+    it('the name matches in NFC and lower case', async () => {
+      const cafe: PasskeyView = { ...ipad, id: 5, name: 'Café' };
+      expect((await conflict('CAFÉ', { list: [...fixtures.passkeys, cafe] })).textContent).toBe(TAKEN);
+    });
+    it('neither is known: shows the key code, says what it may be, and to check the list and Today', async () => {
+      expect((await conflict('Security key')).textContent).toBe(`${MADE}${ALREADY}`);
+    });
+  });
+
+  describe('after the ceremony', () => {
+    // `error` is what registerPasskey throws; `left` is whether the device may now hold a passkey the site never saw.
+    it.each([
+      ['a 409', after(new ApiError('stale', 409)), true],
+      ['a 422', after(new ApiError('refused', 422)), true],
+      ['a 400', after(new ApiError('refused', 400)), true],
+      ['no answer once the passkey was sent', after(new ApiError('down', 0)), true],
+      ['a key code that could not be worked out', Object.assign(new Error('x'), { name: 'KeyCodeError' }), true],
+      ['locked down, before the ceremony', new ApiError('refused', 423), false],
+      ['signed out, before the ceremony', new ApiError('signed-out', 401), false],
+      ['a passkey this device already has', browserError('InvalidStateError'), false],
+    ])('%s', async (_, error, left) => {
+      vi.mocked(registerPasskey).mockRejectedValueOnce(error);
+      renderWithApp(<Passkeys />);
+      await typeName('Security key');
+      fireEvent.click(addButton());
+      await screen.findByRole('alert');
+      if (left) expect(screen.getByText(LEFT).getAttribute('role')).toBeNull(); // a plain line under the alert
+      else expect(screen.queryByText(LEFT)).toBeNull();
+    });
+    it('a key code that could not be worked out says nothing was sent', async () => {
+      vi.mocked(registerPasskey).mockRejectedValueOnce(Object.assign(new Error('x'), { name: 'KeyCodeError' }));
+      renderWithApp(<Passkeys />);
+      await typeName('Security key');
+      fireEvent.click(addButton());
+      expect((await screen.findByRole('alert')).textContent).toBe(KEY_FAILED);
+    });
+    it('the line goes when the owner starts again', async () => {
+      vi.mocked(registerPasskey).mockRejectedValueOnce(after(new ApiError('refused', 422))).mockResolvedValueOnce('cancelled');
+      renderWithApp(<Passkeys />);
+      await typeName('Security key');
+      fireEvent.click(addButton());
+      await screen.findByText(LEFT);
+      fireEvent.click(addButton());
+      await screen.findByText(/was cancelled\./);
+      expect(screen.queryByText(LEFT)).toBeNull();
+    });
+    it('a cancelled prompt and an unsupported browser leave nothing on the device, and say nothing of it', async () => {
+      vi.mocked(registerPasskey).mockResolvedValueOnce('cancelled').mockResolvedValueOnce('unsupported');
+      renderWithApp(<Passkeys />);
+      await typeName('Security key');
+      fireEvent.click(addButton());
+      await screen.findByText(/was cancelled\./);
+      expect(screen.queryByText(LEFT)).toBeNull();
+      fireEvent.click(addButton());
+      await screen.findByRole('alert');
+      expect(screen.queryByText(LEFT)).toBeNull();
     });
   });
 

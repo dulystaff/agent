@@ -54,18 +54,23 @@ export interface WaitingPasskey extends Opened { keyCode: string }
 // Options, one browser prompt, then the passkey. With a setup link (`setupToken`) the server answers with the passkey: 'done'.
 // Signed in, it answers Opened: the new passkey waits, inactive, until the owner approves that card with Face ID, and its key
 // code goes back with it. There is no second prompt. A 409 here means "added already", "a passkey waits already" or "the name is
-// taken", so it is thrown, not an outcome: nothing moved under the caller.
+// taken", so it is thrown, not an outcome: nothing moved under the caller. Once the device has made the passkey, any error thrown
+// carries its `keyCode`, so the page can show it (the passkey may stay on the device); a key code that cannot be worked out is a
+// "KeyCodeError", and nothing was sent.
 export async function registerPasskey(api: Api, body: Omit<AddPasskeyRequest, 'response'>): Promise<'done' | 'cancelled' | 'unsupported' | WaitingPasskey> {
   if (!browserSupportsWebAuthn()) return 'unsupported';
+  let code: string | undefined; // set once the device has made the passkey
   try {
     const { name, ...ask } = body; // the options request takes the token, not the name
     const response = await startRegistration({ optionsJSON: await api.passkeyOptions(ask) });
-    const code = await keyCode(response.rawId); // before anything is sent: a failure here leaves nothing waiting on the server
+    // Before anything is sent: a failure here leaves nothing waiting on the server.
+    code = await keyCode(response.rawId).catch((cause: unknown) => { throw Object.assign(new Error('The key code could not be worked out.', { cause }), { name: 'KeyCodeError' }); });
     // The one place a SimpleWebAuthn interface becomes the contract's plain-object WebAuthnJSON.
     const added = await api.addPasskey({ ...body, response: { ...response } });
     return 'decisionId' in added ? { ...added, keyCode: code } : 'done';
   } catch (error) {
     if (cancelled(error)) return 'cancelled';
+    if (code !== undefined && error instanceof Error) Object.assign(error, { keyCode: code });
     throw error;
   }
 }

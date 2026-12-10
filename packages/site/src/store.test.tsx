@@ -147,3 +147,16 @@ it('keeps the last Today when a reload fails, and clears the error on the next g
   await act(() => grabApp().reloadToday());
   expect(grabApp().error).toBeUndefined();
 });
+
+it('keeps the passkey this tab is adding (card number, name, key code) for any screen, and forgets it when told', () => {
+  function Shows() {
+    const { startedAdd } = useApp();
+    return <p>{startedAdd ? `${startedAdd.id} ${startedAdd.name} ${startedAdd.keyCode}` : 'none'}</p>;
+  }
+  renderWithApp(<Shows />);
+  expect(screen.getByText('none')).toBeTruthy();
+  act(() => grabApp().setStartedAdd({ id: 22, name: "Alex's iPad", had: [1, 2], keyCode: 'EAE 75A' }));
+  expect(screen.getByText("22 Alex's iPad EAE 75A")).toBeTruthy();
+  act(() => grabApp().setStartedAdd(undefined));
+  expect(screen.getByText('none')).toBeTruthy();
+});

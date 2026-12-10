@@ -130,7 +130,7 @@ it('register, signed in: options, one ceremony, then the passkey is sent and a c
 it('register, signed in: a key code that cannot be worked out is thrown before the passkey is sent, so nothing waits on the server', async () => {
   vi.mocked(startRegistration).mockResolvedValue({ ...fixtures.regResponse, rawId: '!!not base64!!' });
   const api = fakeApi();
-  await expect(registerPasskey(api, { name: 'Phone' })).rejects.toThrow();
+  await expect(registerPasskey(api, { name: 'Phone' })).rejects.toMatchObject({ name: 'KeyCodeError' }); // the page tells it from a browser error by name
   expect(names(api)).toEqual(['passkeyOptions']);
 });
 it('register, signed in: no second ceremony is asked for, and no approval is made', async () => {
@@ -173,6 +173,20 @@ it('register: an API error is thrown to the caller, and a 409 is not an outcome 
   }
   const used = new ApiError('refused', 422);
   await expect(registerPasskey(fakeApi({ passkeyOptions: () => Promise.reject(used) }), { name: 'Phone' })).rejects.toBe(used);
+});
+it('register: a failure after the ceremony keeps the key code of the passkey the device made, and one before it has none', async () => {
+  vi.mocked(startRegistration).mockResolvedValue(fixtures.regResponse);
+  for (const error of [new ApiError('stale', 409), new ApiError('refused', 422), new ApiError('refused', 400), new ApiError('down', 0)]) {
+    await expect(registerPasskey(fakeApi({ addPasskey: () => Promise.reject(error) }), { name: 'Phone' })).rejects.toMatchObject({ status: error.status, keyCode: 'EAE 75A' });
+  }
+  const before = new ApiError('refused', 423);
+  const thrown = await registerPasskey(fakeApi({ passkeyOptions: () => Promise.reject(before) }), { name: 'Phone' }).catch((e: unknown) => e);
+  expect(thrown).toBe(before);
+  expect('keyCode' in before).toBe(false); // the options call failed: the device made nothing
+  const broken = browserError('InvalidStateError');
+  vi.mocked(startRegistration).mockRejectedValue(broken);
+  await expect(registerPasskey(fakeApi(), { name: 'Phone' })).rejects.toBe(broken);
+  expect('keyCode' in broken).toBe(false); // the ceremony failed: the device made nothing
 });
 it('register: a browser error that is not a cancel, such as a passkey this device already has, is thrown', async () => {
   const broken = browserError('InvalidStateError');

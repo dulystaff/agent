@@ -3,12 +3,15 @@
 import type { DecisionCard } from '@dulystaff/contract';
 import { browserSupportsWebAuthn, startAuthentication, startRegistration } from '@simplewebauthn/browser';
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { useState } from 'react';
 import { beforeEach, expect, it, vi } from 'vitest';
+import { ApiError, type Api } from '../api';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
-import { renderWithApp } from '../test/render';
+import { grabApp, renderWithApp } from '../test/render';
 import { Passkeys } from './Passkeys';
 import { Setup } from './Setup';
+import { Today } from './Today';
 
 vi.mock('@simplewebauthn/browser', () => ({ startAuthentication: vi.fn(), startRegistration: vi.fn(), browserSupportsWebAuthn: vi.fn(() => true) }));
 
@@ -25,14 +28,15 @@ beforeEach(() => {
 
 // What the server does with a signed-in add: the new passkey waits, inactive and out of the list, on a card; Face ID on that card
 // makes it active and closes the card.
-function server() {
+function server(overrides: Partial<Api> = {}, waiting?: DecisionCard) {
   const list = structuredClone(fixtures.passkeys);
-  let card: DecisionCard | undefined;
+  let card = waiting;
   return fakeApi({
     passkeys: async () => structuredClone(list),
     today: async () => ({ ...structuredClone(fixtures.today), waiting: card ? [structuredClone(card)] : [] }),
     addPasskey: async () => { card = addCard; return { decisionId: addCard.id }; },
     approve: async () => { list.push(ipad); card = undefined; },
+    ...overrides,
   });
 }
 const typeName = (value: string) => fireEvent.change(screen.getByLabelText('Name this passkey'), { target: { value } });
@@ -100,4 +104,61 @@ it('with a setup link: options and the passkey carry the token, the passkey is m
   expect(vi.mocked(startRegistration)).toHaveBeenCalledTimes(1);
   expect(vi.mocked(startAuthentication)).not.toHaveBeenCalled();
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+});
+
+// Passkeys and Today in one tab: the store keeps what the Passkeys page started, so Today's sheet can show the same code.
+function Pages() {
+  const [page, setPage] = useState<'passkeys' | 'today'>('passkeys');
+  return <><button type="button" onClick={() => setPage(page === 'passkeys' ? 'today' : 'passkeys')}>{page === 'passkeys' ? 'Go to Today' : 'Go to Passkeys'}</button>{page === 'passkeys' ? <Passkeys /> : <Today />}</>;
+}
+const KEY_LINE = "Your new passkey's key code is EAE 75A. Approve the card only if it shows the same code.";
+const OTHER_PAGE = 'This passkey was made on another page or device. Approve it only if you made it just now and the code on your device matches.';
+
+it("leaving Passkeys with the card waiting: Today's sheet shows the same key code, and approving there adds the passkey", async () => {
+  const api = server();
+  renderWithApp(<Pages />, { api });
+  await screen.findByText(fixtures.passkeys[0]!.name);
+  typeName(NAME);
+  fireEvent.click(screen.getByRole('button', { name: 'Add a passkey' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+
+  fireEvent.click(screen.getByRole('button', { name: 'Go to Today' }));
+  fireEvent.click(await screen.findByRole('button', { name: /^Approve with/ }));
+  const sheet = await screen.findByRole('dialog', { name: addCard.title });
+  expect(within(sheet).getByText(KEY_LINE)).toBeTruthy(); // the code the device made, next to the title that carries the server's
+  expect(screen.queryByText(OTHER_PAGE)).toBeNull();
+  fireEvent.click(within(sheet).getByRole('button', { name: /^Approve with/ }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(grabApp().startedAdd).toBeUndefined(); // used up
+
+  fireEvent.click(screen.getByRole('button', { name: 'Go to Passkeys' }));
+  expect(await screen.findByText(NAME)).toBeTruthy(); // in the list
+  expect(screen.queryByText(KEY_LINE)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Review the card' })).toBeNull();
+  expect(vi.mocked(startRegistration)).toHaveBeenCalledTimes(1);
+  expect(calls(api).map((c) => c.name).filter((n) => n !== 'repos')).toEqual(['passkeyOptions', 'addPasskey', 'challenge', 'approve']); // Today also asks for the repos
+});
+
+it("a card this tab did not start: Today's sheet says it was made on another page or device", async () => {
+  renderWithApp(<Today />, { api: server({}, addCard) });
+  fireEvent.click(await screen.findByRole('button', { name: /^Approve with/ }));
+  const sheet = await screen.findByRole('dialog', { name: addCard.title });
+  expect(within(sheet).getByText(OTHER_PAGE)).toBeTruthy();
+  expect(screen.queryByText(/Your new passkey's key code is/)).toBeNull();
+});
+
+it('a 409 after the ceremony: the code of the passkey the device made is shown with the "codes differ" guidance, and the device may keep the passkey', async () => {
+  const api = server({ addPasskey: () => Promise.reject(new ApiError('stale', 409)) }, addCard); // a card of another session already waits
+  renderWithApp(<Passkeys />, { api });
+  await screen.findByText(fixtures.passkeys[0]!.name);
+  await waitFor(() => expect(grabApp().today?.waiting).toHaveLength(1));
+  typeName(NAME);
+  fireEvent.click(screen.getByRole('button', { name: 'Add a passkey' }));
+  expect((await screen.findByRole('alert')).textContent).toBe(
+    'Your device just made a passkey with key code EAE 75A. A passkey is already waiting for approval. Approve it only if you started it and its key code matches this one. If the codes differ, you did not start it: use Lock down, which drops it. Signing out drops only a passkey you started on this device.',
+  );
+  expect(screen.getByText("Your device may keep a passkey this site never saw. You can delete it in your device's passkey settings.")).toBeTruthy();
+  expect(document.body.textContent).not.toMatch(/Approve it on Today/);
+  expect(vi.mocked(startRegistration)).toHaveBeenCalledTimes(1); // one ceremony, and the code was worked out from it
 });

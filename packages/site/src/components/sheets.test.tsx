@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api';
@@ -7,7 +7,7 @@ import { approveWithPasskey, type PasskeyOutcome } from '../passkey';
 import * as store from '../store';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
-import { renderWithApp } from '../test/render';
+import { grabApp, renderWithApp } from '../test/render';
 import { ApprovalSheet, resetPrompting } from './ApprovalSheet';
 import { LockSheet } from './LockSheet';
 import { StopSheet } from './StopSheet';
@@ -368,13 +368,59 @@ describe('approving with Face ID', () => {
       fireEvent.click(approveButton());
       expect((await screen.findByRole('alert')).textContent).toBe('Your passkey was not accepted. Nothing was approved.');
     });
-    it('shows the note the caller gives, once, and nothing when there is none', () => {
-      const { unmount } = open({ decision: add, note: 'Your new passkey\'s key code is EAE 75A. Approve the card only if it shows the same code.' });
-      expect(screen.getAllByText('Your new passkey\'s key code is EAE 75A. Approve the card only if it shows the same code.')).toHaveLength(1);
-      expect(screen.getByRole('heading', { name: add.title }).textContent).toContain('key code EAE 75A'); // the server's title, to compare with
-      unmount();
+    const KEY_LINE = "Your new passkey's key code is EAE 75A. Approve the card only if it shows the same code.";
+    const OTHER_PAGE = 'This passkey was made on another page or device. Approve it only if you made it just now and the code on your device matches.';
+    const kept = { id: add.id, name: "Alex's iPad", had: [1, 2], keyCode: 'EAE 75A' };
+    it('shows the key code of the passkey this tab made, under the title, as the one live line', async () => {
       open({ decision: add });
+      await act(async () => grabApp().setStartedAdd(kept));
+      expect(screen.getAllByText(KEY_LINE)).toHaveLength(1);
+      expect(screen.getByText(KEY_LINE).getAttribute('role')).toBe('status');
+      expect(screen.getByRole('heading', { name: add.title }).textContent).toContain('key code EAE 75A'); // the server's title, to compare with
+      expect(screen.queryByText(OTHER_PAGE)).toBeNull();
+    });
+    it('says so when this tab has no code for the card: it was made on another page or device', () => {
+      open({ decision: add });
+      expect(screen.getByText(OTHER_PAGE)).toBeTruthy();
       expect(screen.queryByText(/Your new passkey's key code is/)).toBeNull();
+    });
+    it('a code kept for another card is not shown for this one', async () => {
+      open({ decision: add });
+      await act(async () => grabApp().setStartedAdd({ ...kept, id: add.id + 1 }));
+      expect(screen.getByText(OTHER_PAGE)).toBeTruthy();
+      expect(screen.queryByText(KEY_LINE)).toBeNull();
+    });
+    it('a card of another kind has neither line', async () => {
+      open({ decision: fixtures.passkeyDecision });
+      await act(async () => grabApp().setStartedAdd(kept));
+      expect(screen.queryByText(OTHER_PAGE)).toBeNull();
+      expect(screen.queryByText(KEY_LINE)).toBeNull();
+      cleanup();
+      open({ decision: card });
+      expect(screen.queryByText(OTHER_PAGE)).toBeNull();
+    });
+    it('the footer says the new passkey waits 10 minutes, not "No deadline"; other cards keep their line', () => {
+      open({ decision: add });
+      expect(screen.getByText('It waits 10 minutes for your approval, then it is dropped. If you do nothing, no passkey is added.')).toBeTruthy();
+      expect(screen.queryByText(/No deadline/)).toBeNull();
+      cleanup();
+      open({ decision: fixtures.passkeyDecision });
+      expect(screen.getByText('No deadline. If you do nothing, nothing happens.')).toBeTruthy();
+    });
+    it('approving the card forgets the code kept for it', async () => {
+      vi.mocked(approveWithPasskey).mockResolvedValue('done');
+      open({ decision: add });
+      await act(async () => grabApp().setStartedAdd(kept));
+      fireEvent.click(approveButton());
+      await waitFor(() => expect(grabApp().startedAdd).toBeUndefined());
+    });
+    it('a late approval that fails keeps the code: the card may still be used', async () => {
+      vi.mocked(approveWithPasskey).mockRejectedValue(new ApiError('refused', 422));
+      open({ decision: add });
+      await act(async () => grabApp().setStartedAdd(kept));
+      fireEvent.click(approveButton());
+      await screen.findByRole('alert');
+      expect(grabApp().startedAdd).toEqual(kept);
     });
   });
   // The server may have approved before the answer was lost, so these must not say that nothing was.

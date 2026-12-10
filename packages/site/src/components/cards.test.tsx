@@ -115,6 +115,11 @@ it('a parked plan starts with one tap', async () => {
   await waitFor(() => expect(api.calls.find((c) => c.name === 'answer')?.args[1]).toMatchObject({ choice: fixtures.planOk16.options[0]!.id }));
   expect(screen.getByText('No deadline. If you do nothing, nothing starts.')).toBeTruthy();
 });
+it('a card that adds a passkey says it waits 10 minutes, not that it has no deadline', () => {
+  renderWithApp(<DecisionCard decision={fixtures.passkeyAddDecision} />);
+  expect(screen.getByText('It waits 10 minutes for your approval, then it is dropped. If you do nothing, no passkey is added.')).toBeTruthy();
+  expect(screen.queryByText(/No deadline/)).toBeNull();
+});
 it('a plan card links to its task and says what the plan is', () => {
   renderWithApp(<DecisionCard decision={fixtures.planOk16} />);
   expect(screen.getByRole('link', { name: fixtures.planOk16.title }).getAttribute('href')).toBe('/tasks/16');
