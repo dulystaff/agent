@@ -1,6 +1,6 @@
 # Owner: Alex
 
-*Soft file. Fictional example. Time zone, quiet hours and pings are in `rules.yaml`.*
+*Soft file. Fictional example. The time zone is in `rules.yaml`.*
 
 - **Name:** Alex. Pronouns: they/them.
 - **Role:** owner and only employee of Larch Studio.
@@ -9,11 +9,13 @@
 
 ## How to reach Alex
 
+Alex reads GitHub notifications, on the phone too.
+
 | What | Where |
 |---|---|
-| Something only Alex can unblock, due today | One Telegram ping |
-| An approval that needs Face ID | A card in the web app |
-| Everything else | The receipts in the web app |
+| A merge or change that needs Alex | A review request on the PR |
+| Questions about a task | One reply on its issue, with every question in it |
+| Everything else | The receipts |
 
 ## Priorities
 

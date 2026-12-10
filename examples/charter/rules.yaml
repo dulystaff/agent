@@ -2,29 +2,29 @@
 #
 # HARD FILE. Plain code will read and enforce it; a model does not decide whether it applies.
 # Fictional example for the owner Alex and the agent Otto. Field names are provisional.
-# Any change to this file is a Charter change, so it needs Face ID.
+# Any change to this file is a Charter change, so it needs your approval.
 # The built-in never-list is fixed in code (docs/security.md in the Dulystaff repo).
 #
 # Levels used below:
 #   do     runs at once; a receipt with its undo step
-#   hold   shown in "Going out soon" for hold_minutes with Edit and Cancel, then runs
-#   ask    waits for you: a tap, or Face ID for the irreversible set
+#   ask    waits for your approval
 #   never  does not run; the receipt names the nearest allowed option
+#   (hold comes in v0.2, with the web app)
 
 version: 1
 timezone: America/Toronto               # every time in this file uses this zone
 issue_label: otto                       # an issue you label with this starts a task (checked through GitHub's API)
-hold_minutes: 15
+approval: github_review                 # v0.1: an approving review from your GitHub account on the PR's current head
 
 # What Otto may do, and at which level. An action that is not listed asks.
 autonomy:
   commit_in_own_worktree: do            # the control plane pushes to agent/* branches and opens the PR
   comment_on_own_prs: do
-  comment_on_issues_you_labelled: hold  # other people may see it
+  comment_on_issues_you_labelled: do    # the task plan and its updates; other people may see them
   merge: do                             # on passing evidence; set to "ask" to approve every merge yourself
   first_merge_in_a_repo: ask
 
-# Always Face ID, whatever the rows above say. You can add kinds; you cannot remove these.
+# Always your approval, whatever the rows above say. You can add kinds; you cannot remove these.
 irreversible_set:
   - destructive_migration               # dropping a column or a table, deleting rows
   - secrets                             # creating, rotating or deleting a secret
@@ -43,13 +43,17 @@ merge:
   no_merge_after:                       # Alex's own rule; these merges wait for the next working day
     friday: "12:00"
 
-notify:
-  pings_per_day: 3                      # Telegram pings when you are the blocker on something due today
-  quiet_hours:                          # times are quoted so YAML reads them as text
-    from: "22:00"
-    to: "07:00"
-  telegram_shows: titles_and_counts     # never code or issue bodies
-
 claude_plan:                            # only the official claude CLI touches it; you sign in yourself
   max_parallel_sessions: 5
   weekly_share: 0.97                    # paced across the week; your own Claude Code use counts in the same total
+
+# v0.1 notifies you through GitHub only. The settings below come with the web app and Telegram
+# in v0.2; v0.1 does not read them.
+# approval: passkey                     # Face ID for the irreversible set, a tap for the rest
+# hold_minutes: 15                      # "Going out soon", with Edit and Cancel
+# notify:
+#   pings_per_day: 3                    # Telegram pings when you are the blocker on something due today
+#   quiet_hours:                        # times are quoted so YAML reads them as text
+#     from: "22:00"
+#     to: "07:00"
+#   telegram_shows: titles_and_counts   # never code or issue bodies

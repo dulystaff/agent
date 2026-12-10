@@ -8,7 +8,7 @@ Dulystaff is at the design stage. **There is no code yet**, so the most useful t
 
 - **If you run your own agent setup: what worked, and what broke?**
 - Would you merge on evidence without reading the diff? What evidence would you need?
-- Is a shared Mac with separate users an acceptable boundary for you?
+- Is a GitHub review a strong enough approval for v0.1, until Face ID arrives in v0.2? See [approvals](docs/security.md#approvals-in-v01).
 - What would you cut from the [roadmap](ROADMAP.md)? What is missing?
 - Which [decision](docs/decisions.md) is wrong, and why?
 - Which [spike](ROADMAP.md#prove-it-first) do you expect to fail?

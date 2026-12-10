@@ -18,16 +18,16 @@
 
 ## v0.1
 
-- Tasks from chat, Telegram or a labelled GitHub issue
-- Claude Code sessions in worktrees, on your own plan, on your own Mac
+- Tasks from a labelled GitHub issue, with the plan as a reply
+- Claude Code sessions in worktrees, on your own plan, on a machine of its own
 - A coder, a verifier and a designer
 - Merge on evidence, with a receipt and an undo step
-- Approvals on your phone
+- Approvals as GitHub reviews, from your phone too
 - Rules in plain files
 
-It will work at its own desk: its own macOS users, GitHub App and Telegram bot. Your personal accounts are not given to it. Only you give it work. Code, not the model, will run the checks and the merge. Face ID approves what a revert cannot undo and any change to its rules.
+It will work at its own desk: a macOS VM or a spare Mac, never your daily Mac, and its own GitHub App. Your personal accounts are not given to it. Only you give it work, and in v0.1 all of it happens in GitHub. Code, not the model, will run the checks and the merge. What a revert cannot undo, and any change to its rules, waits for your approving review.
 
-Later: client workspaces, its own mailbox and browser, Slack, a researcher and agents of your own, a learning loop, and work that runs for weeks. The order, and the experiments that come first, are in [ROADMAP.md](ROADMAP.md).
+Next, in v0.2: a web chat, Telegram and Face ID approvals. Later: client workspaces, its own mailbox and browser, Slack, a researcher and agents of your own, a learning loop, and work that runs for weeks. The order, and the experiments that come first, are in [ROADMAP.md](ROADMAP.md).
 
 ## Read more
 

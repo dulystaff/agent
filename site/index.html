@@ -120,13 +120,13 @@
         <div class="rows">
           <div class="part">
             <h3>Its own desk</h3>
-            <p>It runs on your always-on Mac, under macOS users of its own, and acts through its own GitHub App. The work happens in Claude Code sessions on your own Claude plan, through the official CLI. You sign in yourself. Dulystaff never reads that login.</p>
+            <p>It runs on a machine of its own, a macOS VM or a spare Mac, never your daily Mac. It acts through its own GitHub App. The work happens in Claude Code sessions on your own Claude plan, through the official CLI. You sign in yourself. Dulystaff never reads that login.</p>
           </div>
           <div class="part">
             <h3>Finished work, one decision</h3>
-            <p>You ask in the web chat, in Telegram, or by labelling a GitHub issue. A coder writes the change. Code checks that a new test fails before the change and passes after it. A verifier tries to prove the change wrong, in two independent runs. A designer reviews UI changes.</p>
+            <p>You label a GitHub issue, and Otto replies with its plan. A coder writes the change. Code checks that a new test fails before the change and passes after it. A verifier tries to prove the change wrong, in two independent runs. A designer reviews UI changes. The evidence goes in the pull request, and each verdict shows as a check.</p>
             <p>When the evidence passes, a plain script, not a model, merges the PR, one at a time per repo. It watches for an hour and reverts on a failing signal. Mistakes can still land on main. The watch and the undo step make them shorter, not impossible.</p>
-            <p>What a revert cannot undo, and any change to its rules, waits for you: one approval on your phone, with Face ID.</p>
+            <p>What a revert cannot undo, and any change to its rules, waits for your approving review on the pull request. GitHub's mobile app is enough.</p>
           </div>
           <div class="part">
             <h3>A receipt for everything</h3>
@@ -134,39 +134,42 @@
           </div>
           <div class="part">
             <h3>Yours to run and to rule</h3>
-            <p>Open source, and you run your own copy. Its rules and agents are plain files in your own repository, called the Charter. It can propose a change. Only you can apply one, with Face ID. <a href="https://github.com/dulystaff/agent/tree/main/examples/charter">See an example Charter.</a></p>
+            <p>Open source, and you run your own copy. Its rules and agents are plain files in your own repository, called the Charter. It can propose a change. Only you can apply one. <a href="https://github.com/dulystaff/agent/tree/main/examples/charter">See an example Charter.</a></p>
           </div>
         </div>
 
         <figure class="phone">
-          <div class="mock" role="img" aria-label="Design mock-up of the phone app. One card waits for you, marked with a yellow Sign here flag: PR #39 adds a migration that drops the column legacy_token. A revert cannot undo it, so it waits. The main button says Approve with Face ID. The card says: no deadline, if you do nothing, nothing happens. Below it, receipts from the day before: PR #42 merged, with an undo link, and PR #40 merged and then reverted by a later receipt, shown struck through.">
+          <div class="mock" role="img" aria-label="Design mock-up of a pull request on a phone. Otto opened PR #39, which adds a migration that drops the column legacy_token. A yellow Sign here flag marks it: a revert cannot undo it, so the merge waits for your approving review. The main button says Approve. The card says: no deadline, if you do nothing, nothing happens. Below it, the checks on the pull request: code checks, CI and both verifier runs pass, and the merge gate waits for your review.">
             <div class="m-bar">
-              <div class="m-plate"><svg viewBox="0 0 64 64"><use href="#sw-mark"/></svg>Otto <small>on duty</small></div>
-              <span class="btn"><svg viewBox="0 0 16 16"><use href="#i-pause"/></svg>Pause</span>
+              <div class="m-plate"><svg viewBox="0 0 64 64"><use href="#sw-mark"/></svg>Otto <small>opened PR #39</small></div>
+              <span class="st">open</span>
             </div>
             <div class="m-main">
               <div>
-                <p class="m-h">Waiting on you (1)</p>
+                <p class="m-h">Waiting on your review</p>
                 <div class="m-card">
                   <div><span class="flag">Sign here</span></div>
-                  <p class="t">PR #39 adds a migration that drops the column legacy_token</p>
-                  <p>A revert cannot undo this, so it waits for you.</p>
-                  <div class="m-meta"><span class="ok">CI passed</span><span class="ok">both verifier runs pass</span><span>not undone by a revert</span></div>
-                  <div class="m-acts"><span class="btn pri"><svg viewBox="0 0 16 16"><use href="#i-face"/></svg>Approve with Face ID</span><span class="btn quiet">Not now</span></div>
+                  <p class="t">Drop the column legacy_token</p>
+                  <p>A revert cannot undo this migration, so the merge waits for your approving review.</p>
+                  <div class="m-meta"><span class="ok">all checks pass</span><span>not undone by a revert</span></div>
+                  <div class="m-acts"><span class="btn pri">Approve</span><span class="btn quiet">Request changes</span></div>
                   <div class="m-meta"><span>No deadline. If you do nothing, nothing happens.</span></div>
                 </div>
               </div>
               <div>
-                <p class="m-h">Done since yesterday</p>
+                <p class="m-h">Checks</p>
                 <div class="tape">
-                  <div><b>No. 1842</b><span>merged PR #42</span><u>undo</u></div>
-                  <div class="rev"><b>No. 1836</b><span>merged PR #40</span><span>reverted by No. 1839</span><u>see both</u></div>
+                  <div><b>code checks</b><span>pass</span></div>
+                  <div><b>CI</b><span>pass</span></div>
+                  <div><b>verifier, run 1</b><span>pass</span></div>
+                  <div><b>verifier, run 2</b><span>pass</span></div>
+                  <div><b>merge gate</b><span>waits for your review</span></div>
                 </div>
               </div>
             </div>
-            <div class="m-tabs"><span class="on">Today</span><span>Tasks</span><span>Receipts</span><span>Charter</span></div>
+            <div class="m-tabs"><span class="on">Conversation</span><span>Commits</span><span>Checks</span><span>Files</span></div>
           </div>
-          <figcaption class="note">A design mock-up, built in HTML. There is no app yet.</figcaption>
+          <figcaption class="note">A design mock-up, built in HTML. In v0.1 you approve with a review on the pull request, in GitHub's mobile app or on the web.</figcaption>
         </figure>
       </div>
       <p class="more">The full design, with the diagram, is in <a href="https://github.com/dulystaff/agent/blob/main/docs/design.md">docs/design.md</a>.</p>
@@ -182,17 +185,18 @@
         <div>
           <h3>v0.1: the smallest loop</h3>
           <ul class="rows">
-            <li>Tasks from chat, Telegram or a labelled GitHub issue</li>
-            <li>Claude Code sessions in worktrees, on your own plan, on your own Mac</li>
+            <li>Tasks from a labelled GitHub issue, with the plan as a reply</li>
+            <li>Claude Code sessions in worktrees, on your own plan, on a machine of its own</li>
             <li>A coder, a verifier and a designer</li>
             <li>Merge on evidence, with a receipt and an undo step</li>
-            <li>Approvals on your phone</li>
+            <li>Approvals as GitHub reviews, from your phone too</li>
             <li>Rules in plain files</li>
           </ul>
         </div>
         <div class="later">
           <h3>Later</h3>
           <ul class="rows">
+            <li>A web chat, Telegram and Face ID approvals</li>
             <li>Client workspaces, each kept apart</li>
             <li>Its own mailbox, browser and Slack</li>
             <li>A researcher, and agents of your own</li>
@@ -227,7 +231,7 @@
         <div>
           <dt>What do I need, and what will it cost?</dt>
           <dd>
-            <p>A desktop Mac that stays on, a paid Claude plan with Claude Code, a domain on Cloudflare, a Telegram bot and a phone that holds a passkey. Dulystaff is free. The agent and your own Claude Code sessions draw from the same weekly limit. The other costs are listed as estimates in <a href="https://github.com/dulystaff/agent/blob/main/docs/setup.md">docs/setup.md</a>.</p>
+            <p>A macOS VM on a Mac that stays on, or a spare Mac; a paid Claude plan with Claude Code; and GitHub, where the agent gets a GitHub App of its own. No domain, Telegram or passkey until v0.2. Dulystaff is free. The agent and your own Claude Code sessions draw from the same weekly limit. The other costs are listed as estimates in <a href="https://github.com/dulystaff/agent/blob/main/docs/setup.md">docs/setup.md</a>.</p>
           </dd>
         </div>
         <div>

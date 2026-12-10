@@ -1,31 +1,26 @@
 # Setup
 
-There is nothing to install today. This page lists what v0.1 will need, so you can tell whether it fits you. Costs and times are **estimates made on 2026-12-09**. Check current prices yourself.
+There is nothing to install today. This page lists what v0.1 will need, so you can tell whether it fits you. Costs and times are **estimates made on 2026-12-10**. Check current prices yourself.
 
 ## What you need
 
 | Item | Notes | Cost a month (estimate) |
 |---|---|---|
-| **A desktop Mac that stays on** | Apple silicon, FileVault on, "Start up when power is connected" (older Macs: "Start up automatically after a power failure"). The agent runs as two extra macOS users on it | $0 if you have one; extra power about €3 to €8 |
+| **A machine of its own** | A macOS VM on an Apple silicon Mac that stays on, or a spare Mac. Never extra users on your daily Mac ([why](decisions.md)). How much memory the VM needs, and how FileVault and restarts behave, is spike S1 | VM: $0 on a Mac you have, plus extra power of about €3 to €8 if that Mac did not stay on before. Spare Mac: its price, once |
 | **A paid Claude plan with Claude Code** | The design is sized for about 5 parallel sessions. Read the terms risks in [security.md](security.md#risks-you-accept-by-running-it) | what you already pay; roughly $100 to $200 at that size |
-| **A domain on Cloudflare** | For the tunnel, Access and passkeys. On the free plan the whole domain moves to Cloudflare's nameservers; the app can live on a subdomain | about €1 |
-| **A GitHub App** for the agent | Created in one click during setup, installed on the repos you choose | $0 |
-| **Two private GitHub repos** | Your Charter, and the off-machine copy of the ledger | $0 |
-| **A Telegram bot** | From BotFather. Turn on two-step verification for your Telegram account | $0 |
-| **A phone that can hold a passkey** | For Face ID approvals in the web app. Drawn for an iPhone; other phones with passkeys should work (untested) | $0 |
-| **An outside check-in service** | Alerts you when the agent's heartbeat stops ([operations](design.md#operations)) | $0 on a free plan |
-| A UPS | Recommended for a machine that stays on | one-time, about €100 to €260 |
+| **A GitHub App for the agent, on the repos you choose** | Created in one click during setup. Also two private repos (your Charter and the off-machine copy of the ledger), 2FA on your account, and [branch protection](security.md#approvals-in-v01), which on private repos needs a paid GitHub plan. The heartbeat check runs on GitHub Actions in the ledger repo, within the free minutes | $0; about $4 for GitHub Pro if your repos are private |
 
-**Not needed:** a phone number for the agent, a new computer, API credits, a mailbox for the agent (that comes in a later version).
+That is all for v0.1. **Not needed:** a domain, Cloudflare, Telegram, a phone that holds a passkey, a phone number for the agent, a new computer, API credits, or a mailbox for the agent. The domain, Cloudflare and Telegram come with the web app in v0.2. To approve away from your desk, GitHub's mobile app is enough. A UPS is worth having for a machine that stays on (one-time, about €100 to €260).
 
 ## Monthly cost
 
-Dulystaff is free. On top of your Claude plan, expect about **$5 to $10 a month** for the domain and extra power (estimate). No figure here is a measurement. When the project publishes one, it will come with the command to reproduce it.
+Dulystaff is free. On top of your Claude plan, expect about **$0 to $13 a month**: extra power if a Mac now stays on, and GitHub Pro if your repos are private (estimate). No figure here is a measurement. When the project publishes one, it will come with the command to reproduce it.
 
 ## Time
 
-About **3 to 4.5 hours of hands-on time over 1 to 2 weeks** (estimate):
+About **3 to 5 hours of hands-on time over 1 to 2 weeks** (estimate):
 
-- accounts (domain, Cloudflare, Telegram bot): 45 to 60 minutes;
-- installer and setup wizard: 60 to 90 minutes, with a first task plan targeted at about 25 minutes after you start;
-- the first week of evidence packs and approvals: 1 to 2 hours.
+- the machine (a macOS VM, or a spare Mac set up): 45 to 90 minutes;
+- GitHub (the App, two private repos, branch protection): 15 to 30 minutes;
+- installer and setup wizard: 45 to 60 minutes, with a first task plan targeted at about 25 minutes after you start;
+- the first week of evidence packs and reviews: 1 to 2 hours.

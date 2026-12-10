@@ -8,12 +8,12 @@ Throwaway experiments on a real Mac, before any product code. No build plan unti
 
 | Spike | Proves |
 |---|---|
-| S1 | The agent's macOS users work next to yours: your home folder closed, Claude Code's managed settings bind only them, sessions survive a reboot. Managed settings apply to the whole Mac by default, so this is tested first; if it fails, the agent moves to a VM |
+| S1 | The agent runs in a macOS VM (or on a spare Mac) with Claude Code's managed settings; background sessions survive a reboot; FileVault and restart behaviour, and Apple's licence terms for macOS VMs, are documented |
 | S2 | No session can read your Claude credentials or another token |
 | S3 | The policy hook applies to every session, cannot be overridden, and blocks on failure or timeout |
-| S4 | Worktrees, the streaming chat process and a week of plan-usage signals at the default pacing |
+| S4 | Worktrees and a week of plan-usage signals at the default pacing |
 | S5 | Pushes from a git bundle, refused stale merges, the code checks and an evidence pack end to end, a planted bad merge reverted |
-| S6 | One Cloudflare token sets up the front door; a passkey works on a real phone |
+| S6 | The GitHub loop with no open port: a label starts a task, and only your approving review on the current head counts (not the App's, not another account's, not one on an older commit) |
 | S7 | The installer with one admin prompt; update and rollback |
 | S8 | 50 synthetic issues with planted instructions steer no session; 10 outside PRs reviewed without running them |
 
@@ -21,13 +21,13 @@ Throwaway experiments on a real Mac, before any product code. No build plan unti
 
 ## v0.1
 
-**Label an issue, get a merged pull request with a receipt.** For one owner on one machine.
+**Label an issue, get a merged pull request with a receipt.** For one owner, on one machine of its own. GitHub is the only front end; how that works is in the [design](docs/design.md#how-it-works).
 
-- Tasks from chat, Telegram or a labelled GitHub issue
-- Claude Code sessions in worktrees, on your own plan, on your own Mac
+- Tasks from a labelled GitHub issue, with the plan as a reply
+- Claude Code sessions in worktrees, on your own plan, on a machine of its own
 - A coder, a verifier and a designer
 - Merge on evidence, with a receipt and an undo step
-- Approvals on your phone
+- Approvals as GitHub reviews, from your phone too
 - Rules in plain files
 
 Around them: an installer, Pause and Lock down, a daily terms watch and an outside heartbeat.
@@ -38,6 +38,7 @@ Around them: an installer, Pause and Lock down, a daily terms watch and an outsi
 
 Each new part gets a spike of its own first.
 
+- A web app and Telegram, behind a Cloudflare front door on your domain: chat, taps, Face ID (a passkey) for the irreversible set, the 15-minute hold, one-tap Pause and Lock down, and pings with quiet hours. Spike: one Cloudflare token sets up the front door, and a passkey works on a real phone.
 - One MCP hub, so every tool is pinned, granted and logged in one place. A changed tool description waits for your approval.
 - A Claude Code plugin generated from the Charter, with skills. Plugin subagents cannot declare MCP servers, so tools come from the hub.
 - Client workspaces: one per client, its own repo and memory store, its own seat in their tools.
@@ -53,7 +54,7 @@ Each new part gets a spike of its own first.
 - More MCP servers in sandboxes, read-only first.
 - Knowledge import (`company.md` from your site), facts that point to live systems, a knowledge base other AI clients can query.
 - Slack, web push, voice notes.
-- A macOS VM; a Linux image; export and clean uninstall.
+- A Linux image; export and clean uninstall.
 - A production check in the watch window; uptime and production dashboards.
 
 ## Later

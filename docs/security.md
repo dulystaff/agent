@@ -4,14 +4,14 @@
 
 ## Boundaries
 
-- **Only you give orders:** your message (the web app with your passkey, or Telegram from your user ID) or an issue you labelled. All other text is data. If someone else wrote the issue, nothing runs until you OK the task plan.
-- **The model proposes, code decides.** Sessions will only edit, test and commit in their worktree. Pushes, PRs, merges and comments will run in the control plane's code after a policy check. The code checks and the risk fields on a card are computed from data, not written by a model.
-- **Two macOS users.** The control plane will hold the tokens and run no model-written code. The runner will run sessions and hold no tokens. Setup closes your home folder to both (by default macOS lets other users in the `staff` group list it), and a check confirms it.
-- **Locked-down sessions.** Claude Code's managed settings: only managed hooks, no bypass mode, no MCP servers, and a sandbox with an egress allowlist for shell commands (not WebFetch or the file tools; permission rules limit those). Managed settings apply to every user on the Mac, which [spike S1](../ROADMAP.md#prove-it-first) must solve. Keeping sessions away from the Claude credential is spike S2.
+- **Only you give orders:** in v0.1, a label, a reply or a review from your GitHub account. Code checks the account, not what the text claims. All other text is data. If someone else wrote the issue, nothing runs until you OK the task plan.
+- **The model proposes, code decides.** Sessions will only edit, test and commit in their worktree. Pushes, PRs, merges and comments will run in the control plane's code after a policy check. The code checks and the risk fields in the evidence pack are computed from data, not written by a model.
+- **A machine of its own.** A dedicated macOS VM or a spare Mac, never your daily Mac, so your files and sign-ins are not on it. Inside it, the tokens and the sessions live under two separate macOS users ([design](design.md#how-it-works)).
+- **Locked-down sessions.** Claude Code's managed settings: only managed hooks, no bypass mode, no MCP servers, and a sandbox with an egress allowlist for shell commands (not WebFetch or the file tools; permission rules limit those). Managed settings apply to the whole machine, which is why the agent gets one of its own ([spike S1](../ROADMAP.md#prove-it-first)). Keeping sessions away from the Claude credential is spike S2.
 - **Rule: code from forks is never run on the machine.** Fork PRs get a read-only review and GitHub's own CI.
 - **Fail closed.** The policy hook is set to block on failure or timeout (Claude Code's `"onFailure": "block"`). An action the policy does not know waits for you.
 - **A hash-chained ledger,** copied off the machine, so a changed entry shows up against the copy.
-- **Kill paths.** Pause and Lock down (one tap each; releasing Lock down needs Face ID). Lock down revokes the agent's tokens. A kill card lists where to revoke each credential by hand.
+- **Kill paths.** In v0.1 they live in GitHub and on the machine. Pause: suspend the GitHub App's installation in your GitHub settings, and every GitHub call it makes fails until you resume it; the control plane then stops its sessions. Lock down: shut down the VM or the machine as well. Setup lists where to revoke each credential by hand. One-tap Pause and Lock down come with the web app in v0.2.
 - **No personal data in this repo.** Your Charter lives in your own private repo.
 
 ## What it never does
@@ -32,7 +32,18 @@ These will be fixed in code, mostly by not giving the agent a tool for them. You
 12. Keep working while paused.
 13. Read, copy or proxy your Claude credentials, or use a second Claude account.
 
-**The irreversible set is different.** Destructive migrations, secrets, permission and auth settings, and changes to the Charter can happen, but only after your Face ID. A migration is code in a PR: once you approve it, your own deploy runs it. The agent never runs it against production itself.
+**The irreversible set is different.** Destructive migrations, secrets, permission and auth settings, and changes to the Charter can happen, but only after [your approval](#approvals-in-v01). A migration is code in a PR: once you approve it, your own deploy runs it. The agent never runs it against production itself.
+
+## Approvals in v0.1
+
+An approval is an approving review from your GitHub account on the PR's current head. Code counts no other: not the agent's App, not another account, not a review on an older commit.
+
+**This is weaker than a passkey.** A review proves that someone was signed in to your GitHub account, not that you were there. A stolen session, an unlocked phone with GitHub's app, or a personal access token on your account can approve. A passkey with Face ID asks for you at each approval; it comes with the web app in v0.2. What protects a review in v0.1:
+
+- **Your account's 2FA.** Required. A passkey or security key as the second factor resists phishing better than codes.
+- **Branch protection, set by you.** The App gets no admin rights, so it cannot change it. In each repo, a `CODEOWNERS` file names you for the irreversible-set paths (migrations, CI and deploy config, auth settings), with code owner review required and stale approvals dismissed on a new push. GitHub itself then refuses those merges without your fresh review, even if Dulystaff's code is wrong. Your Charter repo gets the same for every file.
+
+Branch protection on private repos needs a paid GitHub plan. Without it, only Dulystaff's own code enforces the review.
 
 ## Risks you accept by running it
 
@@ -40,4 +51,5 @@ These will be fixed in code, mostly by not giving the agent a tool for them. You
 2. **Merging on evidence.** Tests and verifiers miss bugs, so mistakes can land on main and in production. The watch window and the revert shorten them.
 3. **Anthropic's terms** (checked 2026-12-09). Pro, Max and Ultra fall under the Consumer Terms, which bar access "through automated or non-human means" unless Anthropic permits it. Claude Code's legal page says plan limits assume ordinary, individual usage. In the EEA and Switzerland the Consumer Terms say "Non-commercial use only", and a one-person company is a business. Enforcement can come without notice, and a suspension would stop the agent and your own Claude use together. Nobody at Anthropic has confirmed this use.
 4. **A shared weekly limit.** The agent and your own sessions draw from one limit.
-5. **A shared Mac.** Until the VM, the boundary is macOS users, file permissions and a sandbox that is not yet at version 1.0.
+5. **The machine boundary.** A VM on your own Mac shares its hardware and network; a spare Mac keeps them apart. Inside either, the sandbox is not yet at version 1.0.
+6. **A weaker approval in v0.1.** A GitHub review, not a passkey; see [above](#approvals-in-v01).
