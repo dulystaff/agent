@@ -52,3 +52,6 @@ export const TERMS_MAX_BYTES = 2 * 1024 * 1024; // the most bytes of one terms p
 
 // Task 8: the repo file and the diff
 export const GITHUB_COMPARE_FILES_MAX = 300; // GitHub's compare API lists at most this many files and says nothing when it cuts the rest
+
+// Task 11: the event stream
+export const SSE_BACKLOG_MAX_BYTES = 1024 * 1024; // the most bytes one stream may hold unsent; past it the stream ends with a reload (a full replay of EVENT_BUFFER events fits)

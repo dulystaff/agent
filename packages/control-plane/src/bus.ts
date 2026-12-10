@@ -9,6 +9,8 @@ export interface Bus {
   publish<N extends EventName>(name: N, data: Events[N]): void;
   // The events after `lastId` (the SSE Last-Event-ID), or why the site must reload Today instead.
   since(lastId: string | null): Since;
+  // The ID of the newest event (`<bootId>.0` before the first): an ID a stream can resume from, which a reload event carries.
+  lastId(): string;
   subscribe(fn: (e: BusEvent) => void): () => void;
 }
 
@@ -37,6 +39,7 @@ export function createBus(capacity: number = EVENT_BUFFER): Bus {
       if (n < dropped) return { reload: 'too_old' };
       return { events: buffer.slice(n - dropped) };
     },
+    lastId: () => `${bootId}.${last}`,
     subscribe(fn) {
       subscribers.add(fn);
       return () => { subscribers.delete(fn); };

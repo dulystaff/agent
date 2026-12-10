@@ -79,6 +79,22 @@ test('a subscriber that throws does not stop the publisher or the other subscrib
   assert.equal(ids(bus.since(`${bus.bootId}.0`)).length, 1);
 });
 
+test('lastId() is the ID of the newest event, and one the bus can continue from', () => {
+  const bus = createBus();
+  assert.equal(bus.lastId(), `${bus.bootId}.0`);
+  assert.deepEqual(bus.since(bus.lastId()), { events: [] });
+  bus.publish('state', s); bus.publish('state', s);
+  assert.equal(bus.lastId(), `${bus.bootId}.2`);
+  assert.deepEqual(bus.since(bus.lastId()), { events: [] });
+});
+
+test('lastId() still counts events the buffer has dropped', () => {
+  const bus = createBus(3);
+  for (let i = 0; i < 5; i++) bus.publish('state', s);
+  assert.equal(bus.lastId(), `${bus.bootId}.5`);
+  assert.deepEqual(bus.since(bus.lastId()), { events: [] });
+});
+
 test('the event name types the data', () => {
   const bus = createBus();
   // @ts-expect-error a state event carries an AgentState, not a reload reason
