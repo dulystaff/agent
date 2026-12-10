@@ -97,18 +97,24 @@ export async function passkeyWorld(db: Db = tempDb()) {
   const sessions = createSessions({ db, config, passkeys, clock });
   const live: { head: Sha | null; reads: number; onRead?: () => void } = { head: null, reads: 0 }; // what GitHub says the PR head is now
   const step = createStepUp({ db, config, decisions, passkeys, clock, liveHead: async () => { live.reads++; live.onRead?.(); return live.head; } });
+  const auth = softAuthenticator({ origin: ORIGIN, rpId: RP_ID });
+  const signIn = async (a: SoftAuthenticator) => sessions.signIn({ response: a.sign(await sessions.signInOptions()) });
+  let session = { sessionId: 0, setCookie: '' };
+  // A setup-link add ends every site session, so the phone signs in again after it, as the owner would: `sid` and `setCookie` are that session.
   const addWithLink = async (a: SoftAuthenticator, name: string) => {
     const token = tokenOf(passkeys.setupLink());
     const options = (await passkeys.registrationOptions({ setupToken: token }, null)) as WebAuthnJSON;
-    return (await passkeys.register({ name, setupToken: token, response: a.register(options) }, null)) as PasskeyView;
+    const view = (await passkeys.register({ name, setupToken: token, response: a.register(options) }, null)) as PasskeyView;
+    session = await signIn(auth);
+    return view;
   };
-  const addLater = async (a: SoftAuthenticator, name: string, session: number, o: Tamper = {}) =>
-    (await passkeys.register({ name, response: a.register(await passkeys.registrationOptions({}, session), o) }, session)) as Opened;
-  const signIn = async (a: SoftAuthenticator) => sessions.signIn({ response: a.sign(await sessions.signInOptions()) });
-  const auth = softAuthenticator({ origin: ORIGIN, rpId: RP_ID });
+  const addLater = async (a: SoftAuthenticator, name: string, s: number, o: Tamper = {}) =>
+    (await passkeys.register({ name, response: a.register(await passkeys.registrationOptions({}, s), o) }, s)) as Opened;
   const phone = await addWithLink(auth, "Alex's phone");
-  const { sessionId: sid, setCookie } = await signIn(auth);
-  const faceId = async (id: number, a: SoftAuthenticator = auth) => step.approve(id, { response: a.sign(await step.challenge(id, sid)) }, sid);
+  const faceId = async (id: number, a: SoftAuthenticator = auth) => step.approve(id, { response: a.sign(await step.challenge(id, session.sessionId)) }, session.sessionId);
   const count = (table: 'passkeys' | 'sessions' | 'approvals' | 'receipts' | 'decisions') => Number(db.prepare(`SELECT count(*) n FROM ${table}`).get()!['n']);
-  return { db, clock, bus, ledger, decisions, config, notices, logged, passkeys, sessions, step, live, auth, phone, sid, setCookie, addWithLink, addLater, signIn, faceId, count };
+  return {
+    db, clock, bus, ledger, decisions, config, notices, logged, passkeys, sessions, step, live, auth, phone, addWithLink, addLater, signIn, faceId, count,
+    get sid() { return session.sessionId; }, get setCookie() { return session.setCookie; },
+  };
 }

@@ -47,7 +47,7 @@ const WAITED = `this new passkey waited more than ${minutes(PENDING_PASSKEY_MS)}
 const WAITING = 'a passkey is already waiting for approval. Approve it only if you started it and its key code matches the one your device showed. '
   + 'If you did not start it, use Lock down: that drops it. Signing out drops only one you started on this device.';
 const ENDED = 'the session that made this passkey has ended: start again from the Passkeys page';
-const DROPPED = 'a passkey that was dropped had this key code: make a new one on your device'; // never the code: no hint for a grinder
+const OFFERED = 'a passkey with this key code was offered before: make a new one on your device'; // never the code: no hint for a grinder
 // What to say about a credential that is stored already: added, or removed (a removed one never comes back).
 const known = (row: Record<string, unknown>) => (row['revoked_at'] === null ? 'this passkey is added already' : 'this passkey was removed: make a new one on that device');
 
@@ -104,8 +104,9 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
   const active = db.prepare('SELECT * FROM passkeys WHERE revoked_at IS NULL ORDER BY id');
   const activeCount = () => Number(db.prepare('SELECT count(*) n FROM passkeys WHERE revoked_at IS NULL').get()!['n']);
   const openCards = db.prepare("SELECT id, kind, action FROM decisions WHERE kind = 'passkey_change' AND state = 'open' ORDER BY id");
-  // An add card that closed without approval (expired, its session ended, replaced): approved ones are 'answered', never 'closed'.
-  const droppedCode = db.prepare("SELECT 1 FROM decisions WHERE kind = 'passkey_change' AND state = 'closed' AND json_extract(action, '$.keyCode') = ?");
+  // Any add card ever opened with this key code: approved, dropped or still waiting.
+  const offeredCode = db.prepare("SELECT 1 FROM decisions WHERE kind = 'passkey_change' AND json_extract(action, '$.keyCode') = ?");
+  const endSessions = db.prepare('UPDATE sessions SET ended_at = ? WHERE ended_at IS NULL');
   const liveSession = db.prepare(`SELECT 1 FROM sessions s JOIN passkeys p ON p.id = s.passkey WHERE s.id = ? AND ${LIVE_SESSION}`);
   const insert = db.prepare('INSERT INTO passkeys (credential_id, public_key, counter, name, added_at, added_how) VALUES (?, ?, ?, ?, ?, ?)');
   const revoke = db.prepare('UPDATE passkeys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL');
@@ -141,16 +142,17 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
     return `session:${sessionId}`;
   }
 
+  // The owner's entry in the ledger for a passkey change, in the caller's transaction.
+  const record = (what: string, how: PasskeyView['addedHow'], undo: string, data: Record<string, unknown>) => ledger.append({ task: null, kind: 'owner', status: 'done',
+    settles: null, body: { what, whoDecided: `${config.ownerName}, ${how === 'face_id' ? 'with Face ID' : 'with the one-time setup link'}`, decidedBy: 'owner',
+      repo: null, agent: null, evidence: [], cost: null, undo, model: null, charter: null, base: null, head: null, data } });
+
   // Adds a working passkey and its ledger entry, in the caller's transaction. A credential already stored answers 409, never a 500.
   function add(a: { credentialId: string; publicKey: Uint8Array; counter: number; name: string }, how: PasskeyView['addedHow']): number {
     const stored = byCredential.get(a.credentialId);
     if (stored) throw new StaleError(known(stored));
     const id = Number(insert.run(a.credentialId, a.publicKey, a.counter, a.name, iso(), how).lastInsertRowid);
-    ledger.append({ task: null, kind: 'owner', status: 'done', settles: null, body: {
-      what: `Passkey added: ${a.name}`, whoDecided: `${config.ownerName}, ${how === 'face_id' ? 'with Face ID' : 'with the one-time setup link'}`, decidedBy: 'owner',
-      repo: null, agent: null, evidence: [], cost: null, undo: 'Remove it on the Passkeys page, with Face ID', model: null, charter: null, base: null, head: null,
-      data: { passkey: id },
-    } });
+    record(`Passkey added: ${a.name}`, how, 'Remove it on the Passkeys page, with Face ID', { passkey: id });
     return id;
   }
 
@@ -218,12 +220,19 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
         return tx(db, () => {
           setupHash(req.setupToken); // again, inside the transaction that uses it up
           sweep();
-          // The link proves access to the machine, so a waiting add (a stolen session's, say) never holds up recovery (the review's S8),
-          // and there is still never more than one card. A refusal below rolls these closes back.
-          for (const c of cards()) if (c.act.passkey === 'add') decisions.close(c.id, 'replaced by a setup-link add');
+          // The link proves access to the machine and is the recovery path. A waiting add (a stolen session's, say) never holds it up (the
+          // review's S8), every site session ends, the stolen one too (the recovering owner has none), and the ledger says so. There is still
+          // never more than one card. A refusal below rolls all of it back.
+          const dropped = cards().filter((d) => d.act.passkey === 'add');
+          for (const d of dropped) decisions.close(d.id, 'replaced by a setup-link add');
+          const ended = Number(endSessions.run(iso()).changes);
           checkNameFree(name);
           setState(db, 'setup_token', null);
-          return view(byId.get(add(c, 'setup_link')) as unknown as PasskeyRow);
+          const id = add(c, 'setup_link');
+          const n = dropped.length;
+          if (ended + n > 0) // the first setup has nothing to end or drop, and its add entry says it all
+            record(`A setup link added a passkey, ended every site session, and dropped ${n} waiting passkey${n === 1 ? '' : 's'}`, 'setup_link', 'Sign in again with Face ID', { passkey: id, dropped: n });
+          return view(byId.get(id) as unknown as PasskeyRow);
         });
       }
       const stored = byCredential.get(c.credentialId);
@@ -234,9 +243,9 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
       sweep(); // on its own, so a refusal below does not roll a dead card back onto Today
       return tx(db, () => {
         checkNoneWaiting(); // never a second card, and never a replaced one
-        // A key ground to the code of a card that closed unapproved would read exactly like it, and the owner's device showed that code
-        // (the review's S7). A real device makes a new credential, with a new code, each time.
-        if (droppedCode.get(code)) throw new StaleError(DROPPED);
+        // A key ground to the code of an earlier card, under a lookalike name, would read exactly like it, and the owner's device showed
+        // that code (the reviews' S7 and S7c). A real device makes a new credential, with a new code, each time.
+        if (offeredCode.get(code)) throw new StaleError(OFFERED);
         checkNameFree(name);
         return { decisionId: decisions.open({ kind: 'passkey_change', taskId: null, head: null, action, shows: card('add', `Add the passkey ${name}, key code ${code}`,
           `Approve only if you just added this passkey and this code matches the one your device showed. It will sign in and approve like your others. It waits ${minutes(PENDING_PASSKEY_MS)} for your Face ID, then it is dropped.`,

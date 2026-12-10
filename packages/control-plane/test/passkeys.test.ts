@@ -32,6 +32,7 @@ const WAITING_TEXT = 'a passkey is already waiting for approval. Approve it only
   + 'If you did not start it, use Lock down: that drops it. Signing out drops only one you started on this device.';
 const ENDED_TEXT = 'the session that made this passkey has ended: start again from the Passkeys page';
 const waiting = (e: unknown) => is409(e) && (e as Error).message === WAITING_TEXT;
+const offered = (e: unknown) => is409(e) && (e as Error).message === 'a passkey with this key code was offered before: make a new one on your device';
 const HEAD = 'a'.repeat(40);
 const mergeCard = (): OpenInput => ({ kind: 'merge_approval', taskId: null, head: HEAD, action: { merge: 39 }, shows: release().shows });
 const lastPasskey = (e: unknown) => e instanceof BadRequestError && e.status === 400 && /last passkey/.test(e.message);
@@ -48,13 +49,16 @@ const control = () => createControl({
 // ---- the setup link
 
 test('a setup link registers one passkey, once, within 15 minutes', async () => {
+  assert.equal(w.count('receipts'), 1, 'the first setup, with no session and no card to end, writes only its add');
   const token = tokenOf(w.passkeys.setupLink());
   w.clock.advance(SETUP_LINK_MS);
   const view = (await w.passkeys.register({ name: " Alex's tablet ", setupToken: token, response: soft().register(await options({ setupToken: token })) }, null)) as PasskeyView;
   assert.deepEqual({ name: view.name, addedHow: view.addedHow, lastUsedAt: view.lastUsedAt }, { name: "Alex's tablet", addedHow: 'setup_link', lastUsedAt: null });
   await assert.rejects(w.passkeys.registrationOptions({ setupToken: token }, null), ProofError);
   assert.deepEqual(ids(), [w.phone.id, view.id]);
-  assert.deepEqual(lastBody(), { ...lastBody(), what: "Passkey added: Alex's tablet", whoDecided: 'Alex, with the one-time setup link' });
+  const [ended, added] = w.ledger.page({ limit: 2 }).map((r) => JSON.parse(r.body) as { what: string; whoDecided: string });
+  assert.deepEqual([added!.what, added!.whoDecided], ["Passkey added: Alex's tablet", 'Alex, with the one-time setup link']);
+  assert.deepEqual([ended!.what, ended!.whoDecided], ['A setup link added a passkey, ended every site session, and dropped 0 waiting passkeys', 'Alex, with the one-time setup link']);
 });
 
 test("the link is the site's setup page with the token in the fragment, and only the token's hash is stored", () => {
@@ -318,8 +322,8 @@ test('S7: once the owner\'s add card closes without approval, a key ground to it
   const stolen = (await w.signIn(w.auth)).sessionId;
   await w.addLater(soft(), 'iPad', w.sid, { id: ID_BE4 }); // the owner's card: key code BE4 5CB
   w.clock.advance(PENDING_PASSKEY_MS + 1); // and the owner did not tap in time
-  const reused = (e: unknown) => is409(e) && (e as Error).message !== WAITING_TEXT && !/BE4|5CB/.test((e as Error).message);
-  await assert.rejects(w.addLater(soft(), 'iPad', stolen, { id: ID_BE4_GROUND }), reused);
+  await assert.rejects(w.addLater(soft(), 'iPad', stolen, { id: ID_BE4_GROUND }), offered); // the reason holds no code
+
   assert.deepEqual(w.decisions.openCards(), [], 'no card that reads like the owner\'s');
   assert.equal(w.count('decisions'), 1);
   assert.deepEqual(names(), ["Alex's phone"]);
@@ -335,23 +339,38 @@ test('a key with the code of an add card that closed when its session ended, or 
   await w.addLater(soft(), 'Tablet', tablet, { id: ID_D6F });
   await control().lockDown();
   const s = (await w.signIn(w.auth)).sessionId;
-  for (const id of [ID_BE4_GROUND, ID_D6F]) await assert.rejects(w.addLater(soft(), 'Tablet', s, { id }), (e) => is409(e) && (e as Error).message !== WAITING_TEXT);
+  for (const id of [ID_BE4_GROUND, ID_D6F]) await assert.rejects(w.addLater(soft(), 'Tablet', s, { id }), offered);
   assert.deepEqual(w.decisions.openCards(), []);
 });
 
-// The review's S8: a stolen session keeps one add card waiting, so the setup link answered 409, and Lock down needs a session the
-// recovering owner does not have. The setup link proves access to the machine, so it closes the waiting card and adds at once.
-test('S8: the setup link adds at once while a stolen session holds a waiting add card, and closes that card', async () => {
+// The re-review's S7c: the owner approves their own add; then a key ground to its code, under a lookalike name, would read the same.
+test('S7c: after the owner approves their own add, a key ground to its code under a lookalike name is refused', async () => {
   const stolen = (await w.signIn(w.auth)).sessionId;
-  const held = await w.addLater(soft(), 'Laptop', stolen);
+  const { decisionId } = await w.addLater(soft(), 'iPad', w.sid, { id: ID_BE4 });
+  await w.faceId(decisionId);
+  await assert.rejects(w.addLater(soft(), 'іPad', stolen, { id: ID_BE4_GROUND }), offered); // a Cyrillic i
+  assert.deepEqual(w.decisions.openCards(), []);
+  assert.deepEqual(names(), ["Alex's phone", 'iPad']);
+});
+
+// The review's S8: a stolen session keeps one add card waiting, so the setup link answered 409, and Lock down needs a session the
+// recovering owner does not have. The setup link proves access to the machine, so it closes the waiting card, ends every site session
+// (the stolen one too; the recovering owner has none) and adds at once, and the ledger says so.
+test('S8: the setup link adds at once while a stolen session holds a waiting add card, closes that card, ends every session, and records it', async () => {
+  const stolen = await w.signIn(w.auth);
+  const held = await w.addLater(soft(), 'Laptop', stolen.sessionId);
   const token = tokenOf(w.passkeys.setupLink());
   await assert.rejects(w.passkeys.register({ name: "alex's phone", setupToken: token, response: soft().register(await options({ setupToken: token })) }, null),
     (e) => is409(e) && /name/.test((e as Error).message));
   assert.equal(w.decisions.get(held.decisionId)!.state, 'open', 'a refused add closes nothing: one transaction');
+  assert.ok(w.sessions.check(cookie(stolen.setCookie)), 'and ends nothing');
   const phone = soft();
   const view = (await w.passkeys.register({ name: 'New phone', setupToken: token, response: phone.register(await options({ setupToken: token })) }, null)) as PasskeyView;
   assert.equal(view.addedHow, 'setup_link');
   assert.equal(w.decisions.get(held.decisionId)!.state, 'closed');
+  assert.equal(w.sessions.check(cookie(stolen.setCookie)), null, "the attacker's session is refused");
+  assert.equal(w.sessions.check(cookie(w.setCookie)), null, 'and every other');
+  assert.deepEqual(lastBody(), { ...lastBody(), what: 'A setup link added a passkey, ended every site session, and dropped 1 waiting passkey', whoDecided: 'Alex, with the one-time setup link' });
   assert.deepEqual(w.decisions.openCards(), []);
   assert.deepEqual(names(), ["Alex's phone", 'New phone']);
   assert.ok((await w.signIn(phone)).sessionId > 0);
