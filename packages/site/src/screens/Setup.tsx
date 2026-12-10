@@ -81,7 +81,7 @@ export function Setup({ token }: { token: string }) {
           </label>
           {said && <p className={said.alert ? 'note' : 'fine'} role={said.alert ? 'alert' : 'status'}>{said.text}</p>}
           {left && <p className="fine">{LEFT_ON_DEVICE}</p>}
-          <div className="acts"><button type="submit" className="btn pri" disabled={busy || !asked}>Make a passkey with {label}</button></div>
+          <div className="acts"><button type="submit" className="btn pri" disabled={busy || !asked}>{label === 'your passkey' ? 'Make a passkey' : `Make a passkey with ${label}`}</button></div>
         </form>
       )}
     </main>
