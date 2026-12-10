@@ -102,11 +102,86 @@ it('a used link answers 422, the contract\'s proof refusal, and says the same', 
   expect(await screen.findByText(EXPIRED)).toBeTruthy();
   expect(screen.queryByText(/was not accepted\. No passkey/)).toBeNull();
 });
-it('a link the server calls stale (409) says the same', async () => {
-  vi.mocked(registerPasskey).mockRejectedValue(new ApiError('stale', 409)); // registerPasskey throws a 409, it is no outcome
-  renderWithApp(<Setup token="old" />);
+// A 409 on a setup link: the server answers it when a passkey already waits for approval (a link cannot add one then), or when the
+// name is taken. It is thrown inside the transaction that would use the link up, so the link still works. The code is the one the
+// device made, kept on the error by registerPasskey.
+const DEVICE = 'AF7 D0B';
+const BUSY = (code?: string) => `${code ? `Your device just made a passkey with key code ${code}. ` : ''}It was not added, and this link still works. A passkey is already waiting for approval, so this link cannot add one now, or this name is taken. A waiting passkey runs out within 10 minutes: try again with this same link then, or use another name. If the link has expired by then, run the admin command on the machine for a new link. If this keeps happening, someone else may be adding passkeys: sign in with a passkey you already have and use Lock down, which drops a waiting one.`;
+const LEFT = "Your device may keep a passkey this site never saw. You can delete it in your device's passkey settings.";
+const KEY_FAILED = 'Your device made the passkey, but its key code could not be worked out, so nothing was sent. Try again with the same link.';
+const after = <E extends Error>(error: E, keyCode = DEVICE) => Object.assign(error, { keyCode }); // what registerPasskey does to an error that comes after the ceremony
+// Every line that says to approve something says when: only if the owner started it. And nothing sends the owner to Today.
+const noBlindApproval = () => {
+  for (const p of document.querySelectorAll('main p')) if (/approve it/i.test(p.textContent ?? '')) expect(p.textContent, p.textContent ?? '').toMatch(/only if/);
+  expect(document.body.textContent).not.toMatch(/Approve it on Today|Today|sudo|dulystaff-admin/);
+};
+
+it('a 409 after the ceremony shows the code the device made, says the link still works, and what to do; the same link works again', async () => {
+  vi.mocked(registerPasskey).mockRejectedValueOnce(after(new ApiError('stale', 409))).mockResolvedValueOnce('done');
+  renderWithApp(<Setup token="tok1" />);
   make();
-  expect(await screen.findByText(EXPIRED)).toBeTruthy();
+  const line = await screen.findByRole('alert');
+  expect(line.textContent).toBe(BUSY(DEVICE));
+  expect(screen.queryByText(EXPIRED)).toBeNull(); // the link did not expire
+  expect(makeButton().disabled).toBe(false);
+  expect(nameField().value).toBe('Phone');
+  noBlindApproval();
+  fireEvent.click(makeButton());
+  expect(await screen.findByText(/Passkey added\./)).toBeTruthy();
+  expect(vi.mocked(registerPasskey).mock.calls[1]![1]).toEqual({ name: 'Phone', setupToken: 'tok1' }); // the same link, unchanged
+});
+it('a 409 without a key code says the same, without the sentence about a code', async () => {
+  vi.mocked(registerPasskey).mockRejectedValue(new ApiError('stale', 409));
+  renderWithApp(<Setup token="tok1" />);
+  make();
+  expect((await screen.findByRole('alert')).textContent).toBe(BUSY());
+  expect(screen.queryByText(LEFT)).toBeNull(); // nothing says the device made a passkey
+});
+it('a 409 never sends the owner to Today, and names only the admin command the page already named', async () => {
+  vi.mocked(registerPasskey).mockRejectedValue(after(new ApiError('stale', 409)));
+  renderWithApp(<Setup token="tok1" />);
+  make();
+  await screen.findByRole('alert');
+  noBlindApproval();
+});
+
+// The device may keep a passkey the site never saw, after any failure that comes after the ceremony.
+it.each([
+  ['a 409', after(new ApiError('stale', 409)), true],
+  ['a 422', after(new ApiError('refused', 422)), true],
+  ['a 400', after(new ApiError('refused', 400)), true],
+  ['no answer once the passkey was sent', after(new ApiError('down', 0)), true],
+  ['a key code that could not be worked out', Object.assign(new Error('x'), { name: 'KeyCodeError' }), true],
+  ['an expired link, found before the ceremony', new ApiError('refused', 422), false],
+  ['no answer before the ceremony', new ApiError('down', 0), false],
+  ['locked down', new ApiError('refused', 423), false],
+  ['a passkey this device already has', Object.assign(new Error('The authenticator was previously registered.'), { name: 'InvalidStateError' }), false],
+])('%s: the left-on-device line', async (_, error, left) => {
+  vi.mocked(registerPasskey).mockRejectedValue(error);
+  renderWithApp(<Setup token="tok1" />);
+  make();
+  await screen.findByRole('alert');
+  if (left) expect(screen.getByText(LEFT).getAttribute('role')).toBeNull(); // a plain line under the alert
+  else expect(screen.queryByText(LEFT)).toBeNull();
+});
+it('a key code that could not be worked out says nothing was sent, and to try the same link again', async () => {
+  vi.mocked(registerPasskey).mockRejectedValue(Object.assign(new Error('x'), { name: 'KeyCodeError' }));
+  renderWithApp(<Setup token="tok1" />);
+  make();
+  expect((await screen.findByRole('alert')).textContent).toBe(KEY_FAILED);
+  expect(makeButton().disabled).toBe(false);
+});
+it('the left-on-device line goes when the owner tries again, and a cancelled prompt or an unsupported browser never shows it', async () => {
+  vi.mocked(registerPasskey).mockRejectedValueOnce(after(new ApiError('refused', 422))).mockResolvedValueOnce('cancelled').mockResolvedValueOnce('unsupported');
+  renderWithApp(<Setup token="tok1" />);
+  make();
+  await screen.findByText(LEFT);
+  fireEvent.click(makeButton());
+  await screen.findByText(/was cancelled\./);
+  expect(screen.queryByText(LEFT)).toBeNull();
+  fireEvent.click(makeButton());
+  await screen.findByRole('alert');
+  expect(screen.queryByText(LEFT)).toBeNull();
 });
 it('a server that opens a Face ID card instead of taking the link says the same', async () => {
   vi.mocked(registerPasskey).mockResolvedValue({ decisionId: 21, keyCode: 'EAE 75A' });

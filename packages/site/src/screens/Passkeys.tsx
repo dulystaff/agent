@@ -9,7 +9,7 @@ import { failed } from '../components/Sheet';
 import { clock, keyCodeLine, minutesAgo, passkeyLabel } from '../format';
 import { registerPasskey } from '../passkey';
 import { useApp, type StartedAdd } from '../store';
-import { madeError, NAME_MAX, notDone, type Said } from './passkeyLines';
+import { deviceMade, keyCodeFailed, keyFailed, LEFT_ON_DEVICE, leftOnDevice, madeError, NAME_MAX, notDone, type Said } from './passkeyLines';
 
 // The card the owner is signing: for the add this tab started (kept in the store) or for removing a passkey.
 type Card = { id: number } & ({ kind: 'add' } | { kind: 'remove'; passkey: PasskeyView });
@@ -20,10 +20,8 @@ const ALREADY = 'Nothing was added. This passkey is already added, its name is t
 const BAD_NAME: Said = { text: 'That name was not accepted. Try another name.', alert: true };
 const CLOSED: Said = { text: 'That card closed or ran out of time, and your list shows no new passkey. Start again with Add a passkey.', alert: true };
 const NOT_LISTED: Said = { text: 'Your approval was accepted, but the new passkey is not in the list. Reload the page to check before you try again.' };
-const KEY_FAILED: Said = { text: 'Your device made the passkey, but its key code could not be worked out, so nothing was sent. Start again with Add a passkey.', alert: true };
 // This tab started the add, so its card can be reviewed here. A 409 from an add this tab did not start points to Today instead, with the code to match.
 const WAITING_HERE = 'A passkey is already waiting for approval. Review its card, or wait until it expires.';
-const LEFT_ON_DEVICE = "Your device may keep a passkey this site never saw. You can delete it in your device's passkey settings.";
 // A 401 means the session is gone and a 423 means the site is locked down: both change what the whole site shows.
 const changesTheSite = (error: unknown) => error instanceof ApiError && (error.kind === 'signed-out' || error.status === 423);
 
@@ -32,25 +30,18 @@ const same = (a: string, b: string) => a.normalize('NFC').toLowerCase() === b.no
 // A new row proves the add only when it carries the name that was asked for: another session may add a passkey meanwhile.
 const arrived = (list: PasskeyView[], started: StartedAdd) => list.some((k) => !started.had.includes(k.id) && same(k.name, started.name));
 
-// An error that came after the ceremony: the device made the passkey, so registerPasskey kept its key code on the error (or, when the
-// code could not be worked out, named it). Such a passkey may stay on the device without the site ever seeing it.
-const keyCodeOf = (error: unknown): string | undefined => (error instanceof Error && 'keyCode' in error && typeof error.keyCode === 'string' ? error.keyCode : undefined);
-const keyCodeFailed = (error: unknown) => error instanceof Error && error.name === 'KeyCodeError';
-const leftOnDevice = (error: unknown) => keyCodeOf(error) !== undefined || keyCodeFailed(error);
-
 // The contract's answers to adding a passkey: 422 (options used, expired or not this session's), 409 and 400 (a bad name).
 // A 409 is "a passkey waits already", "the name is taken" or "added already", and it does not say which, so the page tells them
 // apart by what it knows: the name is in the list, or an add card waits on Today. The name comes first: it is the one the owner can fix.
 // A waiting card the page did not start gets the key code the device made, to match against that card's. Anything else is the common line.
 function addError(error: unknown, name: string, waiting: boolean, list: PasskeyView[] | undefined): Said {
-  if (keyCodeFailed(error)) return KEY_FAILED;
+  if (keyCodeFailed(error)) return keyFailed('Start again with Add a passkey.');
   if (error instanceof ApiError) {
     if (error.status === 422) return NOT_ACCEPTED;
     if (error.status === 400) return BAD_NAME;
     if (error.status === 409) {
       if (list?.some((k) => same(k.name, name))) return TAKEN;
-      const code = keyCodeOf(error);
-      const made = code ? `Your device just made a passkey with key code ${code}. ` : '';
+      const made = deviceMade(error);
       if (waiting) return { text: `${made}A passkey is already waiting for approval. Approve it only if you started it and its key code matches this one. If the codes differ, you did not start it: use Lock down, which drops it. Signing out drops only a passkey you started on this device.`, alert: true };
       return { text: `${made}${ALREADY}`, alert: true };
     }

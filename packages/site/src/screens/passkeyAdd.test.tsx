@@ -162,3 +162,25 @@ it('a 409 after the ceremony: the code of the passkey the device made is shown w
   expect(document.body.textContent).not.toMatch(/Approve it on Today/);
   expect(vi.mocked(startRegistration)).toHaveBeenCalledTimes(1); // one ceremony, and the code was worked out from it
 });
+
+it('with a setup link, a 409 after the ceremony shows the real key code and the left-on-device line, and the same link works on the next try', async () => {
+  let n = 0;
+  const api = fakeApi({ addPasskey: async (body) => { if (n++ === 0) throw new ApiError('stale', 409); return { ...fixtures.passkeys[1]!, name: body.name }; } });
+  renderWithApp(<Setup token="tok1" />, { api, route: '/setup#token=tok1' });
+  typeName(NAME);
+  fireEvent.click(screen.getByRole('button', { name: /^Make a passkey with/ }));
+  const line = (await screen.findByRole('alert')).textContent!;
+  expect(line.startsWith('Your device just made a passkey with key code EAE 75A. It was not added, and this link still works.')).toBe(true);
+  expect(line).not.toMatch(/expired or has been used/);
+  expect(screen.getByText("Your device may keep a passkey this site never saw. You can delete it in your device's passkey settings.")).toBeTruthy();
+  expect(document.body.textContent).not.toMatch(/Today|Approve it on/);
+
+  fireEvent.click(screen.getByRole('button', { name: /^Make a passkey with/ })); // the same page, the same link
+  expect(await screen.findByText(/Passkey added\./)).toBeTruthy();
+  expect(calls(api)).toEqual([
+    { name: 'passkeyOptions', args: [{ setupToken: 'tok1' }] },
+    { name: 'addPasskey', args: [{ name: NAME, setupToken: 'tok1', response: fixtures.regResponse }] },
+    { name: 'passkeyOptions', args: [{ setupToken: 'tok1' }] }, // fresh options: the first set was used up by the try that failed
+    { name: 'addPasskey', args: [{ name: NAME, setupToken: 'tok1', response: fixtures.regResponse }] },
+  ]);
+});
