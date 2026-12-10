@@ -321,6 +321,7 @@ dialog.sheet .sheet-foot .pri{flex:1 1 220px;min-height:48px;font-size:15px}
 .lrow[open]>summary{background:var(--paper)}
 .lrow.rev[open]>summary{background:none}
 .lrow.sel>summary{box-shadow:inset 3px 0 0 var(--blue)}
+.lrow>summary:focus-visible{outline-offset:-2px} /* a row fills the ledger, which clips an outline drawn outside it */
 .detail{display:grid;gap:12px;padding:4px 14px 16px;background:var(--paper)}
 .lrow.rev .detail{background:none}
 .detail .fine{display:flex;flex-wrap:wrap;gap:0 16px}
