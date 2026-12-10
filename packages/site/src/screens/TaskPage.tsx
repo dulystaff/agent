@@ -1,9 +1,10 @@
 // The task page: one task's plan, live progress per agent run, evidence, decisions, receipts and Stop. Locked down, it is read-only.
 // Everything the server sends is text, and a link from the data goes out only over https.
-import type { PlanStepName, ProgressLine, Signal, StepName, StepState, StepView, TaskDetail, TaskSource, TaskState } from '@dulystaff/contract';
+import type { PlanStepName, ProgressLine, StepName, StepState, StepView, TaskDetail, TaskSource, TaskState } from '@dulystaff/contract';
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ApiError } from '../api';
 import { DecisionCard, haltedWord } from '../components/DecisionCard';
+import { ChecksList, ChecksPill } from '../components/Evidence';
 import { Icon } from '../components/Icons';
 import { Link } from '../components/Link';
 import { ReceiptRow } from '../components/ReceiptRow';
@@ -43,11 +44,19 @@ const STEP_SAID: Record<StepState, string> = {
 const LANE_SAID: Record<StepState, string> = {
   queued: 'queued', running: 'running', done: 'done', question: 'asked you', failed: 'failed', stopped: 'stopped', over_budget: 'over its budget', interrupted: 'interrupted',
 };
-const CHECK_MARK: Record<Signal, string> = { pass: 'm-ok', fail: '', pending: 'm-run', skipped: 'm-todo' };
-const SOURCE: Record<Exclude<TaskSource, 'site'>, string> = { label: 'from your label', undo: 'opened by your Undo', watch: 'opened by a watch' };
+// No start time: the contract has none, and the first run or receipt may come long after a task was queued or paused.
+const SOURCE: Record<TaskSource, string> = { site: 'started by you', label: 'from your label', undo: 'opened by your Undo', watch: 'opened by a watch' };
 
 const short = (sha: string) => sha.slice(0, 7); // display only: the data keeps all 40
 const at = (iso: string | null) => (iso ? ` ${clock(iso)}` : '');
+
+// A total over the runs that have started. A run that has not reported its number is not a 0: say "at least" over the ones that have.
+function total(values: (number | null)[], show: (n: number) => string): string | undefined {
+  if (values.length === 0) return undefined;
+  const known = values.filter((v): v is number => v !== null);
+  const sum = show(known.reduce((a, b) => a + b, 0));
+  return known.length === values.length ? sum : known.length ? `at least ${sum}` : 'not known yet';
+}
 const sameLine = (a: ProgressLine, b: ProgressLine) => a.stepId === b.stepId && a.at === b.at && a.tool === b.tool && a.target === b.target;
 
 // One run of one agent: its state, and the tool calls it made, as the policy hook logged them.
@@ -134,7 +143,7 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
       <main className="page">
         {back}
         {error?.status === 404 ? <p className="calm">{`No task ${id}.`}</p>
-          : error ? <p className="note" role="alert">Could not load this task. <button type="button" className="btn sm" onClick={() => void load()}>Try again</button></p>
+          : error ? <p className="note" role="alert">Could not load this task. <button type="button" className="btn" onClick={() => void load()}>Try again</button></p>
           : <p className="calm" role="status">{`Loading task ${id}.`}</p>}
       </main>
     );
@@ -145,12 +154,16 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
   // A pause or a lock down stopped every session at its last commit, whatever a step last reported.
   const steps = detail.steps.map((s): StepView => (s.state === 'running' && halted ? { ...s, state: 'stopped' } : s));
   const newest = (name: PlanStepName) => steps.filter((s) => s.step === name).reduce<StepView | undefined>((a, b) => (!a || b.id > a.id ? b : a), undefined);
-  const views = (plan?.steps ?? []).map((p) => newest(p.name));
-  const rows = (plan?.steps ?? []).map((p, i) => {
-    const view = views[i];
-    // The PR, CI and the merge have no run of their own: they are done once the task is, or a later step has run.
-    const passed = task.state === 'done' || views.slice(i + 1).some((v) => v?.state === 'done' || v?.state === 'running');
-    const state: StepState = view?.state ?? (passed ? 'done' : 'queued');
+  // The PR, CI, the merge and the watch never have a run of their own, so the task's fields say how far they are.
+  const own = (name: PlanStepName): StepState => {
+    if (task.state === 'done') return 'done';
+    if (task.state === 'merging' && (name === 'pr' || name === 'ci')) return 'done';
+    if (task.state === 'merging' && name === 'merge') return halted ? 'stopped' : 'running';
+    return name === 'pr' && task.pr !== null ? 'done' : 'queued';
+  };
+  const rows = (plan?.steps ?? []).map((p) => {
+    const view = newest(p.name);
+    const state: StepState = view?.state ?? own(p.name);
     const text = view && state === 'done' ? `Done${at(view.endedAt)}.`
       : view && state === 'running' ? `Running${view.startedAt ? `, started ${clock(view.startedAt)}` : ''}.`
       : STEP_SAID[state];
@@ -171,27 +184,22 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
     : task.state === 'waiting' ? { text: ing('Waiting on you'), cls: 'st line m-todo' }
     : { text: ing(task.state === 'merging' ? 'Merging' : 'Running'), cls: 'st live m-run' };
 
-  // The contract has no start time, so it is the earliest thing the task did.
-  const startedAt = [...steps.map((s) => s.startedAt), ...receipts.map((r) => r.at)].filter((t): t is string => !!t).sort()[0];
-  const who = task.source === 'site' ? `started by you${startedAt ? ` at ${clock(startedAt)}` : ''}` : SOURCE[task.source];
-  const fine = [task.issue !== null && `#${task.issue}`, task.repo, who].filter(Boolean).join(', ');
+  const fine = [task.issue !== null && `#${task.issue}`, task.repo, SOURCE[task.source]].filter(Boolean).join(', ');
 
-  const minutes = steps.reduce((n, s) => n + (s.minutes ?? 0), 0);
-  const share = steps.reduce((n, s) => n + (s.planShare ?? 0), 0);
-  const hasShare = steps.some((s) => s.planShare !== null);
-  const soFar = [steps.some((s) => s.minutes !== null) && `${minutes} min`, hasShare && percent(share)].filter(Boolean).join(', ');
+  const started = steps.filter((s) => s.state !== 'queued'); // a run that has not started has nothing to report
+  const parts = [total(started.map((s) => s.minutes), (n) => `${n} min`), total(started.map((s) => s.planShare), percent)].filter((p): p is string => p !== undefined);
+  const soFar = parts.every((p) => p === 'not known yet') ? parts[0] : parts.join(', '); // undefined when nothing has started
   const estimate = plan?.costEstimate ? ` ${plan.costEstimate[0]!.toUpperCase()}${plan.costEstimate.slice(1)}.` : '';
 
   const links = detail.links.flatMap((l) => { const url = httpsOnly(l.url); return url ? [{ label: l.label, url }] : []; });
   const base = task.head ? receipts.find((r) => r.head === task.head && r.base)?.base : undefined; // the base this head was opened against
-  const passes = evidence.filter((s) => s.result === 'pass').length;
   const cards = (today?.waiting ?? []).filter((d) => d.taskId === id);
   const Heading = locked ? 'h2' : 'h1';
 
   return (
     <main className="page has-rail">
       <div className="col">
-        {error && <p className="note" role="alert">Could not refresh this task. <button type="button" className="btn sm" onClick={() => void load()}>Try again</button></p>}
+        {error && <p className="note" role="alert">Could not refresh this task. <button type="button" className="btn" onClick={() => void load()}>Try again</button></p>}
         <header className="t-head">
           {back}
           <p className="fine">{fine}</p>
@@ -253,16 +261,8 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
             </div>
             {evidence.length > 0 && (
               <div>
-                <p className="acts"><span className={`st ${evidence.some((s) => s.result === 'fail') ? 'bad' : passes === evidence.length ? 'm-ok' : 'line'}`}>{`${passes} of ${evidence.length} checks pass`}</span></p>
-                <ul className="checks">
-                  {evidence.map((s, i) => (
-                    <li key={`${s.name}${i}`}>
-                      <b>{s.name}</b>
-                      <span className={CHECK_MARK[s.result]}>{s.result === 'fail' && <Icon name="fail" />}{s.result}</span>
-                      {s.detail && <small>{s.detail}</small>}
-                    </li>
-                  ))}
-                </ul>
+                <p className="acts"><ChecksPill evidence={evidence} /></p>
+                <ChecksList evidence={evidence} />
               </div>
             )}
           </div>
@@ -280,7 +280,6 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
           <h2 className="lbl" id={runId}>This run</h2>
           <div className="ruled"><dl className="kv mono">
             <div><dt>Works in</dt><dd>{task.branch ? `worktree ${task.branch}` : 'No branch yet.'}</dd></div>
-            <div><dt>Cost so far</dt><dd>{hasShare ? `${percent(share)} of plan week` : 'Not known yet.'}</dd></div>
           </dl></div>
         </section>
       </div>

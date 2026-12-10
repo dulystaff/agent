@@ -35,14 +35,17 @@ const taskCalls = (api: FakeApi) => api.calls.filter((c) => c.name === 'task').l
 const heading = () => screen.findByRole('heading', { level: 1 });
 const publish = (event: SiteEvent) => act(() => grabApp().publish(event));
 const line = (over: Partial<ProgressLine> = {}): ProgressLine => ({ stepId: 34, taskId: 13, at: '2026-12-10T09:12:30Z', tool: 'Edit', target: 'src/late.ts', ...over });
+const stepItems = () => screen.getAllByRole('listitem', { name: /^Step / });
+const texts = () => stepItems().map((s) => s.querySelector('span')!.textContent);
+const marks = () => stepItems().map((s) => s.querySelector('b')!.className);
 const laneTexts = () => [...document.querySelectorAll('.lane')].map((l) => l.querySelector('.lane-h')!.textContent);
 
 // ---- the header ----
 it('shows the title, where the task came from, its state, and Stop', async () => {
   show(13);
   expect(await screen.findByRole('heading', { level: 1, name: 'Low-stock badge on product cards' })).toBeTruthy();
-  expect(screen.getByText('#13, alex/larch-shop, started by you at 08:20')).toBeTruthy();
-  expect(screen.getByText('Running, step 5 of 6').getAttribute('role')).toBe('status'); // a change of state is announced
+  expect(screen.getByText('#13, alex/larch-shop, started by you')).toBeTruthy();
+  expect(screen.getByText('Running, step 4 of 10').getAttribute('role')).toBe('status'); // a change of state is announced
   expect(screen.getByRole('link', { name: 'Back to Today' }).getAttribute('href')).toBe('/');
   fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
   expect(screen.getByRole('button', { name: 'Stop the task' })).toBeTruthy();
@@ -58,13 +61,20 @@ it.each([
   show(13, withTask(task));
   expect(await screen.findByText(said)).toBeTruthy();
 });
-it('leaves out the issue number when there is none yet, and the time when nothing says it', async () => {
+it('leaves out the issue number when there is none yet', async () => {
   const task = t13();
   task.task.issue = null;
-  task.steps = [];
-  task.receipts = [];
   show(13, withTask(task));
   expect(await screen.findByText('alex/larch-shop, started by you')).toBeTruthy();
+});
+it('never states a start time: the contract has none, and a task may have queued or sat paused first', async () => {
+  const task = t13();
+  task.receipts.push({ ...task.receipts[2]!, seq: 2300, at: '2026-12-09T17:00:00Z' }); // a receipt from long before the first run
+  task.steps[0]!.startedAt = '2026-12-10T07:30:00Z';
+  const { container } = show(13, withTask(task));
+  expect(await screen.findByText('#13, alex/larch-shop, started by you')).toBeTruthy();
+  expect(container.textContent).not.toContain('started by you at');
+  expect(container.querySelector('.t-head .fine')!.textContent).toBe('#13, alex/larch-shop, started by you');
 });
 it('Stop stops this task and fetches it again, so the page shows what became of it', async () => {
   const { api } = show(13);
@@ -79,46 +89,128 @@ it('Stop stops this task and fetches it again, so the page shows what became of 
 it('shows the plan: steps in order, what each says, the first that needs you, the estimate, what it cost so far', async () => {
   show(13);
   const steps = await screen.findAllByRole('listitem', { name: /^Step / });
-  expect(steps.map((s) => s.getAttribute('aria-label'))).toEqual(['Step 1', 'Step 2', 'Step 3', 'Step 4', 'Step 5', 'Step 6']);
+  expect(steps.map((s) => s.getAttribute('aria-label'))).toEqual(Array.from({ length: 10 }, (_, i) => `Step ${i + 1}`));
   expect(steps.map((s) => s.querySelector('b')!.textContent)).toEqual([
-    'The coder writes the change and its test', 'Code checks run on the change', 'Open the PR with its evidence pack',
-    'The designer reviews the screenshots', 'Verifier run 1 tries to prove it wrong', 'Merge the PR',
+    'Read the code and write the plan', 'The coder writes the change and its test', 'Code checks run on the change',
+    'Verifier run 1 tries to prove it wrong', 'Verifier run 2 tries again, on its own', 'The designer reviews the screenshots',
+    'Open the PR with its evidence pack', 'CI runs on the PR', 'Merge the PR', 'Watch main after the merge',
   ]);
-  expect(steps.map((s) => s.querySelector('span')!.textContent)).toEqual([
-    'Done 08:52. Can be undone.', 'Done 08:53. Can be undone.', 'Done. Can be undone.', 'Done 09:06. Can be undone.',
-    'Running, started 09:06. Can be undone.', 'Not started. Needs you. Can be undone.',
+  expect(texts()).toEqual([
+    'Done 08:22. Can be undone.', 'Done 08:52. Can be undone.', 'Done 08:53. Can be undone.', 'Running, started 09:06. Can be undone.',
+    'Not started. Can be undone.', 'Not started. Can be undone.', 'Done. Can be undone.', // the PR is open
+    'Not started. Can be undone.', 'Not started. Needs you. Can be undone.', 'Not started. Can be undone.',
   ]);
-  expect(steps.map((s) => s.querySelector('b')!.className)).toEqual(['m-ok', 'm-ok', 'm-ok', 'm-ok', 'm-run', 'm-todo']);
-  expect(steps.map((s) => s.className)).toEqual(['', '', '', '', '', 'needs']);
-  expect(screen.getByText('First step that needs you: step 6.')).toBeTruthy();
-  expect(screen.getByText('6 steps. About 1 h, about 4% of plan week.')).toBeTruthy();
-  expect(screen.getByText('So far: 50 min, 4%')).toBeTruthy();
+  expect(marks()).toEqual(['m-ok', 'm-ok', 'm-ok', 'm-run', 'm-todo', 'm-todo', 'm-ok', 'm-todo', 'm-todo', 'm-todo']);
+  expect(steps.map((s) => s.className)).toEqual(['', '', '', '', 'todo', 'todo', '', 'todo', 'needs', 'todo']);
+  expect(screen.getByText('First step that needs you: step 9.')).toBeTruthy();
+  expect(screen.getByText('10 steps. About 1 h, about 4% of plan week.')).toBeTruthy();
+  expect(screen.getByText('So far: 39 min, 4%')).toBeTruthy();
+});
+// The PR, CI, the merge and the watch never have a run of their own: the task's own fields say how far they are.
+const stepOf = (t: TaskDetail, name: StepView['step']) => t.steps.find((s) => s.step === name)!;
+const finish = (t: TaskDetail, name: StepView['step'], endedAt: string) => Object.assign(stepOf(t, name), { state: 'done', endedAt, minutes: 5, planShare: 0 });
+const finishLate = (t: TaskDetail) => { // the verifiers and the designer, done
+  for (const [name, at] of [['verifier_1', '09:20'], ['verifier_2', '09:30'], ['designer_review', '09:40']] as const) finish(t, name, `2026-12-10T${at}:00Z`);
+};
+const WAIT = 'Not started. Can be undone.';
+it('the verifiers are done and the designer is next: the PR, CI, the merge and the watch have not started', async () => {
+  const task = t13();
+  finish(task, 'verifier_1', '2026-12-10T09:20:00Z');
+  finish(task, 'verifier_2', '2026-12-10T09:30:00Z');
+  Object.assign(stepOf(task, 'designer_review'), { state: 'running', startedAt: '2026-12-10T09:30:00Z' });
+  task.task.pr = null; // the PR opens after the designer
+  show(13, withTask(task));
+  await screen.findAllByRole('listitem', { name: /^Step / });
+  expect(texts()).toEqual([
+    'Done 08:22. Can be undone.', 'Done 08:52. Can be undone.', 'Done 08:53. Can be undone.', 'Done 09:20. Can be undone.', 'Done 09:30. Can be undone.',
+    'Running, started 09:30. Can be undone.', WAIT, WAIT, 'Not started. Needs you. Can be undone.', WAIT,
+  ]);
+  expect(marks()).toEqual(['m-ok', 'm-ok', 'm-ok', 'm-ok', 'm-ok', 'm-run', 'm-todo', 'm-todo', 'm-todo', 'm-todo']);
+  expect(screen.getByText('Running, step 6 of 10')).toBeTruthy();
+});
+it('the PR is open: it is done, and CI is not', async () => {
+  const task = t13();
+  finishLate(task);
+  show(13, withTask(task)); // task.pr is 13
+  await screen.findAllByRole('listitem', { name: /^Step / });
+  expect(texts().slice(5)).toEqual(['Done 09:40. Can be undone.', 'Done. Can be undone.', WAIT, 'Not started. Needs you. Can be undone.', WAIT]);
+  expect(marks().slice(5)).toEqual(['m-ok', 'm-ok', 'm-todo', 'm-todo', 'm-todo']);
+  expect(screen.getByText('Running, step 8 of 10')).toBeTruthy(); // nothing runs: the first that is not done
+});
+it('merging: the PR and CI are done, the merge is running, the watch has not started', async () => {
+  const task = t13();
+  finishLate(task);
+  task.task.state = 'merging';
+  show(13, withTask(task));
+  await screen.findAllByRole('listitem', { name: /^Step / });
+  expect(texts().slice(6)).toEqual(['Done. Can be undone.', 'Done. Can be undone.', 'Running. Needs you. Can be undone.', WAIT]);
+  expect(marks().slice(6)).toEqual(['m-ok', 'm-ok', 'm-run', 'm-todo']);
+  expect(screen.getByText('Merging, step 9 of 10')).toBeTruthy();
+});
+it('merging with no PR number yet: the PR is done all the same', async () => {
+  const task = t13();
+  finishLate(task);
+  task.task.state = 'merging';
+  task.task.pr = null;
+  show(13, withTask(task));
+  await screen.findAllByRole('listitem', { name: /^Step / });
+  expect(marks().slice(6)).toEqual(['m-ok', 'm-ok', 'm-run', 'm-todo']);
+});
+it('merging while paused: the merge reads as stopped, not running', async () => {
+  const task = t13();
+  finishLate(task);
+  task.task.state = 'merging';
+  show(13, withTask(task, { today: async () => ({ ...fixtures.today, state: fixtures.statePaused }) }));
+  expect(await screen.findByText('Paused at step 9 of 10')).toBeTruthy();
+  expect(texts()[8]).toBe('Stopped. Needs you. Can be undone.');
+  expect(marks()[8]).toBe('m-stop');
+});
+it('done: every step is done, whatever has no run of its own', async () => {
+  const task = t13();
+  finishLate(task);
+  task.task.state = 'done';
+  show(13, withTask(task));
+  await screen.findAllByRole('listitem', { name: /^Step / });
+  expect(texts().slice(6)).toEqual(['Done. Can be undone.', 'Done. Can be undone.', 'Done. Needs you. Can be undone.', 'Done. Can be undone.']);
+  expect(marks()).toEqual(Array(10).fill('m-ok'));
+  expect(screen.getByText('Done')).toBeTruthy();
+});
+it('a revert has only CI and the merge, and neither has started', async () => {
+  const task = t13();
+  task.task.type = 'revert';
+  task.plan!.steps = task.plan!.steps.filter((s) => s.name === 'ci' || s.name === 'merge');
+  task.plan!.firstNeedsYou = null;
+  task.steps = [];
+  task.task.pr = null;
+  show(13, withTask(task));
+  await screen.findAllByRole('listitem', { name: /^Step / });
+  expect(texts()).toEqual([WAIT, 'Not started. Needs you. Can be undone.']);
 });
 it('marks the first step that needs you, and says each step that does', async () => {
   const task = t13();
   task.plan!.steps[2]!.needsYou = true;
-  task.plan!.steps[4]!.needsYou = true;
-  task.plan!.firstNeedsYou = 'pr';
+  task.plan!.steps[3]!.needsYou = true;
+  task.plan!.firstNeedsYou = 'code_checks';
   show(13, withTask(task));
   const steps = await screen.findAllByRole('listitem', { name: /^Step / });
-  expect(steps.map((s) => s.className)).toEqual(['', '', 'needs', '', '', 'todo']); // the merge needs you too, but is not the first
-  expect(steps[2]!.querySelector('span')!.textContent).toBe('Done. Needs you. Can be undone.');
-  expect(steps[4]!.querySelector('span')!.textContent).toBe('Running, started 09:06. Needs you. Can be undone.');
+  expect(steps.map((s) => s.className)).toEqual(['', '', 'needs', '', 'todo', 'todo', '', 'todo', 'todo', 'todo']); // the merge needs you too, but is not the first
+  expect(steps[2]!.querySelector('span')!.textContent).toBe('Done 08:53. Needs you. Can be undone.');
+  expect(steps[3]!.querySelector('span')!.textContent).toBe('Running, started 09:06. Needs you. Can be undone.');
   expect(screen.getByText('First step that needs you: step 3.')).toBeTruthy();
 });
 it('says none when no step needs you, and what cannot be undone', async () => {
   const task = t13();
   task.plan!.steps.forEach((s) => { s.needsYou = false; });
-  task.plan!.steps[5]!.undoable = false;
+  task.plan!.steps[9]!.undoable = false;
   task.plan!.firstNeedsYou = null;
   task.plan!.costEstimate = null;
   show(13, withTask(task));
   const steps = await screen.findAllByRole('listitem', { name: /^Step / });
   expect(screen.getByText('First step that needs you: none.')).toBeTruthy();
   expect(steps.some((s) => s.classList.contains('needs'))).toBe(false);
-  expect(steps[5]!.className).toBe('todo');
-  expect(steps[5]!.querySelector('span')!.textContent).toBe('Not started. Cannot be undone.');
-  expect(screen.getByText('6 steps.')).toBeTruthy(); // no estimate to give
+  expect(steps[9]!.className).toBe('todo');
+  expect(steps[9]!.querySelector('span')!.textContent).toBe('Not started. Cannot be undone.');
+  expect(screen.getByText('10 steps.')).toBeTruthy(); // no estimate to give
 });
 it('says so while there is no plan', async () => {
   const task = t13();
@@ -155,23 +247,23 @@ it('reads every state of a step from its run, and the newest run of a step decid
 it('a task early in its plan: the run is on step 1, the rest has not started', async () => {
   show(15);
   const steps = await screen.findAllByRole('listitem', { name: /^Step / });
-  expect(screen.getByText('Running, step 1 of 5')).toBeTruthy();
-  expect(steps.map((s) => s.querySelector('b')!.className)).toEqual(['m-run', 'm-todo', 'm-todo', 'm-todo', 'm-todo']);
-  expect(steps.map((s) => s.className)).toEqual(['', 'todo', 'todo', 'todo', 'todo']);
-  expect(screen.getByText('So far: 12 min, 2%')).toBeTruthy();
-  expect(screen.getByText('5 steps. About 25 min, about 3% of plan week.')).toBeTruthy();
+  expect(screen.getByText('Running, step 2 of 9')).toBeTruthy();
+  expect(marks()).toEqual(['m-ok', 'm-run', ...Array(7).fill('m-todo')]); // no PR yet, so the PR, CI and the merge have not started
+  expect(steps.map((s) => s.className)).toEqual(['', '', ...Array(7).fill('todo')]);
+  expect(screen.getByText('So far: 13 min, 2%')).toBeTruthy();
+  expect(screen.getByText('9 steps. About 25 min, about 3% of plan week.')).toBeTruthy();
   expect(screen.getByText('First step that needs you: none.')).toBeTruthy();
-  expect(screen.getByText('#15, alex/larch-site, started by you at 09:00')).toBeTruthy();
+  expect(screen.getByText('#15, alex/larch-site, started by you')).toBeTruthy();
 });
 
 // ---- the agents ----
 it('has one lane per agent run, with its state, and one line per tool call', async () => {
   show(13);
   await heading();
-  expect(screen.getAllByRole('group')).toHaveLength(5);
-  for (const name of ['coder', 'code checks', 'designer', 'verifier, run 1', 'verifier, run 2']) expect(screen.getByRole('group', { name })).toBeTruthy();
+  expect(screen.getAllByRole('group')).toHaveLength(6);
+  for (const name of ['planner', 'coder', 'code checks', 'verifier, run 1', 'verifier, run 2', 'designer']) expect(screen.getByRole('group', { name })).toBeTruthy();
   expect(laneTexts()).toEqual([
-    'coderdone 08:52', 'code checksdone 08:53', 'designerdone 09:06', 'verifier, run 1running, 6 min', 'verifier, run 2queued',
+    'plannerdone 08:22', 'coderdone 08:52', 'code checksdone 08:53', 'verifier, run 1running, 6 min', 'verifier, run 2queued', 'designerqueued',
   ]);
   const log = screen.getByRole('log', { name: 'verifier, run 1 progress' });
   expect(log.textContent).toBe('09:07:12  Read  src/components/ProductCard.tsx\n09:09:40  Bash  npm test');
@@ -275,14 +367,14 @@ it('a lane stays the same node when another run starts above it', async () => {
   const api = fakeApi({
     task: async () => {
       const t = t13();
-      if (++calls > 1) t.steps.splice(0, 0, { ...t.steps[0]!, id: 20, step: 'plan' });
+      if (++calls > 1) t.steps.splice(0, 0, { ...t.steps[0]!, id: 20, step: 'designer_directions' });
       return t;
     },
   });
   show(13, api);
   const lane = await screen.findByRole('group', { name: 'verifier, run 1' });
   publish({ type: 'step', data: fixtures.task13.steps[0]! });
-  await screen.findByRole('group', { name: 'planner' });
+  await screen.findByRole('group', { name: 'designer, directions' });
   expect(screen.getByRole('group', { name: 'verifier, run 1' })).toBe(lane);
 });
 it('the newest answer wins when an older one arrives late', async () => {
@@ -372,20 +464,34 @@ it('keeps the page when a later fetch fails, says so, and clears the note when i
   publish({ type: 'reset' });
   expect((await screen.findByRole('alert')).textContent).toContain('Could not refresh this task.');
   expect(screen.getByRole('heading', { level: 1, name: 'Low-stock badge on product cards' })).toBeTruthy();
-  expect(screen.getAllByRole('listitem', { name: /^Step / })).toHaveLength(6);
+  expect(screen.getAllByRole('listitem', { name: /^Step / })).toHaveLength(10);
   fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
   await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+});
+
+it('both Try again buttons are plain buttons, which are 44 px on a phone, not small ones', async () => {
+  const fails = [true, false, true]; // the first and the third fetch fail
+  let calls = 0;
+  show(13, fakeApi({ task: async () => { if (fails[calls++]) throw new ApiError('server', 500); return t13(); } }));
+  const first = await screen.findByRole('button', { name: 'Try again' }); // nothing loaded yet
+  expect(first.className).toBe('btn');
+  fireEvent.click(first); // the second call works
+  await heading();
+  publish({ type: 'reset' }); // the third fails: the page stays, with a note
+  const second = await screen.findByRole('button', { name: 'Try again' });
+  expect(second.className).toBe('btn');
+  expect(css).toMatch(/\n\.btn\{[^}]*min-height:44px/); // the base rule: a phone gets 44 px
 });
 
 // ---- state, and Stop ----
 const STATES = [
   { state: 'planning', said: 'Planning', stop: true },
-  { state: 'waiting', said: 'Waiting on you, step 5 of 6', stop: true },
-  { state: 'working', said: 'Running, step 5 of 6', stop: true },
-  { state: 'merging', said: 'Merging, step 5 of 6', stop: true },
+  { state: 'waiting', said: 'Waiting on you, step 4 of 10', stop: true },
+  { state: 'working', said: 'Running, step 4 of 10', stop: true },
+  { state: 'merging', said: 'Merging, step 4 of 10', stop: true },
   { state: 'done', said: 'Done', stop: false },
-  { state: 'stopped', said: 'Stopped at step 5 of 6', stop: false },
-  { state: 'failed', said: 'Failed at step 5 of 6', stop: false },
+  { state: 'stopped', said: 'Stopped at step 4 of 10', stop: false },
+  { state: 'failed', said: 'Failed at step 4 of 10', stop: false },
 ] as const;
 it.each(STATES)('a task that is $state says "$said"; Stop is there: $stop', async ({ state, said, stop }) => {
   const task = t13();
@@ -409,10 +515,10 @@ it('a stopped task is not red', async () => {
 });
 it('paused: says so at the step it stopped, its lane and step say stopped, and Stop is still there', async () => {
   show(13, withToday({ state: fixtures.statePaused }));
-  expect(await screen.findByText('Paused at step 5 of 6')).toBeTruthy();
+  expect(await screen.findByText('Paused at step 4 of 10')).toBeTruthy();
   expect(laneTexts()[3]).toBe('verifier, run 1stopped');
   expect(document.querySelectorAll('.caret')).toHaveLength(0);
-  expect(screen.getAllByRole('listitem', { name: 'Step 5' })[0]!.querySelector('span')!.textContent).toBe('Stopped. Can be undone.');
+  expect(screen.getAllByRole('listitem', { name: 'Step 4' })[0]!.querySelector('span')!.textContent).toBe('Stopped. Can be undone.');
   expect(screen.getByRole('button', { name: 'Stop' })).toBeTruthy();
 });
 
@@ -427,9 +533,10 @@ it('links the issue and the PR over https, with head, base and the evidence', as
   expect(screen.getByText('head 9b2f4d1, base 81d0c3e')).toBeTruthy(); // 7 of the 40 characters
   const checks = [...document.querySelectorAll('.checks li')].map((li) => li.textContent);
   expect(checks).toEqual([
-    'Code checkspassThe new test fails on base, passes on head.', 'CIpass412 tests, 3 min 10 s.', 'Designerpass' + 'Badge contrast 7.4 to 1. No overlap at 390 px.',
+    'Code checkspassThe new test fails on base, passes on head.', 'CIpass412 tests, 3 min 10 s.', 'Designerpending',
     'Verifier, run 1pending', 'Verifier, run 2pending',
   ]);
+  expect(screen.getByText('2 of 5 checks pass').className).toBe('st line'); // two pass, the rest are still to run
 });
 it('leaves off the base when no receipt knows it', async () => {
   const task = t13();
@@ -532,8 +639,8 @@ it('lists the receipts of this task, newest first, links the ledger at the newes
   task.receipts[0] = undoable;
   const { api } = show(13, withTask(task));
   await heading();
-  expect([...document.querySelectorAll('.tape .t-no')].map((e) => e.textContent)).toEqual(['No. 2324 09:06', 'No. 2322 08:52', 'No. 2320 08:20']);
-  expect(screen.getByText('Reviewed PR #13: pass alex/larch-shop')).toBeTruthy();
+  expect([...document.querySelectorAll('.tape .t-no')].map((e) => e.textContent)).toEqual(['No. 2324 08:53', 'No. 2322 08:52', 'No. 2320 08:20']);
+  expect(screen.getByText('Code checks on PR #13: pass alex/larch-shop')).toBeTruthy();
   expect(document.querySelectorAll('.tape .t-row.you')).toHaveLength(1); // the one you decided
   expect(screen.getByRole('link', { name: 'In the ledger' }).getAttribute('href')).toBe('/ledger/2324');
   fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
@@ -545,30 +652,61 @@ it('with no receipt yet, says so and links the ledger as it is', async () => {
   expect(await screen.findByText('No receipts yet.')).toBeTruthy();
   expect(screen.getByRole('link', { name: 'In the ledger' }).getAttribute('href')).toBe('/ledger');
 });
-it('says where it works and what it cost so far', async () => {
+const kv = () => [...document.querySelectorAll('dl.kv > div')].map((d) => [d.querySelector('dt')!.textContent, d.querySelector('dd')!.textContent]);
+it('says where it works, and says what it cost once, in the plan', async () => {
   show(13);
   await heading();
-  const kv = [...document.querySelectorAll('dl.kv > div')].map((d) => [d.querySelector('dt')!.textContent, d.querySelector('dd')!.textContent]);
-  expect(kv).toEqual([['Works in', 'worktree agent/13-stock-badge'], ['Cost so far', '4% of plan week']]);
+  expect(kv()).toEqual([['Works in', 'worktree agent/13-stock-badge']]);
+  expect(screen.getAllByText(/^So far:/)).toHaveLength(1);
+  expect(screen.queryByText('Cost so far')).toBeNull(); // not repeated under This run
 });
-it('says so when there is no branch and no cost to give', async () => {
+it('says so when there is no branch, and gives no total when nothing has run', async () => {
   show(16, withTask(t16()));
   await heading();
-  const kv = [...document.querySelectorAll('dl.kv > div')].map((d) => [d.querySelector('dt')!.textContent, d.querySelector('dd')!.textContent]);
-  expect(kv).toEqual([['Works in', 'No branch yet.'], ['Cost so far', 'Not known yet.']]);
+  expect(kv()).toEqual([['Works in', 'No branch yet.']]);
   expect(document.body.textContent).not.toContain('So far:');
+});
+
+// ---- the totals say what they do not know ----
+const runWith = (change: Partial<StepView>) => { const t = t13(); Object.assign(stepOf(t, 'verifier_1'), change); return t; };
+it.each([
+  { name: 'every run has reported', change: {}, said: 'So far: 39 min, 4%' },
+  { name: 'a run has no minutes yet', change: { minutes: null }, said: 'So far: at least 33 min, 4%' },
+  { name: 'a run has no plan share yet', change: { planShare: null }, said: 'So far: 39 min, at least 3%' },
+  { name: 'a run has neither', change: { minutes: null, planShare: null }, said: 'So far: at least 33 min, at least 3%' },
+] as const)('$name: "$said"', async ({ change, said }) => {
+  show(13, withTask(runWith(change)));
+  expect(await screen.findByText(said)).toBeTruthy();
+});
+it('says "not known yet" for a total that no run has reported', async () => {
+  const task = t13();
+  for (const s of task.steps) Object.assign(s, { minutes: null });
+  show(13, withTask(task));
+  expect(await screen.findByText('So far: not known yet, 4%')).toBeTruthy();
+});
+it('says "not known yet" once when neither total is known', async () => {
+  const task = t13();
+  for (const s of task.steps) Object.assign(s, { minutes: null, planShare: null });
+  show(13, withTask(task));
+  expect(await screen.findByText('So far: not known yet')).toBeTruthy();
+});
+it('a run that has not started adds nothing, and does not make a total unknown', async () => {
+  const task = t13(); // verifier_2 and the designer are queued with no numbers: they stay out
+  Object.assign(stepOf(task, 'verifier_2'), { minutes: 99, planShare: 0.5 }); // and a number on one is not added
+  show(13, withTask(task));
+  expect(await screen.findByText('So far: 39 min, 4%')).toBeTruthy();
 });
 
 // ---- locked down ----
 const lockedApi = (more: Partial<Api> = {}) => fakeApi({ today: async () => ({ ...fixtures.today, state: fixtures.stateLocked }), ...more });
 it('locked down: the same page, nothing to press, no link into the site', async () => {
   const { container } = show(13, lockedApi());
-  expect(await screen.findByText('Locked down at step 5 of 6')).toBeTruthy();
+  expect(await screen.findByText('Locked down at step 4 of 10')).toBeTruthy();
   expect(screen.getByRole('heading', { level: 2, name: 'Low-stock badge on product cards' })).toBeTruthy(); // the Locked screen has the h1
   expect(screen.queryAllByRole('button')).toHaveLength(0);
   expect(container.querySelector('a[href^="/"], textarea, input, select')).toBeNull();
   expect(screen.getByRole('link', { name: 'PR #13 on GitHub' })).toBeTruthy(); // reading GitHub changes nothing
-  expect(screen.getAllByRole('listitem', { name: /^Step / })).toHaveLength(6);
+  expect(screen.getAllByRole('listitem', { name: /^Step / })).toHaveLength(10);
   expect(container.textContent).toContain('No. 2324');
 });
 it('locked down: a card of this task has nothing to press either', async () => {
@@ -583,7 +721,7 @@ it('is read-only when the shell says so, even before the state does: cards and r
   task.receipts = [{ ...fixtures.task13.receipts[0]!, taskId: 16, undoable: true }]; // one with an Undo
   const { container } = renderWithApp(<TaskPage id={16} readOnly />, { api: withTask(task), route: '/tasks/16' });
   await screen.findByText(fixtures.planOk16.title);
-  await screen.findByText('No. 2324 09:06', { exact: false });
+  await screen.findByText('No. 2324 08:53', { exact: false });
   expect(screen.queryAllByRole('button')).toHaveLength(0); // no Start, no Undo, no Stop
   expect(container.querySelector('a[href^="/"]')).toBeNull();
 });
