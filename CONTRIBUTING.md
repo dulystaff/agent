@@ -20,6 +20,8 @@ Short and concrete beats long and general. "I tried X, it broke because Y" is go
 
 Small fixes (typos, broken links, a wrong fact with a source) are welcome as pull requests. For anything bigger, open an issue first.
 
+Before a pull request, run `python3 -I tests/check_repo.py`. CI runs the same checks. A failure found anywhere becomes a check first, logged in [evals/FAILURES.md](evals/FAILURES.md).
+
 Rules for anything in this repo:
 
 - No personal data: no real names, emails, client names, tokens or transcripts. Examples are fictional.
