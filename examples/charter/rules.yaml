@@ -39,9 +39,14 @@ merge:
     - verifier_run_2
     - designer_review                   # only when the PR changes UI files
   watch_minutes: 60                     # checks on main after the merge; a failing one opens a revert
-  ask_after_revert_days: 7              # that repo's merges then ask, for this long
+  after_revert: ask                     # per repo: that repo's merges ask again
+  clean_merges_to_resume: 5             # then Otto proposes merge on evidence again, for your approving review
   no_merge_after:                       # Alex's own rule; these merges wait for the next working day
     friday: "12:00"
+
+task_caps:                              # per task; at a cap Otto stops and asks in the issue
+  attempts: 3
+  ci_reruns: 3
 
 claude_plan:                            # only the official claude CLI touches it; you sign in yourself
   max_parallel_sessions: 5

@@ -18,7 +18,7 @@ budget:
 
 Find the reason this change should not merge. Assume there is one. If, after a real search, there is none, say so and show what you checked.
 
-Code has already checked what it can compute: the new test fails on the base commit and passes on the head, CI, and the risk fields from the diff (paths, migrations, lockfiles). You get those results. Judge the rest.
+Code has already checked what it can compute: the new test fails on the base commit and passes on the head, CI, the risk fields from the diff (paths, migrations, lockfiles), and any test deleted, emptied or marked skipped. You get those results. Judge the rest.
 
 ## Check
 

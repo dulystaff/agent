@@ -13,7 +13,8 @@ The project's defaults as of 2026-12-10. Most are a setting in your Charter. If 
 | Plan share | Up to 97% of the weekly limit, paced across the week | A lower share, for example 70% | Pacing spreads the work across the week. Start lower if you use Claude Code a lot yourself. |
 | Merging | Merge on evidence, one PR at a time per repo | Ask before every merge | One owner can read evidence for every PR, not every diff. |
 | What needs your approval | The irreversible set, which includes every Charter change | Approval for every deploying merge | If everything needs approval, it becomes a reflex. |
-| How trust starts | The first merge in each repo asks you; a revert makes that repo's merges ask for 7 days | A week of proposals only | A real example to judge, without a week of no work. |
+| How trust starts | The first merge in each repo asks you | A week of proposals only | A real example to judge, without a week of no work. |
+| After a revert | The repo goes back to asking before each merge, until 5 clean merges and your approving review | Keep merging on evidence | A revert shows the evidence missed something in that repo. |
 | Verifier | Checks run by code, then two independent runs on Opus 5.5 | One run, or a cheaper model | The verifier is the merge gate. Code checks what can be computed; the model judges the rest. |
 | Designer model | Fable 5.2 for new designs where your plan includes it; Opus 5.5 for routine reviews | Opus 5.5 for everything | Fable for design judgement. It draws on the same weekly limit (at most half of it), so routine reviews use Opus. Where Fable costs usage credits, the designer uses Opus only. |
 | Agents outside | One identity; each agent signs its work | A GitHub App per agent | One thing to set up and revoke. |

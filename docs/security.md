@@ -5,7 +5,7 @@
 ## Boundaries
 
 - **Only you give orders:** in v0.1, a label, a reply or a review from your GitHub account. Code checks the account, not what the text claims. All other text is data. If someone else wrote the issue, nothing runs until you OK the task plan.
-- **The model proposes, code decides.** Sessions will only edit, test and commit in their worktree. Pushes, PRs, merges and comments will run in the control plane's code after a policy check. The code checks and the risk fields in the evidence pack are computed from data, not written by a model.
+- **The model proposes, code decides.** Sessions will only edit, test and commit in their worktree. Pushes, PRs, merges and comments will run in the control plane's code after a policy check. The code checks and the risk fields in the evidence pack are computed from data, not written by a model. Rules will be read from the base commit, never the PR branch.
 - **A machine of its own.** A dedicated macOS VM or a spare Mac, never your daily Mac, so your files and sign-ins are not on it. Inside it, the tokens and the sessions live under two separate macOS users ([design](design.md#how-it-works)).
 - **Locked-down sessions.** Claude Code's managed settings: only managed hooks, no bypass mode, no MCP servers, and a sandbox with an egress allowlist for shell commands (not WebFetch or the file tools; permission rules limit those). Managed settings apply to the whole machine, which is why the agent gets one of its own ([spike S1](../ROADMAP.md#prove-it-first)). Keeping sessions away from the Claude credential is spike S2.
 - **Rule: code from forks is never run on the machine.** Fork PRs get a read-only review and GitHub's own CI.
