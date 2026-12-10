@@ -1,0 +1,248 @@
+import type { Today } from '@dulystaff/contract';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import { ApiError } from '../api';
+import css from '../app.css?raw';
+import { fakeApi } from '../test/fakeApi';
+import { fixtures } from '../test/fixtures';
+import { grabApp, renderWithApp } from '../test/render';
+import { TopBar } from './TopBar';
+
+afterEach(() => history.replaceState(null, '', '/'));
+
+const withToday = (change: Partial<Today>) => fakeApi({ today: async () => ({ ...fixtures.today, ...change }) });
+const pausedApi = (overrides: Parameters<typeof fakeApi>[0] = {}) => fakeApi({ today: async () => ({ ...fixtures.today, state: fixtures.statePaused }), ...overrides });
+const names = (api: { calls: { name: string }[] }) => api.calls.map((c) => c.name);
+
+// ---- the places ----
+it('has the three places, marks the current one, and counts what waits', async () => {
+  renderWithApp(<TopBar />, { route: '/ledger' });
+  const nav = (await screen.findAllByRole('navigation', { name: 'Main' }))[0]!;
+  expect(within(nav).getByRole('link', { name: 'Ledger' }).getAttribute('aria-current')).toBe('page');
+  expect(within(nav).getByRole('link', { name: /Today/ }).getAttribute('aria-current')).toBeNull();
+  expect(within(nav).getByRole('link', { name: /Today/ }).textContent).toContain(String(fixtures.today.waiting.length));
+  expect(within(nav).getByRole('link', { name: 'New task' }).getAttribute('href')).toBe('/new');
+});
+it('the phone gets the same three places in a second nav', async () => {
+  renderWithApp(<TopBar />, { route: '/new' });
+  const navs = await screen.findAllByRole('navigation', { name: 'Main' });
+  expect(navs.map((n) => n.className)).toEqual(['nav', 'tabs']);
+  for (const nav of navs) {
+    expect([...nav.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual(['/', '/new', '/ledger']);
+    expect(within(nav).getByRole('link', { name: 'New task' }).getAttribute('aria-current')).toBe('page');
+  }
+});
+it('the count is part of the link name, so a screen reader hears what it counts', async () => {
+  renderWithApp(<TopBar />);
+  expect((await screen.findAllByRole('link', { name: 'Today 3 waiting' })).length).toBe(2); // the top bar and the phone's tabs
+});
+it.each(['/', '/tasks/15', '/decisions/14'])('%s is a place under Today, so Today is the current one', async (route) => {
+  renderWithApp(<TopBar />, { route });
+  const nav = (await screen.findAllByRole('navigation', { name: 'Main' }))[0]!;
+  expect(within(nav).getByRole('link', { name: /Today/ }).getAttribute('aria-current')).toBe('page');
+  expect(nav.querySelectorAll('[aria-current]')).toHaveLength(1);
+});
+it('shows no count when nothing waits', async () => {
+  renderWithApp(<TopBar />, { api: withToday({ waiting: [] }) });
+  const today = (await screen.findAllByRole('link', { name: 'Today' }))[0]!;
+  expect(today.querySelector('.n')).toBeNull();
+  expect(document.querySelector('.n')).toBeNull();
+});
+it('every link is a path, not a hash', async () => {
+  const { container } = renderWithApp(<TopBar />);
+  await screen.findByRole('link', { name: 'Passkeys' });
+  const hrefs = [...container.querySelectorAll('a')].map((a) => a.getAttribute('href'));
+  expect(hrefs.length).toBe(8); // the plate, three places twice, Passkeys
+  for (const h of hrefs) expect(h).toMatch(/^\//);
+});
+it('the plate is the agent name and goes to Today; Passkeys goes to the passkeys page', async () => {
+  renderWithApp(<TopBar />, { route: '/ledger' });
+  expect((await screen.findByRole('link', { name: 'Otto' })).getAttribute('href')).toBe('/');
+  expect(screen.getByRole('link', { name: 'Passkeys' }).getAttribute('href')).toBe('/passkeys');
+});
+it('a click on a place moves inside the app', async () => {
+  renderWithApp(<TopBar />);
+  fireEvent.click((await screen.findAllByRole('link', { name: 'Ledger' }))[0]!);
+  expect(location.pathname).toBe('/ledger');
+  expect(screen.getAllByRole('link', { name: 'Ledger' })[0]!.getAttribute('aria-current')).toBe('page');
+});
+it('draws nothing until Today has loaded', () => {
+  const { container } = renderWithApp(<TopBar />, { api: fakeApi({ today: () => new Promise(() => {}) }) });
+  expect(container.querySelector('header, nav')).toBeNull();
+});
+
+// ---- the status line ----
+it('shows the status line', async () => {
+  renderWithApp(<TopBar />);
+  await screen.findByText('31%');
+  const status = document.querySelector('.status')!.textContent!;
+  expect(status).toContain('plan week 31% (pace 34%)');
+  expect(status).toContain('sessions 2 of 5');
+  expect(status).toMatch(/heartbeat .*ago/);
+  expect(status).toContain('Passkeys');
+});
+it('says so when the plan week or the heartbeat is not known yet', async () => {
+  const state = { ...fixtures.today.state, planWeek: null, heartbeatAt: null };
+  renderWithApp(<TopBar />, { api: withToday({ state }) });
+  await screen.findByText('Passkeys');
+  const status = document.querySelector('.status')!.textContent!;
+  expect(status).toContain('plan week not known yet');
+  expect(status).toContain('heartbeat none yet');
+  expect(status).not.toContain('NaN');
+});
+it('the heartbeat age keeps counting while nothing else changes', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  vi.setSystemTime(new Date('2026-12-10T09:12:00Z')); // the fixture's heartbeat is 09:10
+  renderWithApp(<TopBar />);
+  await screen.findByText('2 min ago');
+  act(() => { vi.advanceTimersByTime(5 * 60_000); });
+  expect(screen.getByText('7 min ago')).toBeTruthy();
+});
+it('stops the clock when the bar goes away', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const { unmount } = renderWithApp(<TopBar />);
+  await screen.findByText('Passkeys');
+  expect(vi.getTimerCount()).toBeGreaterThan(0);
+  unmount();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+// ---- Pause ----
+it('Pause is one tap', async () => {
+  const { api } = renderWithApp(<TopBar />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Pause' }));
+  await waitFor(() => expect(names(api)).toEqual(['today', 'pause', 'today'])); // the call, then Today again
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(names(api)).not.toContain('challenge');
+});
+it('Pause cannot be pressed twice while it is on its way', async () => {
+  let done!: () => void;
+  const api = fakeApi({ pause: () => new Promise<void>((resolve) => { done = resolve; }) });
+  renderWithApp(<TopBar />, { api });
+  const pause = await screen.findByRole('button', { name: 'Pause' }) as HTMLButtonElement;
+  fireEvent.click(pause);
+  expect(pause.disabled).toBe(true);
+  fireEvent.click(pause);
+  act(() => done());
+  await waitFor(() => expect(pause.disabled).toBe(false));
+  expect(names(api).filter((n) => n === 'pause')).toHaveLength(1);
+});
+it('a Pause the server refused says so, loads Today again, and can be tried again', async () => {
+  const api = fakeApi({ pause: () => Promise.reject(new ApiError('refused', 423)) });
+  renderWithApp(<TopBar />, { api });
+  fireEvent.click(await screen.findByRole('button', { name: 'Pause' }));
+  expect((await screen.findByRole('alert')).textContent).toBe('The site is locked down. Pause did not happen.');
+  expect(names(api)).toEqual(['today', 'pause', 'today']); // a 423 changes what the whole site shows
+  expect((screen.getByRole('button', { name: 'Pause' }) as HTMLButtonElement).disabled).toBe(false);
+});
+it('a Pause with no answer does not claim it did not happen', async () => {
+  renderWithApp(<TopBar />, { api: fakeApi({ pause: () => Promise.reject(new ApiError('down', 0)) }) });
+  fireEvent.click(await screen.findByRole('button', { name: 'Pause' }));
+  expect((await screen.findByRole('alert')).textContent).toBe('The machine does not answer. Check Today before you try again.');
+});
+it('the line goes when the next try starts', async () => {
+  let fail = true;
+  renderWithApp(<TopBar />, { api: fakeApi({ pause: () => (fail ? Promise.reject(new ApiError('refused', 400)) : Promise.resolve()) }) });
+  fireEvent.click(await screen.findByRole('button', { name: 'Pause' }));
+  await screen.findByRole('alert');
+  fail = false;
+  fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+});
+
+// ---- Lock down ----
+it('Lock down asks first', async () => {
+  const { api } = renderWithApp(<TopBar />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Lock down' }));
+  expect(screen.getByRole('heading', { name: 'Lock down now?' })).toBeTruthy();
+  expect(names(api)).not.toContain('lockdown');
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Lock down' }));
+  await waitFor(() => expect(names(api)).toContain('lockdown'));
+});
+it('Cancel leaves everything as it was', async () => {
+  const { api } = renderWithApp(<TopBar />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Lock down' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(names(api)).not.toContain('lockdown');
+});
+
+// ---- paused ----
+it('paused: says so, and Resume is one tap with no sheet and no Face ID', async () => {
+  const api = pausedApi();
+  renderWithApp(<TopBar />, { api });
+  expect(await screen.findByText('Paused')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Pause' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Lock down' })).toBeTruthy(); // paused, it can still be locked down
+  fireEvent.click(screen.getByRole('button', { name: 'Resume' }));
+  await waitFor(() => expect(names(api)).toEqual(['today', 'resume', 'today']));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(names(api)).not.toContain('challenge');
+});
+it('running: no Resume, and nothing says Paused', async () => {
+  renderWithApp(<TopBar />);
+  await screen.findByRole('button', { name: 'Pause' });
+  expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull();
+  expect(screen.queryByText('Paused')).toBeNull();
+});
+it('the Paused pill sits in a live region that was there before it, so it is announced', async () => {
+  renderWithApp(<TopBar />);
+  await screen.findByRole('button', { name: 'Pause' });
+  const region = screen.getByRole('status');
+  expect(region.textContent).toBe('');
+  act(() => grabApp().publish({ type: 'state', data: fixtures.statePaused }));
+  expect(screen.getByRole('status')).toBe(region); // the same element, so the change is heard
+  expect(region.textContent).toBe('Paused');
+  expect(screen.getByRole('button', { name: 'Resume' })).toBeTruthy();
+});
+it('a Resume the server refused says so', async () => {
+  renderWithApp(<TopBar />, { api: pausedApi({ resume: () => Promise.reject(new ApiError('refused', 423)) }) });
+  fireEvent.click(await screen.findByRole('button', { name: 'Resume' }));
+  expect((await screen.findByRole('alert')).textContent).toBe('The site is locked down. Resume did not happen.');
+});
+it('Resume cannot be pressed twice while it is on its way', async () => {
+  let done!: () => void;
+  const api = pausedApi({ resume: () => new Promise<void>((resolve) => { done = resolve; }) });
+  renderWithApp(<TopBar />, { api });
+  const resume = await screen.findByRole('button', { name: 'Resume' }) as HTMLButtonElement;
+  fireEvent.click(resume);
+  fireEvent.click(resume);
+  expect(resume.disabled).toBe(true);
+  act(() => done());
+  await waitFor(() => expect(names(api).filter((n) => n === 'today')).toHaveLength(2));
+  expect(names(api).filter((n) => n === 'resume')).toHaveLength(1);
+});
+
+// ---- locked down: the bar has nothing to press ----
+it('locked down: draws nothing, so only Release on the locked screen does anything', async () => {
+  const { container } = renderWithApp(<TopBar />);
+  await screen.findByRole('button', { name: 'Pause' });
+  act(() => grabApp().publish({ type: 'state', data: fixtures.stateLocked }));
+  expect(container.querySelector('header, nav, button, a')).toBeNull();
+});
+it('an open Lock down sheet closes when the site locks down, and does not come back on release', async () => {
+  renderWithApp(<TopBar />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Lock down' }));
+  expect(screen.getByRole('dialog')).toBeTruthy();
+  act(() => grabApp().publish({ type: 'state', data: fixtures.stateLocked }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  act(() => grabApp().publish({ type: 'state', data: fixtures.statePaused })); // released
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Resume' })).toBeTruthy();
+});
+
+it('a line about a refused Pause does not come back when the site is released', async () => {
+  renderWithApp(<TopBar />, { api: fakeApi({ pause: () => Promise.reject(new ApiError('refused', 423)) }) });
+  fireEvent.click(await screen.findByRole('button', { name: 'Pause' }));
+  await screen.findByRole('alert');
+  act(() => grabApp().publish({ type: 'state', data: fixtures.stateLocked }));
+  act(() => grabApp().publish({ type: 'state', data: fixtures.statePaused })); // released
+  expect(screen.getByRole('button', { name: 'Resume' })).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+});
+
+// ---- the stylesheet ----
+it('the pill region stays in the tree when empty, and a phone gets 44 px targets', () => {
+  expect(css).toMatch(/\.pill:empty\{position:absolute\}/); // out of the flow but in the tree: a display trick can drop a live region
+  expect(css).toMatch(/max-width:899px\)\{[^}]*\.kill \.btn\.sm[^}]*min-height:44px/);
+});

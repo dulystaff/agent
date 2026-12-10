@@ -34,3 +34,8 @@ it.each([
   expect(clickTaken(init)).toBe(false);
   expect(location.pathname).toBe('/');
 });
+it('marks the page it is on with aria-current, and only then', () => {
+  render(<><Link to="/ledger" current>Here</Link><Link to="/new">Elsewhere</Link></>);
+  expect(screen.getByRole('link', { name: 'Here' }).getAttribute('aria-current')).toBe('page');
+  expect(screen.getByRole('link', { name: 'Elsewhere' }).hasAttribute('aria-current')).toBe(false);
+});
