@@ -1,25 +1,36 @@
-// Passkeys: see, add and remove the passkeys that sign in and approve. Adding or removing one is Face ID on a card first,
-// then the change. Only one prompt may be open at a time, because a second one cancels the first.
+// Passkeys: see, add and remove the passkeys that sign in and approve. Adding is one tap: the browser makes the passkey, the
+// server keeps it waiting, and Face ID on a card (with a passkey you already have) activates exactly that one. Removing is
+// Face ID on a card, then the change. Only one prompt may be open at a time, because a second one cancels the first.
 import type { PasskeyView } from '@dulystaff/contract';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApiError } from '../api';
 import { ApprovalSheet } from '../components/ApprovalSheet';
 import { failed } from '../components/Sheet';
-import { clock, minutesAgo, passkeyLabel, timeOfDay } from '../format';
+import { clock, minutesAgo, passkeyLabel } from '../format';
 import { registerPasskey } from '../passkey';
 import { useApp } from '../store';
 import { madeError, NAME_MAX, notDone, type Said } from './passkeyLines';
 
-// The card the owner is signing: for a new passkey (with the name to give it) or for removing one.
-type Card = { id: number } & ({ kind: 'add'; name: string } | { kind: 'remove'; passkey: PasskeyView });
-// An approved add card. The contract gives 2 minutes from the approval to make the passkey, whatever happens in between.
-type Approval = { name: string; decisionId: number; approvedAt: number };
-const APPROVAL_MS = 2 * 60_000;
-const until = (a: Approval) => timeOfDay(new Date(a.approvedAt + APPROVAL_MS).toISOString());
+// The card the owner is signing: for the new passkey (with the name it was given, and the passkeys listed before it) or for removing one.
+type Card = { id: number } & ({ kind: 'add'; name: string; had: number[] } | { kind: 'remove'; passkey: PasskeyView });
 
-const STALE: Said = { text: 'This took too long, or the card changed. No passkey was made. Start again with Add a passkey.', alert: true };
+const NOT_ACCEPTED: Said = { text: 'The passkey was not accepted, or it took too long. No passkey was added. Start again with Add a passkey.', alert: true };
+const ALREADY: Said = { text: 'This passkey was already added, or its card waited too long and closed. Check the list. If it is not there, start again with Add a passkey.', alert: true };
+const BAD_NAME: Said = { text: 'That name was not accepted. Try another name.', alert: true };
+const CLOSED: Said = { text: 'That card closed before it was approved. No passkey was added. Start again with Add a passkey.', alert: true };
 // A 401 means the session is gone and a 423 means the site is locked down: both change what the whole site shows.
 const changesTheSite = (error: unknown) => error instanceof ApiError && (error.kind === 'signed-out' || error.status === 423);
+
+// The contract's answers to adding a passkey: 422 (options used, expired or not this session's), 409 (added already, or the
+// card closed) and 400 (a bad name). Anything else is the common line.
+function addError(error: unknown): Said {
+  if (error instanceof ApiError) {
+    if (error.status === 422) return NOT_ACCEPTED;
+    if (error.status === 409) return ALREADY;
+    if (error.status === 400) return BAD_NAME;
+  }
+  return madeError(error);
+}
 
 function removeError(error: unknown): Said {
   const refused = error instanceof ApiError && error.kind === 'refused' && error.status !== 423; // what the page itself does not allow
@@ -31,12 +42,10 @@ export function Passkeys() {
   const [list, setList] = useState<PasskeyView[]>();
   const [loadFailed, setLoadFailed] = useState(false);
   const [name, setName] = useState('');
-  const [busy, setBusy] = useState(false); // a call or a prompt is pending; the buttons stay off until it ends
+  const [busy, setBusy] = useState(false); // a call or a prompt is pending, or a card is open; the buttons stay off until it ends
   const [card, setCard] = useState<Card>();
-  const [ready, setReady] = useState<Approval>(); // the add card is approved; the owner's tap on Make the passkey starts the prompt
   const [said, setSaid] = useState<Said>();
   const latest = useRef(0);
-  const makeButton = useRef<HTMLButtonElement>(null);
 
   // Only the newest load lands. The list is the server's, so every change ends by loading it again.
   const load = useCallback(async () => {
@@ -55,19 +64,9 @@ export function Passkeys() {
   }, [api, reloadToday]);
   useEffect(() => void load(), [load]);
 
-  // The window closes 2 minutes after the approval: the button goes, and the page says to start again.
-  useEffect(() => {
-    if (!ready) return;
-    makeButton.current?.focus(); // the next tap is the one that starts the prompt
-    const timer = setTimeout(() => { setReady(undefined); setSaid(STALE); }, Math.max(0, ready.approvedAt + APPROVAL_MS - Date.now()));
-    return () => clearTimeout(timer);
-  }, [ready]);
-
-  // `keep` is the approval a second call goes on with; any other call drops it.
-  function begin(keep?: Approval) {
+  function begin() {
     setBusy(true);
     setSaid(undefined);
-    setReady(keep);
   }
   function fail(line: Said, error?: unknown) {
     setSaid(line);
@@ -76,41 +75,26 @@ export function Passkeys() {
     void load();
   }
 
-  // Without an approval the server opens a Face ID card. With one it takes the passkey, within 2 minutes of the approval.
-  async function add(newName: string, approval?: Approval) {
-    begin(approval);
+  // One tap: the browser prompt comes first, then the server keeps the new passkey waiting and opens its Face ID card.
+  async function add(newName: string) {
+    begin();
     try {
-      const result = await registerPasskey(api, approval ? { name: newName, decisionId: approval.decisionId } : { name: newName });
+      const result = await registerPasskey(api, { name: newName });
       if (typeof result === 'object') {
         await reloadToday(); // the card arrives in Today.waiting
-        setCard({ id: result.decisionId, kind: 'add', name: newName });
+        setCard({ id: result.decisionId, kind: 'add', name: newName, had: list?.map((k) => k.id) ?? [] });
         return; // still busy: the card is open
       }
-      if (result === 'done') {
+      if (result === 'done') { // a server that made the passkey active at once
         setName('');
-        setReady(undefined);
         setSaid({ text: 'Passkey added.' });
         setBusy(false);
         void load();
-      } else if (result === 'stale') {
-        setReady(undefined);
-        void reloadToday();
-        fail(STALE);
-      } else if (result === 'cancelled' && approval) {
-        // The window runs from the approval, so the owner is told when it ends and not "2 minutes from now".
-        if (Date.now() < approval.approvedAt + APPROVAL_MS) fail({ text: `${notDone(result).text} You can try again until ${until(approval)}.` });
-        else { setReady(undefined); fail(STALE); }
       } else {
         fail(notDone(result));
       }
     } catch (e) {
-      if (approval && e instanceof ApiError && e.status === 422) { // the contract's answer to an approval that is expired or not given
-        setReady(undefined);
-        void reloadToday();
-        fail(STALE);
-      } else {
-        fail(madeError(e), e);
-      }
+      fail(addError(e), e);
     }
   }
 
@@ -127,15 +111,21 @@ export function Passkeys() {
 
   async function approved(c: Card) {
     setCard(undefined);
-    if (c.kind === 'add') {
-      const approval = { name: c.name, decisionId: c.id, approvedAt: Date.now() };
-      setReady(approval);
-      setSaid({ text: `Approved. Make the passkey on this device before ${until(approval)}.` });
-      setBusy(false);
-      return;
-    }
     const next = await load();
-    if (next && !next.some((k) => k.id === c.passkey.id)) setSaid({ text: `Removed ${c.passkey.name}.` }); // claim it only when the list agrees
+    // Claim a change only when the list agrees.
+    if (c.kind === 'add') {
+      setName('');
+      if (next?.some((k) => !c.had.includes(k.id))) setSaid({ text: 'Passkey added.' });
+    } else if (next && !next.some((k) => k.id === c.passkey.id)) {
+      setSaid({ text: `Removed ${c.passkey.name}.` });
+    }
+    setBusy(false);
+  }
+
+  // Not now leaves the card on Today. A card the server closed meanwhile (it waits 10 minutes) says so, and the new passkey is gone.
+  function closeCard(c: Card) {
+    if (c.kind === 'add' && !today?.waiting.some((d) => d.id === c.id)) { setSaid(CLOSED); void load(); }
+    setCard(undefined);
     setBusy(false);
   }
 
@@ -182,9 +172,6 @@ export function Passkeys() {
       {changeWaiting && <p className="fine">A passkey change is already waiting for Face ID on Today. Approve it there before you remove one.</p>}
 
       {said && <p className={said.alert ? 'note' : 'fine'} role={said.alert ? 'alert' : 'status'}>{said.text}</p>}
-      {ready && (
-        <div className="acts"><button ref={makeButton} type="button" className="btn pri" disabled={busy} onClick={() => void add(ready.name, ready)}>Make the passkey</button></div>
-      )}
 
       <form className="sec" onSubmit={(e) => { e.preventDefault(); if (!busy && asked) void add(asked); }}>
         <label>Name this passkey
@@ -199,7 +186,7 @@ export function Passkeys() {
       {card && (
         <ApprovalSheet
           decision={today?.waiting.find((d) => d.id === card.id)}
-          onClose={() => { setCard(undefined); setBusy(false); }}
+          onClose={() => closeCard(card)}
           onApproved={() => void approved(card)}
         />
       )}

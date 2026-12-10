@@ -91,6 +91,14 @@ const passkeyDecision = card({
   undo: 'Add the passkey again with Face ID',
 });
 
+// The card a signed-in "Add a passkey" opens: the new passkey is made already and waits, inactive, for this approval.
+const passkeyAddDecision = card({
+  id: 22, kind: 'passkey_change', proof: 'face_id', nonce: 'n22', openedAt: at('09:22'), passkeyChange: 'add',
+  title: 'Add the passkey "Alex\'s iPad"',
+  why: 'Approve only if you made this passkey yourself, just now, on the Passkeys page. It waits 10 minutes for your Face ID, then it is dropped.',
+  undo: 'Remove it on the Passkeys page, with Face ID',
+});
+
 // ---- receipts ----
 const receipt = (seq: number, time: string, r: Partial<ReceiptView> & Pick<ReceiptView, 'what'>, date = day): ReceiptView => ({
   seq, at: at(time, date), taskId: null, repo: 'alex/larch-shop', agent: null, status: 'done', settles: null,
@@ -271,5 +279,5 @@ const regResponse: RegistrationResponseJSON = {
 
 export const fixtures = {
   today, statePaused, stateLocked, approval12, question14, planOk16, task13, task15, revertTask, repos, ledgerPage, passkeys,
-  releaseDecision, passkeyDecision, requestOptions, creationOptions, authResponse, regResponse,
+  releaseDecision, passkeyDecision, passkeyAddDecision, requestOptions, creationOptions, authResponse, regResponse,
 };

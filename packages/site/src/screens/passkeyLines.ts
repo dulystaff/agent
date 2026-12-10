@@ -8,7 +8,7 @@ export type Said = { text: string; alert?: boolean };
 // The contract sets no limit on a passkey's name, so this is the site's own: enough for "Alex's iPhone 15 Pro", short enough to list.
 export const NAME_MAX = 64;
 
-// Cancelling the prompt is the owner's choice, so it is a plain line and not an alert. `stale` is left to the caller:
+// Cancelling the prompt is the owner's choice, so it is a plain line and not an alert. A 409 is not an outcome (it is thrown):
 // a setup link needs a new link, and adding a passkey needs a new start.
 export function notDone(outcome: Exclude<PasskeyOutcome, 'done' | 'stale'>): Said {
   if (outcome === 'unsupported') return { text: 'This browser cannot use passkeys. Open the site in Safari or Chrome on your phone.', alert: true };

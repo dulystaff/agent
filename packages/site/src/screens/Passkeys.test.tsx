@@ -1,5 +1,6 @@
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { DecisionCard, PasskeyView } from '@dulystaff/contract';
 import { ApiError, type Api } from '../api';
 import css from '../app.css?raw';
 import { approveWithPasskey, registerPasskey } from '../passkey';
@@ -12,34 +13,34 @@ vi.mock('../passkey', () => ({ registerPasskey: vi.fn(), approveWithPasskey: vi.
 
 const phone = fixtures.passkeys[0]!;
 const laptop = fixtures.passkeys[1]!;
-const card = fixtures.passkeyDecision;
-const opened = { decisionId: card.id };
+const card = fixtures.passkeyDecision; // removes the laptop
+const addCard = fixtures.passkeyAddDecision; // adds a new passkey
+const opened = { decisionId: addCard.id };
 const EXISTS = 'This device already has a passkey for this site. Use another device or a security key.';
-const STALE = 'This took too long, or the card changed. No passkey was made. Start again with Add a passkey.';
 const WAITING = 'A passkey change is already waiting for Face ID on Today. Approve it there before you remove one.';
 const MAKE = 'Make the passkey';
 
 // Times are relative to now, so now is fixed: 12:00 on 10 December.
-let cardOpen = false; // the card is in Today only after the server has opened it
+let openCard: DecisionCard | undefined; // the card is in Today only after the server has opened it
 beforeEach(() => {
-  cardOpen = false;
+  openCard = undefined;
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date('2026-12-10T12:00:00Z'));
   vi.mocked(registerPasskey).mockReset();
-  vi.mocked(approveWithPasskey).mockReset().mockImplementation(async () => { cardOpen = false; return 'done'; }); // an approval closes the card
+  vi.mocked(approveWithPasskey).mockReset().mockImplementation(async () => { openCard = undefined; return 'done'; }); // an approval closes the card
 });
 
 // What the server does when it opens a card: it answers Opened, and the card is in Today.waiting from then on.
-const serverOpens = async () => { cardOpen = true; return { ...opened }; };
+const serverOpens = async () => { openCard = card; return { decisionId: card.id }; };
+const addOpens = async () => { openCard = addCard; return { ...opened }; };
 const withCard = (overrides: Partial<Api> = {}) =>
   fakeApi({
-    today: async () => ({ ...structuredClone(fixtures.today), waiting: cardOpen ? [structuredClone(card)] : [] }),
+    today: async () => ({ ...structuredClone(fixtures.today), waiting: openCard ? [structuredClone(openCard)] : [] }),
     removePasskey: serverOpens,
     ...overrides,
   });
 const removeButton = (p: typeof phone) => screen.findByRole('button', { name: `Remove ${p.name}` });
 const approve = () => screen.findByRole('button', { name: /^Approve with/ });
-const makeButton = () => screen.findByRole('button', { name: MAKE }) as Promise<HTMLButtonElement>;
 const nameField = () => screen.findByLabelText('Name this passkey') as Promise<HTMLInputElement>;
 const addButton = () => screen.getByRole('button', { name: 'Add a passkey' }) as HTMLButtonElement;
 const callsOf = (api: { calls: { name: string; args: unknown[] }[] }, name: string) => api.calls.filter((c) => c.name === name);
@@ -94,7 +95,7 @@ describe('Remove', () => {
   });
   it('after Face ID the list is loaded again, and the passkey that is gone is said to be removed', async () => {
     let gone = false;
-    vi.mocked(approveWithPasskey).mockImplementation(async () => { gone = true; cardOpen = false; return 'done'; });
+    vi.mocked(approveWithPasskey).mockImplementation(async () => { gone = true; openCard = undefined; return 'done'; });
     const { api } = renderWithApp(<Passkeys />, { api: withCard({ passkeys: async () => structuredClone(gone ? [phone] : fixtures.passkeys) }) });
     fireEvent.click(await removeButton(laptop));
     fireEvent.click(await approve());
@@ -127,20 +128,19 @@ describe('Remove', () => {
     fireEvent.click(await removeButton(laptop));
     fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
     await screen.findByText(WAITING);
-    cardOpen = false; // approved on Today, or closed by the server
+    openCard = undefined; // approved on Today, or closed by the server
     await act(() => grabApp().reloadToday());
     expect(screen.queryByText(WAITING)).toBeNull();
     for (const k of fixtures.passkeys) expect((await removeButton(k) as HTMLButtonElement).disabled).toBe(false);
   });
   it('a passkey change that was waiting before the page opened turns Remove off too', async () => {
-    cardOpen = true;
+    openCard = card;
     renderWithApp(<Passkeys />, { api: withCard() });
     expect(await screen.findByText(WAITING)).toBeTruthy();
     for (const k of fixtures.passkeys) expect((await removeButton(k) as HTMLButtonElement).disabled).toBe(true);
   });
   it('a waiting card that adds a passkey does not: only a removal could take a second one', async () => {
-    const add = { ...structuredClone(card), id: 22, title: 'Add the passkey "Alex\'s iPad"', passkeyChange: 'add' as const };
-    renderWithApp(<Passkeys />, { api: fakeApi({ today: async () => ({ ...structuredClone(fixtures.today), waiting: [add] }) }) });
+    renderWithApp(<Passkeys />, { api: fakeApi({ today: async () => ({ ...structuredClone(fixtures.today), waiting: [structuredClone(addCard)] }) }) });
     await screen.findByText(phone.name);
     await waitFor(() => expect(grabApp().today?.waiting).toHaveLength(1)); // Today has the add card
     expect(screen.queryByText(WAITING)).toBeNull();
@@ -187,42 +187,67 @@ describe('Remove', () => {
 });
 
 describe('Add', () => {
-  const deadline = '12:02:00'; // 2 minutes after the approval, which the tests give at 12:00:00
-  // The owner types a name, the server opens the card, Face ID approves it. The passkey is not made yet.
-  async function approvedCard() {
-    vi.mocked(registerPasskey).mockImplementationOnce(serverOpens);
-    const view = renderWithApp(<Passkeys />, { api: withCard() });
-    await typeName('Security key');
+  const NOT_ACCEPTED = 'The passkey was not accepted, or it took too long. No passkey was added. Start again with Add a passkey.';
+  const ALREADY = 'This passkey was already added, or its card waited too long and closed. Check the list. If it is not there, start again with Add a passkey.';
+  const BAD_NAME = 'That name was not accepted. Try another name.';
+  const CLOSED = 'That card closed before it was approved. No passkey was added. Start again with Add a passkey.';
+  const NAME = "Alex's iPad";
+  const ipad: PasskeyView = { id: 3, name: NAME, addedAt: '2026-12-10T12:00:00Z', addedHow: 'face_id', lastUsedAt: null };
+  let added = false; // Face ID on the add card has activated the new passkey
+  beforeEach(() => {
+    added = false;
+    vi.mocked(approveWithPasskey).mockImplementation(async () => { openCard = undefined; added = true; return 'done'; });
+  });
+  const withAdd = (overrides: Partial<Api> = {}) => withCard({ passkeys: async () => structuredClone(added ? [...fixtures.passkeys, ipad] : fixtures.passkeys), ...overrides });
+  // The owner types a name and taps Add; the ceremony made the passkey and the server opened its card.
+  async function tapAdd(api = withAdd()) {
+    vi.mocked(registerPasskey).mockImplementationOnce(addOpens);
+    const view = renderWithApp(<Passkeys />, { api });
+    await typeName(NAME);
     fireEvent.click(addButton());
-    fireEvent.click(await approve());
     return view;
   }
 
-  it('asks for Face ID first; the approval alone makes nothing, the tap on Make the passkey does', async () => {
-    const { api } = await approvedCard();
-    vi.mocked(registerPasskey).mockResolvedValueOnce('done');
-    const make = await makeButton();
-    expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1); // Safari wants a tap for the prompt, so nothing starts by itself
-    expect(registerCall(0)).toEqual([api, { name: 'Security key' }]);
-    expect(vi.mocked(approveWithPasskey)).toHaveBeenCalledWith(api, card.id);
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(screen.getByText(`Approved. Make the passkey on this device before ${deadline}.`).getAttribute('role')).toBe('status');
-    expect(document.activeElement).toBe(make); // the next tap is the one that matters
-    fireEvent.click(make);
-    await waitFor(() => expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(2));
-    expect(registerCall(1)).toEqual([api, { name: 'Security key', decisionId: card.id }]);
+  it('one tap starts the ceremony with the name, and the card the server opens is the sheet', async () => {
+    const { api } = await tapAdd();
+    expect(await screen.findByRole('dialog', { name: addCard.title })).toBeTruthy();
+    expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1);
+    expect(registerCall(0)).toEqual([api, { name: NAME }]); // no decision, no token
+    expect(vi.mocked(approveWithPasskey)).not.toHaveBeenCalled(); // opening the card is not an approval
   });
-  it('then says the passkey was added, empties the name, drops the button and loads the list again', async () => {
-    const { api } = await approvedCard();
+  it('Face ID on the card adds the passkey: the list is loaded again with it, with no second ceremony and no Make the passkey button', async () => {
+    const { api } = await tapAdd();
+    fireEvent.click(await approve());
+    expect(await screen.findByText(NAME)).toBeTruthy(); // in the list
+    expect(screen.getByText('Passkey added.').getAttribute('role')).toBe('status');
+    expect(vi.mocked(approveWithPasskey)).toHaveBeenCalledWith(api, addCard.id);
+    expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1); // the ceremony was the tap, and nothing else asks for one
+    expect(screen.queryByRole('button', { name: MAKE })).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect((await nameField()).value).toBe('');
+    expect(callsOf(api, 'passkeys').length).toBe(2);
+    expect(addButton().disabled).toBe(true); // empty name
+  });
+  it('claims nothing when the approved passkey is not on the list', async () => {
+    vi.mocked(approveWithPasskey).mockImplementation(async () => { openCard = undefined; return 'done'; }); // nothing was activated
+    await tapAdd();
+    fireEvent.click(await approve());
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.queryByText('Passkey added.')).toBeNull();
+    expect(screen.queryByText(NAME)).toBeNull();
+  });
+  it('an answer with no card (the passkey is active already) says it was added, empties the name and loads the list again', async () => {
     vi.mocked(registerPasskey).mockResolvedValueOnce('done');
-    fireEvent.click(await makeButton());
+    const { api } = renderWithApp(<Passkeys />);
+    await typeName(NAME);
+    fireEvent.click(addButton());
     expect(await screen.findByText('Passkey added.')).toBeTruthy();
     expect((await nameField()).value).toBe('');
     expect(callsOf(api, 'passkeys').length).toBe(2);
-    expect(screen.queryByRole('button', { name: MAKE })).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
   it('the name is needed: a blank or space-only name leaves Add off, and the name is sent without its spaces', async () => {
-    vi.mocked(registerPasskey).mockResolvedValue('done');
+    vi.mocked(registerPasskey).mockResolvedValue('cancelled');
     renderWithApp(<Passkeys />);
     await screen.findByText(phone.name);
     expect(addButton().disabled).toBe(true);
@@ -237,185 +262,104 @@ describe('Add', () => {
     renderWithApp(<Passkeys />);
     expect((await nameField()).maxLength).toBe(64);
   });
-  it('Not now on the card makes no passkey, and leaves the name as it was', async () => {
-    vi.mocked(registerPasskey).mockImplementationOnce(serverOpens);
-    renderWithApp(<Passkeys />, { api: withCard() });
-    await typeName('Security key');
-    fireEvent.click(addButton());
+  it('Not now makes nothing more: the name stays, the card stays on Today, and Add works again', async () => {
+    await tapAdd();
     fireEvent.click(await screen.findByRole('button', { name: 'Not now' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(approveWithPasskey)).not.toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: MAKE })).toBeNull();
-    expect((await nameField()).value).toBe('Security key');
+    expect(screen.queryByText(CLOSED)).toBeNull(); // the card is still waiting: it did not close
+    expect((await nameField()).value).toBe(NAME);
     expect(addButton().disabled).toBe(false);
+    await waitFor(() => expect(grabApp().today?.waiting.map((d) => d.id)).toContain(addCard.id));
   });
-  it('turns the buttons off while the prompt is open, and on again when it ends', async () => {
-    const prompt = pending<'done'>();
-    await approvedCard();
-    vi.mocked(registerPasskey).mockReturnValueOnce(prompt.promise);
-    const make = await makeButton();
-    expect(make.disabled).toBe(false);
-    fireEvent.click(make);
-    await waitFor(() => expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(2));
-    expect(addButton().disabled).toBe(true); // a second prompt would cancel this one
-    expect(make.disabled).toBe(true);
-    for (const k of fixtures.passkeys) expect((await removeButton(k) as HTMLButtonElement).disabled).toBe(true);
-    prompt.settle('done');
-    await screen.findByText('Passkey added.');
-    for (const k of fixtures.passkeys) expect((await removeButton(k) as HTMLButtonElement).disabled).toBe(false);
-    await typeName('Another');
-    expect(addButton().disabled).toBe(false);
-  });
-  it('turns the buttons off from the first tap, while the server opens the card', async () => {
-    const options = pending<{ decisionId: number }>();
-    vi.mocked(registerPasskey).mockReturnValueOnce(options.promise);
-    renderWithApp(<Passkeys />, { api: withCard() });
-    await typeName('Security key');
-    fireEvent.click(addButton());
-    expect(addButton().disabled).toBe(true);
-    fireEvent.click(addButton()); // a second tap does nothing
+  it('a card that closed before the approval says no passkey was added and to start again', async () => {
+    vi.mocked(approveWithPasskey).mockImplementation(async () => { openCard = undefined; return 'stale'; }); // the server closed it: 409
+    await tapAdd();
+    fireEvent.click(await approve());
+    expect(await screen.findByRole('heading', { name: 'This card has closed.' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect((await screen.findByRole('alert')).textContent).toBe(CLOSED);
+    expect(screen.queryByRole('dialog')).toBeNull();
     expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1);
-    expect((await removeButton(phone) as HTMLButtonElement).disabled).toBe(true);
-    void serverOpens();
-    options.settle(opened);
-    expect(await screen.findByRole('dialog', { name: card.title })).toBeTruthy();
-  });
-  it('does not take a second submit while the prompt is open, from Enter or anywhere else', async () => {
-    const prompt = pending<'done'>();
-    await approvedCard();
-    vi.mocked(registerPasskey).mockReturnValueOnce(prompt.promise);
-    fireEvent.click(await makeButton());
-    await waitFor(() => expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(2));
-    fireEvent.submit((await nameField()).form!);
-    expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(2);
-    prompt.settle('done');
-    await screen.findByText('Passkey added.');
-  });
-  it('starting again drops the old approval: its button goes, and a new card opens', async () => {
-    await approvedCard();
-    await makeButton();
-    vi.mocked(registerPasskey).mockImplementationOnce(serverOpens);
-    fireEvent.click(addButton());
-    expect(await screen.findByRole('dialog', { name: card.title })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: MAKE })).toBeNull();
-    expect(registerCall(1)[1]).toEqual({ name: 'Security key' }); // a first call again, not the old decisionId
+    expect(addButton().disabled).toBe(false);
   });
 
-  describe('the 2 minutes run from the approval', () => {
-    it('the button goes away when they are up, and the page says to start again', async () => {
-      const timers = vi.spyOn(globalThis, 'setTimeout');
-      await approvedCard();
-      await makeButton();
-      const run = timers.mock.calls.find(([, ms]) => ms === 120_000); // set when the card was approved, for what was left
-      expect(run).toBeTruthy();
-      vi.setSystemTime(new Date('2026-12-10T12:02:00Z'));
-      act(() => (run![0] as () => void)());
-      expect(screen.queryByRole('button', { name: MAKE })).toBeNull();
-      expect(screen.getByText(STALE).getAttribute('role')).toBe('alert');
-      expect(addButton().disabled).toBe(false);
-      timers.mockRestore();
-    });
-    it('a tap later in the window leaves less of it: the line names the end, not 2 minutes from the cancel', async () => {
-      await approvedCard();
-      vi.mocked(registerPasskey).mockResolvedValueOnce('cancelled');
-      const make = await makeButton();
-      vi.setSystemTime(new Date('2026-12-10T12:01:30Z'));
-      fireEvent.click(make);
-      const line = await screen.findByText(/was cancelled\. No passkey was made\./);
-      expect(line.textContent).toMatch(/You can try again until 12:02:00\.$/);
-      expect(line.textContent).not.toMatch(/within|12:03:30/);
-      expect(line.getAttribute('role')).toBe('status'); // not an alert
-      expect((await makeButton()).disabled).toBe(false);
-    });
-    it('Make the passkey after a cancel uses the same approval, with no new Face ID card', async () => {
-      await approvedCard();
-      vi.mocked(registerPasskey).mockResolvedValueOnce('cancelled').mockResolvedValueOnce('done');
-      fireEvent.click(await makeButton());
-      await screen.findByText(/was cancelled/);
-      fireEvent.click(await makeButton());
-      await waitFor(() => expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(3));
-      expect(registerCall(2)[1]).toEqual({ name: 'Security key', decisionId: card.id });
-      expect(await screen.findByText('Passkey added.')).toBeTruthy();
-      expect(vi.mocked(approveWithPasskey)).toHaveBeenCalledTimes(1);
-    });
-    it('a prompt cancelled after the window has closed offers no button, and says to start again', async () => {
+  describe('while a call or a prompt is pending', () => {
+    it('turns the buttons off from the first tap, and on again when the owner cancels the prompt', async () => {
       const prompt = pending<'cancelled'>();
-      await approvedCard();
       vi.mocked(registerPasskey).mockReturnValueOnce(prompt.promise);
-      fireEvent.click(await makeButton());
-      await waitFor(() => expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(2));
-      vi.setSystemTime(new Date('2026-12-10T12:03:00Z'));
+      renderWithApp(<Passkeys />);
+      await typeName(NAME);
+      fireEvent.click(addButton());
+      expect(addButton().disabled).toBe(true); // a second prompt would cancel this one
+      expect((await nameField()).disabled).toBe(true);
+      for (const k of fixtures.passkeys) expect((await removeButton(k) as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.click(addButton()); // a second tap does nothing
+      fireEvent.submit((await nameField()).form!); // nor does Enter
+      expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1);
       prompt.settle('cancelled');
-      expect((await screen.findByText(STALE)).getAttribute('role')).toBe('alert');
-      expect(screen.queryByRole('button', { name: MAKE })).toBeNull();
+      await screen.findByText(/was cancelled\./);
+      expect(addButton().disabled).toBe(false);
+      for (const k of fixtures.passkeys) expect((await removeButton(k) as HTMLButtonElement).disabled).toBe(false);
+    });
+    it('keeps them off while the card is open, and on after Not now', async () => {
+      await tapAdd();
+      await screen.findByRole('dialog', { name: addCard.title });
+      expect(addButton().disabled).toBe(true);
+      for (const k of fixtures.passkeys) expect((await removeButton(k) as HTMLButtonElement).disabled).toBe(true);
+      fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(addButton().disabled).toBe(false);
     });
   });
 
-  describe('when the second prompt does not finish', () => {
-    // `second` is what the prompt ends with, after the owner approved the card and tapped Make the passkey.
-    async function approved(second: unknown) {
-      const view = await approvedCard();
-      if (second instanceof Error) vi.mocked(registerPasskey).mockRejectedValueOnce(second);
-      else vi.mocked(registerPasskey).mockResolvedValueOnce(second as 'done');
-      fireEvent.click(await makeButton());
-      await waitFor(() => expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(2));
+  describe('when the passkey is not made', () => {
+    // `end` is what registerPasskey ends with: an answer, or an error to throw.
+    async function ends(end: unknown) {
+      if (end instanceof Error) vi.mocked(registerPasskey).mockRejectedValueOnce(end);
+      else vi.mocked(registerPasskey).mockResolvedValueOnce(end as 'cancelled');
+      const view = renderWithApp(<Passkeys />);
+      await typeName('Security key');
+      fireEvent.click(addButton());
       return view;
     }
-    it('stale says the approval ran out and to start again, keeps the name, and drops the button', async () => {
-      await approved('stale');
-      const line = await screen.findByText(STALE);
-      expect(line.getAttribute('role')).toBe('alert');
-      expect(screen.queryByRole('button', { name: MAKE })).toBeNull(); // the old card is no good
+    it.each([
+      ['a 422: the options were used, expired or from another session', new ApiError('refused', 422), NOT_ACCEPTED],
+      ['a 409: already added, or the card closed after the limit', new ApiError('stale', 409), ALREADY],
+      ['a 400: a bad name', new ApiError('refused', 400), BAD_NAME],
+      ['locked down', new ApiError('refused', 423), 'The site is locked down. No passkey was made.'],
+      ['no answer', new ApiError('down', 0), 'The machine does not answer. Check Today before you try again.'],
+      ['a passkey this device already has', browserError('InvalidStateError'), EXISTS],
+    ])('%s: says so in plain words, keeps the name, and Add works again', async (_, error, line) => {
+      const { api } = await ends(error);
+      expect((await screen.findByRole('alert')).textContent).toBe(line);
+      expect(screen.queryByText(/previously registered/)).toBeNull(); // not the browser's own words
       expect((await nameField()).value).toBe('Security key');
       expect(addButton().disabled).toBe(false);
-    });
-    it('a 422, the contract\'s answer to an approval that is expired or not given, says the same', async () => {
-      const { api } = await approved(new ApiError('refused', 422));
-      expect((await screen.findByText(STALE)).getAttribute('role')).toBe('alert');
-      expect(screen.queryByText(/was not accepted/)).toBeNull();
       expect(screen.queryByRole('button', { name: MAKE })).toBeNull();
-      await waitFor(() => expect(callsOf(api, 'passkeys').length).toBe(2));
+      await waitFor(() => expect(callsOf(api, 'passkeys').length).toBe(2)); // the list is loaded again, in case it was added
     });
-    it('a passkey this device already has is said in plain words, and the approval can still be used', async () => {
-      await approved(browserError('InvalidStateError'));
-      expect((await screen.findByRole('alert')).textContent).toBe(EXISTS);
-      expect(screen.queryByText(/previously registered/)).toBeNull(); // not the browser's own words
-      expect((await makeButton()).disabled).toBe(false); // pick another device or a key in the prompt
+    it('a 401 makes the site look at Today again, so the shell can show sign-in', async () => {
+      const { api } = await ends(new ApiError('signed-out', 401));
+      await screen.findByRole('alert');
+      await waitFor(() => expect(callsOf(api, 'today').length).toBeGreaterThan(1));
+    });
+    it('a cancelled prompt is a plain line, not an alert, and no card opens', async () => {
+      await ends('cancelled');
+      const line = await screen.findByText(/was cancelled\. No passkey was made\./);
+      expect(line.getAttribute('role')).toBe('status');
+      expect(line.textContent).not.toContain('try again');
+      expect(screen.queryByRole('dialog')).toBeNull();
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(vi.mocked(approveWithPasskey)).not.toHaveBeenCalled();
       expect(addButton().disabled).toBe(false);
     });
-    it('any other error says no passkey was made, and the list is loaded again in case it was', async () => {
-      const { api } = await approved(new ApiError('down', 0));
-      expect((await screen.findByRole('alert')).textContent).toBe('The machine does not answer. Check Today before you try again.');
-      await waitFor(() => expect(callsOf(api, 'passkeys').length).toBe(2));
-    });
     it('a browser that has no passkeys says so', async () => {
-      await approved('unsupported');
+      await ends('unsupported');
       expect((await screen.findByRole('alert')).textContent).toBe('This browser cannot use passkeys. Open the site in Safari or Chrome on your phone.');
     });
-  });
-  it('cancelled before any card opened is also just a line', async () => {
-    vi.mocked(registerPasskey).mockResolvedValueOnce('cancelled');
-    renderWithApp(<Passkeys />);
-    await typeName('Security key');
-    fireEvent.click(addButton());
-    const line = await screen.findByText(/was cancelled\. No passkey was made\./);
-    expect(line.getAttribute('role')).toBe('status');
-    expect(line.textContent).not.toContain('try again'); // there is no approval to reuse
-    expect(screen.queryByRole('button', { name: MAKE })).toBeNull();
-  });
-  it('a refusal while asking for the card says no passkey was made', async () => {
-    vi.mocked(registerPasskey).mockRejectedValueOnce(new ApiError('refused', 423));
-    renderWithApp(<Passkeys />);
-    await typeName('Security key');
-    fireEvent.click(addButton());
-    expect((await screen.findByRole('alert')).textContent).toBe('The site is locked down. No passkey was made.');
-  });
-  it('a 422 while asking for the card is a passkey that was not accepted, and still no passkey was made', async () => {
-    vi.mocked(registerPasskey).mockRejectedValueOnce(new ApiError('refused', 422));
-    renderWithApp(<Passkeys />);
-    await typeName('Security key');
-    fireEvent.click(addButton());
-    expect((await screen.findByRole('alert')).textContent).toBe('Your passkey was not accepted. No passkey was made.');
   });
 });
 

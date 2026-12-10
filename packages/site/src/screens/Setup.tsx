@@ -42,8 +42,8 @@ export function Setup({ token }: { token: string }) {
     try {
       const result = await registerPasskey(api, { name: asked, setupToken: token });
       if (result === 'done') return setMade(true);
-      // A setup link gets the prompt at once. A card to approve, or a moved card, means the server did not take the link.
-      setSaid(typeof result === 'object' || result === 'stale' ? EXPIRED : notDone(result));
+      // A setup link makes the passkey at once. A card to approve means the server did not take the link; a 409 is thrown, and lineFor says EXPIRED.
+      setSaid(typeof result === 'object' ? EXPIRED : notDone(result));
     } catch (e) {
       setSaid(lineFor(e));
     }

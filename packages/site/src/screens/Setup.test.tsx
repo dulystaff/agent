@@ -102,8 +102,8 @@ it('a used link answers 422, the contract\'s proof refusal, and says the same', 
   expect(await screen.findByText(EXPIRED)).toBeTruthy();
   expect(screen.queryByText(/was not accepted\. No passkey/)).toBeNull();
 });
-it('a link the server calls stale says the same', async () => {
-  vi.mocked(registerPasskey).mockResolvedValue('stale');
+it('a link the server calls stale (409) says the same', async () => {
+  vi.mocked(registerPasskey).mockRejectedValue(new ApiError('stale', 409)); // registerPasskey throws a 409, it is no outcome
   renderWithApp(<Setup token="old" />);
   make();
   expect(await screen.findByText(EXPIRED)).toBeTruthy();
