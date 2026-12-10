@@ -50,6 +50,9 @@ export const TERMS_MAX_REDIRECTS = 5; // a terms page may redirect this many tim
 export const TERMS_LINE_CHARS = 300; // a listed line in a terms_changed notice is cut at this length
 export const TERMS_MAX_BYTES = 2 * 1024 * 1024; // the most bytes of one terms page body; a larger one fails the fetch
 
+// Task 12: the ledger copy
+export const LEDGER_BEHIND_NOTICE_MS = 15 * 60_000; // proposed: when LedgerCopy.behindSince() is this old, the startup task raises a notice
+
 // Task 17: the task queue
 export const REPORT_MAX_BYTES = 64 * 1024; // the most bytes a session's report may hold; a longer one fails its step, and only this much of it is kept
 export const DIRECTIONS_MAX = 3; // the designer proposes 1 to this many directions
