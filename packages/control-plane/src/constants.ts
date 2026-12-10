@@ -49,3 +49,10 @@ export const TERMS_DIFF_LINES = 20; // the most added lines, and the most remove
 export const TERMS_MAX_REDIRECTS = 5; // a terms page may redirect this many times, each hop over https
 export const TERMS_LINE_CHARS = 300; // a listed line in a terms_changed notice is cut at this length
 export const TERMS_MAX_BYTES = 2 * 1024 * 1024; // the most bytes of one terms page body; a larger one fails the fetch
+
+// Task 17: the task queue
+export const REPORT_MAX_BYTES = 64 * 1024; // the most bytes a session's report may hold; a longer one fails its step, and only this much of it is kept
+export const DIRECTIONS_MAX = 3; // the designer proposes 1 to this many directions
+export const PLAN_WEEK_MS = 7 * DAY_MS; // the plan's weekly limit window, for pacing
+export const TASK_TITLE_MAX = 80; // a task's title (the plan's, or before it the first line of your words) is cut at this length
+export const RUNNER_TEXT_MAX = 500; // a check's detail, a progress target or a session ID from the runner is cut at this length
