@@ -1,5 +1,5 @@
 import type { DecisionCard, Signal } from '@dulystaff/contract';
-import { useId, useState } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { httpsOnly, passkeyLabel } from '../format';
 import { approveWithPasskey, type PasskeyOutcome } from '../passkey';
 import { useApp } from '../store';
@@ -9,13 +9,29 @@ import { failed, Sheet } from './Sheet';
 const MARK: Record<Signal, string> = { pass: 'm-ok', fail: '', pending: 'm-run', skipped: 'm-todo' };
 type Said = { text: string; alert?: boolean };
 
+// The cards whose Face ID prompt is open. It lives outside the component: the owner can close the sheet mid-prompt, and a new
+// sheet for the same card must not start a second prompt, which would cancel the first.
+const prompting = new Set<number>();
+const watchers = new Set<() => void>();
+function setPrompting(id: number, on: boolean) {
+  if (on) prompting.add(id); else prompting.delete(id);
+  for (const watcher of [...watchers]) watcher();
+}
+const watch = (watcher: () => void) => { watchers.add(watcher); return () => void watchers.delete(watcher); };
+
 // What the owner sees before Face ID: what will happen, why it waits, each signal, the risk, the cost and the undo.
 // The Face ID button comes last, so the evidence is read first. There is no Reject: "Not now" leaves the card as it is.
 export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: DecisionCard; onClose(): void; onApproved(): void }) {
   const { api, reloadToday } = useApp();
   const titleId = useId();
-  const [pending, setPending] = useState(false); // a Face ID prompt is open: a second one would cancel the first
   const [said, setSaid] = useState<Said>();
+  const [approved, setApproved] = useState(false);
+  const promptOpen = useSyncExternalStore(watch, () => decision !== undefined && prompting.has(decision.id));
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   if (!decision) {
     return (
@@ -29,6 +45,7 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
   const label = passkeyLabel(navigator.userAgent, navigator.maxTouchPoints);
   const head = decision.head?.slice(0, 7);
   const passes = decision.evidence.filter((s) => s.result === 'pass').length;
+  const failedChecks = decision.evidence.some((s) => s.result === 'fail'); // red means a failure, not a step that is skipped or still running
   const links = decision.links.flatMap((l) => { const href = httpsOnly(l.url); return href ? [{ label: l.label, href }] : []; });
   const where = [decision.taskId !== null && `Task #${decision.taskId}`, head && `head ${head}`].filter(Boolean).join(', ');
 
@@ -39,18 +56,30 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
   };
 
   async function approve() {
-    setPending(true);
+    setPrompting(id, true); // the button is disabled from here on, in every sheet for this card
     setSaid(undefined);
+    let outcome: PasskeyOutcome | undefined;
     try {
-      const outcome = await approveWithPasskey(api, id);
-      if (outcome === 'done') return onApproved(); // stays disabled: the card is closing
-      if (outcome === 'stale') void reloadToday(); // the card the owner reads next is the new one
-      setSaid(outcomes[outcome]);
+      outcome = await approveWithPasskey(api, id);
     } catch (e) {
-      void reloadToday(); // a 423 or a 401 changes what the whole site shows
+      // A refusal means nothing was approved; a lost answer may hide an approval, so `failed` sends the owner to Today.
       setSaid({ text: failed(e, 'Nothing was approved.'), alert: true });
     }
-    setPending(false);
+    if (outcome === 'done') {
+      setApproved(true); // stays disabled: the card is closing
+      void reloadToday().then(() => setPrompting(id, false)); // the approved state must not depend on the caller
+      if (mounted.current) {
+        try {
+          onApproved();
+        } catch (e) {
+          console.error(e); // the caller's bug, not a failed approval
+        }
+      }
+      return;
+    }
+    if (outcome === undefined || outcome === 'stale') void reloadToday(); // a 423 or a 401 changes what the whole site shows
+    if (outcome) setSaid(outcomes[outcome]);
+    setPrompting(id, false);
   }
 
   return (
@@ -62,7 +91,7 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
           {said && <p className={said.alert ? 'note' : 'fine'} role={said.alert ? 'alert' : 'status'}>{said.text}</p>}
           <div className="acts">
             <span className="flag">Sign here</span>
-            <button className="btn pri" disabled={pending} onClick={approve}><Icon name="face" />Approve with {label}</button>
+            <button className="btn pri" disabled={promptOpen || approved} onClick={approve}><Icon name="face" />Approve with {label}</button>
             <button className="btn quiet" onClick={onClose}>Not now</button>
           </div>
           <p className="fine">No deadline. If you do nothing, nothing happens.</p>
@@ -73,7 +102,7 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
         {where && <p className="fine">{where}</p>}
         <h2 id={titleId}>{decision.title}</h2>
         <p className="acts">
-          {decision.evidence.length > 0 && <span className={passes === decision.evidence.length ? 'st m-ok' : 'st bad'}>{passes} of {decision.evidence.length} checks pass</span>}
+          {decision.evidence.length > 0 && <span className={`st ${failedChecks ? 'bad' : passes === decision.evidence.length ? 'm-ok' : 'line'}`}>{passes} of {decision.evidence.length} checks pass</span>}
           {decision.undo && <span className="st line">{decision.undo}</span>}
           {decision.cost && <span className="st line">{decision.cost}</span>}
         </p>

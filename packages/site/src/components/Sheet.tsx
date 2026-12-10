@@ -30,8 +30,10 @@ export function Sheet({ labelledBy, onClose, children, footer }: { labelledBy: s
   );
 }
 
-// One plain line for a call that failed, then what did not happen: "The machine does not answer. The task was not stopped."
-export function failed(error: unknown, result: string): string {
+// One plain line for a call that failed. When the server (or Cloudflare) answered no, nothing happened, so say what did not:
+// "The site is locked down. The task was not stopped." With no answer or a server error the call may have run before the
+// answer was lost, so claim nothing and send the owner to Today.
+export function failed(error: unknown, notDone: string): string {
   const e = error instanceof ApiError ? error : undefined;
   const cause =
     e?.status === 423 ? 'The site is locked down.'
@@ -39,5 +41,6 @@ export function failed(error: unknown, result: string): string {
     : e?.kind === 'down' ? 'The machine does not answer.'
     : e?.kind === 'signed-out' ? 'You are signed out.'
     : 'Something went wrong.';
-  return `${cause} ${result}`;
+  const refused = e?.kind === 'refused' || e?.kind === 'signed-out' || e?.kind === 'access';
+  return `${cause} ${refused ? notDone : 'Check Today before you try again.'}`;
 }

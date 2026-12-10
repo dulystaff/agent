@@ -20,6 +20,23 @@ const card = fixtures.approval12;
 const open = (props: Partial<Parameters<typeof ApprovalSheet>[0]> = {}) =>
   renderWithApp(<ApprovalSheet decision={card} onClose={vi.fn()} onApproved={vi.fn()} {...props} />);
 
+// A Face ID prompt that stays open until the test settles it.
+function promptOpen() {
+  let finish!: (outcome: PasskeyOutcome) => void;
+  vi.mocked(approveWithPasskey).mockReturnValue(new Promise<PasskeyOutcome>((resolve) => { finish = resolve; }));
+  return (outcome: PasskeyOutcome) => finish(outcome);
+}
+// What opens and closes a sheet in the app: the caller keeps it mounted, and closes it on onClose.
+function Host({ decisions = [card], onApproved = vi.fn() }: { decisions?: (typeof card)[]; onApproved?: () => void }) {
+  const [shown, setShown] = useState(true);
+  return (
+    <>
+      {shown && decisions.map((d) => <ApprovalSheet key={d.id} decision={d} onClose={() => setShown(false)} onApproved={onApproved} />)}
+      <button onClick={() => setShown(true)}>Open the card again</button>
+    </>
+  );
+}
+
 describe('the approval sheet shows the evidence', () => {
   it('puts the evidence before the Face ID button', () => {
     open();
@@ -64,6 +81,20 @@ describe('the approval sheet shows the evidence', () => {
     expect(screen.getByText('CI').closest('li')!.textContent).toContain('pending');
     expect(screen.getByText('Designer').closest('li')!.textContent).toContain('skipped');
     expect(screen.getByText('0 of 2 checks pass')).toBeTruthy();
+  });
+  describe('the checks pill is red only when a signal failed', () => {
+    const evidence = (...results: ('pass' | 'fail' | 'pending' | 'skipped')[]) =>
+      results.map((result, i) => ({ name: `Signal ${i + 1}`, result, detail: '' }));
+    it.each([
+      ['every signal passed', evidence('pass', 'pass'), '2 of 2 checks pass', 'st m-ok'],
+      ['one was skipped', evidence('pass', 'skipped'), '1 of 2 checks pass', 'st line'],
+      ['one is still pending', evidence('pass', 'pending'), '1 of 2 checks pass', 'st line'],
+      ['one failed', evidence('pass', 'fail'), '1 of 2 checks pass', 'st bad'],
+      ['one failed and one was skipped', evidence('fail', 'skipped', 'pass'), '1 of 3 checks pass', 'st bad'],
+    ])('when %s', (_, signals, text, className) => {
+      open({ decision: { ...card, evidence: signals } });
+      expect(screen.getByText(text).className).toBe(className);
+    });
   });
   it('leaves out the sections that have no data', () => {
     open({ decision: fixtures.releaseDecision });
@@ -193,6 +224,74 @@ describe('approving with Face ID', () => {
     await waitFor(() => expect(approveButton().hasAttribute('disabled')).toBe(false));
     expect(vi.mocked(approveWithPasskey)).toHaveBeenCalledTimes(1);
   });
+  it('reloads Today when the approval is done, so the card does not depend on the caller', async () => {
+    vi.mocked(approveWithPasskey).mockResolvedValue('done');
+    const onApproved = vi.fn();
+    const { api } = open({ onApproved });
+    fireEvent.click(approveButton());
+    await waitFor(() => expect(onApproved).toHaveBeenCalledTimes(1));
+    expect(todayCalls(api)).toBe(2);
+  });
+  it('a caller that throws in onApproved is not a failed approval', async () => {
+    vi.mocked(approveWithPasskey).mockResolvedValue('done');
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const onApproved = vi.fn(() => { throw new Error('the caller broke'); });
+      open({ onApproved });
+      fireEvent.click(approveButton());
+      await waitFor(() => expect(logged).toHaveBeenCalledWith(new Error('the caller broke')));
+      expect(onApproved).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(screen.queryByText(/Nothing was approved/)).toBeNull();
+    } finally {
+      logged.mockRestore();
+    }
+  });
+  it('Not now stays live while the prompt is open, and onApproved is not called on a sheet that has closed', async () => {
+    const finish = promptOpen();
+    const onApproved = vi.fn();
+    const { api } = renderWithApp(<Host onApproved={onApproved} />);
+    fireEvent.click(approveButton());
+    fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    finish('done');
+    await waitFor(() => expect(todayCalls(api)).toBe(2)); // Today still reloads: the card was approved
+    expect(onApproved).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Open the card again' })); // and once Today has reloaded the card is free again
+    await waitFor(() => expect(approveButton().hasAttribute('disabled')).toBe(false));
+  });
+  it('Escape stays live while the prompt is open too', async () => {
+    const finish = promptOpen();
+    renderWithApp(<Host />);
+    fireEvent.click(approveButton());
+    fireEvent(screen.getByRole('dialog'), new Event('cancel', { cancelable: true }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    finish('cancelled');
+    fireEvent.click(screen.getByRole('button', { name: 'Open the card again' }));
+    await waitFor(() => expect(approveButton().hasAttribute('disabled')).toBe(false));
+  });
+  it('a second sheet for the same card, opened while the first prompt is open, has its button disabled', async () => {
+    const finish = promptOpen();
+    renderWithApp(<Host />);
+    fireEvent.click(approveButton());
+    fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Open the card again' }));
+    expect(approveButton().hasAttribute('disabled')).toBe(true);
+    fireEvent.click(approveButton());
+    expect(vi.mocked(approveWithPasskey)).toHaveBeenCalledTimes(1);
+    finish('cancelled');
+    await waitFor(() => expect(approveButton().hasAttribute('disabled')).toBe(false));
+  });
+  it('a prompt for one card does not disable the button of another card', async () => {
+    const finish = promptOpen();
+    renderWithApp(<Host decisions={[card, { ...card, id: 99 }]} />);
+    const [first, second] = screen.getAllByRole('button', { name: /^Approve with/ });
+    fireEvent.click(first!);
+    expect(first!.hasAttribute('disabled')).toBe(true);
+    expect(second!.hasAttribute('disabled')).toBe(false);
+    finish('cancelled');
+    await waitFor(() => expect(first!.hasAttribute('disabled')).toBe(false));
+  });
   it('stays disabled after approval, while the card closes', async () => {
     vi.mocked(approveWithPasskey).mockResolvedValue('done');
     const onApproved = vi.fn();
@@ -215,18 +314,34 @@ describe('approving with Face ID', () => {
     fireEvent.click(approveButton());
     expect((await screen.findByRole('alert')).textContent).toBe('Your passkey was not accepted. Nothing was approved.');
   });
-  it('says it when the machine does not answer', async () => {
+  // The server may have approved before the answer was lost, so these must not say that nothing was.
+  it('does not claim nothing was approved when the machine does not answer', async () => {
     vi.mocked(approveWithPasskey).mockRejectedValue(new ApiError('down', 502));
-    open();
+    const { api } = open();
     fireEvent.click(approveButton());
-    expect((await screen.findByRole('alert')).textContent).toBe('The machine does not answer. Nothing was approved.');
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toBe('The machine does not answer. Check Today before you try again.');
+    expect(alert.textContent).not.toContain('Nothing was approved');
+    await waitFor(() => expect(todayCalls(api)).toBe(2));
   });
-  it('says something went wrong for an error it does not know', async () => {
+  it('does not claim nothing was approved for an error it does not know', async () => {
     vi.mocked(approveWithPasskey).mockRejectedValue(new TypeError('boom'));
     open();
     fireEvent.click(approveButton());
-    expect((await screen.findByRole('alert')).textContent).toBe('Something went wrong. Nothing was approved.');
+    expect((await screen.findByRole('alert')).textContent).toBe('Something went wrong. Check Today before you try again.');
     expect(approveButton().hasAttribute('disabled')).toBe(false);
+  });
+  it('does not claim nothing was approved for a server error', async () => {
+    vi.mocked(approveWithPasskey).mockRejectedValue(new ApiError('server', 500));
+    open();
+    fireEvent.click(approveButton());
+    expect((await screen.findByRole('alert')).textContent).toBe('Something went wrong. Check Today before you try again.');
+  });
+  it('says nothing was approved when the server refused, and only then', async () => {
+    vi.mocked(approveWithPasskey).mockRejectedValue(new ApiError('signed-out', 401));
+    open();
+    fireEvent.click(approveButton());
+    expect((await screen.findByRole('alert')).textContent).toBe('You are signed out. Nothing was approved.');
   });
 });
 
@@ -323,9 +438,15 @@ describe('Stop', () => {
     const api = fakeApi({ stopTask: () => Promise.reject(new ApiError('down', 502)) });
     renderWithApp(<StopSheet taskId={13} title="Low-stock badge" onClose={onClose} />, { api });
     fireEvent.click(screen.getByRole('button', { name: 'Stop the task' }));
-    expect((await screen.findByRole('alert')).textContent).toBe('The machine does not answer. The task was not stopped.');
+    expect((await screen.findByRole('alert')).textContent).toBe('The machine does not answer. Check Today before you try again.');
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: 'Stop the task' }).hasAttribute('disabled')).toBe(false);
+  });
+  it('says the task was not stopped when the server refused', async () => {
+    const api = fakeApi({ stopTask: () => Promise.reject(new ApiError('refused', 423)) });
+    renderWithApp(<StopSheet taskId={13} title="Low-stock badge" onClose={vi.fn()} />, { api });
+    fireEvent.click(screen.getByRole('button', { name: 'Stop the task' }));
+    expect((await screen.findByRole('alert')).textContent).toBe('The site is locked down. The task was not stopped.');
   });
   it('sends one request for two quick taps', async () => {
     const { api } = renderWithApp(<StopSheet taskId={13} title="Low-stock badge" onClose={vi.fn()} />);
@@ -375,9 +496,15 @@ describe('Lock down', () => {
     const api = fakeApi({ lockdown: () => Promise.reject(new ApiError('down', 502)) });
     renderWithApp(<LockSheet onClose={onClose} />, { api });
     fireEvent.click(screen.getByRole('button', { name: 'Lock down' }));
-    expect((await screen.findByRole('alert')).textContent).toBe('The machine does not answer. Lock down did not happen.');
+    expect((await screen.findByRole('alert')).textContent).toBe('The machine does not answer. Check Today before you try again.');
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: 'Lock down' }).hasAttribute('disabled')).toBe(false);
+  });
+  it('says lock down did not happen when the server refused', async () => {
+    const api = fakeApi({ lockdown: () => Promise.reject(new ApiError('refused', 400)) });
+    renderWithApp(<LockSheet onClose={vi.fn()} />, { api });
+    fireEvent.click(screen.getByRole('button', { name: 'Lock down' }));
+    expect((await screen.findByRole('alert')).textContent).toBe('Something went wrong. Lock down did not happen.');
   });
   it('sends one request for two quick taps', async () => {
     const { api } = renderWithApp(<LockSheet onClose={vi.fn()} />);
