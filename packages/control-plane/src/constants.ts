@@ -49,3 +49,6 @@ export const TERMS_DIFF_LINES = 20; // the most added lines, and the most remove
 export const TERMS_MAX_REDIRECTS = 5; // a terms page may redirect this many times, each hop over https
 export const TERMS_LINE_CHARS = 300; // a listed line in a terms_changed notice is cut at this length
 export const TERMS_MAX_BYTES = 2 * 1024 * 1024; // the most bytes of one terms page body; a larger one fails the fetch
+
+// Task 11: the event stream
+export const SSE_BACKLOG_MAX_BYTES = 1024 * 1024; // the most bytes one stream may hold unsent; past it the stream ends with a reload (a full replay of EVENT_BUFFER events fits)
