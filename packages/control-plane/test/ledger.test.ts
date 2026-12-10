@@ -315,7 +315,7 @@ test('an append in a transaction that rolls back publishes nothing, and the next
   const seen: BusEvent[] = [];
   bus.subscribe((e) => seen.push(e));
   assert.throws(() => tx(db, () => { ledger.append(entry({ what: 'Merged PR #1 into main' })); throw new Error('x'); }), /x/);
-  assert.deepEqual(seen, []);
+  assert.equal(seen.length, 0);
   assert.equal(ledger.append(entry({ what: 'Merged PR #2 into main' })), 1);
   assert.deepEqual(seen.map((e) => (e.data as { what: string }).what), ['Merged PR #2 into main']); // the site never heard of the rolled-back one
 });
@@ -326,7 +326,7 @@ test('two appends in one transaction publish two events, and only after the comm
   bus.subscribe((e) => seen.push({ seq: (e.data as { seq: number }).seq, inTx: db.isTransaction }));
   tx(db, () => {
     ledger.append(entry()); ledger.append(entry());
-    assert.deepEqual(seen, []); // nothing has gone out while the transaction is open
+    assert.equal(seen.length, 0); // nothing has gone out while the transaction is open
   });
   assert.deepEqual(seen, [{ seq: 1, inTx: false }, { seq: 2, inTx: false }]); // in order, and the commit is done
 });
