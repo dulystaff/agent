@@ -31,16 +31,16 @@ const sha256 = (b: Uint8Array | string) => createHash('sha256').update(b).digest
 const UP = 0x01, UV = 0x04, AT = 0x40;
 
 // forged: signed by another key, under the registered passkey's credential ID. counter: the count to sign with, instead of the next one.
-// again: register the credential made before once more, instead of a new one.
-export interface Tamper { uv?: boolean; origin?: string; rpId?: string; unknownCredential?: boolean; forged?: boolean; crossOrigin?: boolean; counter?: number; again?: boolean }
+// again: register the credential made before once more, instead of a new one. id: register a new credential with this ID, for a known key code.
+export interface Tamper { uv?: boolean; origin?: string; rpId?: string; unknownCredential?: boolean; forged?: boolean; crossOrigin?: boolean; counter?: number; again?: boolean; id?: Buffer }
 interface Credential { id: Buffer; key: KeyObject; counter: number; cose: Buffer; userHandle?: string }
 
-function newCredential(): Credential {
+function newCredential(id: Buffer = randomBytes(16)): Credential {
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const { x, y } = publicKey.export({ format: 'jwk' });
   // COSE EC2 key: kty 2, alg -7 (ES256), crv 1 (P-256), x, y
   const cose = cbor(new Map<number, Cbor>([[1, 2], [3, -7], [-1, 1], [-2, Buffer.from(x!, 'base64url')], [-3, Buffer.from(y!, 'base64url')]]));
-  return { id: randomBytes(16), key: privateKey, counter: 0, cose };
+  return { id, key: privateKey, counter: 0, cose };
 }
 
 // A software passkey: P-256, attestation "none", user present and user verified unless told otherwise. It ignores
@@ -52,7 +52,7 @@ export function softAuthenticator({ origin, rpId }: { origin: string; rpId: stri
   const flags = (o: Tamper) => UP | (o.uv === false ? 0 : UV);
   return {
     register(options: WebAuthnJSON, o: Tamper = {}): WebAuthnJSON {
-      const c = o.again && cred ? cred : newCredential();
+      const c = o.again && cred ? cred : newCredential(o.id);
       cred = { ...c, userHandle: (options['user'] as { id: string }).id };
       const authData = Buffer.concat([sha256(o.rpId ?? rpId), Buffer.from([flags(o) | AT]), Buffer.alloc(4), Buffer.alloc(16), Buffer.from([0, c.id.length]), c.id, c.cose]);
       return {
@@ -93,7 +93,7 @@ export async function passkeyWorld(db: Db = tempDb()) {
   const logged: { level: string; msg: string; fields?: Record<string, unknown> }[] = [];
   const log: Log = { info: (msg, fields) => logged.push({ level: 'info', msg, fields }), warn: (msg, fields) => logged.push({ level: 'warn', msg, fields }),
     error: (msg, fields) => logged.push({ level: 'error', msg, fields }) };
-  const passkeys = createPasskeys({ db, config, decisions, ledger, clock, notices, log });
+  const passkeys = createPasskeys({ db, config, decisions, ledger, clock, notices, log, bus });
   const sessions = createSessions({ db, config, passkeys, clock });
   const live: { head: Sha | null; reads: number; onRead?: () => void } = { head: null, reads: 0 }; // what GitHub says the PR head is now
   const step = createStepUp({ db, config, decisions, passkeys, clock, liveHead: async () => { live.reads++; live.onRead?.(); return live.head; } });
@@ -110,5 +110,5 @@ export async function passkeyWorld(db: Db = tempDb()) {
   const { sessionId: sid, setCookie } = await signIn(auth);
   const faceId = async (id: number, a: SoftAuthenticator = auth) => step.approve(id, { response: a.sign(await step.challenge(id, sid)) }, sid);
   const count = (table: 'passkeys' | 'sessions' | 'approvals' | 'receipts' | 'decisions') => Number(db.prepare(`SELECT count(*) n FROM ${table}`).get()!['n']);
-  return { db, clock, ledger, decisions, config, notices, logged, passkeys, sessions, step, live, auth, phone, sid, setCookie, addWithLink, addLater, signIn, faceId, count };
+  return { db, clock, bus, ledger, decisions, config, notices, logged, passkeys, sessions, step, live, auth, phone, sid, setCookie, addWithLink, addLater, signIn, faceId, count };
 }

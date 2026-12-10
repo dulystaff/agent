@@ -50,15 +50,44 @@ test('a Face ID approval is recorded once and runs the handler', async () => {
   assert.equal(key['last_used_at'], new Date(w.clock.now()).toISOString());
 });
 
-test("the challenge is the hash of the card's nonce and its action hash, for the active passkeys, with user verification required", async () => {
+test("the challenge is the hash of a nonce and the card's action hash, for the active passkeys, with user verification required; the approval keeps that nonce", async () => {
   const opts = await w.step.challenge(id, w.sid);
-  const row = w.decisions.get(id)!;
-  const bound = createHash('sha256').update(Buffer.from(row.nonce, 'base64url')).update(Buffer.from(row.action_hash, 'hex')).digest('base64url');
-  assert.equal(opts['challenge'], bound);
   assert.equal(opts['rpId'], RP_ID);
   assert.equal(opts['userVerification'], 'required');
   const credential = String(w.db.prepare('SELECT credential_id FROM passkeys WHERE id = ?').get(w.phone.id)!['credential_id']);
   assert.deepEqual((opts['allowCredentials'] as { id: string }[]).map((c) => c.id), [credential]);
+  await approve(id, w.auth.sign(opts));
+  const a = w.db.prepare('SELECT nonce, action_hash FROM approvals WHERE decision = ?').get(id)!;
+  assert.equal(a['action_hash'], w.decisions.get(id)!.action_hash);
+  const bound = createHash('sha256').update(Buffer.from(String(a['nonce']), 'base64url')).update(Buffer.from(String(a['action_hash']), 'hex')).digest('base64url');
+  assert.equal(opts['challenge'], bound, 'so the kept signed response can be checked against the approval row');
+});
+
+// The review's S7: a stolen session asked for a challenge on the owner's card, which made a new nonce, so the owner's Face ID failed.
+test("a challenge belongs to the session that asked for it: another session's challenge on the same card does not void it", async () => {
+  const stolen = (await w.signIn(w.auth)).sessionId;
+  const mine = await w.step.challenge(id, w.sid);
+  const theirs = await w.step.challenge(id, stolen);
+  assert.notEqual(theirs['challenge'], mine['challenge']);
+  await assert.rejects(w.step.approve(id, { response: w.auth.sign(mine) }, stolen), ProofError, "one session's challenge does not work for another");
+  notApproved();
+  await approve(id, w.auth.sign(mine));
+  assert.equal(approvalRows(id), 1);
+  assert.equal(handlerCalls, 1);
+});
+
+test("each session's challenge works once, and for 2 minutes", async () => {
+  const stolen = (await w.signIn(w.auth)).sessionId;
+  const mine = await w.step.challenge(other, w.sid);
+  w.clock.advance(CHALLENGE_MS);
+  const theirs = await w.step.challenge(other, stolen);
+  w.clock.advance(1);
+  await assert.rejects(approve(other, w.auth.sign(mine)), ProofError, 'expired');
+  const r = w.auth.sign(theirs);
+  await w.step.approve(other, { response: r }, stolen);
+  w.decisions.refresh(other, {});
+  await assert.rejects(w.step.approve(other, { response: r }, stolen), ProofError, 'used');
+  assert.equal(approvalRows(other), 1);
 });
 
 test('a response for another decision is refused', async () => {
@@ -143,6 +172,21 @@ test('a passkey revoked while GitHub is asked for the head is refused', async ()
   notApproved();
 });
 
+test('a card that changes while GitHub is asked for the head is refused: no approval for what the signer never saw', async () => {
+  const opts = await w.step.challenge(id, w.sid);
+  w.live.onRead = () => { w.decisions.refresh(id, { head: OTHER }); }; // a push lands, and GitHub's answer is from just before it
+  await assert.rejects(approve(id, w.auth.sign(opts)), StaleError);
+  notApproved();
+  assert.equal(w.decisions.get(id)!.head, OTHER);
+});
+
+test("the same session's new challenge while GitHub is asked for the head voids the response in flight", async () => {
+  const opts = await w.step.challenge(id, w.sid);
+  w.live.onRead = () => { void w.step.challenge(id, w.sid); };
+  await assert.rejects(approve(id, w.auth.sign(opts)), ProofError);
+  notApproved();
+});
+
 test('a head that moved after the challenge is refused, and the card comes back with a new nonce', async () => {
   const opts = await w.step.challenge(id, w.sid);
   const before = w.decisions.get(id)!.nonce;
@@ -179,6 +223,16 @@ test('a used or late challenge is refused before GitHub is asked', async () => {
   assert.equal(w.decisions.get(other)!.head, H1);
 });
 
+test('a challenge made before its card changed is refused before GitHub is asked', async () => {
+  const opts = await w.step.challenge(id, w.sid);
+  w.decisions.refresh(id, {});
+  w.live.head = OTHER; // a read would bring the card back for a new head
+  await assert.rejects(approve(id, w.auth.sign(opts)), ProofError);
+  assert.equal(w.live.reads, 0);
+  assert.equal(w.decisions.get(id)!.head, H1);
+  notApproved();
+});
+
 test('one signed response sent twice at once is accepted once, at both doors', async () => {
   const r = w.auth.sign(await w.step.challenge(id, w.sid));
   const approvals = await Promise.allSettled([approve(id, r), approve(id, r)]);
@@ -192,7 +246,7 @@ test('one signed response sent twice at once is accepted once, at both doors', a
   assert.equal(w.count('sessions'), sessions + 1);
 });
 
-test('a new challenge voids the one before', async () => {
+test("a session's new challenge voids its one before", async () => {
   const first = await w.step.challenge(id, w.sid);
   await w.step.challenge(id, w.sid);
   await assert.rejects(approve(id, w.auth.sign(first)), ProofError);
