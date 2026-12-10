@@ -7,7 +7,7 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "TZ=UTC vitest run",
-    "stub": "node e2e/stub-server.ts 4173",
+    "stub": "STUB_DEV=1 node e2e/stub-server.ts 4173",
     "e2e": "playwright test"
   },
   "dependencies": {

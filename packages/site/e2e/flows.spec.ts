@@ -2,13 +2,17 @@
 import { createHash } from 'node:crypto';
 import { expect, test, type APIRequestContext } from '@playwright/test';
 import { fixtures } from '../src/test/fixtures.ts';
-import { addAuthenticator, ready } from './authenticator.ts';
+import { addAuthenticator, makePasskey, ready, type Authenticator } from './authenticator.ts';
 import type { Entry } from './stub-server.ts';
 
 const log = async (request: APIRequestContext) => (await (await request.get('/__test/log')).json()) as Entry[];
 const b64json = (s: string) => JSON.parse(Buffer.from(s, 'base64url').toString()) as { type: string; challenge: string; origin: string };
 const calls = (entries: Entry[]) => entries.map((c) => `${c.method} ${c.path}`);
+const changes = (entries: Entry[]) => calls(entries).filter((c) => !c.startsWith('GET '));
+// How many times the passkey has signed: a Face ID ceremony adds one, so an unchanged count proves none ran.
+const signCount = async (a: Authenticator) => (await a.cdp.send('WebAuthn.getCredentials', { authenticatorId: a.authenticatorId })).credentials[0]!.signCount;
 const runningStep = fixtures.task13.steps.find((s) => s.state === 'running')!;
+const DEADLINE = 'If you do not answer, Otto uses A at 18:00.'; // the browser runs in UTC on 10 December, the deadline's day
 
 test('a setup link makes a passkey, and the passkey signs in', async ({ page, request }) => {
   await ready(page);
@@ -16,7 +20,7 @@ test('a setup link makes a passkey, and the passkey signs in', async ({ page, re
   const entries = await log(request);
   expect(calls(entries)).toEqual(expect.arrayContaining(['POST /api/passkeys/options', 'POST /api/passkeys', 'POST /api/session/options', 'POST /api/session']));
   expect(entries.find((c) => c.path === '/api/passkeys')!.body).toMatchObject({ name: "Alex's iPhone", setupToken: 'test-token' });
-  // The token lives in the fragment: it never reaches the server in a path, and it leaves the address once used.
+  // The token lives in the fragment: it never reaches the server in a URL, and it leaves the address once used.
   expect(entries.every((c) => !c.path.includes('test-token'))).toBe(true);
   expect(new URL(page.url()).hash).toBe('');
 });
@@ -38,13 +42,14 @@ test('answer a question with one tap', async ({ page, request }) => {
   await expect(page.locator('.folded')).toContainText(`#${fixtures.question14.id} answered: A.`);
   await expect(page.getByRole('dialog')).toHaveCount(0);
   const entries = await log(request);
-  expect(entries.find((c) => c.path === `/api/decisions/${fixtures.question14.id}/answer`)!.body).toMatchObject({ choice: 'A', nonce: fixtures.question14.nonce });
+  const q = fixtures.question14;
+  expect(entries.find((c) => c.path === `/api/decisions/${q.id}/answer`)!.body).toMatchObject({ choice: 'A', nonce: q.nonce, head: q.head });
   expect(entries.some((c) => c.path.endsWith('/challenge'))).toBe(false);
 });
 
 test('a question shows its default and its deadline', async ({ page }) => {
   await ready(page);
-  await expect(page.getByText('If you do not answer, Otto uses A at')).toBeVisible();
+  await expect(page.getByText(DEADLINE, { exact: true })).toBeVisible();
   await expect(page.getByText(fixtures.question14.deadline!.undo)).toBeVisible();
 });
 
@@ -53,10 +58,13 @@ test('approve with Face ID after the evidence', async ({ page, request }) => {
   const id = fixtures.approval12.id;
   await page.getByRole('button', { name: /^Approve with/ }).first().click();
   const sheet = page.getByRole('dialog');
-  const evidence = await sheet.getByRole('heading', { name: /Evidence pack/ }).boundingBox();
-  const button = await sheet.getByRole('button', { name: /^Approve with/ }).boundingBox();
-  expect(evidence!.y).toBeLessThan(button!.y);
-  await sheet.getByRole('button', { name: /^Approve with/ }).click();
+  const approve = sheet.getByRole('button', { name: /^Approve with/ });
+  for (const e of fixtures.approval12.evidence) await expect(sheet.getByText(e.detail, { exact: true })).toBeVisible();
+  // Every piece of evidence comes before the button in the sheet, so it is read first.
+  const last = sheet.getByText(fixtures.approval12.evidence.at(-1)!.detail, { exact: true });
+  expect(await last.evaluate((el, button) => !!(el.compareDocumentPosition(button!) & Node.DOCUMENT_POSITION_FOLLOWING), await approve.elementHandle())).toBe(true);
+  expect((await sheet.getByRole('heading', { name: /Evidence pack/ }).boundingBox())!.y).toBeLessThan((await approve.boundingBox())!.y);
+  await approve.click();
   await expect(page.locator('.folded')).toContainText(`#${id} approved.`);
   const entries = await log(request);
   const issued = entries.find((c) => c.path === `/api/decisions/${id}/challenge`)!;
@@ -84,21 +92,22 @@ test('a moved head brings the card back with the new head, and the new head can 
   ]);
 });
 
-test('Pause, then Resume is one tap with no sheet', async ({ page, request }) => {
-  await ready(page);
+test('Pause, then Resume is one tap with no sheet and no Face ID', async ({ page, request }) => {
+  const phone = await ready(page);
+  const signed = await signCount(phone);
+  const before = (await log(request)).length;
   await page.getByRole('button', { name: 'Pause' }).click();
   await expect(page.getByText('The deadline waits while Otto is paused.')).toBeVisible();
   await page.getByRole('button', { name: 'Resume' }).click();
   await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible();
   await expect(page.getByRole('dialog')).toHaveCount(0);
-  await expect(page.getByText('If you do not answer, Otto uses A at')).toBeVisible();
-  const entries = await log(request);
-  expect(calls(entries)).toEqual(expect.arrayContaining(['POST /api/pause', 'POST /api/resume']));
-  expect(entries.some((c) => c.path.endsWith('/challenge'))).toBe(false);
+  await expect(page.getByText(DEADLINE, { exact: true })).toBeVisible();
+  expect(changes((await log(request)).slice(before))).toEqual(['POST /api/pause', 'POST /api/resume']);
+  expect(await signCount(phone)).toBe(signed);
 });
 
 test('Lock down asks first; sign-in shows Today read-only with only Release; release leaves Otto paused; Resume is one tap', async ({ page, request }) => {
-  await ready(page);
+  const phone = await ready(page);
   await page.getByRole('button', { name: 'Lock down' }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
@@ -109,15 +118,44 @@ test('Lock down asks first; sign-in shows Today read-only with only Release; rel
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Locked down.');
   await expect(page.getByRole('heading', { name: fixtures.today.headline })).toBeVisible();
   await expect(page.getByRole('button')).toHaveCount(1);
+  await expect(page.getByRole('link')).toHaveCount(0);
+  await expect(page.getByRole('textbox')).toHaveCount(0);
   await expect(page.getByText('The deadline waits while Otto is locked down.')).toBeVisible();
   await page.getByRole('button', { name: /^Release with/ }).click();
   await page.getByRole('dialog').getByRole('button', { name: /^Approve with/ }).click();
   await expect(page.getByText('The deadline waits while Otto is paused.')).toBeVisible();
+  const signed = await signCount(phone);
+  const before = (await log(request)).length;
   await page.getByRole('button', { name: 'Resume' }).click();
   await expect(page.getByRole('button', { name: 'Pause' })).toBeVisible();
   const entries = await log(request);
+  expect(changes(entries.slice(before))).toEqual(['POST /api/resume']);
+  expect(await signCount(phone)).toBe(signed);
   expect(entries.filter((c) => c.path.endsWith('/challenge')).map((c) => c.path)).toEqual([`/api/decisions/${fixtures.releaseDecision.id}/challenge`]);
-  expect(calls(entries)).toEqual(expect.arrayContaining(['POST /api/lockdown', 'POST /api/release', 'POST /api/resume']));
+  expect(calls(entries)).toEqual(expect.arrayContaining(['POST /api/lockdown', 'POST /api/release']));
+});
+
+test('a setup link works while locked down: the passkey is added, sign-in shows Today read-only, and Release still needs Face ID', async ({ page, request }) => {
+  const phone = await ready(page);
+  await page.getByRole('button', { name: 'Lock down' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Lock down' }).click();
+  await expect(page.getByRole('button', { name: /^Sign in with/ })).toBeVisible();
+  // Alex has lost every passkey. The admin command on the machine makes a new link.
+  await phone.cdp.send('WebAuthn.clearCredentials', { authenticatorId: phone.authenticatorId });
+  const { token } = (await (await request.post('/__test/setup-link')).json()) as { token: string };
+  await makePasskey(page, token, "Alex's new iPhone");
+  await page.getByRole('button', { name: /^Sign in with/ }).click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Locked down.');
+  await expect(page.getByRole('heading', { name: fixtures.today.headline })).toBeVisible();
+  await expect(page.getByRole('button')).toHaveCount(1);
+  await page.getByRole('button', { name: /^Release with/ }).click();
+  await page.getByRole('dialog').getByRole('button', { name: /^Approve with/ }).click();
+  await expect(page.getByRole('button', { name: 'Resume' })).toBeVisible();
+  const entries = await log(request);
+  const lockedAt = entries.findIndex((c) => c.path === '/api/lockdown');
+  expect(entries.slice(lockedAt).filter((c) => c.method === 'POST' && c.path.startsWith('/api/passkeys')).map((c) => [c.path, c.status, (c.body as { setupToken?: string }).setupToken]))
+    .toEqual([['/api/passkeys/options', 200, token], ['/api/passkeys', 200, token]]);
+  expect(entries.filter((c) => c.path.endsWith('/challenge')).map((c) => c.path)).toEqual([`/api/decisions/${fixtures.releaseDecision.id}/challenge`]);
 });
 
 test('a progress event shows on the task page without a reload', async ({ page, request }) => {

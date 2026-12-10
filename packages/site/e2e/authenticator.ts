@@ -17,14 +17,21 @@ export async function addAuthenticator(page: Page, cdp?: CDPSession, transport: 
   return { cdp, authenticatorId };
 }
 
-// Reset the stub, open the setup link, make a passkey, press Sign in, sign in with that passkey, and wait for Today.
+// Open a setup link, make a passkey with it, and press Sign in. The page then shows sign-in.
+export async function makePasskey(page: Page, token: string, name: string) {
+  await page.goto(`/setup#token=${token}`);
+  await page.getByLabel('Name this passkey').fill(name);
+  await page.getByRole('button', { name: /^Make a passkey( with (Face ID|Touch ID))?$/ }).click();
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+}
+
+// Reset the stub, open the setup link, make a passkey, sign in with it, and wait for Today. The browser's clock stands at
+// 09:30 UTC on the fixtures' day, so times read the same on any machine on any day.
 export async function ready(page: Page): Promise<Authenticator> {
   await page.request.post('/__test/reset');
+  await page.clock.setFixedTime(new Date('2026-12-10T09:30:00Z'));
   const phone = await addAuthenticator(page);
-  await page.goto('/setup#token=test-token');
-  await page.getByLabel('Name this passkey').fill("Alex's iPhone");
-  await page.getByRole('button', { name: /^Make a passkey with/ }).click();
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await makePasskey(page, 'test-token', "Alex's iPhone");
   await page.getByRole('button', { name: /^Sign in with/ }).click();
   await expect(page.getByRole('heading', { level: 1, name: fixtures.today.headline })).toBeVisible();
   return phone;
