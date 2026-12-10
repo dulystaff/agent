@@ -70,6 +70,9 @@ export const REPO_GLOB_MAX_EXPANSIONS = 16;
 export const REPO_GLOB_MAX_STARS = 2; // `*` in one path segment, counted after the braces expand; kept from the regular-expression matcher, though the table's cost does not grow with stars
 export const REPO_FILE_MAX_PATTERNS = 64; // patterns summed over every glob of every key: each costs a renamed file at most about 0.4 ms at the caps
 
+// Task 12: the ledger copy
+export const LEDGER_BEHIND_NOTICE_MS = 15 * 60_000; // proposed: when LedgerCopy.behindSince() is this old, the startup task raises a notice
+
 // Task 17: the task queue
 export const REPORT_MAX_BYTES = 64 * 1024; // the most bytes a session's report may hold; a longer one fails its step, and only this much of it is kept
 export const DIRECTIONS_MAX = 3; // the designer proposes 1 to this many directions
