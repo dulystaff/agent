@@ -35,6 +35,7 @@ SITE_BANS = (
     (r"<script", "a <script> tag; the site runs no scripts"),
     (r"""\b(?:src|srcset|poster)\s*=\s*["']?[^"'>]*""" + OFF_SITE, "src points off-site"),
     (r"""url\(\s*["']?\s*""" + OFF_SITE, "url( points off-site"),
+    (r"""@import\s+["']\s*""" + OFF_SITE, "@import points off-site"),  # @import url(...) is caught by url(
     (r"document\.cookie|set-cookie|google-analytics|googletagmanager|gtag\(|plausible\.io|matomo|hotjar"
      r"|clarity\.ms|cdn\.segment|usefathom|umami|cloudflareinsights", "cookies or analytics"),
 )
@@ -60,7 +61,7 @@ def blank(match):
 # a. No em dash in any text file.
 def check_em_dash(rel, text):
     return [f"{rel}:{line_of(text, m.start())}: em dash (U+2014); use a comma, colon or full stop"
-            for m in re.finditer("—", text)]
+            for m in re.finditer("\u2014", text)]
 
 
 # b. Relative links and #anchors resolve.
@@ -120,8 +121,9 @@ def check_links(rel, text, root=ROOT):
 
 
 # c. Site rules: a CSP meta tag, no scripts, nothing loaded from other sites, no cookies or analytics.
+# Stylesheets get the same bans; only pages need the CSP tag.
 def check_site(rel, text):
-    fails = [] if CSP.search(text) else [f"{rel}:1: no Content-Security-Policy meta tag"]
+    fails = [] if rel.endswith(".css") or CSP.search(text) else [f"{rel}:1: no Content-Security-Policy meta tag"]
     for pattern, message in SITE_BANS:
         fails += [f"{rel}:{line_of(text, m.start())}: {message}" for m in re.finditer(pattern, text, re.I)]
     return fails
@@ -177,14 +179,19 @@ def self_test(yaml):
                 "<p>document.cookie</p>")
     site_good = ('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'">'
                  '<a href="https://x.test/">a link to another site is fine</a><img src="a.png">')
-    wip_bad = '<p>Status: design\n stage</p><div aria-label="A mock-up"></div><p>Out in V0.2.</p>'
+    css_bad = ('@import "https://x.test/a.css";\n@import url(//x.test/b.css);\n'
+               "@font-face{src:url(https://x.test/f.woff2)}\na{background:url( '//x.test/c.png')}\n")
+    css_good = '@import "local.css";\n@font-face{src:url(fonts/a.woff2)}\na{background:url(/assets/b.png)}\n'
+    wip_bad ='<p>Status: design\n stage</p><div aria-label="A mock-up"></div><p>Out in V0.2.</p>'
     wip_good = "<p>For example, it plans the work.</p><!-- design stage, v0.1 -->"
     cases = [
-        ("a. em dash", check_em_dash("x.md", "a — b"), 1),
+        ("a. em dash", check_em_dash("x.md", "a \u2014 b"), 1),
         ("a. em dash, clean", check_em_dash("x.md", "a, b"), 0),
         ("b. links", links_bad, 4),
         ("c. site rules", check_site("x.html", site_bad), 5),
         ("c. site rules, clean", check_site("x.html", site_good), 0),
+        ("c. site rules, css", check_site("x.css", css_bad), 4),
+        ("c. site rules, css clean", check_site("x.css", css_good), 0),
         ("d. end game", check_end_game("x.html", wip_bad), 3),
         ("d. end game, clean", check_end_game("x.html", wip_good), 0),
     ]
@@ -209,6 +216,8 @@ def main():
             fails += check_links(rel, text)
         if rel.startswith("site/") and path.suffix == ".html":
             fails += check_site(rel, text) + check_end_game(rel, text)
+        if rel.startswith("site/") and path.suffix == ".css":
+            fails += check_site(rel, text)
         if yaml and path.suffix in (".yaml", ".yml"):
             fails += check_yaml(rel, text, yaml)
     print("\n".join(fails) if fails else "All checks pass.")
