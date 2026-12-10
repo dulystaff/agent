@@ -182,6 +182,13 @@ select{font:400 13px/1.3 var(--mono)}
   font:400 12px/1.5 var(--mono);font-variant-numeric:tabular-nums}
 .calm{display:block;padding:14px;border:1px dashed var(--edge);border-radius:8px;color:var(--ink-2)}
 .note{padding:8px 12px;border:1px solid var(--edge);border-radius:6px;font:400 12px/1.5 var(--mono)}
+.sec>[role="status"]{display:contents} /* a live region for the lines that fold in, with no box of its own */
+.composer>.note{grid-column:1/-1}
+.r-meta>span{min-width:0;overflow-wrap:anywhere}
+@media (max-width:899px){ /* a thumb: the small buttons and the Plan first box reach 44 px, as the others do */
+  .t-row .btn.sm,.rrow .btn.sm{min-height:44px}
+  .composer>.check{min-height:44px}
+}
 
 /* ---------- the ruled sheet: work in progress. Dashed while it runs ---------- */
 .ruled{background:var(--sheet);border:1px solid var(--rule);border-radius:8px;min-width:0}

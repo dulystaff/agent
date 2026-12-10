@@ -1,7 +1,8 @@
 // The Ledger: every receipt, newest first, and the one place to open any of them. /ledger/<seq> opens the page at that receipt.
 import type { Agent, DecidedBy, LedgerQuery, ReceiptView, RepoView } from '@dulystaff/contract';
-import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError } from '../api';
+import { Link } from '../components/Link';
 import { clock } from '../format';
 import { href, navigate } from '../routes';
 import { useApp } from '../store';
@@ -19,16 +20,6 @@ function query(f: Filters): LedgerQuery {
   if (f.agent) q.agent = f.agent;
   if (f.decidedBy) q.decidedBy = f.decidedBy;
   return q;
-}
-
-// A plain click moves inside the app without a reload; a modified click (a new tab) is left to the browser.
-function AppLink({ to, className, children }: { to: string; className?: string; children: ReactNode }) {
-  const go = (e: MouseEvent<HTMLAnchorElement>) => {
-    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    e.preventDefault();
-    navigate(to);
-  };
-  return <a href={to} className={className} onClick={go}>{children}</a>;
 }
 
 const Pair = ({ k, cls, children }: { k: string; cls?: string; children: ReactNode }) => (
@@ -67,7 +58,7 @@ function Row({ r, by, agentName, sel }: { r: ReceiptView; by: number | undefined
         <span className="c-what">{r.what}</span><span className={`c-who${you ? ' you' : ''}`}>{r.whoDecided}</span><span className="c-undo">{r.undo}</span>
         {r.reverted && (by === undefined
           ? <span className="stamp">Reversed</span> // its revert is not on this page, so there is no number to link
-          : <AppLink to={href.ledger(by)} className="stamp">{`Reversed by No. ${by}`}</AppLink>)}
+          : <Link to={href.ledger(by)} className="stamp">{`Reversed by No. ${by}`}</Link>)}
       </summary>
       <div className="detail">
         <dl className="kv">
@@ -149,7 +140,7 @@ export function Ledger({ seq }: { seq?: number }) {
       <header className="hello">
         <h1>Ledger</h1>
         <p className="fine">Every receipt, newest first. A reversed entry is struck through. Nothing is removed.</p>
-        {seq !== undefined && <AppLink to={href.ledger()} className="back">Newest receipts</AppLink>}
+        {seq !== undefined && <Link to={href.ledger()} className="back">Newest receipts</Link>}
       </header>
 
       <form className="filters" aria-label="Filter receipts" onSubmit={(e) => e.preventDefault()}>

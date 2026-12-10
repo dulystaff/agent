@@ -4,15 +4,19 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api';
 import css from '../app.css?raw';
 import { approveWithPasskey, type PasskeyOutcome } from '../passkey';
+import * as store from '../store';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
 import { renderWithApp } from '../test/render';
-import { ApprovalSheet } from './ApprovalSheet';
+import { ApprovalSheet, resetPrompting } from './ApprovalSheet';
 import { LockSheet } from './LockSheet';
 import { StopSheet } from './StopSheet';
 
 vi.mock('../passkey', () => ({ approveWithPasskey: vi.fn() }));
-beforeEach(() => { vi.mocked(approveWithPasskey).mockReset(); }); // braces: a function returned from a hook is run as its teardown
+beforeEach(() => { // braces: a function returned from a hook is run as its teardown
+  vi.mocked(approveWithPasskey).mockReset();
+  resetPrompting(); // a test that fails mid-prompt must not leave its card disabled for the tests after it
+});
 
 const approveButton = () => screen.getByRole('button', { name: /^Approve with/ });
 const todayCalls = (api: { calls: { name: string }[] }) => api.calls.filter((c) => c.name === 'today').length;
@@ -291,6 +295,24 @@ describe('approving with Face ID', () => {
     expect(second!.hasAttribute('disabled')).toBe(false);
     finish('cancelled');
     await waitFor(() => expect(first!.hasAttribute('disabled')).toBe(false));
+  });
+  it('a reload that fails still frees the card, so a later sheet can approve it again', async () => {
+    vi.mocked(approveWithPasskey).mockResolvedValue('done');
+    const real = store.useApp;
+    const reloadToday = vi.fn(() => Promise.reject(new Error('the reload broke')));
+    const spy = vi.spyOn(store, 'useApp').mockImplementation(() => ({ ...real(), reloadToday }));
+    try {
+      const onApproved = vi.fn();
+      renderWithApp(<Host onApproved={onApproved} />);
+      fireEvent.click(approveButton());
+      await waitFor(() => expect(onApproved).toHaveBeenCalledTimes(1));
+      expect(reloadToday).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Open the card again' }));
+      await waitFor(() => expect(approveButton().hasAttribute('disabled')).toBe(false)); // the flag cleared although the reload rejected
+    } finally {
+      spy.mockRestore();
+    }
   });
   it('stays disabled after approval, while the card closes', async () => {
     vi.mocked(approveWithPasskey).mockResolvedValue('done');
