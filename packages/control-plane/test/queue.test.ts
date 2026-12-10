@@ -970,3 +970,127 @@ test('an effect that throws while publishing fails the task with a fixed reason,
   await q.tick();
   assert.equal(effects.calls.filter((c) => c.kind === 'open_pr').length, 1);
 });
+
+// ---- re-review: the fix head survives every continuation (N1)
+
+// A task whose code checks failed at H1: the coder runs again to fix them. Returns that run's step ID.
+async function fixRunAtH1(t: TaskSummary): Promise<number> {
+  await startCoder(); await finishCoder(t);
+  runner.checksEnded(t.id, H1, false); await q.tick();
+  assert.deepEqual([lastStarted().step, lastStarted().fromCommit, taskRow(t.id).attempts], ['coder', H1, 2]);
+  return lastStarted().stepId;
+}
+// The continuation of a fix run pushes nothing: a failed attempt, and H1 is not judged again.
+async function emptyContinuationFails(t: TaskSummary) {
+  assert.deepEqual([lastStarted().step, lastStarted().fromCommit, taskRow(t.id).attempts], ['coder', H1, 2], 'the continuation is not an attempt');
+  runner.end(lastStarted().stepId, 'done', changeReport()); await q.tick();
+  assert.equal(runner.checks.length, 1, 'H1 is not judged again');
+  assert.deepEqual([lastStarted().step, taskRow(t.id).attempts], ['coder', 3]);
+  assert.match(lastStarted().prompt, /no new commit/);
+}
+
+test('a fix run stopped by a Pause before its first push, whose continuation pushes nothing, is a failed attempt', async () => {
+  const t = q.create(siteTask())!; const fix = await fixRunAtH1(t);
+  await control.pause('owner'); runner.end(fix, 'stopped', ''); await control.resume(); await q.tick();
+  await emptyContinuationFails(t);
+});
+
+test('a fix run that asks a question, whose continuation pushes nothing, is a failed attempt', async () => {
+  const t = q.create(siteTask())!; const fix = await fixRunAtH1(t);
+  runner.end(fix, 'question', changeReport({ questions: [q1()] })); answer(t.id, 'b'); await q.tick();
+  await emptyContinuationFails(t);
+});
+
+test('a fix run interrupted by a restart, whose continuation pushes nothing, is a failed attempt', async () => {
+  const t = q.create(siteTask())!; await fixRunAtH1(t);
+  q = makeQueue(); runner.statusReply = { running: [], signedIn: true }; await q.recover(); await q.tick();
+  await emptyContinuationFails(t);
+});
+
+test('a head judged twice posts once: its check runs are not posted again', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await toMerging(t, H1);
+  q.headMoved(t.id, H[1]); publisher.head = H[1]; await q.tick(); await passReviews(t, H[1]);
+  q.headMoved(t.id, H1); publisher.head = H1; await q.tick(); await passReviews(t, H1);
+  assert.equal(q.summary(t.id).state, 'merging');
+  assert.equal(effects.calls.filter((c) => c.kind === 'check_run' && (c as { head: string }).head === H1).length, 3);
+});
+
+// ---- re-review: a review with no verdict runs again (N2)
+
+// A task at H1 whose two verifiers run. Returns their step IDs.
+async function reviewsRunning(t: TaskSummary): Promise<[number, number]> {
+  await startCoder(); await finishCoder(t); runner.checksEnded(t.id, H1, true); await q.tick();
+  return q.steps(t.id).filter((s) => s.state === 'running').map((s) => s.id) as [number, number];
+}
+
+test('a verifier over budget runs again on the same head, and the coder is not sent back', async () => {
+  const t = q.create(siteTask())!; const [v1, v2] = await reviewsRunning(t);
+  runner.end(v1, 'over_budget', ''); await q.tick();
+  assert.deepEqual([lastStarted().step, lastStarted().fromCommit], ['verifier_1', H1]);
+  runner.end(v2, 'done', verdict()); await q.tick();
+  assert.equal(coderRuns(t.id), 1);
+  runner.end(lastStarted().stepId, 'done', verdict()); await q.tick();
+  assert.deepEqual([coderRuns(t.id), taskRow(t.id).attempts, q.summary(t.id).state], [1, 1, 'merging']);
+});
+
+test('a verifier that fails, or is stopped while work is allowed, runs again too; at the cap the card opens', async () => {
+  const t = q.create(siteTask())!; const [v1, v2] = await reviewsRunning(t);
+  runner.end(v2, 'done', verdict());
+  runner.end(v1, 'failed', ''); await q.tick();
+  runner.end(lastStarted().stepId, 'stopped', ''); await q.tick();
+  assert.equal(q.steps(t.id).filter((s) => s.step === 'verifier_1').length, 3);
+  runner.end(lastStarted().stepId, 'over_budget', ''); await q.tick();
+  assert.equal(q.steps(t.id).filter((s) => s.step === 'verifier_1').length, 3, 'the cap: no fourth run');
+  assert.deepEqual([card(t.id).title, coderRuns(t.id), q.summary(t.id).state], ['Stopped after 3 attempts', 1, 'waiting']);
+  answer(t.id, 'more'); await q.tick();
+  assert.deepEqual([lastStarted().step, lastStarted().fromCommit], ['verifier_1', H1]);
+  runner.end(lastStarted().stepId, 'done', verdict()); await q.tick();
+  assert.deepEqual([coderRuns(t.id), q.summary(t.id).state], [1, 'merging']);
+});
+
+test('a review waiting on its cap card holds the round: the other review\'s fail verdict sends no coder back yet', async () => {
+  const t = q.create(siteTask())!; const [v1, v2] = await reviewsRunning(t);
+  runner.end(v1, 'failed', ''); await q.tick();
+  for (let i = 0; i < 2; i++) { runner.end(lastStarted().stepId, 'failed', ''); await q.tick(); }
+  assert.equal(card(t.id).title, 'Stopped after 3 attempts');
+  runner.end(v2, 'done', verdict('fail')); await q.tick();
+  assert.deepEqual([coderRuns(t.id), decisions.forTask(t.id).length, q.summary(t.id).state], [1, 1, 'waiting']);
+});
+
+test('a fail verdict still sends the coder back once the other review has a verdict', async () => {
+  const t = q.create(siteTask())!; const [v1, v2] = await reviewsRunning(t);
+  runner.end(v1, 'done', verdict('fail')); runner.end(v2, 'failed', ''); await q.tick();
+  assert.deepEqual([lastStarted().step, coderRuns(t.id)], ['verifier_2', 1], 'the review with no verdict runs again first');
+  runner.end(lastStarted().stepId, 'done', verdict()); await q.tick();
+  assert.deepEqual([lastStarted().step, coderRuns(t.id)], ['coder', 2]);
+  assert.match(lastStarted().prompt, /The link still points to \/home\./);
+});
+
+// ---- re-review: a stop after a Pause costs no attempt, whatever the order of events (N3)
+
+test('a stop that comes before its usage event is not an attempt when the queue saw a Pause since the step started', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder();
+  await control.pause('owner'); await control.resume();
+  runner.end(coder, 'stopped', '', C1); q.events.usage(0.97, inDays(1));
+  assert.deepEqual([taskRow(t.id).attempts, stepRow(coder).state], [1, 'stopped']);
+  assert.deepEqual(live(t.id).map((s) => [s.step, s.fromCommit]), [['coder', C1]]);
+});
+
+test('a Pause, then a quick Resume, then late stop events cost no attempt', async () => {
+  const [a, b] = await twoPastPlan(); await q.tick();
+  const coders = runner.started.filter((s) => s.step === 'coder');
+  assert.equal(coders.length, 2);
+  await control.pause('owner'); await control.resume();
+  for (const c of coders) runner.end(c.stepId, 'stopped', '');
+  await q.tick();
+  assert.deepEqual([taskRow(a.id).attempts, taskRow(b.id).attempts], [1, 1]);
+  assert.equal(runner.started.filter((s) => s.step === 'coder').length, 4);
+});
+
+test('a step that started after a Pause ended, and is then stopped while work is allowed, is an attempt', async () => {
+  const t = q.create(siteTask())!;
+  await control.pause('owner'); await control.resume();
+  const coder = await startCoder();
+  runner.end(coder, 'stopped', '', C1); await q.tick();
+  assert.equal(taskRow(t.id).attempts, 2);
+});
