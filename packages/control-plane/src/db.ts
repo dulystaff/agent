@@ -32,7 +32,7 @@ export function afterCommit(db: Db, fn: () => void): void {
 }
 
 function runCallback(fn: () => void): void {
-  try { fn(); } catch (e) { process.stderr.write(`afterCommit: a callback failed: ${(e as Error).name}\n`); } // the name only: a message may hold text from outside
+  try { fn(); } catch (e) { process.stderr.write(`afterCommit: a callback failed: ${(e as Error | undefined)?.name}\n`); } // the name only: a message may hold text from outside
 }
 
 // BEGIN IMMEDIATE takes the write lock up front, so two writers wait for each other instead of failing on commit.
@@ -46,8 +46,15 @@ export function tx<T>(db: Db, fn: () => T): T {
     if (result instanceof Promise) throw new Error('tx: the function must be synchronous, or the transaction commits before it finishes');
     db.exec('COMMIT');
   } catch (e) {
-    db.exec('ROLLBACK');
-    afterCommitQueue.delete(db);
+    afterCommitQueue.delete(db); // first: a ROLLBACK that throws must not leave the queue for the next commit
+    try {
+      if (db.isTransaction) db.exec('ROLLBACK'); // the function may have ended it already
+    } catch (r) { // the function's own error is the one to raise
+      const err = r as { name?: unknown; errcode?: unknown } | undefined;
+      process.stderr.write(`tx: ROLLBACK failed: ${err?.name} (SQLite errcode ${err?.errcode})\n`); // never the message: it may hold text from outside
+      // Fail closed: closing rolls the open transaction back on disk, and every later use throws, instead of joining a transaction that never commits.
+      if (db.isTransaction) db.close();
+    }
     throw e;
   }
   const queue = afterCommitQueue.get(db) ?? []; // outside the try: nothing a callback does can roll back what is committed

@@ -6,6 +6,15 @@ import { insertTask, markTask, tempDb } from './helpers/db.ts';
 import { email } from './helpers/example.ts';
 import { tempDir } from './helpers/tmp.ts';
 
+// What `fn` writes to stderr.
+function stderrOf(fn: () => void): string {
+  const write = process.stderr.write;
+  let out = '';
+  process.stderr.write = ((s: string) => { out += s; return true; }) as typeof process.stderr.write;
+  try { fn(); } finally { process.stderr.write = write; }
+  return out;
+}
+
 test('the schema has every table', () => {
   const names = tempDb().prepare("select name from sqlite_master where type='table'").all().map((r) => r['name']);
   for (const t of ['tasks', 'steps', 'decisions', 'approvals', 'passkeys', 'receipts', 'sessions', 'repos', 'state', 'merges', 'notices', 'alerts'])
@@ -174,6 +183,62 @@ test('a callback that throws cannot undo the commit, fail the tx, or stop the ca
   assert.equal(out, 'result');
   assert.equal(getState(db, 'paused'), true);
   assert.equal(db.isTransaction, false);
+  assert.deepEqual(ran, ['after the throw']);
+});
+
+test('a ROLLBACK that throws still drops the queued callbacks', () => {
+  const db = tempDb();
+  const ran: string[] = [];
+  const exec = db.exec.bind(db);
+  // For one call, ROLLBACK runs (so the next transaction can start) and then throws, while the transaction is still active.
+  db.exec = (sql: string) => {
+    if (sql !== 'ROLLBACK') return exec(sql);
+    db.exec = exec;
+    assert.equal(db.isTransaction, true);
+    exec(sql);
+    throw Object.assign(new Error('rollback failed'), { errcode: 7 });
+  };
+  const err = stderrOf(() => assert.throws(() => tx(db, () => { afterCommit(db, () => ran.push('stale')); throw new Error('boom'); }), /boom/));
+  assert.equal(err, 'tx: ROLLBACK failed: Error (SQLite errcode 7)\n'); // the name and code only: a message may hold text from outside
+  assert.equal(db.isOpen, true, 'the transaction did end, so the database stays open');
+  assert.equal(db.exec, exec, 'the stub ran');
+  tx(db, () => setState(db, 'paused', true));
+  assert.deepEqual(ran, []);
+  assert.equal(getState(db, 'paused'), true);
+});
+
+test('a ROLLBACK that fails with the transaction still open closes the database, which undoes the writes', () => {
+  // Fail closed: left open, every later tx would join the failed transaction, never commit, and read its partial writes.
+  const file = join(tempDir('db'), 'cp.db');
+  const db = openDb(file);
+  const exec = db.exec.bind(db);
+  db.exec = (sql: string) => {
+    if (sql !== 'ROLLBACK') return exec(sql);
+    db.exec = exec;
+    throw Object.assign(new Error('rollback failed'), { errcode: 7 }); // as on SQLITE_NOMEM: nothing was rolled back
+  };
+  const err = stderrOf(() => assert.throws(() => tx(db, () => { setState(db, 'paused', true); throw new Error('boom'); }), /boom/));
+  assert.equal(db.isOpen, false);
+  assert.throws(() => tx(db, () => setState(db, 'paused', false)), { code: 'ERR_INVALID_STATE' });
+  assert.equal(err, 'tx: ROLLBACK failed: Error (SQLite errcode 7)\n');
+  assert.equal(getState(openDb(file), 'paused'), null, 'the write made inside the failed function is gone');
+});
+
+test('a transaction that ended early still drops the queued callbacks, and its own error is kept', () => {
+  const db = tempDb();
+  const ran: string[] = [];
+  // The function ends the transaction itself, so tx must not try a second ROLLBACK, which would fail with "no transaction is active".
+  const err = stderrOf(() => assert.throws(() => tx(db, () => { afterCommit(db, () => ran.push('stale')); db.exec('ROLLBACK'); throw new Error('boom'); }), /boom/));
+  assert.equal(err, '', 'no ROLLBACK was tried, so none failed');
+  tx(db, () => setState(db, 'paused', true));
+  assert.deepEqual(ran, []);
+});
+
+test('a callback that throws null is dropped like any other, and cannot escape', () => {
+  const db = tempDb();
+  const ran: string[] = [];
+  assert.doesNotThrow(() => afterCommit(db, () => { throw null; }));
+  tx(db, () => { afterCommit(db, () => { throw null; }); afterCommit(db, () => ran.push('after the throw')); });
   assert.deepEqual(ran, ['after the throw']);
 });
 
