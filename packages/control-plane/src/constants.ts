@@ -39,3 +39,6 @@ export const APP_JWT_BACKDATE_S = 60; // the App's JWT starts this long before n
 export const APP_JWT_LIFETIME_S = 540; // and ends this long after now; GitHub allows 600 at most
 export const GITHUB_FETCH_TIMEOUT_MS = 30_000; // one call to GitHub gives up after this long
 export const GITHUB_PAGE_SIZE = 100; // per_page for the lists the client walks itself (the most GitHub allows)
+export const GITHUB_ETAG_CACHE_MAX = 500; // entries (one per polled URL and token); the oldest is dropped first
+export const GITHUB_RATE_LIMIT_WAIT_MS = 60_000; // how long polling waits after a 429 or a rate-limit 403 with no Retry-After (GitHub: wait at least a minute)
+export const GITHUB_MAX_PAGES = 200; // the most pages one list is followed through, so a Link that never ends cannot loop for ever

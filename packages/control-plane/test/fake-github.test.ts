@@ -139,6 +139,31 @@ test('route() adds a route that beats the stock one; :name and *name give params
   const none = await otto('/nothing/here'); assert.equal(none.status, 404); assert.match(none.body.hint, /fake\.route/);
 });
 
+test('R7: paged routes send a Link header as GitHub does: next and last on the first page, all four in the middle, prev and first on the last', async () => {
+  for (let n = 1; n <= 5; n++) fake.label(R, n, 11, 'otto');
+  const at = (page: number) => otto(`/repos/${R}/issues/events?per_page=2&page=${page}`).then((r) => r.headers.get('link'));
+  const to = (page: number) => `<${fake.url}/repos/${R}/issues/events?per_page=2&page=${page}>`;
+  assert.equal(await at(1), `${to(2)}; rel="next", ${to(3)}; rel="last"`);
+  assert.equal(await at(2), `${to(1)}; rel="prev", ${to(3)}; rel="next", ${to(3)}; rel="last", ${to(1)}; rel="first"`);
+  assert.equal(await at(3), `${to(2)}; rel="prev", ${to(1)}; rel="first"`);
+  assert.equal((await otto(`/repos/${R}/issues/events?per_page=10`)).headers.get('link'), null); // one page: no Link at all
+  assert.match((await otto('/user/repos?per_page=1')).headers.get('link') ?? '', /^$/); // one repo for alex: no Link
+  const repos = await call('GET', '/installation/repositories?per_page=1', { token: await installationToken(7) }); assert.equal(repos.headers.get('link'), null);
+  fake.addRepo('alex/more', { installation: 7 });
+  assert.match((await call('GET', '/installation/repositories?per_page=1', { token: await installationToken(7) })).headers.get('link') ?? '', /page=2>; rel="next"/);
+  assert.match((await call('GET', '/app/installations?per_page=1', { token: jwt({}) })).headers.get('link') ?? '', /page=2>; rel="next"/);
+});
+
+test('R6: suspendApp(id) and unsuspendApp(id) act on one installation; without an id they act on all', async () => {
+  const state = async (id: number) => (await call('GET', `/app/installations/${id}`, { token: jwt({}) })).body.suspended_at !== null;
+  fake.suspendApp(7); assert.deepEqual([await state(7), await state(8)], [true, false]);
+  assert.equal((await call('POST', '/app/installations/8/access_tokens', { token: jwt({}) })).status, 201);
+  assert.equal((await call('POST', '/app/installations/7/access_tokens', { token: jwt({}) })).status, 403);
+  fake.suspendApp(); assert.deepEqual([await state(7), await state(8)], [true, true]);
+  fake.unsuspendApp(8); assert.deepEqual([await state(7), await state(8)], [true, false]);
+  fake.unsuspendApp(); assert.deepEqual([await state(7), await state(8)], [false, false]);
+});
+
 test('two fakes can run at once, each on its own port', async () => {
   const other = await startFakeGitHub();
   try { assert.notEqual(other.url, fake.url); assert.notEqual(other.appKeyFile, fake.appKeyFile); } finally { await other.close(); }

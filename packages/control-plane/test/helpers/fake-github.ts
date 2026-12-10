@@ -13,7 +13,8 @@
 //   Anything else is 401. A route answers 403 to the wrong kind of credential, as GitHub does: the JWT works on /app routes only,
 //   an installation token only for check runs and /installation routes, Otto's token for everything else.
 // What it sends: ETag (a matching If-None-Match gets 304), x-ratelimit-* (they never count down: set them with setRateLimit),
-//   and github-authentication-token-expiration for Otto's token once setTokenEnd has been called.
+//   and github-authentication-token-expiration for Otto's token once setTokenEnd has been called. Paged routes (per_page, page) send a
+//   Link header with rel="next", "last", "prev" and "first" when there is more than one page; a client must follow rel="next".
 // What it records: every call, in `calls`, with the credential it carried. `path` includes the query string. The array is plain:
 //   `fake.calls.length = 0` clears it.
 //
@@ -99,7 +100,8 @@ export interface FakeGitHub {
   setContents(repo: string, ref: string, path: string, text: string): void;
   setCompare(repo: string, base: string, head: string, files: FakeFile[], behindBy?: number): void;
   setRateLimit(remaining: number, limit: number, resetEpochSec: number): void;
-  revokeOtto(owner: string): void; removeCollaborator(repo: string): void; suspendApp(): void; unsuspendApp(): void;
+  revokeOtto(owner: string): void; removeCollaborator(repo: string): void;
+  suspendApp(installation?: number): void; unsuspendApp(installation?: number): void; // one installation, or all of them when none is named
   failNext(method: string, pathPrefix: string, status: number | 'network', body?: unknown, headers?: Record<string, string>): void;
   revertConflicts: boolean; // true: revertPullRequest answers with a conflict error
   route(method: string, pattern: string, handler: FakeHandler): void;
@@ -161,9 +163,17 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   const user = (id: number) => ({ id, login: id === state.otto.id ? state.otto.login : `user-${id}`, type: 'User' });
   const url = () => `http://${LOOPBACK}:${(server.address() as { port: number }).port}`;
   const web = (r: FakeRepo, tail: string) => `https://github.com/${r.fullName}/${tail}`;
-  const page = <T>(q: Record<string, string>, list: T[]): T[] => {
-    const per = Math.min(100, Number(q['per_page']) || 30); const at = Math.max(1, Number(q['page']) || 1);
-    return list.slice((at - 1) * per, at * per);
+  // One page of `list` (per_page and page from the query), with the Link header GitHub sends when there is more than one page.
+  // `wrap` shapes the body from the page's items, for the routes that answer { total_count, ... }.
+  const paged = (req: FakeRequest, list: unknown[], wrap: (items: unknown[]) => unknown = (items) => items): FakeResponse => {
+    const per = Math.min(100, Number(req.query['per_page']) || 30); const at = Math.max(1, Number(req.query['page']) || 1);
+    const last = Math.max(1, Math.ceil(list.length / per));
+    const to = (n: number) => { const u = new URL(req.path, 'http://fake'); u.searchParams.set('page', String(n)); return `<${url()}${u.pathname}${u.search}>`; };
+    const links = [
+      at > 1 ? `${to(Math.min(at - 1, last))}; rel="prev"` : '', at < last ? `${to(at + 1)}; rel="next"` : '',
+      at < last ? `${to(last)}; rel="last"` : '', at > 1 ? `${to(1)}; rel="first"` : '',
+    ].filter((l) => l !== '');
+    return { status: 200, body: wrap(list.slice((at - 1) * per, at * per)), headers: links.length > 0 ? { link: links.join(', ') } : {} };
   };
   const branchSha = (r: FakeRepo, ref: string) => r.branches[ref]?.sha ?? ref; // a ref is a branch name or a SHA
 
@@ -232,7 +242,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   // --- the App: JWT routes ---
   const installationJson = (i: FakeState['installations'][number]) => ({ id: i.id, app_id: appId, account: { login: i.account, type: 'Organization' }, suspended_at: i.suspended ? iso(now()) : null });
   const installationFor = (req: FakeRequest) => state.installations[Number(req.params['id'])] ?? fail(404, 'Not Found');
-  add('GET', '/app/installations', 'jwt', (req) => ({ status: 200, body: page(req.query, Object.values(state.installations).map(installationJson)) }));
+  add('GET', '/app/installations', 'jwt', (req) => paged(req, Object.values(state.installations).map(installationJson)));
   add('GET', '/app/installations/:id', 'jwt', (req) => ({ status: 200, body: installationJson(installationFor(req)) }));
   add('POST', '/app/installations/:id/access_tokens', 'jwt', (req) => {
     const i = installationFor(req);
@@ -243,13 +253,13 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   });
   add('GET', '/installation/repositories', 'installation', (req) => {
     const list = Object.values(state.repos).filter((r) => r.installation === req.installation);
-    return { status: 200, body: { total_count: list.length, repositories: page(req.query, list).map(repoJson) } };
+    return paged(req, list, (items) => ({ total_count: list.length, repositories: (items as FakeRepo[]).map(repoJson) }));
   });
 
   // --- Otto: the account's own lists ---
   add('GET', '/user/repos', 'otto', (req) => {
     const list = Object.values(state.repos).filter((r) => r.accessible && lower(ownerOf(r.fullName)) === lower(req.owner ?? ''));
-    return { status: 200, body: page(req.query, list).map(repoJson) };
+    return paged(req, list.map(repoJson));
   });
 
   // --- Otto: one repo. Specific paths come before the ones with :n. ---
@@ -261,15 +271,15 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
       id: e.id, event: e.event, actor: user(e.actorId), label: { name: e.label }, created_at: e.at,
       issue: r.issues[e.issue] ? issueJson(r, r.issues[e.issue]!) : { number: e.issue },
     }));
-    return { status: 200, body: page(req.query, body) };
+    return paged(req, body);
   });
   add('GET', '/repos/:o/:r/issues/comments', 'otto', (req) => {
     const r = repoFor(req); const since = req.query['since'] ? Date.parse(req.query['since']) : 0;
-    return { status: 200, body: page(req.query, r.comments.filter((c) => Date.parse(c.at) >= since).map((c) => commentJson(r, c))) };
+    return paged(req, r.comments.filter((c) => Date.parse(c.at) >= since).map((c) => commentJson(r, c)));
   });
   add('GET', '/repos/:o/:r/issues', 'otto', (req) => {
     const r = repoFor(req); const want = req.query['state'] ?? 'open';
-    return { status: 200, body: page(req.query, Object.values(r.issues).filter((i) => want === 'all' || i.state === want).map((i) => issueJson(r, i))) };
+    return paged(req, Object.values(r.issues).filter((i) => want === 'all' || i.state === want).map((i) => issueJson(r, i)));
   });
   add('POST', '/repos/:o/:r/issues', 'otto', (req) => {
     const r = repoFor(req);
@@ -287,7 +297,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   });
   add('GET', '/repos/:o/:r/issues/:n/comments', 'otto', (req) => {
     const r = repoFor(req); const n = numberOf(req); if (!exists(r, n)) fail(404, 'Not Found');
-    return { status: 200, body: page(req.query, r.comments.filter((c) => c.issue === n).map((c) => commentJson(r, c))) };
+    return paged(req, r.comments.filter((c) => c.issue === n).map((c) => commentJson(r, c)));
   });
   add('POST', '/repos/:o/:r/issues/:n/comments', 'otto', (req) => { // on an issue or on a pull request
     const r = repoFor(req); const n = numberOf(req); if (!exists(r, n)) fail(404, 'Not Found');
@@ -299,7 +309,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
 
   add('GET', '/repos/:o/:r/pulls', 'otto', (req) => {
     const r = repoFor(req); const want = req.query['state'] ?? 'open';
-    return { status: 200, body: page(req.query, Object.values(r.pulls).filter((p) => want === 'all' || p.state === want).map((p) => pullJson(r, p))) };
+    return paged(req, Object.values(r.pulls).filter((p) => want === 'all' || p.state === want).map((p) => pullJson(r, p)));
   });
   add('POST', '/repos/:o/:r/pulls', 'otto', (req) => {
     const r = repoFor(req); const b = req.body;
@@ -340,7 +350,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     let list = r.checkRuns.filter((c) => c.head === sha);
     if (req.query['check_name']) list = list.filter((c) => c.name === req.query['check_name']);
     if (req.query['app_id']) list = list.filter((c) => String(c.appId) === req.query['app_id']);
-    return { status: 200, body: { total_count: list.length, check_runs: page(req.query, list).map((c) => checkRunJson(r, c)) } };
+    return paged(req, list, (items) => ({ total_count: list.length, check_runs: (items as FakeCheckRun[]).map((c) => checkRunJson(r, c)) }));
   });
   add('GET', '/repos/:o/:r/commits/:ref/status', 'otto', (req) => { // the combined status: no statuses is pending, as on GitHub
     const r = repoFor(req); const sha = branchSha(r, req.params['ref']!); const list = r.statuses.filter((s) => s.sha === sha);
@@ -371,10 +381,10 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     const r = repoFor(req); const cmp = r.compares[req.params['basehead']!];
     if (!cmp) fail(404, 'Not Found');
     const [base] = req.params['basehead']!.split('...');
-    return { status: 200, body: {
+    return paged(req, cmp!.files, (files) => ({
       status: cmp!.behindBy > 0 ? 'diverged' : 'ahead', ahead_by: 1, behind_by: cmp!.behindBy, total_commits: 1,
-      merge_base_commit: { sha: branchSha(r, base!) }, files: page(req.query, cmp!.files),
-    } };
+      merge_base_commit: { sha: branchSha(r, base!) }, files,
+    }));
   });
   add('GET', '/repos/:o/:r/branches/*branch', 'otto', (req) => {
     const r = repoFor(req); const name = req.params['branch']!; const b = r.branches[name];
@@ -510,8 +520,8 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     setRateLimit(remaining, limit, reset) { state.rate = { remaining, limit, reset }; },
     revokeOtto(owner) { const t = currentOtto.get(lower(owner)); if (t) tokens.get(t)!.valid = false; },
     removeCollaborator(repo) { needRepo(repo).accessible = false; },
-    suspendApp() { for (const i of Object.values(state.installations)) i.suspended = true; },
-    unsuspendApp() { for (const i of Object.values(state.installations)) i.suspended = false; },
+    suspendApp(id) { for (const i of Object.values(state.installations)) if (id === undefined || i.id === id) i.suspended = true; },
+    unsuspendApp(id) { for (const i of Object.values(state.installations)) if (id === undefined || i.id === id) i.suspended = false; },
     failNext(method, prefix, status, body, headers = {}) { queue.push({ method, prefix, status, body, headers }); },
     revertConflicts: false,
     route(method, pattern, handler) { customRoutes.unshift({ method, ...compile(pattern), handler }); },

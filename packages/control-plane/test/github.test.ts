@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadConfig, type Config } from '../src/config.ts';
-import { APP_JWT_BACKDATE_S, APP_JWT_LIFETIME_S, RATE_LIMIT_FLOOR, TOKEN_RENEW_BEFORE_MS } from '../src/constants.ts';
+import {
+  APP_JWT_BACKDATE_S, APP_JWT_LIFETIME_S, GITHUB_ETAG_CACHE_MAX, GITHUB_MAX_PAGES, GITHUB_RATE_LIMIT_WAIT_MS, RATE_LIMIT_FLOOR, TOKEN_RENEW_BEFORE_MS,
+} from '../src/constants.ts';
 import {
   AppNotInstalled, createGitHub, GitHubError, GuardRefused, NoToken, TokenRevoked, WrongCredential, type GitHub,
 } from '../src/github.ts';
@@ -17,13 +19,17 @@ const HEAD = 'a'.repeat(40);
 const MIN = 60_000;
 
 let fake: FakeGitHub, clock: FakeClock, gh: GitHub, config: Config;
-let guard: { locked: boolean; paused: boolean; allows(a: GuardAction): boolean };
+let guard: { locked: boolean; paused: boolean; lockAfterCalls: number | null; allows(a: GuardAction): boolean };
 let logged: string[], logFile: string, revokedOwners: string[], appSuspendedCalls: number, tokenFiles: Record<string, string>;
 
 // The same kill-path table as the real Guard, for the three levels this client sees: running, paused (reads only), locked down (nothing).
+// lockAfterCalls: the agent is locked down once the fake has seen that many calls, so a test can lock it between two requests of one operation.
 const makeGuard = () => ({
-  locked: false, paused: false,
-  allows(a: GuardAction) { return this.locked ? false : this.paused ? a === 'github_read' : true; },
+  locked: false, paused: false, lockAfterCalls: null as number | null,
+  allows(a: GuardAction) {
+    if (this.locked || (this.lockAfterCalls !== null && fake.calls.length >= this.lockAfterCalls)) return false;
+    return this.paused ? a === 'github_read' : true;
+  },
 });
 
 // `fields` are kept as the client passed them, before the log's own redaction: a leak must not be hidden by it.
@@ -446,4 +452,259 @@ test('the JWT lifetimes, the page size and the fetch timeout are constants', () 
   assert.equal(APP_JWT_BACKDATE_S + APP_JWT_LIFETIME_S, 600);
   const src = readFileSync(new URL('../src/github.ts', import.meta.url), 'utf8');
   assert.ok(!/\b(?:540|600|30_?000)\b/.test(src), 'no magic number for a lifetime or a timeout in github.ts');
+});
+
+// --- fix round 1: kill paths, and the safety rulings R1 to R7 ---
+
+const flakyRevoke = (fail: (attempt: number) => Promise<void>) => {
+  const state = { attempts: 0 };
+  const client = createGitHub({
+    config, clock, guard, log: makeLog(logFile, () => []), onAppSuspended: () => {},
+    onRevoked: async (owner) => { state.attempts += 1; await fail(state.attempts); revokedOwners.push(owner); },
+  });
+  return { state, read: () => client.request('GET', '/repos/alex/site', { repo: 'alex/site' }) };
+};
+
+test('a failed onRevoked is tried again by the next call, and is not called once it has worked', async () => {
+  const f = flakyRevoke(async (n) => { if (n === 1) throw new Error('the database is busy'); });
+  fake.revokeOtto('alex');
+  await assert.rejects(f.read(), TokenRevoked); assert.deepEqual([f.state.attempts, revokedOwners], [1, []]); // nothing was paused
+  const before = fake.calls.length;
+  await assert.rejects(f.read(), TokenRevoked); assert.deepEqual([f.state.attempts, revokedOwners], [2, ['alex']]);
+  await assert.rejects(f.read(), TokenRevoked); assert.equal(f.state.attempts, 2);
+  assert.equal(fake.calls.length, before); // the later calls sent no request
+});
+
+test('calls made while onRevoked is running share it, even when it fails; the next call tries again', async () => {
+  let release!: () => void; const gate = new Promise<void>((r) => { release = r; });
+  let started!: () => void; const running = new Promise<void>((r) => { started = r; });
+  const f = flakyRevoke(async () => { started(); await gate; throw new Error('the database is busy'); });
+  fake.revokeOtto('alex');
+  const first = f.read(); await running;
+  const later = [f.read(), f.read()]; // the token is known to be revoked now: they wait for the same call
+  release();
+  for (const p of [first, ...later]) await assert.rejects(p, TokenRevoked);
+  assert.equal(f.state.attempts, 1);
+  await assert.rejects(f.read(), TokenRevoked); assert.equal(f.state.attempts, 2);
+});
+
+test('two calls that both get a 401 both wait for the one onRevoked before they throw', async () => {
+  let release!: () => void; const gate = new Promise<void>((r) => { release = r; });
+  let started!: () => void; const running = new Promise<void>((r) => { started = r; });
+  const f = flakyRevoke(async () => { started(); await gate; });
+  fake.revokeOtto('alex');
+  let settled = 0; const both = [f.read(), f.read()].map((p) => p.catch((e: unknown) => e).finally(() => { settled += 1; }));
+  await running;
+  for (let turn = 0; turn < 500 && fake.calls.length < 2; turn++) await new Promise((r) => setImmediate(r)); // both 401s have come back
+  for (let turn = 0; turn < 20; turn++) await new Promise((r) => setImmediate(r));
+  assert.equal(fake.calls.length, 2); assert.equal(settled, 0, 'neither call has thrown while the pause is being made');
+  release(); const errors = await Promise.all(both);
+  assert.ok(errors.every((e) => e instanceof TokenRevoked)); assert.deepEqual([f.state.attempts, revokedOwners], [1, ['alex']]);
+});
+
+test('a token replaced while onRevoked runs is a new token: its own revocation is reported too', async () => {
+  let release!: () => void; const gate = new Promise<void>((r) => { release = r; });
+  let started!: () => void; const running = new Promise<void>((r) => { started = r; });
+  const f = flakyRevoke(async (n) => { if (n === 1) { started(); await gate; } });
+  fake.revokeOtto('alex');
+  const first = f.read(); await running;
+  writeFileSync(tokenFiles['alex']!, fake.issueOttoToken('alex')); await f.read(); // the new token works while the first report is still being made
+  release(); await assert.rejects(first, TokenRevoked); assert.deepEqual(revokedOwners, ['alex']);
+  fake.revokeOtto('alex'); await assert.rejects(f.read(), TokenRevoked);
+  assert.deepEqual([f.state.attempts, revokedOwners], [2, ['alex', 'alex']]);
+});
+
+test('the guard is asked before every request: a 401 retry makes none once the agent is locked down', async () => {
+  fake.revokeOtto('alex'); writeFileSync(tokenFiles['alex']!, fake.issueOttoToken('alex')); // the first request is a 401 and the retry would work
+  guard.lockAfterCalls = 1;
+  await assert.rejects(read(), GuardRefused); assert.equal(fake.calls.length, 1);
+  assert.deepEqual(revokedOwners, []);
+  guard.lockAfterCalls = null; await read(); // the new token is the one in use
+});
+
+test('the guard is asked before the token request that follows the list of installations', async () => {
+  guard.lockAfterCalls = 1;
+  await assert.rejects(gh.installations(), GuardRefused);
+  assert.deepEqual(fake.calls.map((c) => c.path.split('?')[0]), ['/app/installations']); // the list went out; no token was bought
+});
+
+test('the guard is asked before the second page of installations', async () => {
+  for (let i = 100; i < 201; i++) fake.state.installations[i] = { id: i, account: `org-${i}`, suspended: false };
+  guard.lockAfterCalls = 1;
+  await assert.rejects(gh.installations(), GuardRefused);
+  assert.equal(fake.calls.length, 1);
+});
+
+test('the guard is asked before the suspension check that follows a 403', async () => {
+  await gh.installations();
+  fake.failNext('POST', '/repos/alex/site/check-runs', 403, { message: 'Resource not accessible by integration' });
+  guard.lockAfterCalls = fake.calls.length + 1;
+  await assert.rejects(checkRun(), (e: unknown) => e instanceof GitHubError && e.status === 403);
+  assert.equal(fake.calls.length, guard.lockAfterCalls);
+  assert.ok(!fake.calls.some((c) => c.path === '/app/installations/7'));
+});
+
+test('R1: a token never goes to the path of another owner, whatever the path says once it is resolved', async () => {
+  const bad: [string, { repo?: string; owner?: string }][] = [
+    ['/repos/larch-org/shop', { repo: 'alex/site' }], ['/repos/larch-org/shop', { owner: 'alex' }], ['/repos/alex/site/../../larch-org/shop', { repo: 'alex/site' }],
+    ['/repos/alex/%2e%2e/larch-org/shop', { repo: 'alex/site' }], ['/repos//larch-org/shop', { owner: 'alex' }], ['/repos/%6Carch-org/shop', { owner: 'alex' }],
+    ['/repos/alex/site', { owner: 'larch-org' }],
+  ];
+  for (const [path, o] of bad) {
+    await assert.rejects(gh.request('GET', path, o), (e: unknown) => e instanceof WrongCredential && e.message.includes(path.split('?')[0]!), path);
+    await assert.rejects(gh.request('POST', path, { ...o, write: true, body: {} }), WrongCredential, path);
+  }
+  for (const path of ['@elsewhere.example/repos/alex/site', 'repos/alex/site']) { // base + path must not change the host
+    await assert.rejects(gh.request('GET', path, { repo: 'alex/site' }), (e: unknown) => e instanceof WrongCredential && e.message.includes(path), path);
+  }
+  assert.equal(fake.calls.length, 0);
+  await gh.request('GET', '/repos/ALEX/site?x=1', { repo: 'alex/site' }); await gh.request('GET', '/repos/%61lex/site', { repo: 'alex/site' });
+  await gh.request('GET', '/repos/larch-org/shop', { owner: 'larch-org' }); await gh.request('GET', '/user/repos', { owner: 'alex' });
+  assert.equal(fake.calls.length, 4);
+});
+
+test('R2: GraphQL fails closed: only a document that clearly starts as a query, with no mutation in it, is a read', async () => {
+  fake.route('POST', '/graphql', () => ({ status: 200, body: { data: { x: 1 } } }));
+  guard.paused = true;
+  const reads = ['query { x }', '  \n\tquery Q($a: Int) { x }', '{ x }', 'query Q { x }\n'];
+  const writes = [
+    'fragment F on Q { x }\nquery { ...F }', '﻿query { x }', 'query { x }\nmutation { y }', 'subscription { x }', 'mutation { x }', '# c\nquery { x }', 'queryX { x }',
+    'query { x } # mutation', '', 'q',
+  ];
+  for (const q of reads) await gh.graphql(q, {}, 'alex/site');
+  assert.equal(fake.calls.length, reads.length);
+  for (const q of writes) await assert.rejects(gh.graphql(q, {}, 'alex/site'), GuardRefused, JSON.stringify(q));
+  assert.equal(fake.calls.length, reads.length);
+});
+
+test('R3: the ETag cache holds at most GITHUB_ETAG_CACHE_MAX entries and drops the oldest first', async () => {
+  const poll = (i: number) => gh.request('GET', `/repos/alex/site/issues/events?page=${i}`, { repo: 'alex/site', etag: true });
+  for (let i = 1; i <= GITHUB_ETAG_CACHE_MAX + 1; i++) await poll(i);
+  await poll(1); assert.equal(fake.calls.at(-1)!.headers['if-none-match'], undefined); // the oldest is gone
+  const last = await poll(GITHUB_ETAG_CACHE_MAX + 1); assert.ok(fake.calls.at(-1)!.headers['if-none-match']); assert.equal(last.notModified, true); // the newest is kept
+  const second = await poll(2); assert.equal(fake.calls.at(-1)!.headers['if-none-match'], undefined); assert.equal(second.notModified, false); // 2 was next to go when 1 came back
+});
+
+test('R3: an entry that is stored again counts as the newest, not as the oldest', async () => {
+  const poll = (i: number) => gh.request('GET', `/repos/alex/site/issues/events?page=${i}`, { repo: 'alex/site', etag: true });
+  for (let i = 1; i <= GITHUB_ETAG_CACHE_MAX; i++) await poll(i);
+  fake.label('alex/site', 1, 5, 'otto'); // page 1 changes: the next poll of it gets a new body and stores it again
+  assert.equal((await poll(1)).notModified, false);
+  await poll(GITHUB_ETAG_CACHE_MAX + 1); // one over the cap: the oldest goes, and that is page 2, not page 1
+  const again = await poll(1); assert.ok(fake.calls.at(-1)!.headers['if-none-match']); assert.equal(again.notModified, true);
+  await poll(2); assert.equal(fake.calls.at(-1)!.headers['if-none-match'], undefined);
+});
+
+test('R3: a 304 gives a copy: changing what one call returned does not change what the next one returns', async () => {
+  fake.label('alex/site', 1, 5, 'otto');
+  const get = () => gh.request<{ id: number }[]>('GET', '/repos/alex/site/issues/events', { repo: 'alex/site', etag: true });
+  const first = await get(); const id = first.data[0]!.id;
+  first.data[0]!.id = -1; first.data.push({ id: -2 }); // the first answer is changed by its caller
+  const second = await get(); assert.equal(second.notModified, true); assert.deepEqual(second.data.map((e) => e.id), [id]);
+  second.data.length = 0; // and so is the 304's
+  const third = await get(); assert.deepEqual(third.data.map((e) => e.id), [id]); assert.notEqual(third.data, second.data);
+});
+
+test('R4: a token file that is gone does not matter while the token in memory works', async () => {
+  rmSync(tokenFiles['alex']!);
+  await read(); await read();
+  assert.deepEqual(revokedOwners, []); assert.equal(fake.calls.at(-1)!.auth, `Bearer ${fake.ottoToken('alex')}`);
+  assert.ok(!logged.some((l) => l.includes('unreadable')), 'the file is not read while the token works');
+});
+
+test('R4: a token file that cannot be read after a 401 is logged by owner and error code, never by content', async () => {
+  rmSync(tokenFiles['alex']!); fake.revokeOtto('alex');
+  await assert.rejects(read(), TokenRevoked); assert.deepEqual(revokedOwners, ['alex']);
+  const line = logged.find((l) => l.includes('unreadable'))!;
+  assert.ok(line, 'the unreadable file was logged'); assert.match(line, /alex/); assert.match(line, /ENOENT/);
+  for (const s of gh.secrets()) assert.ok(!logged.join('\n').includes(s));
+  writeFileSync(tokenFiles['alex']!, fake.issueOttoToken('alex')); await read(); // the file is back with a new token: the next call uses it
+});
+
+test('R5: a 429, or a rate-limit 403, with no Retry-After waits GITHUB_RATE_LIMIT_WAIT_MS; a 403 that is not a rate limit does not stop polling', async () => {
+  assert.equal(GITHUB_RATE_LIMIT_WAIT_MS, 60_000);
+  fake.failNext('GET', '/repos', 429, { message: 'API rate limit exceeded' });
+  await assert.rejects(read(), (e: unknown) => e instanceof GitHubError && e.status === 429);
+  assert.equal(gh.pollAllowed(), false); clock.advance(GITHUB_RATE_LIMIT_WAIT_MS - 1); assert.equal(gh.pollAllowed(), false);
+  clock.advance(1); assert.equal(gh.pollAllowed(), true);
+  fake.failNext('GET', '/repos', 403, { message: 'You have exceeded a secondary rate limit.' });
+  await assert.rejects(read()); assert.equal(gh.pollAllowed(), false);
+  clock.advance(GITHUB_RATE_LIMIT_WAIT_MS); assert.equal(gh.pollAllowed(), true);
+  fake.failNext('GET', '/repos', 403, { message: 'Resource not accessible by personal access token' });
+  await assert.rejects(read()); assert.equal(gh.pollAllowed(), true); // a missing permission on one repo must not stop polling of every repo
+  assert.deepEqual(revokedOwners, []);
+});
+
+test('R5: a Retry-After longer than the minimum is kept, and a 429 with a short one is not stretched', async () => {
+  fake.failNext('GET', '/repos', 429, { message: 'slow down' }, { 'retry-after': '300' });
+  await assert.rejects(read()); clock.advance(299_000); assert.equal(gh.pollAllowed(), false); clock.advance(1_000); assert.equal(gh.pollAllowed(), true);
+  fake.failNext('GET', '/repos', 429, { message: 'slow down' }, { 'retry-after': '5' });
+  await assert.rejects(read()); clock.advance(5_000); assert.equal(gh.pollAllowed(), true);
+});
+
+test('R5: a 403 on a check run keeps the installation token, and a 401 drops it', async () => {
+  await checkRun(); assert.equal(tokenRequests(), 1);
+  fake.failNext('POST', '/repos/alex/site/check-runs', 403, { message: 'Resource not accessible by integration' });
+  await assert.rejects(checkRun()); await checkRun(); assert.equal(tokenRequests(), 1);
+  assert.equal(appSuspendedCalls, 0);
+  fake.failNext('POST', '/repos/alex/site/check-runs', 401, { message: 'Bad credentials' });
+  await assert.rejects(checkRun()); await checkRun(); assert.equal(tokenRequests(), 2);
+});
+
+test('R6: one suspended installation and one healthy one raise one notice, not one at every refresh', async () => {
+  fake.suspendApp(7);
+  await gh.installations(); await gh.installations(); await gh.repos(); await gh.repos();
+  assert.equal(appSuspendedCalls, 1);
+  await assert.rejects(checkRun(), AppNotInstalled); // the suspended installation is listed with no repos
+  await checkRunOn('larch-org/shop'); // the healthy one works, and that does not clear the suspension of the other
+  await gh.installations();
+  assert.equal(appSuspendedCalls, 1);
+  fake.unsuspendApp(7); await gh.installations(); assert.equal(appSuspendedCalls, 1);
+  fake.suspendApp(7); await gh.installations(); assert.equal(appSuspendedCalls, 2); // a new suspension after a recovery
+});
+
+test('R6: a second installation suspended while the first still is raises no second notice', async () => {
+  fake.suspendApp(7); await gh.installations(); fake.suspendApp(8); await gh.installations();
+  assert.equal(appSuspendedCalls, 1);
+  fake.unsuspendApp(7); await gh.installations(); fake.unsuspendApp(8); await gh.installations(); // 7 is healthy, 8 healthy: none are suspended
+  fake.suspendApp(8); await gh.installations(); assert.equal(appSuspendedCalls, 2);
+});
+
+test('R6: an installation that is gone is no longer suspended: it raises a notice again if it comes back suspended', async () => {
+  fake.suspendApp(7); await gh.installations(); assert.equal(appSuspendedCalls, 1);
+  const gone = fake.state.installations[7]!; delete fake.state.installations[7]; await gh.installations(); // uninstalled
+  fake.state.installations[7] = gone; await gh.installations(); // installed again, still suspended
+  assert.equal(appSuspendedCalls, 2);
+});
+
+test('R7: a short page with rel=next is followed, and a full page with no rel=next is the last', async () => {
+  const repoOf = (n: number) => ({ full_name: `alex/p${n}`, private: false, owner: { login: 'alex' }, permissions: { push: true } });
+  const link = (at: number) => `<${fake.url}/user/repos?per_page=100&page=${at}>`;
+  fake.route('GET', '/user/repos', (req) => {
+    const at = Number(req.query['page'] ?? 1);
+    if (req.owner !== 'alex') return { status: 200, body: [] };
+    if (at === 3) return { status: 200, body: Array.from({ length: 100 }, (_, i) => repoOf(300 + i)), headers: { link: `${link(2)}; rel="prev"` } };
+    return { status: 200, body: [repoOf(at)], headers: { link: `${link(at + 1)}; rel="next", ${link(3)}; rel="last"` } };
+  });
+  const all = await gh.repos();
+  assert.deepEqual(all.slice(0, 2).map((r) => r.fullName), ['alex/p1', 'alex/p2']); assert.equal(all.length, 102);
+  assert.equal(fake.calls.filter((c) => c.path.startsWith('/user/repos')).length, 3 + 1); // alex's three pages, and the organization's one
+});
+
+test('R7: a Link to another host is not followed, and a Link that never ends stops at GITHUB_MAX_PAGES', async () => {
+  fake.route('GET', '/user/repos', () => ({ status: 200, body: [], headers: { link: '<https://elsewhere.example/user/repos?page=2>; rel="next"' } }));
+  assert.deepEqual(await gh.repos(), []); // a request to that host would fail, and so would this call
+  fake.calls.length = 0;
+  let served = 0; // the list does end, a few pages after the cap, so a client with no cap fails this test and does not run for ever
+  fake.route('GET', '/user/repos', () => ({ status: 200, body: [], headers: ++served > GITHUB_MAX_PAGES + 5 ? {} as Record<string, string> : { link: `<${fake.url}/user/repos?page=2>; rel="next"` } }));
+  await assert.rejects(gh.repos(), (e: unknown) => e instanceof GitHubError && /pages/.test(e.message));
+  assert.equal(fake.calls.filter((c) => c.path.startsWith('/user/repos') && c.auth.endsWith(fake.ottoToken('alex'))).length, GITHUB_MAX_PAGES);
+});
+
+test('R7: request returns the path of the next page from the Link header, and a 304 returns it too', async () => {
+  for (let n = 1; n <= 3; n++) fake.label('alex/site', n, 5, 'otto');
+  const get = (page: number) => gh.request('GET', `/repos/alex/site/issues/events?per_page=2&page=${page}`, { repo: 'alex/site', etag: true });
+  const first = await get(1); assert.equal(first.next, '/repos/alex/site/issues/events?per_page=2&page=2');
+  assert.equal((await get(1)).next, first.next); // from the copy on a 304
+  const last = await get(2); assert.equal(last.next, null);
 });

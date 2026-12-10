@@ -2,12 +2,16 @@
 //   Otto's token, one per owner (an organization's fine-grained token, a personal account's classic token): every read and write.
 //   The check-run App, for check runs and for finding its own installations (docs/design.md, "Its identity on GitHub"): the App's JWT,
 //   and the installation tokens it buys with it. A fine-grained token cannot call the Checks API, which is why the App stays.
-// Nothing here logs a token or a JWT, and an error names the route, never the header. The guard is asked before any call.
+// Nothing here logs a token or a JWT, and an error names the route, never the header. The guard is asked before every HTTP request
+// (not once per operation), so a lock down stops a refresh half way, a retry and the next page alike.
 import { createPrivateKey, sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { Iso } from '@dulystaff/contract';
 import type { Config } from './config.ts';
-import { APP_JWT_BACKDATE_S, APP_JWT_LIFETIME_S, GITHUB_FETCH_TIMEOUT_MS, GITHUB_PAGE_SIZE, RATE_LIMIT_FLOOR, TOKEN_RENEW_BEFORE_MS } from './constants.ts';
+import {
+  APP_JWT_BACKDATE_S, APP_JWT_LIFETIME_S, GITHUB_ETAG_CACHE_MAX, GITHUB_FETCH_TIMEOUT_MS, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, GITHUB_RATE_LIMIT_WAIT_MS,
+  RATE_LIMIT_FLOOR, TOKEN_RENEW_BEFORE_MS,
+} from './constants.ts';
 import type { Log } from './log.ts';
 import type { Clock, Guard, GuardAction } from './ports.ts';
 
@@ -19,8 +23,9 @@ export class NoToken extends Error {
   owner: string | null;
   constructor(owner: string | null) { super(owner === null ? 'no GitHub token: the call names neither a repo nor an owner' : `no GitHub token for the owner ${owner}`); this.name = new.target.name; this.owner = owner; }
 }
+// A credential used where it must not be: the App on a route that is not a check run or a lookup, or a token on another owner's path.
 export class WrongCredential extends Error {
-  constructor(method: string, path: string) { super(`the check-run App may not call ${method} ${path}`); this.name = new.target.name; }
+  constructor(message: string) { super(message); this.name = new.target.name; }
 }
 export class AppNotInstalled extends Error {
   repo: string;
@@ -42,55 +47,68 @@ export class GitHubError extends Error {
 
 export interface RequestOptions {
   repo?: string; owner?: string; as?: 'otto' | 'app'; body?: unknown;
-  etag?: boolean; // send If-None-Match, and answer a 304 from the copy kept in memory
+  etag?: boolean; // send If-None-Match, and answer a 304 from a copy kept in memory (at most GITHUB_ETAG_CACHE_MAX of them)
   write?: boolean; // asks the guard for github_write; left out, any call but GET and HEAD counts as a write
 }
-// status is the one GitHub sent: 304 when notModified.
-export interface GitHubResponse<T> { status: number; data: T; notModified: boolean }
+// status is the one GitHub sent: 304 when notModified. data is the caller's own copy. next: the path (with its query) of the next
+// page, from the Link header's rel="next", or null on the last page and on answers that are not lists.
+export interface GitHubResponse<T> { status: number; data: T; notModified: boolean; next: string | null }
 export interface Installation { id: number; account: string; repos: string[] }
+// installation: the check-run App's installation on the repo, or null. Null also means "not known yet": the App's list has not been read
+// (or could not be read) or has not caught up with a repo added a moment ago, and a later repos() may fill it in.
 export interface RepoListing { fullName: string; private: boolean; installation: number | null }
 
 export interface GitHub {
   request<T>(method: string, path: string, o?: RequestOptions): Promise<GitHubResponse<T>>;
   graphql<T>(query: string, variables: Record<string, unknown>, repo: string): Promise<T>;
   installations(): Promise<Installation[]>; // where the check-run App is installed (the App's JWT); also refreshes what check runs know
-  repos(): Promise<RepoListing[]>; // what Otto's tokens can push to, each with the App's installation or null
+  repos(): Promise<RepoListing[]>; // what Otto's tokens can push to, each with the App's installation or null (see RepoListing)
   pollAllowed(): boolean;
   tokenEnds(): { owner: string; at: Iso | null }[];
   secrets(): string[]; // for the log's redaction
 }
 export interface GitHubDeps {
   config: Config; clock: Clock; guard: Guard; log: Log;
-  onRevoked: (owner: string) => Promise<void>; // main pauses with token_revoked
+  onRevoked: (owner: string) => Promise<void>; // main pauses with token_revoked; called again by the next call when it failed
   onAppSuspended: () => void; // a notice; the agent is not paused
 }
 
 const API_VERSION = '2022-11-28';
 const CHECK_RUN_PATH = /^\/repos\/([^/]+\/[^/]+)\/check-runs$/;
 const APP_LOOKUP_PATH = /^\/(?:app|installation)(?:\/|$)/;
+// Only a document that clearly starts as a query, and has no word "mutation" anywhere in it, is a read. Anything else is a write.
+const GRAPHQL_READ = /^[ \t\r\n]*(?:query\b|\{)/;
 
 interface Raw { status: number; headers: Headers; data: unknown }
-interface OttoToken { owner: string; file: string; token: string; revoked: boolean; end: Iso | null }
+interface OttoToken { owner: string; file: string; token: string; revoked: boolean; notified: boolean; pending: Promise<void> | null; end: Iso | null }
 interface RateLimit { remaining: number; limit: number; resetMs: number; retryMs: number }
 interface AppInstallation { id: number; account: { login: string }; suspended_at: string | null }
+interface Page<T> { data: T[]; next: string | null }
 
 const num = (v: string | null) => (v === null || v.trim() === '' ? NaN : Number(v));
+const messageOf = (data: unknown) => (typeof data === 'object' && data !== null && typeof (data as { message?: unknown }).message === 'string' ? (data as { message: string }).message : '');
 
 export function createGitHub(deps: GitHubDeps): GitHub {
   const { config, clock, guard, log } = deps;
   const base = config.github.apiUrl.replace(/\/+$/, '');
+  const baseUrl = new URL(base);
+  const basePath = baseUrl.pathname.replace(/\/+$/, '');
   const appId = config.github.app.appId;
   let lastJwt = '';
 
   const ottos = new Map<string, OttoToken>(); // by lowercase owner
-  for (const t of config.github.tokens) ottos.set(t.owner.toLowerCase(), { owner: t.owner, file: t.file, token: readFileSync(t.file, 'utf8').trim(), revoked: false, end: null });
+  for (const t of config.github.tokens) {
+    ottos.set(t.owner.toLowerCase(), { owner: t.owner, file: t.file, token: readFileSync(t.file, 'utf8').trim(), revoked: false, notified: false, pending: null, end: null });
+  }
   const limits = new Map<string, RateLimit>(); // by lowercase owner: GitHub counts the limit for each token
-  const etags = new Map<string, { etag: string; data: unknown }>(); // shortcut: never trimmed; one entry per polled URL and owner, a bounded set
+  const etags = new Map<string, { etag: string; data: unknown; next: string | null }>(); // oldest first; at most GITHUB_ETAG_CACHE_MAX
 
   const ask = (action: GuardAction) => { if (!guard.allows(action)) throw new GuardRefused(action); };
 
-  // One HTTP call. Never throws for an HTTP status; throws GitHubError with status 0 when there is no answer.
-  async function http(method: string, path: string, bearer: string, o: { body?: unknown; ifNoneMatch?: string } = {}): Promise<Raw> {
+  // One HTTP request, and the only place that sends one: it asks the guard first. Never throws for an HTTP status; throws GitHubError
+  // with status 0 when there is no answer.
+  async function http(method: string, path: string, bearer: string, action: GuardAction, o: { body?: unknown; ifNoneMatch?: string } = {}): Promise<Raw> {
+    ask(action);
     const headers: Record<string, string> = { accept: 'application/vnd.github+json', 'x-github-api-version': API_VERSION, 'user-agent': 'dulystaff', authorization: `Bearer ${bearer}` };
     if (o.body !== undefined) headers['content-type'] = 'application/json';
     if (o.ifNoneMatch) headers['if-none-match'] = o.ifNoneMatch;
@@ -104,44 +122,82 @@ export function createGitHub(deps: GitHubDeps): GitHub {
       throw new GitHubError(method, path, 0, null, 'got no answer (no connection, or it took too long)');
     }
   }
-  const okOrThrow = (method: string, path: string, r: Raw) => { if (r.status >= 400) throw new GitHubError(method, path, r.status, r.data); return r.data; };
+  const okOrThrow = (method: string, path: string, r: Raw): Raw => { if (r.status >= 400) throw new GitHubError(method, path, r.status, r.data); return r; };
+
+  // The path of the next page from a Link header, or null. A Link to another host is never followed: the token would go with it.
+  const nextOf = (h: Headers): string | null => {
+    for (const part of (h.get('link') ?? '').split(/,\s*(?=<)/)) {
+      const m = /^\s*<([^>]*)>(.*)$/.exec(part);
+      if (!m || !/;\s*rel="?next"?/.test(m[2]!)) continue;
+      try {
+        const u = new URL(m[1]!, `${baseUrl.origin}/`);
+        if (u.origin === baseUrl.origin && u.pathname.startsWith(`${basePath}/`)) return u.pathname.slice(basePath.length) + u.search;
+      } catch { /* not a URL: treated as no next page */ }
+      log.warn('github Link to another place was not followed');
+      return null;
+    }
+    return null;
+  };
+  // Every page of a list: the first, then each rel="next" GitHub names, however short a page is. GITHUB_MAX_PAGES stops a Link that never ends.
+  async function walk<T>(first: string, get: (path: string) => Promise<Page<T>>): Promise<T[]> {
+    const out: T[] = [];
+    let path: string | null = first;
+    for (let n = 1; path !== null; n++) {
+      if (n > GITHUB_MAX_PAGES) throw new GitHubError('GET', first.split('?')[0]!, 0, null, `has more than ${GITHUB_MAX_PAGES} pages`);
+      const page: Page<T> = await get(path);
+      out.push(...page.data); path = page.next;
+    }
+    return out;
+  }
 
   // --- Otto's tokens ---
   // Reads the owner's token file again. True when it holds a token other than `than`; that token is then the one in use, and not revoked.
   const reread = (st: OttoToken, than: string): boolean => {
     let fresh = '';
-    try { fresh = readFileSync(st.file, 'utf8').trim(); } catch { /* shortcut: a file that cannot be read counts as unchanged; the next call reads it again */ }
+    try { fresh = readFileSync(st.file, 'utf8').trim(); } catch (e) { // shortcut: a file that cannot be read counts as unchanged; the next call reads it again
+      log.warn('github token file unreadable', { owner: st.owner, code: (e as NodeJS.ErrnoException).code ?? 'error' });
+    }
     if (fresh === '' || fresh === than) return false;
-    st.token = fresh; st.revoked = false; st.end = null;
+    st.token = fresh; st.revoked = false; st.notified = false; st.end = null;
     return true;
   };
-  const note = (owner: string, h: Headers) => {
+  // Calls onRevoked until it has worked once for this token. Calls made while it runs share it; after a failure the next call runs it again.
+  const notifyRevoked = (st: OttoToken): Promise<void> => {
+    if (st.notified) return Promise.resolve();
+    st.pending ??= Promise.resolve().then(() => { const token = st.token; return deps.onRevoked(st.owner).then(() => { if (st.token === token) st.notified = true; }); })
+      .catch((e: unknown) => { log.error('github onRevoked failed', { owner: st.owner, error: e }); })
+      .finally(() => { st.pending = null; });
+    return st.pending;
+  };
+
+  const rateLimited = (r: Raw) => r.status === 429 || (r.status === 403 && /rate limit/i.test(messageOf(r.data)));
+  const note = (owner: string, r: Raw) => {
+    const h = r.headers;
     const prev = limits.get(owner) ?? { remaining: Infinity, limit: 1, resetMs: 0, retryMs: 0 };
-    const remaining = num(h.get('x-ratelimit-remaining')); const limit = num(h.get('x-ratelimit-limit')); const reset = num(h.get('x-ratelimit-reset')); const retry = num(h.get('retry-after'));
+    const remaining = num(h.get('x-ratelimit-remaining')); const limit = num(h.get('x-ratelimit-limit')); const reset = num(h.get('x-ratelimit-reset'));
+    const retry = num(h.get('retry-after')); // a 429 or a rate-limit 403 with no Retry-After waits the least GitHub asks for
+    const waitMs = !Number.isNaN(retry) ? retry * 1000 : rateLimited(r) ? GITHUB_RATE_LIMIT_WAIT_MS : NaN;
     limits.set(owner, {
       remaining: Number.isNaN(remaining) ? prev.remaining : remaining, limit: Number.isNaN(limit) ? prev.limit : limit,
-      resetMs: Number.isNaN(reset) ? prev.resetMs : reset * 1000, retryMs: Number.isNaN(retry) ? prev.retryMs : clock.now() + retry * 1000,
+      resetMs: Number.isNaN(reset) ? prev.resetMs : reset * 1000, retryMs: Number.isNaN(waitMs) ? prev.retryMs : clock.now() + waitMs,
     });
   };
 
-  async function callOtto(method: string, path: string, owner: string | null, o: { body?: unknown; ifNoneMatch?: string }): Promise<Raw> {
+  async function callOtto(method: string, path: string, owner: string | null, action: GuardAction, o: { body?: unknown; ifNoneMatch?: string }): Promise<Raw> {
     const st = owner === null ? undefined : ottos.get(owner.toLowerCase());
     if (!st) throw new NoToken(owner);
-    if (st.revoked && !reread(st, st.token)) throw new TokenRevoked(st.owner); // no request until the file holds another token
+    if (st.revoked && !reread(st, st.token)) { await notifyRevoked(st); throw new TokenRevoked(st.owner); } // no request until the file holds another token
     let used = st.token;
-    let r = await http(method, path, used, o);
+    let r = await http(method, path, used, action, o);
     if (r.status === 401) {
-      if (reread(st, used)) { used = st.token; r = await http(method, path, used, o); } // a new token was put in the file: not a revocation
+      if (reread(st, used)) { used = st.token; r = await http(method, path, used, action, o); } // a new token was put in the file: not a revocation
       if (r.status === 401) {
-        if (!st.revoked) { // the flag is set before the await, so calls made together raise it once
-          st.revoked = true; log.warn('github token revoked', { owner: st.owner });
-          try { await deps.onRevoked(st.owner); } catch (e) { log.error('github onRevoked failed', { owner: st.owner, error: e }); }
-        }
+        if (!st.revoked) { st.revoked = true; log.warn('github token revoked', { owner: st.owner }); }
+        await notifyRevoked(st);
         throw new TokenRevoked(st.owner);
       }
     }
-    const key = st.owner.toLowerCase();
-    note(key, r.headers);
+    note(st.owner.toLowerCase(), r);
     const end = Date.parse(r.headers.get('github-authentication-token-expiration') ?? '');
     st.end = Number.isNaN(end) ? null : new Date(end).toISOString();
     return r;
@@ -155,7 +211,8 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     lastJwt = `${head}.${sign('sha256', Buffer.from(head), createPrivateKey(readFileSync(config.github.app.privateKeyFile))).toString('base64url')}`;
     return lastJwt;
   }
-  async function callJwt<T>(method: string, path: string): Promise<T> { return okOrThrow(method, path, await http(method, path, makeJwt())) as T; }
+  // A lookup or a token request with the App's JWT: a read as far as the guard is concerned.
+  async function callJwt(method: string, path: string): Promise<Raw> { return okOrThrow(method, path, await http(method, path, makeJwt(), 'github_read')); }
 
   const installTokens = new Map<number, { token: string; expiresAt: number }>();
   const minting = new Map<number, Promise<string>>();
@@ -164,28 +221,36 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     if (have && have.expiresAt - clock.now() >= TOKEN_RENEW_BEFORE_MS) return have.token;
     let p = minting.get(id);
     if (!p) {
-      p = callJwt<{ token: string; expires_at: string }>('POST', `/app/installations/${id}/access_tokens`)
-        .then((r) => { installTokens.set(id, { token: r.token, expiresAt: Date.parse(r.expires_at) }); return r.token; })
+      p = callJwt('POST', `/app/installations/${id}/access_tokens`)
+        .then((r) => { const t = r.data as { token: string; expires_at: string }; installTokens.set(id, { token: t.token, expiresAt: Date.parse(t.expires_at) }); return t.token; })
         .finally(() => { minting.delete(id); });
       minting.set(id, p);
     }
     return p;
   }
 
-  let suspendedNotified = false; // one notice for a suspension; the next good installation call re-arms it
-  const notifySuspended = () => { if (!suspendedNotified) { suspendedNotified = true; log.warn('github check-run App is suspended'); deps.onAppSuspended(); } };
+  // The installations known to be suspended. One notice when the set goes from empty to not empty, so a healthy installation beside a
+  // suspended one does not raise it again at every refresh.
+  const suspended = new Set<number>();
+  const setSuspended = (id: number, yes: boolean) => {
+    if (!yes) { suspended.delete(id); return; }
+    const was = suspended.size; suspended.add(id);
+    if (was === 0) { log.warn('github check-run App is suspended', { installation: id }); deps.onAppSuspended(); }
+  };
   async function checkSuspended(id: number) {
-    try { if ((await callJwt<AppInstallation>('GET', `/app/installations/${id}`)).suspended_at) notifySuspended(); } catch (e) { log.warn('github suspension check failed', { error: e }); }
+    try { setSuspended(id, (await callJwt('GET', `/app/installations/${id}`).then((r) => r.data as AppInstallation)).suspended_at !== null); }
+    catch (e) { log.warn('github suspension check failed', { error: e }); }
   }
-  async function callInstallation(id: number, method: string, path: string, body?: unknown): Promise<Raw> {
+  async function callInstallation(id: number, method: string, path: string, action: GuardAction, body?: unknown): Promise<Raw> {
     let r: Raw;
     try {
-      r = await http(method, path, await installationToken(id), { body });
+      r = await http(method, path, await installationToken(id), action, { body });
     } catch (e) {
       if (e instanceof GitHubError && (e.status === 401 || e.status === 403)) await checkSuspended(id); // the token could not be made
       throw e;
     }
-    if (r.status === 401 || r.status === 403) { installTokens.delete(id); await checkSuspended(id); } else if (r.status < 400) suspendedNotified = false;
+    if (r.status === 401) installTokens.delete(id); // a 403 does not say the token is bad: a suspension, a permission
+    if (r.status === 401 || r.status === 403) await checkSuspended(id); else if (r.status < 400) setSuspended(id, false);
     return r;
   }
 
@@ -194,24 +259,18 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   let installed: { byRepo: Map<string, number>; byAccount: Map<string, number> } | null = null;
   let loading: Promise<Installation[]> | null = null;
   async function loadInstallations(): Promise<Installation[]> {
-    const found: AppInstallation[] = [];
-    for (let at = 1; ; at++) {
-      const list = await callJwt<AppInstallation[]>('GET', `/app/installations?per_page=${GITHUB_PAGE_SIZE}&page=${at}`);
-      found.push(...list);
-      if (list.length < GITHUB_PAGE_SIZE) break;
-    }
+    const found = await walk<AppInstallation>(`/app/installations?per_page=${GITHUB_PAGE_SIZE}`, async (p) => {
+      const r = await callJwt('GET', p); return { data: r.data as AppInstallation[], next: nextOf(r.headers) };
+    });
     const out: Installation[] = [];
     for (const i of found) {
-      const repos: string[] = [];
-      if (i.suspended_at) notifySuspended(); // a suspended installation gives no token, so no repos
-      else for (let at = 1; ; at++) {
-        const path = `/installation/repositories?per_page=${GITHUB_PAGE_SIZE}&page=${at}`;
-        const list = (okOrThrow('GET', path, await callInstallation(i.id, 'GET', path)) as { repositories: { full_name: string }[] }).repositories;
-        repos.push(...list.map((r) => r.full_name));
-        if (list.length < GITHUB_PAGE_SIZE) break;
-      }
-      out.push({ id: i.id, account: i.account.login, repos });
+      setSuspended(i.id, i.suspended_at !== null); // a suspended installation gives no token, so no repos
+      const repos = i.suspended_at !== null ? [] : await walk<{ full_name: string }>(`/installation/repositories?per_page=${GITHUB_PAGE_SIZE}`, async (p) => {
+        const r = okOrThrow('GET', p, await callInstallation(i.id, 'GET', p, 'github_read')); return { data: (r.data as { repositories: { full_name: string }[] }).repositories, next: nextOf(r.headers) };
+      });
+      out.push({ id: i.id, account: i.account.login, repos: repos.map((r) => r.full_name) });
     }
+    for (const id of suspended) if (!found.some((i) => i.id === id)) suspended.delete(id); // an installation that is gone is not suspended
     installed = {
       byRepo: new Map(out.flatMap((i) => i.repos.map((r): [string, number] => [r.toLowerCase(), i.id]))),
       byAccount: new Map(out.map((i): [string, number] => [i.account.toLowerCase(), i.id])),
@@ -221,47 +280,64 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   const refreshInstallations = () => (loading ??= loadInstallations().finally(() => { loading = null; }));
 
   // --- request ---
+  // The path as the HTTP call will take it: the URL resolves dot segments and %2e, so the owner is read from what really goes out.
+  function ownerInPath(path: string): string | null {
+    const resolved = new URL(base + path).pathname.slice(basePath.length);
+    const m = /^\/repos\/([^/]*)/.exec(resolved);
+    return m ? decodeURIComponent(m[1]!) : null;
+  }
+
   async function request<T>(method: string, path: string, o: RequestOptions = {}): Promise<GitHubResponse<T>> {
     const verb = method.toUpperCase(); const route = path.split('?')[0]!; const as = o.as ?? 'otto';
+    if (!path.startsWith('/')) throw new WrongCredential(`GitHub ${verb} ${route}: a path starts with /`); // base + path must stay on GitHub's host
     const checkRepo = verb === 'POST' ? CHECK_RUN_PATH.exec(route)?.[1] : undefined;
-    if (as === 'app' && !checkRepo && !(verb === 'GET' && APP_LOOKUP_PATH.test(route))) throw new WrongCredential(verb, route);
+    if (as === 'app' && !checkRepo && !(verb === 'GET' && APP_LOOKUP_PATH.test(route))) throw new WrongCredential(`the check-run App may not call ${verb} ${route}`);
     const write = o.write ?? (verb !== 'GET' && verb !== 'HEAD');
-    ask(write ? 'github_write' : 'github_read');
+    const action: GuardAction = write ? 'github_write' : 'github_read';
+    ask(action);
 
     let send: (ifNoneMatch?: string) => Promise<Raw>; let key: string;
     if (as === 'otto') {
       const owner = o.owner ?? o.repo?.split('/')[0] ?? null;
-      send = (ifNoneMatch) => callOtto(verb, path, owner, { body: o.body, ifNoneMatch }); key = `otto:${owner?.toLowerCase()} ${path}`;
+      if (owner !== null) { // the token of one owner never goes to the path of another
+        let seen: string | null;
+        try { seen = ownerInPath(path); } catch { throw new WrongCredential(`GitHub ${verb} ${route}: not a path the token of ${owner} may call`); }
+        if (seen !== null && seen.toLowerCase() !== owner.toLowerCase()) throw new WrongCredential(`the token for ${owner} may not call ${verb} ${route}`);
+      }
+      send = (ifNoneMatch) => callOtto(verb, path, owner, action, { body: o.body, ifNoneMatch }); key = `otto:${owner?.toLowerCase()} ${path}`;
     } else if (checkRepo) {
       if (!installed) await refreshInstallations();
       const id = installed?.byRepo.get(checkRepo.toLowerCase());
       if (id === undefined) throw new AppNotInstalled(checkRepo);
-      send = () => callInstallation(id, verb, path, o.body); key = `app:${id} ${path}`;
+      send = () => callInstallation(id, verb, path, action, o.body); key = `app:${id} ${path}`;
     } else if (route.startsWith('/app')) {
-      send = async () => http(verb, path, makeJwt()); key = `jwt ${path}`;
+      send = async () => http(verb, path, makeJwt(), action); key = `jwt ${path}`;
     } else { // /installation/...: the installation of the repo, or of the owner's account
       if (!installed) await refreshInstallations();
       const id = o.repo ? installed?.byRepo.get(o.repo.toLowerCase()) : o.owner ? installed?.byAccount.get(o.owner.toLowerCase()) : undefined;
       if (id === undefined) throw new AppNotInstalled(o.repo ?? o.owner ?? '(none)');
-      send = () => callInstallation(id, verb, path); key = `app:${id} ${path}`;
+      send = () => callInstallation(id, verb, path, action); key = `app:${id} ${path}`;
     }
 
     const cached = o.etag && verb === 'GET' ? etags.get(key) : undefined;
     const r = await send(cached?.etag);
-    if (r.status === 304 && cached) return { status: 304, data: cached.data as T, notModified: true };
+    if (r.status === 304 && cached) return { status: 304, data: structuredClone(cached.data) as T, notModified: true, next: cached.next };
     if (r.status >= 400 || r.status === 304) {
       log.warn('github call failed', { method: verb, path: route, status: r.status, as });
       throw new GitHubError(verb, path, r.status, r.data);
     }
-    const etag = r.headers.get('etag');
-    if (o.etag && verb === 'GET' && etag) etags.set(key, { etag, data: r.data });
+    const etag = r.headers.get('etag'); const next = nextOf(r.headers);
+    if (o.etag && verb === 'GET' && etag) { // the copy kept is not the one returned, so a caller cannot change what the next 304 returns
+      etags.delete(key); etags.set(key, { etag, data: structuredClone(r.data), next });
+      if (etags.size > GITHUB_ETAG_CACHE_MAX) etags.delete(etags.keys().next().value!);
+    }
     if (write) log.info('github write', { method: verb, path: route, status: r.status, as });
-    return { status: r.status, data: r.data as T, notModified: false };
+    return { status: r.status, data: r.data as T, notModified: false, next };
   }
 
   async function graphql<T>(query: string, variables: Record<string, unknown>, repo: string): Promise<T> {
-    const mutation = /^\s*(?:#[^\n]*\n\s*)*mutation\b/.test(query);
-    const r = await request<{ data?: T; errors?: { message?: string }[] }>('POST', '/graphql', { repo, body: { query, variables }, write: mutation });
+    const write = !(GRAPHQL_READ.test(query) && !/\bmutation\b/.test(query)); // fails closed: what is not clearly a query is a write
+    const r = await request<{ data?: T; errors?: { message?: string }[] }>('POST', '/graphql', { repo, body: { query, variables }, write });
     const errors = r.data.errors;
     if (errors && errors.length > 0) throw new GitHubError('POST', '/graphql', r.status, r.data, `answered with errors: ${errors.map((e) => e.message ?? '').join('; ').slice(0, 200)}`);
     return r.data.data as T;
@@ -277,15 +353,12 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     }
     const out: RepoListing[] = []; const seen = new Set<string>();
     for (const t of ottos.values()) {
-      for (let at = 1; ; at++) {
-        const list = (await request<{ full_name: string; private: boolean; owner: { login: string }; permissions?: { push?: boolean } }[]>(
-          'GET', `/user/repos?per_page=${GITHUB_PAGE_SIZE}&page=${at}`, { owner: t.owner })).data;
-        for (const r of list) { // a classic token also sees repos of other owners: each repo is listed through its own owner's token
-          if (r.permissions?.push !== true || r.owner.login.toLowerCase() !== t.owner.toLowerCase() || seen.has(r.full_name.toLowerCase())) continue;
-          seen.add(r.full_name.toLowerCase());
-          out.push({ fullName: r.full_name, private: r.private, installation: installed?.byRepo.get(r.full_name.toLowerCase()) ?? null });
-        }
-        if (list.length < GITHUB_PAGE_SIZE) break;
+      const list = await walk<{ full_name: string; private: boolean; owner: { login: string }; permissions?: { push?: boolean } }>(
+        `/user/repos?per_page=${GITHUB_PAGE_SIZE}`, (p) => request('GET', p, { owner: t.owner }));
+      for (const r of list) { // a classic token also sees repos of other owners: each repo is listed through its own owner's token
+        if (r.permissions?.push !== true || r.owner.login.toLowerCase() !== t.owner.toLowerCase() || seen.has(r.full_name.toLowerCase())) continue;
+        seen.add(r.full_name.toLowerCase());
+        out.push({ fullName: r.full_name, private: r.private, installation: installed?.byRepo.get(r.full_name.toLowerCase()) ?? null });
       }
     }
     return out;
