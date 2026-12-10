@@ -1,8 +1,8 @@
 // The site's view of the control plane's API: what each call takes and gives, and how it fails.
 // Every shape comes from @dulystaff/contract; nothing here redefines one.
 import type {
-  AddPasskeyRequest, AnswerRequest, EventName, Events, LedgerPage, LedgerQuery, Opened, PasskeyOptionsRequest, PasskeyView,
-  RepoView, StartTaskRequest, StopTaskRequest, TaskDetail, TaskSummary, Today,
+  AddPasskeyRequest, AnswerRequest, ApproveRequest, EventName, Events, LedgerPage, LedgerQuery, Opened, PasskeyOptionsRequest,
+  PasskeyView, RepoView, SignInRequest, StartTaskRequest, StopTaskRequest, TaskDetail, TaskSummary, Today,
 } from '@dulystaff/contract';
 import type {
   AuthenticationResponseJSON, PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON,
@@ -49,4 +49,72 @@ export interface Api {
   passkeyOptions(body: PasskeyOptionsRequest): Promise<PublicKeyCredentialCreationOptionsJSON | Opened>;
   addPasskey(body: AddPasskeyRequest): Promise<PasskeyView>;
   removePasskey(id: number): Promise<Opened>;
+}
+
+// 502, 503, 504 and Cloudflare's own 520 to 530: the tunnel, or the machine behind it, does not answer.
+const isDown = (status: number) => status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 530);
+function kindOf(status: number): ApiErrorKind {
+  if (status === 401) return 'signed-out';
+  if (status === 403) return 'access';
+  if (status === 409) return 'stale';
+  if (isDown(status)) return 'down';
+  return status >= 400 && status < 500 ? 'refused' : 'server';
+}
+
+// The Api over fetch, on the same origin. It never logs a request or an answer, and never follows a redirect:
+// Cloudflare Access answers an expired login with one, and that is `access`.
+export function httpApi(fetchImpl: typeof fetch = fetch): Api {
+  async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+    let res: Response;
+    try {
+      res = await fetchImpl(path, {
+        method, redirect: 'manual', credentials: 'same-origin',
+        headers: body === undefined ? {} : { 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+    } catch {
+      throw new ApiError('down', 0);
+    }
+    if (res.type === 'opaqueredirect') throw new ApiError('access', res.status);
+    if (!res.ok) throw new ApiError(kindOf(res.status), res.status);
+    if (res.status === 204) return undefined as T;
+    try {
+      return (await res.json()) as T;
+    } catch {
+      throw new ApiError('server', res.status); // a 200 that is not JSON, for example a login page
+    }
+  }
+  const done = async (method: string, path: string, body?: unknown): Promise<void> => {
+    await call<unknown>(method, path, body); // the server's { ok: true } says nothing more
+  };
+  const enc = encodeURIComponent;
+  return {
+    today: () => call('GET', '/api/today'),
+    repos: () => call('GET', '/api/repos'),
+    createTask: (body) => call('POST', '/api/tasks', body),
+    task: (id) => call('GET', `/api/tasks/${enc(id)}`),
+    stopTask: (id, body) => call('POST', `/api/tasks/${enc(id)}/stop`, body),
+    ledger: (query) => {
+      const set = Object.entries(query).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)] as [string, string]);
+      const qs = new URLSearchParams(set).toString();
+      return call('GET', qs ? `/api/ledger?${qs}` : '/api/ledger');
+    },
+    answer: (decisionId, body) => done('POST', `/api/decisions/${enc(decisionId)}/answer`, body),
+    challenge: (decisionId) => call('POST', `/api/decisions/${enc(decisionId)}/challenge`),
+    // SimpleWebAuthn's JSON types are interfaces and the contract's WebAuthnJSON is a record, so spread at the boundary.
+    approve: (decisionId, response) =>
+      done('POST', `/api/decisions/${enc(decisionId)}/approve`, { response: { ...response } } satisfies ApproveRequest),
+    undo: (seq) => call('POST', `/api/receipts/${enc(seq)}/undo`),
+    pause: () => done('POST', '/api/pause'),
+    lockdown: () => done('POST', '/api/lockdown'),
+    resume: () => done('POST', '/api/resume'),
+    release: () => call('POST', '/api/release'),
+    signInOptions: () => call('POST', '/api/session/options'),
+    signIn: (response) => done('POST', '/api/session', { response: { ...response } } satisfies SignInRequest),
+    signOut: () => done('DELETE', '/api/session'),
+    passkeys: () => call('GET', '/api/passkeys'),
+    passkeyOptions: (body) => call('POST', '/api/passkeys/options', body), // the creation options, or Opened: the caller tells them apart
+    addPasskey: (body) => call('POST', '/api/passkeys', body),
+    removePasskey: (id) => call('DELETE', `/api/passkeys/${enc(id)}`),
+  };
 }
