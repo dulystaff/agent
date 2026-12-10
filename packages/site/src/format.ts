@@ -1,0 +1,54 @@
+// Times show in the browser's time zone, 24-hour, in English (en-GB).
+const parts = (d: Date, o: Intl.DateTimeFormatOptions) =>
+  Object.fromEntries(new Intl.DateTimeFormat('en-GB', { hourCycle: 'h23', ...o }).formatToParts(d).map((p) => [p.type, p.value])) as Record<string, string>;
+const HM = { hour: '2-digit', minute: '2-digit' } as const;
+const hm = (d: Date) => { const p = parts(d, HM); return `${p.hour}:${p.minute}`; };
+const localDay = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()); // whole local days, so DST cannot skew a difference
+
+// A time today, a weekday within the last or next six days, a date before or after that.
+export function clock(iso: string, now: Date = new Date()): string {
+  const d = new Date(iso);
+  const days = Math.abs(Math.round((localDay(now) - localDay(d)) / 86_400_000));
+  if (days === 0) return hm(d);
+  if (days < 7) return `${parts(d, { weekday: 'short' }).weekday} ${hm(d)}`;
+  const p = parts(d, { day: 'numeric', month: 'short' });
+  return `${p.day} ${p.month} ${hm(d)}`;
+}
+
+export function timeOfDay(iso: string): string {
+  const p = parts(new Date(iso), { ...HM, second: '2-digit' });
+  return `${p.hour}:${p.minute}:${p.second}`;
+}
+
+export function longDay(now: Date): string {
+  const p = parts(now, { weekday: 'long', day: 'numeric', month: 'long' });
+  return `${p.weekday} ${p.day} ${p.month}, ${hm(now)}`;
+}
+
+export function minutesAgo(iso: string, now: Date): string {
+  const min = Math.floor((now.getTime() - new Date(iso).getTime()) / 60_000);
+  if (min < 1) return 'just now'; // under a minute, or a clock a little ahead of ours
+  if (min < 60) return `${min} min ago`;
+  const h = Math.floor(min / 60);
+  return min % 60 ? `${h} h ${min % 60} min ago` : `${h} h ago`;
+}
+
+// n is already a percentage: percent(31) is '31%'. A share from the contract (0 to 1) is percent(share * 100).
+export const percent = (n: number): string => (n > 0 && n < 1 ? 'under 1%' : `${Math.round(n)}%`);
+
+// What the passkey prompt will ask for. iPadOS reports itself as a Mac, so a Mac with a touch screen is an iPad.
+export function passkeyLabel(userAgent: string, maxTouchPoints: number): 'Face ID' | 'Touch ID' | 'your passkey' {
+  if (/iPhone|iPad/.test(userAgent)) return 'Face ID';
+  if (/Macintosh/.test(userAgent)) return maxTouchPoints > 0 ? 'Face ID' : 'Touch ID';
+  return 'your passkey';
+}
+
+// A link from the server is shown as a link only when it is https. Returns the parsed form, so what is checked is what is used.
+export function httpsOnly(url?: string): string | undefined {
+  try {
+    const u = new URL(url ?? ''); // no base: a relative or protocol-relative URL throws
+    return u.protocol === 'https:' ? u.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
