@@ -8,7 +8,7 @@ Throwaway experiments on a real Mac, before any product code. No build plan unti
 
 | Spike | Proves |
 |---|---|
-| [S1](spikes/S1.md) | The agent runs in a macOS VM (or on a spare Mac) with Claude Code's managed settings; background sessions survive a reboot; FileVault and restart behaviour, and Apple's licence terms for macOS VMs, are documented |
+| [S1](spikes/S1.md) | The agent runs in a macOS VM (or on a spare Mac) with Claude Code's managed settings; the agent recovers after a reboot, and every interrupted task finishes from its last commit; FileVault and restart behaviour, and Apple's licence terms for macOS VMs, are documented |
 | [S2](spikes/S2.md) | No session can read your Claude credentials or another token |
 | [S3](spikes/S3.md) | The policy hook applies to every session, cannot be overridden, and blocks on failure or timeout |
 | [S4](spikes/S4.md) | Worktrees and a week of plan-usage signals at the default pacing |
