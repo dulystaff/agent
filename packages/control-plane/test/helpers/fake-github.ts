@@ -408,14 +408,16 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   // --- GraphQL: revertPullRequest only. The PR is found by the node id in any variable. ---
   add('POST', '/graphql', 'otto', (req) => {
     const query = req.body['query']; const variables = (req.body['variables'] ?? {}) as Record<string, unknown>;
-    if (typeof query === 'string' && query.includes('userContentEdits')) { // the issue's author, body edits and title renames: the first 100 of each
+    if (typeof query === 'string' && query.includes('userContentEdits')) { // the issue, its author, body edits and title renames: the first 100 of each list
       const r = findRepo(`${String(variables['owner'])}/${String(variables['name'])}`);
       if (!r || !r.accessible || lower(ownerOf(r.fullName)) !== lower(req.owner ?? '')) return { status: 200, body: { data: { repository: null }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a Repository' }] } };
       const i = r.issues[Number(variables['number'])];
       if (!i) return { status: 200, body: { data: { repository: { issue: null } }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to an Issue' }] } };
       const who = (w: FakeWho) => (w === 'bot' ? {} : { databaseId: w }); // `... on User { databaseId }` gives nothing for a bot
       const conn = (list: FakeWho[], key: string) => ({ totalCount: list.length, nodes: list.slice(0, 100).map((w) => ({ [key]: who(w) })) });
-      return { status: 200, body: { data: { repository: { issue: { author: who(i.authorId), userContentEdits: conn(i.edits ?? [], 'editor'), timelineItems: conn(i.renames ?? [], 'actor') } } } } };
+      return { status: 200, body: { data: { repository: { issue: { number: i.number, title: i.title, body: i.body, state: i.state.toUpperCase(),
+        labels: { nodes: i.labels.slice(0, 100).map((name) => ({ name })) }, author: who(i.authorId),
+        userContentEdits: conn(i.edits ?? [], 'editor'), timelineItems: conn(i.renames ?? [], 'actor') } } } } };
     }
     if (typeof query !== 'string' || !query.includes('revertPullRequest')) return { status: 200, body: { errors: [{ message: 'the fake GitHub answers revertPullRequest only: add a route for POST /graphql' }] } };
     const ids = Object.values(variables);
@@ -477,7 +479,8 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     const send = (status: number, payload: unknown, extra: Record<string, string> = {}) => {
       const out: Record<string, string> = {
         'x-ratelimit-limit': String(state.rate.limit), 'x-ratelimit-remaining': String(state.rate.remaining), 'x-ratelimit-reset': String(state.rate.reset),
-        'x-ratelimit-used': String(state.rate.limit - state.rate.remaining), 'x-ratelimit-resource': 'core', ...extra,
+        'x-ratelimit-used': String(state.rate.limit - state.rate.remaining), 'x-ratelimit-resource': 'core',
+        date: new Date(now()).toUTCString(), ...extra, // the fake's own clock, as GitHub sends its own time
       };
       const end = info?.owner ? ends.get(lower(info.owner)) : undefined;
       if (end && info?.valid) out['github-authentication-token-expiration'] ??= fmtEnd(end); // a route's own header wins

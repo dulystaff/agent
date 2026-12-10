@@ -39,7 +39,7 @@ export interface Decisions {
   readonly db: Db; // for the tests' approveFaceId, which needs a passkey row and a session row
   open(i: OpenInput): number;
   refresh(id: number, change: { shows?: Shows; head?: Sha | null; action?: unknown }): void;
-  close(id: number, why: string): void; // `why` is for the caller's own entry: a card keeps no reason
+  close(id: number, why?: string): void; // `why` is for the caller's own entry, if it writes one: a card keeps no reason
   closeForTask(taskId: number, why: string): void; // Stop: every open or approved card of the task, so no unused approval outlives it
   get(id: number): DecisionRow | null;
   card(row: DecisionRow): DecisionCard;

@@ -52,7 +52,8 @@ export interface RequestOptions {
 }
 // status is the one GitHub sent: 304 when notModified. data is the caller's own copy. next: the path (with its query) of the next
 // page, from the Link header's rel="next", or null on the last page and on answers that are not lists.
-export interface GitHubResponse<T> { status: number; data: T; notModified: boolean; next: string | null }
+// date: GitHub's own time when it answered (its Date header, a 304's included), or null when it sent none.
+export interface GitHubResponse<T> { status: number; data: T; notModified: boolean; next: string | null; date: string | null }
 export interface Installation { id: number; account: string; repos: string[] }
 // installation: the check-run App's installation on the repo, or null. Null also means "not known yet": the App's list has not been read
 // (or could not be read) or has not caught up with a repo added a moment ago, and a later repos() may fill it in.
@@ -322,7 +323,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
 
     const cached = o.etag && verb === 'GET' ? etags.get(key) : undefined;
     const r = await send(cached?.etag);
-    if (r.status === 304 && cached) return { status: 304, data: structuredClone(cached.data) as T, notModified: true, next: cached.next };
+    if (r.status === 304 && cached) return { status: 304, data: structuredClone(cached.data) as T, notModified: true, next: cached.next, date: r.headers.get('date') };
     if (r.status >= 400 || r.status === 304) {
       log.warn('github call failed', { method: verb, path: route, status: r.status, as });
       throw new GitHubError(verb, path, r.status, r.data);
@@ -333,7 +334,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
       if (etags.size > GITHUB_ETAG_CACHE_MAX) etags.delete(etags.keys().next().value!);
     }
     if (write) log.info('github write', { method: verb, path: route, status: r.status, as });
-    return { status: r.status, data: r.data as T, notModified: false, next };
+    return { status: r.status, data: r.data as T, notModified: false, next, date: r.headers.get('date') };
   }
 
   async function graphql<T>(query: string, variables: Record<string, unknown>, repo: string): Promise<T> {

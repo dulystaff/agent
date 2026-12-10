@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS repos (full_name TEXT PRIMARY KEY, installation INTEG
   -- The poller's columns (no v0.1 database exists yet, so they need no migration). events_cursor_at: when the first poll set the cursor; an
   -- event from before it starts nothing. gh_id: GitHub's numeric repo ID, so a rename keeps the row. lost_at: when Otto's account lost access
   -- to the repo; null while it can push. The row stays, so its merge state is there when access comes back.
+CREATE UNIQUE INDEX IF NOT EXISTS one_row_per_github_repo ON repos(gh_id) WHERE gh_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, issue INTEGER, type TEXT NOT NULL, source TEXT NOT NULL,
   mode TEXT NOT NULL, text TEXT NOT NULL, request_id TEXT UNIQUE, issue_author INTEGER, title TEXT, plan TEXT, plan_hash TEXT, kind TEXT,
   state TEXT NOT NULL, stop_reason TEXT, base TEXT, branch TEXT, pr INTEGER, head TEXT, reverts_merge INTEGER,

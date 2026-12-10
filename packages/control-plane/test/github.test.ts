@@ -254,6 +254,14 @@ test('a broken App does not stop the repo list: the repos come back with no inst
   assert.ok(logged.some((l) => l.includes('"warn"')));
 });
 
+test('a response carries GitHub\'s own time, from its Date header, a 304 included', async () => {
+  const first = await gh.request('GET', '/repos/alex/site', { repo: 'alex/site', etag: true });
+  assert.equal(first.date, new Date(clock.now()).toUTCString());
+  clock.advance(5_000);
+  const again = await gh.request('GET', '/repos/alex/site', { repo: 'alex/site', etag: true });
+  assert.deepEqual([again.notModified, again.date], [true, new Date(clock.now()).toUTCString()]);
+});
+
 test('the end date of each of Otto\'s tokens is read from GitHub\'s header', async () => {
   assert.deepEqual(gh.tokenEnds(), [{ owner: 'alex', at: null }, { owner: 'larch-org', at: null }]);
   fake.setTokenEnd('alex', '2027-03-01T00:00:00Z'); await read(); assert.deepEqual(gh.tokenEnds().find((t) => t.owner === 'alex'), { owner: 'alex', at: '2027-03-01T00:00:00.000Z' });
