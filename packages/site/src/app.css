@@ -239,6 +239,10 @@ a.rrow:hover b{text-decoration:underline}
 .stream i{font-style:normal;color:var(--ink-3)}
 .t-head{display:grid;gap:8px}
 .t-head .acts{justify-content:space-between}
+/* the task page: Stop and its links are touch targets, 44 px on every screen; the negative margin keeps a link's row as tall as its text */
+.t-head .btn{min-height:44px}
+.t-head .back,.lbl .more{display:inline-flex;align-items:center;min-height:44px;margin-block:-12px}
+.pr-links a{display:inline-flex;align-items:center;min-height:44px}
 
 /* ---------- the tape and the receipt: mono, dotted rules, a torn edge ---------- */
 .tape,.rcpt{position:relative;margin-bottom:8px;background:var(--rc,var(--sheet));border:1px solid var(--rule);border-bottom:0;
