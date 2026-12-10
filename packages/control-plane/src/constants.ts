@@ -33,3 +33,9 @@ export const LEDGER_PAGE_MAX = 200; // and the most a page may hold
 
 export const DB_BUSY_TIMEOUT_MS = 5_000; // how long SQLite waits for a lock before it fails
 export const GIT_OUTPUT_LIMIT = 64 * 1024 * 1024; // the most stdout or stderr one git call may return
+
+// Task 7: the GitHub client
+export const APP_JWT_BACKDATE_S = 60; // the App's JWT starts this long before now, for clock drift
+export const APP_JWT_LIFETIME_S = 540; // and ends this long after now; GitHub allows 600 at most
+export const GITHUB_FETCH_TIMEOUT_MS = 30_000; // one call to GitHub gives up after this long
+export const GITHUB_PAGE_SIZE = 100; // per_page for the lists the client walks itself (the most GitHub allows)
