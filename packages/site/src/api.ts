@@ -32,12 +32,12 @@ export interface Api {
   repos(): Promise<RepoView[]>;
   createTask(body: StartTaskRequest): Promise<TaskSummary>;
   task(id: number): Promise<TaskDetail>;
-  stopTask(id: number, body: StopTaskRequest): Promise<void>;
+  stopTask(id: number, body: StopTaskRequest): Promise<TaskSummary>;
   ledger(query: LedgerQuery): Promise<LedgerPage>;
   answer(decisionId: number, body: AnswerRequest): Promise<void>;
   challenge(decisionId: number): Promise<PublicKeyCredentialRequestOptionsJSON>;
   approve(decisionId: number, response: AuthenticationResponseJSON): Promise<void>;
-  undo(seq: number): Promise<void>;
+  undo(seq: number): Promise<TaskSummary>; // the revert task it opens
   pause(): Promise<void>;
   lockdown(): Promise<void>;
   resume(): Promise<void>;
@@ -47,6 +47,6 @@ export interface Api {
   signOut(): Promise<void>;
   passkeys(): Promise<PasskeyView[]>;
   passkeyOptions(body: PasskeyOptionsRequest): Promise<PublicKeyCredentialCreationOptionsJSON | Opened>;
-  addPasskey(body: AddPasskeyRequest): Promise<void>;
+  addPasskey(body: AddPasskeyRequest): Promise<PasskeyView>;
   removePasskey(id: number): Promise<Opened>;
 }

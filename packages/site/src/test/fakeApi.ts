@@ -5,17 +5,18 @@ export type FakeApi = Api & { calls: { name: keyof Api; args: unknown[] }[] };
 
 // What each method answers. The mapped type ties every answer to the Api's own result type.
 type Answers = { [K in keyof Api]: (...args: Parameters<Api[K]>) => Awaited<ReturnType<Api[K]>> };
+const taskFor = (id: number) => [fixtures.task13, fixtures.task15].find((t) => t.task.id === id) ?? fixtures.task13;
 const answers: Answers = {
   today: () => fixtures.today,
   repos: () => fixtures.repos,
   createTask: () => fixtures.task15.task,
-  task: (id) => [fixtures.task13, fixtures.task15].find((t) => t.task.id === id) ?? fixtures.task13,
-  stopTask: () => undefined,
+  task: taskFor,
+  stopTask: (id) => ({ ...taskFor(id).task, state: 'stopped' }),
   ledger: () => fixtures.ledgerPage,
   answer: () => undefined,
   challenge: () => fixtures.requestOptions,
   approve: () => undefined,
-  undo: () => undefined,
+  undo: () => fixtures.revertTask,
   pause: () => undefined,
   lockdown: () => undefined,
   resume: () => undefined,
@@ -25,7 +26,7 @@ const answers: Answers = {
   signOut: () => undefined,
   passkeys: () => fixtures.passkeys,
   passkeyOptions: () => fixtures.creationOptions,
-  addPasskey: () => undefined,
+  addPasskey: () => fixtures.passkeys[1]!,
   removePasskey: () => ({ decisionId: fixtures.passkeyDecision.id }),
 };
 

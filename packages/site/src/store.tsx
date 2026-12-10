@@ -1,6 +1,6 @@
 // The one store: Today, the last error, the stream's status and the event bus every screen listens to.
 // The server stays the one source of truth: an event that says something changed makes the store load Today again.
-import type { Today } from '@dulystaff/contract';
+import type { AgentState, Today } from '@dulystaff/contract';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, type Api, type SiteEvent } from './api';
 
@@ -33,13 +33,16 @@ export function AppProvider({ api, children }: { api: Api; children: ReactNode }
   const listeners = useRef(new Set<(event: SiteEvent) => void>());
   const reloadTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const newest = useRef(0);
+  // The newest `state` event, and the last load that had started when it landed. Those loads may answer with an older state.
+  const stateEvent = useRef<{ state: AgentState; after: number } | undefined>(undefined);
 
   const reloadToday = useCallback(async () => {
     const mine = ++newest.current;
     try {
       const next = await api.today();
       if (mine !== newest.current) return; // a newer load has started; its answer wins
-      setToday(next);
+      const event = stateEvent.current;
+      setToday(event && mine <= event.after ? { ...next, state: event.state } : next);
       setError(undefined);
     } catch (e) {
       if (mine !== newest.current) return;
@@ -48,7 +51,10 @@ export function AppProvider({ api, children }: { api: Api; children: ReactNode }
   }, [api]);
 
   const publish = useCallback((event: SiteEvent) => {
-    if (event.type === 'state') setToday((t) => t && { ...t, state: event.data });
+    if (event.type === 'state') {
+      stateEvent.current = { state: event.data, after: newest.current };
+      setToday((t) => t && { ...t, state: event.data });
+    }
     for (const listener of [...listeners.current]) listener(event);
     // `state` carries the new state, `progress` is a line for the task page, `reset` has just reloaded Today.
     if (event.type === 'state' || event.type === 'progress' || event.type === 'reset' || reloadTimer.current) return;

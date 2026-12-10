@@ -1,3 +1,4 @@
+import type { Today } from '@dulystaff/contract';
 import { act, screen, waitFor } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import { ApiError, type SiteEvent } from './api';
@@ -12,6 +13,12 @@ function Probe() {
 }
 const todayCalls = (api: { calls: { name: string }[] }) => api.calls.filter((c) => c.name === 'today').length;
 const progress = (): SiteEvent => ({ type: 'progress', data: fixtures.task15.progress[0]! });
+// A call to today() that the test settles by hand, so it can choose which answer lands first.
+function deferred() {
+  let resolve!: (t: Today) => void;
+  const promise = new Promise<Today>((r) => { resolve = r; });
+  return { promise, resolve: (headline = fixtures.today.headline) => resolve({ ...structuredClone(fixtures.today), headline }) };
+}
 
 it('loads Today once', async () => {
   const { api } = renderWithApp(<Probe />);
@@ -78,6 +85,55 @@ it('reloads Today and publishes reset when the stream comes back', async () => {
 it('keeps the error kind when Today fails', async () => {
   renderWithApp(<Probe />, { api: fakeApi({ today: () => Promise.reject(new ApiError('signed-out', 401)) }) });
   expect(await screen.findByText('error signed-out')).toBeTruthy();
+});
+it('keeps the newest load when two loads answer in reverse order', async () => {
+  const loads = [deferred(), deferred()];
+  let n = 0;
+  renderWithApp(<Probe />, { api: fakeApi({ today: () => loads[n++]!.promise }) }); // the first call is the load on mount
+  act(() => void grabApp().reloadToday());
+  await act(async () => loads[1]!.resolve('newer'));
+  await act(async () => loads[0]!.resolve('older'));
+  expect(screen.getByText('newer paused=false')).toBeTruthy();
+  expect(screen.queryByText('older paused=false')).toBeNull();
+});
+it('turns a failure that is not an ApiError into the server kind', async () => {
+  renderWithApp(<Probe />, { api: fakeApi({ today: () => Promise.reject(new TypeError('Failed to fetch')) }) });
+  expect(await screen.findByText('error server')).toBeTruthy();
+  expect(grabApp().error).toBeInstanceOf(ApiError);
+});
+it('reloads Today once when the stream comes back, and not again after the delay', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const { api } = renderWithApp(<Probe />);
+  await screen.findByText(/paused=false/);
+  act(() => grabApp().setStream('down'));
+  act(() => grabApp().setStream('open'));
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(todayCalls(api)).toBe(2);
+});
+it('keeps a state event that lands while a load is in flight', async () => {
+  const slow = deferred();
+  let first = true;
+  renderWithApp(<Probe />, { api: fakeApi({ today: () => (first ? ((first = false), Promise.resolve(structuredClone(fixtures.today))) : slow.promise) }) });
+  await screen.findByText(/paused=false/);
+  act(() => void grabApp().reloadToday());
+  act(() => grabApp().publish({ type: 'state', data: fixtures.statePaused }));
+  await act(async () => slow.resolve()); // this load began before the event, so it carries the old state
+  expect(screen.getByText(/paused=true/)).toBeTruthy();
+});
+it('keeps a state event that lands before the first load answers', async () => {
+  const first = deferred();
+  renderWithApp(<Probe />, { api: fakeApi({ today: () => first.promise }) });
+  act(() => grabApp().publish({ type: 'state', data: fixtures.statePaused }));
+  await act(async () => first.resolve());
+  expect(screen.getByText(/paused=true/)).toBeTruthy();
+});
+it('lets a load that began after a state event say the state has changed again', async () => {
+  renderWithApp(<Probe />);
+  await screen.findByText(/paused=false/);
+  act(() => grabApp().publish({ type: 'state', data: fixtures.statePaused }));
+  expect(screen.getByText(/paused=true/)).toBeTruthy();
+  await act(() => grabApp().reloadToday()); // the fake server says it is live again
+  expect(screen.getByText(/paused=false/)).toBeTruthy();
 });
 it('keeps the last Today when a reload fails, and clears the error on the next good one', async () => {
   let fail = false;

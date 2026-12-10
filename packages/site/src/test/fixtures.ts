@@ -10,6 +10,8 @@ import type {
 const day = '2026-12-10';
 const at = (time: string, date = day) => `${date}T${time}:00Z`;
 const GH = 'https://github.com/alex';
+// The contract's Sha is a full commit SHA. A screen shows the first 7 characters, so the short form is where each one starts.
+const sha = (short: string) => `${short}${'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4'}`.slice(0, 40);
 
 // ---- state ----
 const state: AgentState = {
@@ -31,7 +33,7 @@ const card = (c: Pick<DecisionCard, 'id' | 'kind' | 'proof' | 'title' | 'nonce' 
 });
 
 const approval12 = card({
-  id: 12, taskId: 12, kind: 'merge_approval', proof: 'face_id', nonce: 'n12', head: '4e1c9a2', openedAt: at('02:14'),
+  id: 12, taskId: 12, kind: 'merge_approval', proof: 'face_id', nonce: 'n12', head: sha('4e1c9a2'), openedAt: at('02:14'),
   title: 'Merge PR #12 in larch-shop into main at 4e1c9a2',
   why: 'adds db/migrate/20261209_drop_legacy_phone.rb: a migration that deletes data, so a revert brings back the code and not the data',
   evidence: [
@@ -101,18 +103,18 @@ const OPUS = 'claude-opus-5-5';
 
 const r2321 = receipt(2321, '08:41', {
   taskId: 11, repo: 'alex/larch-site', what: 'Merged PR #11 into main', undo: 'Revert: PR #11', undoable: true,
-  evidence: ['New test fails on base, passes on head.', 'CI and both verifier runs pass.'], cost: 'about 1% of plan week', base: '2e90a7d', head: '5d7e0b2', charter: 'c4e7a19',
+  evidence: ['New test fails on base, passes on head.', 'CI and both verifier runs pass.'], cost: 'about 1% of plan week', base: sha('2e90a7d'), head: sha('5d7e0b2'), charter: sha('c4e7a19'),
 });
 const r2320 = receipt(2320, '08:20', {
   ...you, taskId: 13, what: 'Started task #13', undo: 'Stop the task', evidence: ['Your message at 08:20.'], cost: 'about 4% of plan week, estimated',
 });
 const r2319 = receipt(2319, '07:58', {
   taskId: 10, what: 'Reverted PR #9', status: 'reverted', settles: 2316, whoDecided: 'Rule: revert on a failing signal', undo: 'Re-apply: PR #9',
-  evidence: ['The checkout probe failed at 07:56, 19 min after the merge.', 'The revert, PR #10, passed CI.'], cost: 'under 1% of plan week', base: 'c3f1a90', head: '81d0c3e', charter: 'c4e7a19',
+  evidence: ['The checkout probe failed at 07:56, 19 min after the merge.', 'The revert, PR #10, passed CI.'], cost: 'under 1% of plan week', base: sha('c3f1a90'), head: sha('81d0c3e'), charter: sha('c4e7a19'),
 });
 const r2316 = receipt(2316, '07:37', {
   taskId: 9, what: 'Merged PR #9 into main', undo: 'Revert: PR #10', reverted: true,
-  evidence: ['New test fails on base, passes on head.', 'CI and both verifier runs passed.'], cost: 'about 2% of plan week', base: '6a02e4b', head: 'c3f1a90', charter: 'c4e7a19',
+  evidence: ['New test fails on base, passes on head.', 'CI and both verifier runs passed.'], cost: 'about 2% of plan week', base: sha('6a02e4b'), head: sha('c3f1a90'), charter: sha('c4e7a19'),
 });
 
 const ledgerPage: LedgerPage = {
@@ -121,13 +123,13 @@ const ledgerPage: LedgerPage = {
     receipt(2318, '07:58', { what: 'Merges in this repo ask you again', whoDecided: 'Rule: after a revert, ask', undo: '5 clean merges and your OK', evidence: ['Receipt No. 2319.'] }),
     receipt(2317, '07:57', { taskId: 10, what: 'Opened PR #10, a revert of PR #9', whoDecided: 'Rule: revert on a failing signal', undo: 'Close PR #10', evidence: ['The revert applies cleanly.'] }),
     r2316,
-    receipt(2315, '07:35', { taskId: 9, agent: 'verifier', what: 'Run 2 on PR #9: pass', whoDecided: 'Rule: two runs per PR head', undo: 'Run it again', evidence: ['Ran the full suite, 409 passed.'], cost: 'about 1% of plan week', model: OPUS, head: 'c3f1a90' }),
-    receipt(2314, '07:31', { taskId: 9, agent: 'verifier', what: 'Run 1 on PR #9: pass', whoDecided: 'Rule: two runs per PR head', undo: 'Run it again', evidence: ['Ran the basket tests, 28 passed.'], cost: 'under 1% of plan week', model: OPUS, head: 'c3f1a90' }),
-    receipt(2313, '07:12', { taskId: 9, agent: 'coder', what: 'Opened PR #9', whoDecided: 'Rule: open a PR when done', undo: 'Close PR #9', evidence: ['The new test fails on base and passes on head.'], cost: 'about 2% of plan week', model: SONNET, head: 'c3f1a90' }),
+    receipt(2315, '07:35', { taskId: 9, agent: 'verifier', what: 'Run 2 on PR #9: pass', whoDecided: 'Rule: two runs per PR head', undo: 'Run it again', evidence: ['Ran the full suite, 409 passed.'], cost: 'about 1% of plan week', model: OPUS, head: sha('c3f1a90') }),
+    receipt(2314, '07:31', { taskId: 9, agent: 'verifier', what: 'Run 1 on PR #9: pass', whoDecided: 'Rule: two runs per PR head', undo: 'Run it again', evidence: ['Ran the basket tests, 28 passed.'], cost: 'under 1% of plan week', model: OPUS, head: sha('c3f1a90') }),
+    receipt(2313, '07:12', { taskId: 9, agent: 'coder', what: 'Opened PR #9', whoDecided: 'Rule: open a PR when done', undo: 'Close PR #9', evidence: ['The new test fails on base and passes on head.'], cost: 'about 2% of plan week', model: SONNET, head: sha('c3f1a90') }),
     receipt(2312, '02:31', { taskId: 14, repo: 'alex/larch-site', what: 'Parked a question on #14', whoDecided: 'Rule: ask when the answer costs', undo: 'Your answer', evidence: ['B adds a dependency and costs 3 times as much. Default: A at 18:00.'], cost: 'under 1% of plan week' }),
     receipt(2311, '02:14', { taskId: 12, what: 'Held PR #12 for you', whoDecided: 'Rule: the irreversible set', undo: 'Nothing ran', evidence: ['The diff has a migration that drops a column.'] }),
-    receipt(2310, '02:12', { taskId: 12, agent: 'coder', what: 'Opened PR #12', whoDecided: 'Rule: open a PR when done', undo: 'Close PR #12', evidence: ['The new test fails on base and passes on head. 5 files, +31 -58.'], cost: 'about 2% of plan week', model: SONNET, base: '0c88e15', head: '4e1c9a2' }),
-    receipt(2309, '02:10', { taskId: 12, agent: 'code_checks', what: 'Code checks on PR #12: pass', whoDecided: 'Rule: check every PR head', undo: 'Run them again', evidence: ['No test deleted or skipped.'], head: '4e1c9a2' }),
+    receipt(2310, '02:12', { taskId: 12, agent: 'coder', what: 'Opened PR #12', whoDecided: 'Rule: open a PR when done', undo: 'Close PR #12', evidence: ['The new test fails on base and passes on head. 5 files, +31 -58.'], cost: 'about 2% of plan week', model: SONNET, base: sha('0c88e15'), head: sha('4e1c9a2') }),
+    receipt(2309, '02:10', { taskId: 12, agent: 'code_checks', what: 'Code checks on PR #12: pass', whoDecided: 'Rule: check every PR head', undo: 'Run them again', evidence: ['No test deleted or skipped.'], head: sha('4e1c9a2') }),
     receipt(2308, '01:50', { taskId: 12, agent: 'coder', what: 'Pushed 3 commits to agent/12-legacy-phone', whoDecided: 'Rule: push to the task branch', undo: 'Delete the branch', cost: 'about 2% of plan week', model: SONNET }),
     receipt(2307, '01:20', { ...you, taskId: 12, what: 'Started task #12', undo: 'Stop the task', evidence: ['Your message at 01:20.'], cost: 'about 3% of plan week, estimated' }),
     receipt(2306, '17:40', { agent: 'verifier', what: 'Run 1 on PR #8: pass', whoDecided: 'Rule: two runs per PR head', undo: 'Run it again', evidence: ['Ran the full suite, 405 passed.'], model: OPUS }, '2026-12-09'),
@@ -158,7 +160,7 @@ const step = (id: number, taskId: number, name: StepView['step'], s: Partial<Ste
 
 const task13Summary: TaskSummary = {
   id: 13, repo: 'alex/larch-shop', issue: 13, title: 'Low-stock badge on product cards', type: 'change', source: 'site', mode: 'start',
-  state: 'working', kind: 'behaviour', branch: 'agent/13-stock-badge', pr: 13, head: '9b2f4d1', updatedAt: at('09:11'),
+  state: 'working', kind: 'behaviour', branch: 'agent/13-stock-badge', pr: 13, head: sha('9b2f4d1'), updatedAt: at('09:11'),
 };
 const task13: TaskDetail = {
   task: task13Summary,
@@ -171,7 +173,7 @@ const task13: TaskDetail = {
     costEstimate: 'about 1 h, about 4% of plan week',
   },
   steps: [
-    step(31, 13, 'coder', { startedAt: at('08:20'), endedAt: at('08:52'), minutes: 32, planShare: 0.02, lastCommit: '9b2f4d1' }),
+    step(31, 13, 'coder', { startedAt: at('08:20'), endedAt: at('08:52'), minutes: 32, planShare: 0.02, lastCommit: sha('9b2f4d1') }),
     step(32, 13, 'code_checks', { startedAt: at('08:52'), endedAt: at('08:53'), minutes: 1, planShare: 0 }),
     step(33, 13, 'designer_review', { startedAt: at('08:55'), endedAt: at('09:06'), minutes: 11, planShare: 0.01 }),
     step(34, 13, 'verifier_1', { state: 'running', startedAt: at('09:06'), minutes: 6, planShare: 0.01 }),
@@ -194,8 +196,8 @@ const task13: TaskDetail = {
   ],
   decisions: [],
   receipts: [
-    receipt(2324, '09:06', { taskId: 13, agent: 'designer', what: 'Reviewed PR #13: pass', whoDecided: 'Rule: review UI changes', undo: 'Delete the review', evidence: ['4 screenshots, phone and desktop, light and dark.'], model: OPUS, head: '9b2f4d1' }),
-    receipt(2322, '08:52', { taskId: 13, agent: 'coder', what: 'Opened PR #13', whoDecided: 'Rule: open a PR when done', undo: 'Close PR #13', evidence: ['The new test fails on base and passes on head.'], model: SONNET, base: '81d0c3e', head: '9b2f4d1' }),
+    receipt(2324, '09:06', { taskId: 13, agent: 'designer', what: 'Reviewed PR #13: pass', whoDecided: 'Rule: review UI changes', undo: 'Delete the review', evidence: ['4 screenshots, phone and desktop, light and dark.'], model: OPUS, head: sha('9b2f4d1') }),
+    receipt(2322, '08:52', { taskId: 13, agent: 'coder', what: 'Opened PR #13', whoDecided: 'Rule: open a PR when done', undo: 'Close PR #13', evidence: ['The new test fails on base and passes on head.'], model: SONNET, base: sha('81d0c3e'), head: sha('9b2f4d1') }),
     r2320,
   ],
 };
@@ -222,6 +224,12 @@ const task15: TaskDetail = {
   links: [],
   decisions: [],
   receipts: [receipt(2323, '09:00', { ...you, taskId: 15, repo: 'alex/larch-site', what: 'Started task #15', undo: 'Stop the task', evidence: ['Your message at 09:00.'], cost: 'about 3% of plan week, estimated' })],
+};
+
+// What Undo on receipt 2321 opens: a revert task for PR #11.
+const revertTask: TaskSummary = {
+  id: 17, repo: 'alex/larch-site', issue: null, title: 'Revert PR #11', type: 'revert', source: 'undo', mode: 'start',
+  state: 'working', kind: null, branch: 'agent/17-revert-pr-11', pr: null, head: null, updatedAt: at('09:13'),
 };
 
 // ---- the rest ----
@@ -254,6 +262,6 @@ const regResponse: RegistrationResponseJSON = {
 };
 
 export const fixtures = {
-  today, statePaused, stateLocked, approval12, question14, planOk16, task13, task15, repos, ledgerPage, passkeys,
+  today, statePaused, stateLocked, approval12, question14, planOk16, task13, task15, revertTask, repos, ledgerPage, passkeys,
   releaseDecision, passkeyDecision, requestOptions, creationOptions, authResponse, regResponse,
 };

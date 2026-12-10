@@ -1,5 +1,5 @@
 import { screen } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { fakeApi } from './fakeApi';
 import { fixtures } from './fixtures';
 import { grabApp, renderWithApp } from './render';
@@ -29,6 +29,14 @@ describe('fakeApi', () => {
     expect(await api.challenge(12)).toEqual(fixtures.requestOptions);
     expect(await api.pause()).toBeUndefined();
   });
+  it('answers stop, undo and add passkey with what the contract returns', async () => {
+    const api = fakeApi();
+    expect(await api.stopTask(15, {})).toEqual({ ...fixtures.task15.task, state: 'stopped' });
+    expect(await api.stopTask(99, {})).toEqual({ ...fixtures.task13.task, state: 'stopped' });
+    expect(await api.undo(2321)).toEqual(fixtures.revertTask);
+    expect(fixtures.revertTask).toMatchObject({ type: 'revert', source: 'undo' });
+    expect(await api.addPasskey({ name: 'Alex\'s iPad', decisionId: 21, response: { ...fixtures.regResponse } })).toEqual(fixtures.passkeys[1]);
+  });
   it('lets a test replace one method, and still records it', async () => {
     const api = fakeApi({ repos: () => Promise.resolve([]) });
     expect(await api.repos()).toEqual([]);
@@ -53,6 +61,12 @@ describe('renderWithApp', () => {
 });
 
 describe('the test setup', () => {
+  // These two run in order: the first leaves fake timers on, as a test does when it fails halfway.
+  it('may leave fake timers on', () => {
+    vi.useFakeTimers();
+    expect(vi.isFakeTimers()).toBe(true);
+  });
+  it('gives the next test real timers again', () => expect(vi.isFakeTimers()).toBe(false));
   it('gives jsdom a dialog that opens and closes, and a scrollIntoView', () => {
     const dialog = document.createElement('dialog');
     dialog.showModal();
@@ -89,6 +103,22 @@ describe('the fixtures', () => {
     expect(ledgerPage.receipts.map((r) => r.seq)).toEqual(Array.from({ length: 18 }, (_, i) => 2321 - i));
     expect(ledgerPage.nextBefore).toBe(2304);
     expect(ledgerPage.receipts.find((r) => r.seq === 2316)).toEqual(r2316);
+  });
+  it('give every commit as a full 40-character SHA', () => {
+    const FULL = /^[0-9a-f]{40}$/;
+    const found: [string, unknown][] = [];
+    const walk = (value: unknown, path: string) => {
+      if (Array.isArray(value)) value.forEach((v, i) => walk(v, `${path}[${i}]`));
+      else if (value && typeof value === 'object')
+        for (const [k, v] of Object.entries(value)) {
+          if (['head', 'base', 'charter', 'fromCommit', 'lastCommit'].includes(k) && v !== null) found.push([`${path}.${k}`, v]);
+          else walk(v, `${path}.${k}`);
+        }
+    };
+    walk(fixtures, 'fixtures');
+    expect(found.length).toBeGreaterThan(20); // the walk really reaches heads, bases, charters and step commits
+    for (const [where, sha] of found) expect(sha, where).toMatch(FULL);
+    expect(fixtures.approval12.head).toMatch(/^4e1c9a2/); // the short form a screen shows is still its start
   });
   it('hold the two tasks', () => {
     const { task13, task15 } = fixtures;
