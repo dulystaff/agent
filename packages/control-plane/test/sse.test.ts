@@ -13,7 +13,7 @@ const st: AgentState = {
   agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 0, sessionCap: 5,
   claudeSignedIn: true, tunnelConnected: true, heartbeatAt: null, planWeek: null, notices: [],
 };
-const big: ProgressLine = { stepId: 1, taskId: 1, at: '2026-12-10T10:00:00.000Z', tool: 'Read', target: 'x'.repeat(100_000) };
+const big: ProgressLine = { stepId: 1, taskId: 1, at: '2026-12-10T10:00:00.000Z', tool: 'PeekFile', target: 'x'.repeat(100_000) }; // a made-up tool name
 
 // A bus that counts its open subscriptions, so a test can see one leak.
 function spyBus(bus: Bus) {
