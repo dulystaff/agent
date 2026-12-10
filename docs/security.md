@@ -37,7 +37,7 @@ These will be fixed in code, mostly by not giving the agent a tool for them. You
 
 ## Approvals in v0.1
 
-Every approval is Face ID (a passkey) on the site; starting, stopping and answering are taps. The list is in the [design](design.md#the-site), and the checks in [the front door](design.md#the-front-door).
+Every approval is Face ID (a passkey) on the site, and so is releasing Lock down; starting, stopping, answering and resuming after Pause are taps. The list is in the [design](design.md#the-site), and the checks in [the front door](design.md#the-front-door).
 
 **What a Face ID approval shows.** That someone holding one of your passkeys unlocked it with Face ID or the device passcode, on the site's own name, for one action, while its challenge was still valid. The control plane checks the signature itself. Cloudflare holds no passkey, so it cannot make one, and neither can someone with a stolen site session. Each approval is bound to one action, a nonce and the PR head, so it cannot be replayed for another action or a newer commit.
 
@@ -47,7 +47,8 @@ Every approval is Face ID (a passkey) on the site; starting, stopping and answer
 - **Synced passkeys** follow your Apple or Google account, so whoever takes over that account can get them. A security key that does not sync avoids this, at the cost of carrying it.
 - **Face ID signs a challenge, not the words you read.** The sheet's text comes from the site. If the site's code were changed, on the machine or on its way to you ([the front door](#the-front-door)), it could show one open decision and ask Face ID for another. It could reach only decisions the control plane has opened, and each approval lands as a receipt you can see. The site loads nothing from other origins and shows other people's text as plain text, which makes this harder; it does not rule it out.
 - **The control plane is both judge and guard.** Whoever controls its macOS user can skip every check, and a bug in its verifier is a hole. A test for every refusal ([tests first](design.md#tests-first)) lowers that risk.
-- **A tap shows less:** only that someone had your signed-in site session. That is why a tap can start, stop or answer, and never approve.
+- **A tap shows less:** only that someone had your signed-in site session. That is why a tap can start, stop, answer or resume after Pause, and never approve or release Lock down. So someone with your session can resume a paused agent; it then works only within the policy.
+- **A default can apply while you are away.** An unanswered question's default applies at its deadline, but never while paused, locked down or down. It is an instruction, not an approval, so a step it leads to that the policy asks about still waits for you. The limit: a default is written by a session that may have read other people's text, so check what a question proposes before you leave it to run out.
 
 **GitHub as a second lock (optional).** Branch protection, set by you, still helps: pull requests, CI and the evidence check runs required, no force-push. Otto's account gets write access, never admin, so it cannot change it, and branch protection binds it like any person. You can also add a `CODEOWNERS` file that names you for the irreversible-set paths (migrations, CI and deploy config, auth settings), with code owner review required and stale approvals dismissed on a new push. GitHub itself then refuses those merges until you also approve in GitHub, even if Dulystaff's code is wrong. The cost: you approve twice. Branch protection on private repos needs a paid GitHub plan.
 
