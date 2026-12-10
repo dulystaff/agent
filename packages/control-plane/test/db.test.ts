@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { dbFile, getState, openDb, setState, tx, type StateKey } from '../src/db.ts';
+import { afterCommit, dbFile, getState, openDb, setState, tx, type StateKey } from '../src/db.ts';
 import { insertTask, markTask, tempDb } from './helpers/db.ts';
 import { email } from './helpers/example.ts';
 import { tempDir } from './helpers/tmp.ts';
@@ -113,4 +113,77 @@ test('the state keys are a closed list that includes the WebAuthn user ID', () =
 
 test('setState refuses undefined, which JSON cannot hold', () => {
   assert.throws(() => setState(tempDb(), 'paused', undefined), /undefined/);
+});
+
+test('afterCommit outside a transaction runs at once', () => {
+  const db = tempDb();
+  const ran: string[] = [];
+  afterCommit(db, () => ran.push('now'));
+  assert.deepEqual(ran, ['now']);
+});
+
+test('afterCommit inside a transaction waits for the commit, then runs in order, outside the transaction', () => {
+  const db = tempDb();
+  const ran: unknown[] = [];
+  tx(db, () => {
+    setState(db, 'paused', true);
+    afterCommit(db, () => ran.push(['first', db.isTransaction, getState(db, 'paused')]));
+    afterCommit(db, () => ran.push('second'));
+    assert.deepEqual(ran, []); // still open
+  });
+  assert.deepEqual(ran, [['first', false, true], 'second']);
+});
+
+test('a callback runs once, not again at the next commit', () => {
+  const db = tempDb();
+  const ran: string[] = [];
+  tx(db, () => afterCommit(db, () => ran.push('one')));
+  tx(db, () => afterCommit(db, () => ran.push('two')));
+  tx(db, () => setState(db, 'paused', true));
+  assert.deepEqual(ran, ['one', 'two']);
+});
+
+test('a callback queued in a nested tx waits for the outermost commit', () => {
+  const db = tempDb();
+  const ran: string[] = [];
+  tx(db, () => {
+    tx(db, () => afterCommit(db, () => ran.push('inner')));
+    assert.deepEqual(ran, []);
+  });
+  assert.deepEqual(ran, ['inner']);
+});
+
+test('a rollback drops the queued callbacks, and none is left for a later commit', () => {
+  const db = tempDb();
+  const ran: string[] = [];
+  assert.throws(() => tx(db, () => { afterCommit(db, () => ran.push('rolled back')); throw new Error('boom'); }), /boom/);
+  assert.throws(() => tx(db, (() => { afterCommit(db, () => ran.push('async')); return Promise.resolve(1); }) as unknown as () => number), /synchronous/);
+  tx(db, () => afterCommit(db, () => ran.push('committed')));
+  assert.deepEqual(ran, ['committed']);
+});
+
+test('a callback that throws cannot undo the commit, fail the tx, or stop the callbacks after it', () => {
+  const db = tempDb();
+  const ran: string[] = [];
+  const out = tx(db, () => {
+    setState(db, 'paused', true);
+    afterCommit(db, () => { throw new Error('dead socket'); });
+    afterCommit(db, () => ran.push('after the throw'));
+    return 'result';
+  });
+  assert.equal(out, 'result');
+  assert.equal(getState(db, 'paused'), true);
+  assert.equal(db.isTransaction, false);
+  assert.deepEqual(ran, ['after the throw']);
+});
+
+test('a callback may start a transaction of its own', () => {
+  const db = tempDb();
+  tx(db, () => afterCommit(db, () => tx(db, () => setState(db, 'paused', true))));
+  assert.equal(getState(db, 'paused'), true);
+  assert.equal(db.isTransaction, false);
+});
+
+test('triggers fire for the deletes inside INSERT OR REPLACE, so append-only cannot be skipped', () => {
+  assert.equal(tempDb().prepare('PRAGMA recursive_triggers').get()?.['recursive_triggers'], 1);
 });

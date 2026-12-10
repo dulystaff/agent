@@ -27,6 +27,8 @@ export const QUESTION_DEADLINE_MAX_MS = 7 * DAY_MS; // proposed: the longest
 export const CAP_QUESTION_DEADLINE_MS = DAY_MS; // proposed: the deadline of the cap and direction questions the control plane asks itself
 export const PROGRESS_KEEP = 200; // progress lines kept in memory per task
 export const MAX_DIFF_FILES = 3_000;
+export const LEDGER_PAGE_DEFAULT = 50; // GET /api/ledger: the page size when `limit` is not given
+export const LEDGER_PAGE_MAX = 200; // and the most a page may hold
 
 export const DB_BUSY_TIMEOUT_MS = 5_000; // how long SQLite waits for a lock before it fails
 export const GIT_OUTPUT_LIMIT = 64 * 1024 * 1024; // the most stdout or stderr one git call may return
