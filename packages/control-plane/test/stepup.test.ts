@@ -99,6 +99,7 @@ const refusals: [string, Tamper][] = [
   ['no user verification flag', { uv: false }],
   ['an unknown passkey, so a stolen session cookie alone cannot approve', { unknownCredential: true }],
   ['a signature the named passkey did not make', { forged: true }],
+  ['a page framed by another site', { crossOrigin: true }],
 ];
 for (const [what, tamper] of refusals) {
   test(`${what} is refused: no approval and no session`, async () => {
@@ -162,6 +163,33 @@ test('a head GitHub cannot give is refused, and the card keeps its head and nonc
   assert.equal(w.decisions.get(id)!.head, H1);
   assert.equal(w.decisions.get(id)!.nonce, before.nonce);
   notApproved();
+});
+
+test('a used or late challenge is refused before GitHub is asked', async () => {
+  const r = w.auth.sign(await w.step.challenge(id, w.sid));
+  await approve(id, r);
+  w.decisions.refresh(id, {}); // open again, with no challenge open
+  const late = await w.step.challenge(other, w.sid);
+  w.clock.advance(CHALLENGE_MS + 1);
+  const reads = w.live.reads;
+  w.live.head = OTHER; // a read would bring the cards back for a new head
+  await assert.rejects(approve(id, r), ProofError);
+  await assert.rejects(approve(other, w.auth.sign(late)), ProofError);
+  assert.equal(w.live.reads, reads);
+  assert.equal(w.decisions.get(other)!.head, H1);
+});
+
+test('one signed response sent twice at once is accepted once, at both doors', async () => {
+  const r = w.auth.sign(await w.step.challenge(id, w.sid));
+  const approvals = await Promise.allSettled([approve(id, r), approve(id, r)]);
+  assert.equal(approvals.filter((t) => t.status === 'fulfilled').length, 1);
+  assert.equal(approvalRows(id), 1);
+  assert.equal(handlerCalls, 1);
+  const s = w.auth.sign(await w.sessions.signInOptions());
+  const sessions = w.count('sessions');
+  const signIns = await Promise.allSettled([w.sessions.signIn({ response: s }), w.sessions.signIn({ response: s })]);
+  assert.equal(signIns.filter((t) => t.status === 'fulfilled').length, 1);
+  assert.equal(w.count('sessions'), sessions + 1);
 });
 
 test('a new challenge voids the one before', async () => {

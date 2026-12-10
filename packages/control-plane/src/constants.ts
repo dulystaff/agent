@@ -40,3 +40,7 @@ export const TERMS_DIFF_LINES = 20; // the most added lines, and the most remove
 export const TERMS_MAX_REDIRECTS = 5; // a terms page may redirect this many times, each hop over https
 export const TERMS_LINE_CHARS = 300; // a listed line in a terms_changed notice is cut at this length
 export const TERMS_MAX_BYTES = 2 * 1024 * 1024; // the most bytes of one terms page body; a larger one fails the fetch
+
+// Task 10: passkeys
+export const PENDING_PASSKEY_MS = 10 * 60_000; // proposed: how long a passkey added while signed in waits, inactive, for its Face ID card
+export const PASSKEY_NAME_MAX = 64; // the longest name a passkey may have (the site uses the same limit)

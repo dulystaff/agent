@@ -38,7 +38,7 @@ export function createSessions(deps: { db: Db; config: Pick<Config, 'rpId'>; pas
   return {
     async signInOptions() {
       for (const [c, at] of pending) if (clock.now() - at > CHALLENGE_MS) pending.delete(c);
-      const options = await generateAuthenticationOptions({ rpID: config.rpId, allowCredentials: passkeys.allowed(), userVerification: 'required' });
+      const options = await generateAuthenticationOptions({ rpID: config.rpId, allowCredentials: [], userVerification: 'required' }); // every passkey is discoverable: none is named
       pending.set(options.challenge, clock.now());
       return { ...options };
     },

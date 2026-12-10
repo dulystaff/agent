@@ -79,8 +79,8 @@ export interface StopTaskRequest { reason?: string }
 export interface AnswerRequest { nonce: string; head: Sha | null; choice: string; instruction?: string }
 export interface ApproveRequest { response: WebAuthnJSON }
 export interface SignInRequest { response: WebAuthnJSON }
-export interface PasskeyOptionsRequest { setupToken?: string; decisionId?: number }
-export interface AddPasskeyRequest { name: string; setupToken?: string; decisionId?: number; response: WebAuthnJSON }
+export interface PasskeyOptionsRequest { setupToken?: string }
+export interface AddPasskeyRequest { name: string; setupToken?: string; response: WebAuthnJSON }
 export interface Ok { ok: true }
 export interface Opened { decisionId: number }
 export type ErrorCode = 'bad_request' | 'session' | 'access' | 'origin' | 'proof' | 'not_found' | 'stale' | 'too_large' | 'locked_down';
@@ -106,8 +106,8 @@ export interface Api {
   'POST /api/resume': { req: null; res: Ok }; // a tap: resumes after Pause at once; 423 while locked down
   'POST /api/release': { req: null; res: Opened };
   'GET /api/passkeys': { req: null; res: PasskeyView[] };
-  'POST /api/passkeys/options': { req: PasskeyOptionsRequest; res: WebAuthnJSON | Opened }; // {} opens a Face ID decision first
-  'POST /api/passkeys': { req: AddPasskeyRequest; res: PasskeyView };
+  'POST /api/passkeys/options': { req: PasskeyOptionsRequest; res: WebAuthnJSON }; // the creation options
+  'POST /api/passkeys': { req: AddPasskeyRequest; res: PasskeyView | Opened }; // PasskeyView with a setup token; Opened when signed in
   'DELETE /api/passkeys/{id}': { req: null; res: Opened };
   'POST /api/notices/{id}/dismiss': { req: null; res: Ok }; // not in the design's table: open point 6
 }
@@ -141,7 +141,8 @@ export const paths = { today: '/', decision: (id: number) => `/decisions/${id}`,
 
 // Passkeys. The one-time setup link is `${origin}/setup#token=<token>`: a fragment never reaches a server or a log.
 // The site reads it and sends it as `setupToken` to POST /api/passkeys/options, then to POST /api/passkeys.
-// Adding one later: POST /api/passkeys/options with {} returns Opened; approve that card with Face ID (challenge, approve);
-// then POST /api/passkeys/options with { decisionId } returns the registration options, and POST /api/passkeys with
-// { name, decisionId, response } adds it within 2 minutes. Removing: DELETE /api/passkeys/{id} returns Opened, and the
+// Adding one later, signed in: POST /api/passkeys/options with {} returns the creation options; the browser makes the passkey;
+// POST /api/passkeys with { name, response }, from the same session, returns Opened: a Face ID card that names the new passkey.
+// It stays inactive until that card is approved (challenge, approve) with a passkey you already have, within the control plane's
+// PENDING_PASSKEY_MS; a newer add from the same session, or closing the card, drops it. Removing: DELETE /api/passkeys/{id} returns Opened, and the
 // Face ID approval revokes it. Release works the same way: it returns Opened, and the approval acts. Resume returns Ok at once.

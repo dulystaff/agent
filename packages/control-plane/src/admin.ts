@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { loadConfig, type Config } from './config.ts';
 import { dbFile, getState, openDb, setState, tx, type Db } from './db.ts';
+import { SETUP_LINK_MS } from './constants.ts';
 import { newSetupLink } from './passkeys.ts';
 
 const USAGE = `usage: dulystaff-admin init --config <file> --owner-github-id <id> --owner-access-email <email> --owner-name <name> --signing-key <public key file> --trusted-charter <commit>
@@ -29,7 +30,7 @@ function setupLink(args: string[]): string {
   const { values } = parseArgs({ args, strict: true, options: { config: { type: 'string' } } });
   if (!values.config) throw new Error(`missing --config\n${USAGE}`);
   const link = withState(values.config, (db, cfg) => newSetupLink(db, cfg.origin, { now: Date.now }));
-  return `Open this link on the device that will hold the passkey. It works once, for 15 minutes:\n${link}`;
+  return `Open this link on the device that will hold the passkey. It works once, for ${SETUP_LINK_MS / 60_000} minutes:\n${link}`;
 }
 
 // First set-up: who the owner is, the Charter signing key to pin, and the Charter commit to trust. Runs once.

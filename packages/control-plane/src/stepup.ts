@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 import type { ApproveRequest, Sha, WebAuthnJSON } from '@dulystaff/contract';
 import { generateAuthenticationOptions } from '@simplewebauthn/server';
 import type { Config } from './config.ts';
+import { CHALLENGE_MS } from './constants.ts';
 import { tx, type Db } from './db.ts';
 import type { DecisionRow, Decisions } from './decisions.ts';
-import { NotFoundError, StaleError } from './errors.ts';
+import { NotFoundError, ProofError, StaleError } from './errors.ts';
 import type { Passkeys } from './passkeys.ts';
 import type { Clock } from './ports.ts';
 
@@ -17,22 +18,25 @@ export interface StepUp {
 const bound = (nonce: string, actionHash: string) => createHash('sha256').update(Buffer.from(nonce, 'base64url')).update(Buffer.from(actionHash, 'hex')).digest();
 
 // The Face ID check behind every irreversible approval (docs/design.md, "The front door", steps 1 to 5). The signature, origin,
-// rp ID, user verification and revocation are checked here. decisions.acceptVerifiedApproval then checks that the card takes Face ID
-// and that its challenge is open and in time, and uses the challenge up, in the transaction that records the approval. So nothing
-// here may set challenge_used first. Nothing here logs.
+// rp ID, user verification and revocation are checked here, and the challenge is checked first, so a used or late response costs no
+// GitHub read. decisions.acceptVerifiedApproval checks the card and its challenge again and uses the challenge up, in the transaction
+// that records the approval. So nothing here may set challenge_used. Nothing here logs.
 export function createStepUp(deps: {
   db: Db; config: Pick<Config, 'rpId'>; decisions: Decisions; passkeys: Passkeys; clock: Clock; liveHead: (d: DecisionRow) => Promise<Sha | null>;
 }): StepUp {
-  const { db, config, decisions, passkeys, liveHead } = deps; // the challenge's clock is decisions'
+  const { db, config, decisions, passkeys, clock, liveHead } = deps;
   return {
     async challenge(decisionId, _sessionId) {
+      passkeys.sweep(); // a passkey card that can no longer succeed closes now, so it is never signed for
       const { nonce, actionHash } = decisions.newChallengeNonce(decisionId); // a new nonce: any challenge before it is void
       return { ...(await generateAuthenticationOptions({ rpID: config.rpId, challenge: bound(nonce, actionHash), allowCredentials: passkeys.allowed(), userVerification: 'required' })) };
     },
     async approve(decisionId, req, sessionId) {
+      passkeys.sweep();
       const row = decisions.get(decisionId);
       if (!row) throw new NotFoundError('no such card');
       if (row.state !== 'open') throw new StaleError('this card is no longer open: reload it');
+      if (row.challenge_used !== 0 || clock.now() - row.nonce_at > CHALLENGE_MS) throw new ProofError('no challenge is open for this card, or it has expired: try again');
       const { passkeyId, counter } = await passkeys.verify(req?.response, bound(row.nonce, row.action_hash).toString('base64url'));
       if (row.head !== null) { // step 5: the PR head now, from GitHub
         const head = await liveHead(row);

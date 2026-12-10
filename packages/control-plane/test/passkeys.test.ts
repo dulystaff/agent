@@ -1,15 +1,15 @@
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
-import type { Opened, WebAuthnJSON } from '@dulystaff/contract';
+import type { Opened, PasskeyView, WebAuthnJSON } from '@dulystaff/contract';
 import { admin } from '../src/admin.ts';
 import { createBus } from '../src/bus.ts';
 import { sha256hex } from '../src/canonical.ts';
-import { CHALLENGE_MS, SETUP_LINK_MS, SITE_SESSION_MS } from '../src/constants.ts';
+import { CHALLENGE_MS, PASSKEY_NAME_MAX, PENDING_PASSKEY_MS, SETUP_LINK_MS, SITE_SESSION_MS } from '../src/constants.ts';
 import { createControl } from '../src/control.ts';
 import { dbFile, getState, openDb } from '../src/db.ts';
 import type { OpenInput } from '../src/decisions.ts';
-import { BadRequestError, HttpError, NotFoundError, ProofError } from '../src/errors.ts';
+import { BadRequestError, HttpError, NotFoundError, ProofError, StaleError } from '../src/errors.ts';
 import { createNotices } from '../src/notices.ts';
 import { ORIGIN, passkeyWorld, RP_ID, softAuthenticator, tokenOf, type Tamper } from './helpers/authenticator.ts';
 import { configFixture } from './helpers/config.ts';
@@ -27,6 +27,10 @@ const ids = () => w.passkeys.list().map((p) => p.id);
 const approvalRows = (d: number) => Number(w.db.prepare('SELECT count(*) n FROM approvals WHERE decision = ?').get(d)!['n']);
 const lastBody = () => JSON.parse(w.ledger.page({ limit: 1 })[0]!.body) as { what: string; whoDecided: string };
 const is422 = (e: unknown) => e instanceof ProofError && e.status === 422;
+const is401 = (e: unknown) => e instanceof HttpError && e.status === 401 && e.code === 'session';
+const is409 = (e: unknown) => e instanceof StaleError && e.status === 409;
+const HEAD = 'a'.repeat(40);
+const mergeCard = (): OpenInput => ({ kind: 'merge_approval', taskId: null, head: HEAD, action: { merge: 39 }, shows: release().shows });
 const lastPasskey = (e: unknown) => e instanceof BadRequestError && e.status === 400 && /last passkey/.test(e.message);
 
 // ---- the setup link
@@ -34,7 +38,7 @@ const lastPasskey = (e: unknown) => e instanceof BadRequestError && e.status ===
 test('a setup link registers one passkey, once, within 15 minutes', async () => {
   const token = tokenOf(w.passkeys.setupLink());
   w.clock.advance(SETUP_LINK_MS);
-  const view = await w.passkeys.register({ name: " Alex's tablet ", setupToken: token, response: soft().register(await options({ setupToken: token })) }, null);
+  const view = (await w.passkeys.register({ name: " Alex's tablet ", setupToken: token, response: soft().register(await options({ setupToken: token })) }, null)) as PasskeyView;
   assert.deepEqual({ name: view.name, addedHow: view.addedHow, lastUsedAt: view.lastUsedAt }, { name: "Alex's tablet", addedHow: 'setup_link', lastUsedAt: null });
   await assert.rejects(w.passkeys.registrationOptions({ setupToken: token }, null), ProofError);
   assert.deepEqual(ids(), [w.phone.id, view.id]);
@@ -101,24 +105,60 @@ test('the token is used up at add, not at options: asking for options twice work
   assert.equal(w.passkeys.list().length, 2);
 });
 
-test('a setup token is not a key to anything else: a wrong one, or one sent with a card, is refused', async () => {
+test('only the newest options count, and the refusal repeats neither challenge', async () => {
+  const token = tokenOf(w.passkeys.setupLink());
+  const older = await options({ setupToken: token });
+  const newer = await options({ setupToken: token });
+  await assert.rejects(w.passkeys.register({ name: 'Tablet', setupToken: token, response: soft().register(older) }, null),
+    (e) => is422(e) && ![older, newer].some((o) => (e as Error).message.includes(String(o['challenge']))));
+  assert.deepEqual(ids(), [w.phone.id]);
+});
+
+test('two adds racing with one setup link add one passkey', async () => {
+  const token = tokenOf(w.passkeys.setupLink());
+  const opts = await options({ setupToken: token });
+  const tries = await Promise.allSettled([soft(), soft()].map((a) => w.passkeys.register({ name: 'Tablet', setupToken: token, response: a.register(opts) }, null)));
+  assert.equal(tries.filter((t) => t.status === 'fulfilled').length, 1);
+  assert.ok(tries.every((t) => t.status === 'fulfilled' || is422(t.reason)));
+  assert.equal(w.passkeys.list().length, 2);
+});
+
+test('a wrong setup token is refused, and without a token or a session nothing is added: 401', async () => {
   w.passkeys.setupLink();
   await assert.rejects(w.passkeys.registrationOptions({ setupToken: 'a'.repeat(43) }, null), is422);
-  await assert.rejects(w.passkeys.registrationOptions({ setupToken: 'x', decisionId: 1 }, null), BadRequestError);
-  await assert.rejects(w.passkeys.register({ name: 'Tablet', response: {} }, null), BadRequestError);
-  await assert.rejects(w.passkeys.register({ name: '  ', setupToken: 'x', response: {} }, null), BadRequestError);
+  await assert.rejects(w.passkeys.registrationOptions({}, null), is401);
+  await assert.rejects(w.passkeys.register({ name: 'Tablet', response: soft().register(await options({}, w.sid)) }, null), is401);
+  assert.deepEqual(ids(), [w.phone.id]);
+  assert.equal(w.count('decisions'), 0);
+});
+
+test(`a name that is empty, longer than ${PASSKEY_NAME_MAX} characters, or holds control characters is refused`, async () => {
+  for (const name of ['  ', 'x'.repeat(PASSKEY_NAME_MAX + 1), 'Tab\nlet', 'Tab\u0000let', 'Tab\u007flet', 'enohp s‮Alex', 7])
+    await assert.rejects(w.passkeys.register({ name: name as string, setupToken: 'x', response: {} }, null), BadRequestError, JSON.stringify(name));
+  const token = tokenOf(w.passkeys.setupLink());
+  const view = (await w.passkeys.register({ name: `${'x'.repeat(PASSKEY_NAME_MAX - 1)}é`, setupToken: token, response: soft().register(await options({ setupToken: token })) }, null)) as PasskeyView;
+  assert.equal(view.name.length, PASSKEY_NAME_MAX);
+});
+
+test('a passkey that is already added answers 409, both ways in, and adds nothing', async () => {
+  const token = tokenOf(w.passkeys.setupLink());
+  await assert.rejects(w.passkeys.register({ name: 'Phone again', setupToken: token, response: w.auth.register(await options({ setupToken: token }), { again: true }) }, null), is409);
+  await assert.rejects(w.addLater(w.auth, 'Phone again', w.sid, { again: true }), is409);
+  assert.deepEqual(ids(), [w.phone.id]);
   assert.equal(w.count('decisions'), 0);
 });
 
 const badRegistrations: [string, Tamper][] = [
   ['without user verification', { uv: false }], ['from another origin', { origin: 'https://evil.example' }], ['for another rp ID', { rpId: 'example.com' }],
+  ['framed by another site', { crossOrigin: true }],
 ];
 for (const [what, tamper] of badRegistrations) {
   test(`registration ${what} is refused, adds nothing, and leaves the link usable`, async () => {
     const token = tokenOf(w.passkeys.setupLink());
     const a = soft();
     const opts = await options({ setupToken: token });
-    await assert.rejects(w.passkeys.register({ name: 'Tablet', setupToken: token, response: a.register(opts, tamper) }, null), is422);
+    await assert.rejects(w.passkeys.register({ name: 'Tablet', setupToken: token, response: a.register(opts, tamper) }, null),
+      (e) => is422(e) && !(e as Error).message.includes(String(opts['challenge']))); // the library's message holds the challenge: never passed on
     await assert.rejects(w.passkeys.register({ name: 'Tablet', setupToken: token, response: a.register(opts) }, null), is422); // one try per set of options
     assert.deepEqual(ids(), [w.phone.id]);
     await w.passkeys.register({ name: 'Tablet', setupToken: token, response: a.register(await options({ setupToken: token })) }, null);
@@ -126,66 +166,109 @@ for (const [what, tamper] of badRegistrations) {
   });
 }
 
-// ---- adding one later, with Face ID
+// ---- adding one later: made first while signed in, then approved with Face ID by a passkey the owner already has
 
-test('adding a passkey later needs an approved passkey-change decision', async () => {
-  const { decisionId } = (await w.passkeys.registrationOptions({}, w.sid)) as Opened;
-  assert.equal(w.decisions.get(decisionId)!.kind, 'passkey_change');
-  await assert.rejects(w.passkeys.registrationOptions({ decisionId }, w.sid), ProofError);
+test('a passkey made while signed in waits, inactive, on a Face ID card that names it; approving activates exactly that passkey', async () => {
+  const tablet = soft();
+  const { decisionId } = await w.addLater(tablet, 'Tablet', w.sid);
+  const row = w.decisions.get(decisionId)!;
+  const card = w.decisions.card(row);
+  assert.equal(row.kind, 'passkey_change');
+  assert.equal(card.title, 'Add the passkey Tablet');
+  assert.ok(card.why.includes(`${PENDING_PASSKEY_MS / 60_000} minutes`));
+  assert.deepEqual(ids(), [w.phone.id], 'nothing is active before Face ID');
   await w.faceId(decisionId);
-  const opts = await options({ decisionId }, w.sid);
-  assert.ok('challenge' in opts);
-  const view = await w.passkeys.register({ name: 'Tablet', decisionId, response: soft().register(opts) }, w.sid);
-  assert.equal(view.addedHow, 'face_id');
-  assert.equal(w.decisions.get(decisionId)!.state, 'answered', 'the approval is used');
+  const added = w.passkeys.list()[1]!;
+  assert.deepEqual({ name: added.name, addedHow: added.addedHow }, { name: 'Tablet', addedHow: 'face_id' });
+  const action = JSON.parse(row.action) as { credentialId: string; publicKey: string };
+  const stored = w.db.prepare('SELECT credential_id, public_key FROM passkeys WHERE id = ?').get(added.id)!;
+  assert.equal(stored['credential_id'], action.credentialId);
+  assert.equal(Buffer.from(stored['public_key'] as Uint8Array).toString('base64url'), action.publicKey, 'the key Face ID approved is the key stored');
+  assert.equal(w.decisions.get(decisionId)!.state, 'answered', 'adding acts at once, so its approval is used');
   assert.deepEqual(lastBody(), { ...lastBody(), what: 'Passkey added: Tablet', whoDecided: 'Alex, with Face ID' });
-  await assert.rejects(w.passkeys.registrationOptions({ decisionId }, w.sid), ProofError); // once
+  assert.ok((await w.signIn(tablet)).sessionId > 0);
 });
 
-test('without a session or a setup link, no card is opened: 401', async () => {
-  await assert.rejects(w.passkeys.registrationOptions({}, null), (e) => e instanceof HttpError && e.status === 401 && e.code === 'session');
-  assert.equal(w.count('decisions'), 0);
+// The review's attack: the owner starts adding a passkey; someone with no session, or another session, tries to take it over.
+test('only the session that asked for the options can add with them: no session gets 401, another session gets 422', async () => {
+  const ownerOpts = await options({}, w.sid);
+  const attacker = soft();
+  await assert.rejects(w.passkeys.register({ name: 'not Alex', response: attacker.register(ownerOpts) }, null), is401);
+  const other = (await w.signIn(w.auth)).sessionId;
+  await assert.rejects(w.passkeys.register({ name: 'not Alex', response: attacker.register(ownerOpts) }, other), is422);
+  await options({}, other); // another session's options do not replace the owner's
+  const owner = soft();
+  const { decisionId } = (await w.passkeys.register({ name: 'Tablet', response: owner.register(ownerOpts) }, w.sid)) as Opened;
+  await w.faceId(decisionId);
+  await assert.rejects(w.signIn(attacker), ProofError);
+  assert.deepEqual(w.passkeys.list().map((p) => p.name), ["Alex's phone", 'Tablet']);
 });
 
-test('the 2 minutes after the approval run out: 422, the card closes, and starting again opens a new card', async () => {
-  const late = ((await w.passkeys.registrationOptions({}, w.sid)) as Opened).decisionId;
-  await w.faceId(late);
-  w.clock.advance(CHALLENGE_MS + 1);
-  await assert.rejects(w.passkeys.registrationOptions({ decisionId: late }, w.sid), is422);
-  assert.equal(w.decisions.get(late)!.state, 'closed');
-
-  const slow = ((await w.passkeys.registrationOptions({}, w.sid)) as Opened).decisionId;
-  assert.notEqual(slow, late);
-  await w.faceId(slow);
-  w.clock.advance(CHALLENGE_MS);
-  const opts = await options({ decisionId: slow }, w.sid); // still in time
-  w.clock.advance(1);
-  await assert.rejects(w.passkeys.register({ name: 'Tablet', decisionId: slow, response: soft().register(opts) }, w.sid), is422);
-  assert.equal(w.decisions.get(slow)!.state, 'closed');
+test('a waiting passkey cannot sign in or approve, not even its own card', async () => {
+  const tablet = soft();
+  const { decisionId } = await w.addLater(tablet, 'Tablet', w.sid);
+  await assert.rejects(w.signIn(tablet), ProofError);
+  await assert.rejects(w.faceId(decisionId, tablet), ProofError);
+  w.live.head = HEAD;
+  const merge = w.decisions.open(mergeCard());
+  await assert.rejects(w.faceId(merge, tablet), ProofError);
+  assert.equal(w.count('approvals'), 0);
   assert.deepEqual(ids(), [w.phone.id]);
 });
 
-test('an approval left unused does not block starting again: a new start opens a new card', async () => {
-  const left = ((await w.passkeys.registrationOptions({}, w.sid)) as Opened).decisionId;
-  await w.faceId(left); // approved, then the page was closed
-  w.clock.advance(CHALLENGE_MS + 1);
-  const next = ((await w.passkeys.registrationOptions({}, w.sid)) as Opened).decisionId;
-  assert.notEqual(next, left);
-  assert.equal(w.decisions.get(left)!.state, 'closed');
-  await w.faceId(next);
-  await w.passkeys.register({ name: 'Tablet', decisionId: next, response: soft().register(await options({ decisionId: next }, w.sid)) }, w.sid);
-  assert.equal(w.passkeys.list().length, 2);
-  const waiting = ((await w.passkeys.registrationOptions({}, w.sid)) as Opened).decisionId;
-  assert.equal(((await w.passkeys.registrationOptions({}, w.sid)) as Opened).decisionId, waiting, 'a card still waiting for Face ID is the one returned');
+test('approving one card activates its passkey and no other waiting one', async () => {
+  const laptopSession = (await w.signIn(w.auth)).sessionId;
+  const tablet = soft();
+  const laptop = soft();
+  const t = await w.addLater(tablet, 'Tablet', w.sid);
+  const l = await w.addLater(laptop, 'Laptop', laptopSession);
+  await w.faceId(t.decisionId);
+  assert.deepEqual(w.passkeys.list().map((p) => p.name), ["Alex's phone", 'Tablet']);
+  await assert.rejects(w.signIn(laptop), ProofError);
+  assert.equal(w.decisions.get(l.decisionId)!.state, 'open', "another session's waiting passkey is left alone");
 });
 
-test('an approval of another kind of card cannot add a passkey', async () => {
-  w.live.head = 'a'.repeat(40);
-  const merge: OpenInput = { kind: 'merge_approval', taskId: null, head: 'a'.repeat(40), action: { merge: 39 }, shows: release().shows };
-  const id = w.decisions.open(merge);
-  await w.faceId(id);
-  await assert.rejects(w.passkeys.registrationOptions({ decisionId: id }, w.sid), is422);
-  await assert.rejects(w.passkeys.registrationOptions({ decisionId: 999 }, w.sid), is422);
+test('approving another card does not activate a waiting passkey', async () => {
+  const { decisionId } = await w.addLater(soft(), 'Tablet', w.sid);
+  w.live.head = HEAD;
+  await w.faceId(w.decisions.open(mergeCard()));
+  assert.deepEqual(ids(), [w.phone.id]);
+  assert.equal(w.decisions.get(decisionId)!.state, 'open');
+});
+
+test('two adds from one session leave only the newest waiting', async () => {
+  const first = soft();
+  const second = soft();
+  const a = await w.addLater(first, 'Tablet', w.sid);
+  const b = await w.addLater(second, 'Tablet', w.sid);
+  assert.equal(w.decisions.get(a.decisionId)!.state, 'closed');
+  await assert.rejects(w.faceId(a.decisionId), StaleError);
+  await w.faceId(b.decisionId);
+  await assert.rejects(w.signIn(first), ProofError);
+  assert.ok((await w.signIn(second)).sessionId > 0);
+});
+
+test(`a waiting passkey expires after ${PENDING_PASSKEY_MS / 60_000} minutes: it cannot be activated, and its card closes`, async () => {
+  const tablet = soft();
+  const { decisionId } = await w.addLater(tablet, 'Tablet', w.sid);
+  w.clock.advance(PENDING_PASSKEY_MS - 60_000);
+  const opts = await w.step.challenge(decisionId, w.sid); // in time, and the challenge outlasts the wait
+  w.clock.advance(60_001);
+  await assert.rejects(w.step.approve(decisionId, { response: w.auth.sign(opts) }, w.sid), StaleError); // the sweep closed it first
+  assert.equal(w.decisions.get(decisionId)!.state, 'closed');
+  await assert.rejects(w.signIn(tablet), ProofError);
+  assert.deepEqual(ids(), [w.phone.id]);
+});
+
+test('the add handler itself refuses a waiting passkey past its time', async () => {
+  const { decisionId } = await w.addLater(soft(), 'Tablet', w.sid);
+  w.clock.advance(PENDING_PASSKEY_MS + 1);
+  const { nonce } = w.decisions.newChallengeNonce(decisionId); // straight to decisions: no sweep on the way
+  assert.throws(() => w.decisions.acceptVerifiedApproval(decisionId, { passkeyId: w.phone.id, signedResponse: '{}', sessionId: w.sid, nonce }), is422);
+  assert.deepEqual(ids(), [w.phone.id]);
+  assert.equal(approvalRows(decisionId), 0);
+  w.passkeys.sweep(); // what the timers call
+  assert.equal(w.decisions.get(decisionId)!.state, 'closed');
 });
 
 // ---- removing one
@@ -211,18 +294,38 @@ test('removing a passkey needs Face ID, then it is revoked: it cannot sign in, a
   assert.equal(w.passkeys.byCredential(credential)?.revoked_at, new Date(w.clock.now()).toISOString());
 });
 
-test('two removal cards approved one after the other cannot remove every passkey: the second is refused', async () => {
+test('two removal cards approved one after the other cannot remove every passkey: the first closes the second', async () => {
   const tablet = soft();
   const second = await w.addWithLink(tablet, 'Tablet');
   const a = w.passkeys.openRemoval(w.phone.id).decisionId;
   const b = w.passkeys.openRemoval(second.id).decisionId;
   await w.faceId(a, tablet);
+  assert.equal(w.decisions.get(b)!.state, 'closed', 'it could only remove the last passkey');
   const receipts = w.count('receipts');
-  await assert.rejects(w.faceId(b, tablet), lastPasskey);
+  await assert.rejects(w.faceId(b, tablet), StaleError);
   assert.deepEqual(ids(), [second.id]);
   assert.equal(approvalRows(b), 0);
-  assert.equal(w.decisions.get(b)!.state, 'open');
   assert.equal(w.count('receipts'), receipts);
+});
+
+test('the removal handler checks the last passkey again at approval time', async () => {
+  const second = await w.addWithLink(soft(), 'Tablet');
+  const card = w.passkeys.openRemoval(w.phone.id).decisionId;
+  w.db.prepare('UPDATE passkeys SET revoked_at = ? WHERE id = ?').run(new Date(w.clock.now()).toISOString(), second.id); // by a way that sweeps nothing
+  const { nonce } = w.decisions.newChallengeNonce(card); // straight to decisions: no sweep on the way
+  assert.throws(() => w.decisions.acceptVerifiedApproval(card, { passkeyId: w.phone.id, signedResponse: '{}', sessionId: w.sid, nonce }), lastPasskey);
+  assert.deepEqual(ids(), [w.phone.id]);
+  assert.equal(approvalRows(card), 0);
+});
+
+test('a removal card whose passkey is gone closes, and is never signed for', async () => {
+  const second = await w.addWithLink(soft(), 'Tablet');
+  const third = await w.addWithLink(soft(), 'Laptop');
+  const card = w.passkeys.openRemoval(second.id).decisionId;
+  w.db.prepare('UPDATE passkeys SET revoked_at = ? WHERE id = ?').run(new Date(w.clock.now()).toISOString(), second.id);
+  await assert.rejects(w.step.challenge(card, w.sid), StaleError);
+  assert.equal(w.decisions.get(card)!.state, 'closed');
+  assert.deepEqual(ids(), [w.phone.id, third.id]);
 });
 
 test('removing a passkey that is not there is refused', async () => {
@@ -251,6 +354,40 @@ test('a sign-in challenge works once, and for 2 minutes', async () => {
   w.clock.advance(CHALLENGE_MS + 1);
   await assert.rejects(w.sessions.signIn({ response: w.auth.sign(late) }), ProofError);
   assert.equal(w.count('sessions'), sessions);
+});
+
+test('sign-in names no passkey, and says the same for an unknown passkey and a removed one', async () => {
+  assert.deepEqual((await w.sessions.signInOptions())['allowCredentials'], []);
+  const unknown = await w.sessions.signIn({ response: w.auth.sign(await w.sessions.signInOptions(), { unknownCredential: true }) }).catch((e: unknown) => e as Error);
+  await w.addWithLink(soft(), 'Tablet');
+  w.db.prepare('UPDATE passkeys SET revoked_at = ? WHERE id = ?').run(new Date(w.clock.now()).toISOString(), w.phone.id);
+  const removed = await w.signIn(w.auth).catch((e: unknown) => e as Error);
+  assert.ok(unknown instanceof ProofError && removed instanceof ProofError);
+  assert.equal(unknown.message, removed.message);
+});
+
+test('a counter that goes back is refused as a possible copy: logged without the credential ID, and a notice is raised', async () => {
+  const sessions = w.count('sessions');
+  await assert.rejects(w.sessions.signIn({ response: w.auth.sign(await w.sessions.signInOptions(), { counter: 1 }) }), ProofError); // the phone signed with 1 already
+  assert.equal(w.count('sessions'), sessions);
+  const credential = String(w.db.prepare('SELECT credential_id FROM passkeys WHERE id = ?').get(w.phone.id)!['credential_id']);
+  const warned = w.logged.filter((l) => l.level === 'warn');
+  assert.equal(warned.length, 1);
+  assert.match(warned[0]!.msg, /copied/);
+  assert.ok(!JSON.stringify(warned).includes(credential));
+  const notices = w.notices.open();
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]!.text, /Alex's phone .*may have been copied/);
+  assert.ok((await w.signIn(w.auth)).sessionId > 0, 'the next count still works');
+});
+
+test('the stored counter never goes down, and a passkey that always counts 0 is fine', async () => {
+  w.passkeys.recordUse(w.phone.id, 0);
+  assert.equal(w.db.prepare('SELECT counter FROM passkeys WHERE id = ?').get(w.phone.id)!['counter'], 1);
+  const zero = soft();
+  await w.addWithLink(zero, 'Security key');
+  for (let i = 0; i < 2; i++) await w.sessions.signIn({ response: zero.sign(await w.sessions.signInOptions(), { counter: 0 }) });
+  assert.equal(w.notices.open().length, 0);
 });
 
 test('a session ends after 12 hours, and at sign out', () => {
@@ -301,6 +438,7 @@ test('admin setup-link prints a working link when every passkey is revoked', asy
   await assert.rejects(w.signIn(w.auth), ProofError);
 
   const out = await admin(['setup-link', '--config', cfg]);
+  assert.ok(out.includes(`works once, for ${SETUP_LINK_MS / 60_000} minutes`));
   const links = out.match(/https:\S+/g)!;
   assert.equal(links.length, 1);
   const token = tokenOf(links[0]!);
