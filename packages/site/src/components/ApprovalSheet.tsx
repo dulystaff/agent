@@ -1,5 +1,6 @@
 import type { DecisionCard } from '@dulystaff/contract';
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
+import { ApiError } from '../api';
 import { httpsOnly, passkeyLabel } from '../format';
 import { approveWithPasskey, type PasskeyOutcome } from '../passkey';
 import { useApp } from '../store';
@@ -26,7 +27,8 @@ export function resetPrompting() {
 
 // What the owner sees before Face ID: what will happen, why it waits, each signal, the risk, the cost and the undo.
 // The Face ID button comes last, so the evidence is read first. There is no Reject: "Not now" leaves the card as it is.
-export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: DecisionCard; onClose(): void; onApproved(): void }) {
+// `note` is a line from the page that opened the card, shown under the title: for a new passkey, its key code to compare with the title's.
+export function ApprovalSheet({ decision, note, onClose, onApproved }: { decision?: DecisionCard; note?: string; onClose(): void; onApproved(): void }) {
   const { api, reloadToday } = useApp();
   const titleId = useId();
   const [said, setSaid] = useState<Said>();
@@ -56,9 +58,14 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
     head && `head ${head}`,
   ].filter(Boolean).join(', ');
 
+  // A new passkey waits 10 minutes, and its card closes with its session. Approving late is refused (422, or 409 when the card is gone):
+  // for that card the way on is a new start, not another look at evidence.
+  const lateAdd: Said | undefined = decision.passkeyChange === 'add'
+    ? { text: 'This new passkey waited too long, or your approval was not accepted. Nothing was approved. Close this card and start again with Add a passkey.', alert: true }
+    : undefined;
   const outcomes: Record<Exclude<PasskeyOutcome, 'done'>, Said> = {
     cancelled: { text: `${label[0]!.toUpperCase()}${label.slice(1)} was cancelled. Nothing was approved.` },
-    stale: { text: 'This card changed after a new push. Read the evidence again.', alert: true },
+    stale: lateAdd ?? { text: 'This card changed after a new push. Read the evidence again.', alert: true },
     unsupported: { text: 'This browser cannot use passkeys. Open the site in Safari or Chrome on your phone.', alert: true },
   };
 
@@ -70,7 +77,7 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
       outcome = await approveWithPasskey(api, id);
     } catch (e) {
       // A refusal means nothing was approved; a lost answer may hide an approval, so `failed` sends the owner to Today.
-      setSaid({ text: failed(e, 'Nothing was approved.'), alert: true });
+      setSaid(lateAdd && e instanceof ApiError && e.status === 422 ? lateAdd : { text: failed(e, 'Nothing was approved.'), alert: true });
     }
     if (outcome === 'done') {
       setApproved(true); // stays disabled: the card is closing
@@ -115,6 +122,7 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
           {decision.cost && <span className="st line">{decision.cost}</span>}
         </p>
       </header>
+      {note && <p className="note" role="status">{note}</p>}
       {decision.why && (
         <section>
           <h3 className="lbl">Why it waits for you</h3>

@@ -11,23 +11,33 @@ import { registerPasskey } from '../passkey';
 import { useApp } from '../store';
 import { madeError, NAME_MAX, notDone, type Said } from './passkeyLines';
 
-// The card the owner is signing: for the new passkey (with the name it was given, and the passkeys listed before it) or for removing one.
-type Card = { id: number } & ({ kind: 'add'; name: string; had: number[] } | { kind: 'remove'; passkey: PasskeyView });
+// The add this page started, while its card waits on Today: the card's number, the passkeys listed before it, and the new
+// passkey's key code. One waiting add per session is all the server takes, so this turns Add off.
+type Started = { id: number; had: number[]; keyCode: string };
+// The card the owner is signing: for that new passkey or for removing one.
+type Card = { id: number } & ({ kind: 'add' } | { kind: 'remove'; passkey: PasskeyView });
 
 const NOT_ACCEPTED: Said = { text: 'The passkey was not accepted, or it took too long. No passkey was added. Start again with Add a passkey.', alert: true };
-const ALREADY: Said = { text: 'This passkey was already added, or its card waited too long and closed. Check the list. If it is not there, start again with Add a passkey.', alert: true };
+const WAITING: Said = { text: 'A passkey is already waiting for approval. Approve it on Today, or wait until it expires.', alert: true };
+const TAKEN: Said = { text: 'That name is already taken. Pick another name.', alert: true };
+const ALREADY: Said = { text: 'Nothing was added. This passkey is already added, its name is taken, or another passkey is waiting for approval. Check the list and Today, then start again with Add a passkey.', alert: true };
 const BAD_NAME: Said = { text: 'That name was not accepted. Try another name.', alert: true };
 const CLOSED: Said = { text: 'That card closed before it was approved. No passkey was added. Start again with Add a passkey.', alert: true };
+const keyLine = (code: string) => `Your new passkey's key code is ${code}. Approve the card only if it shows the same code.`;
 // A 401 means the session is gone and a 423 means the site is locked down: both change what the whole site shows.
 const changesTheSite = (error: unknown) => error instanceof ApiError && (error.kind === 'signed-out' || error.status === 423);
 
-// The contract's answers to adding a passkey: 422 (options used, expired or not this session's), 409 (added already, or the
-// card closed) and 400 (a bad name). Anything else is the common line.
-function addError(error: unknown): Said {
+// The contract's answers to adding a passkey: 422 (options used, expired or not this session's), 409 and 400 (a bad name).
+// A 409 is "already added", "a passkey waits already" or "the name is taken", and it does not say which, so the page tells them
+// apart by what it knows: a waiting add card on Today, or a passkey of that name in the list. Anything else is the common line.
+function addError(error: unknown, name: string, waiting: boolean, list: PasskeyView[] | undefined): Said {
   if (error instanceof ApiError) {
     if (error.status === 422) return NOT_ACCEPTED;
-    if (error.status === 409) return ALREADY;
     if (error.status === 400) return BAD_NAME;
+    if (error.status === 409) {
+      if (waiting) return WAITING;
+      return list?.some((k) => k.name.toLowerCase() === name.toLowerCase()) ? TAKEN : ALREADY;
+    }
   }
   return madeError(error);
 }
@@ -44,8 +54,10 @@ export function Passkeys() {
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false); // a call or a prompt is pending, or a card is open; the buttons stay off until it ends
   const [card, setCard] = useState<Card>();
+  const [started, setStarted] = useState<Started>();
   const [said, setSaid] = useState<Said>();
   const latest = useRef(0);
+  const waiting = started && today?.waiting.some((d) => d.id === started.id) ? started : undefined; // its card is still on Today
 
   // Only the newest load lands. The list is the server's, so every change ends by loading it again.
   const load = useCallback(async () => {
@@ -63,6 +75,19 @@ export function Passkeys() {
     }
   }, [api, reloadToday]);
   useEffect(() => void load(), [load]);
+
+  // The card left Today while no sheet is open: approved on another device, or closed by the server (10 minutes, or its session
+  // ended). The list says which, and Add is on again.
+  useEffect(() => {
+    if (!started || card || !today || waiting) return;
+    setStarted(undefined);
+    void load().then((next) => {
+      if (!next) return;
+      const added = next.some((k) => !started.had.includes(k.id));
+      if (added) setName('');
+      setSaid(added ? { text: 'Passkey added.' } : CLOSED);
+    });
+  }, [today, started, card, waiting, load]);
 
   function begin() {
     setBusy(true);
@@ -82,7 +107,8 @@ export function Passkeys() {
       const result = await registerPasskey(api, { name: newName });
       if (typeof result === 'object') {
         await reloadToday(); // the card arrives in Today.waiting
-        setCard({ id: result.decisionId, kind: 'add', name: newName, had: list?.map((k) => k.id) ?? [] });
+        setStarted({ id: result.decisionId, had: list?.map((k) => k.id) ?? [], keyCode: result.keyCode });
+        setCard({ id: result.decisionId, kind: 'add' });
         return; // still busy: the card is open
       }
       if (result === 'done') { // a server that made the passkey active at once
@@ -94,7 +120,7 @@ export function Passkeys() {
         fail(notDone(result));
       }
     } catch (e) {
-      fail(addError(e), e);
+      fail(addError(e, newName, today?.waiting.some((d) => d.passkeyChange === 'add') ?? false, list), e);
     }
   }
 
@@ -111,11 +137,12 @@ export function Passkeys() {
 
   async function approved(c: Card) {
     setCard(undefined);
+    setStarted(undefined);
     const next = await load();
     // Claim a change only when the list agrees.
     if (c.kind === 'add') {
       setName('');
-      if (next?.some((k) => !c.had.includes(k.id))) setSaid({ text: 'Passkey added.' });
+      if (started && next?.some((k) => !started.had.includes(k.id))) setSaid({ text: 'Passkey added.' });
     } else if (next && !next.some((k) => k.id === c.passkey.id)) {
       setSaid({ text: `Removed ${c.passkey.name}.` });
     }
@@ -124,7 +151,7 @@ export function Passkeys() {
 
   // Not now leaves the card on Today. A card the server closed meanwhile (it waits 10 minutes) says so, and the new passkey is gone.
   function closeCard(c: Card) {
-    if (c.kind === 'add' && !today?.waiting.some((d) => d.id === c.id)) { setSaid(CLOSED); void load(); }
+    if (c.kind === 'add' && !today?.waiting.some((d) => d.id === c.id)) { setStarted(undefined); setSaid(CLOSED); void load(); }
     setCard(undefined);
     setBusy(false);
   }
@@ -172,12 +199,18 @@ export function Passkeys() {
       {changeWaiting && <p className="fine">A passkey change is already waiting for Face ID on Today. Approve it there before you remove one.</p>}
 
       {said && <p className={said.alert ? 'note' : 'fine'} role={said.alert ? 'alert' : 'status'}>{said.text}</p>}
+      {waiting && (
+        <>
+          <p className="note" role="status">{keyLine(waiting.keyCode)}</p>
+          <p className="fine">{WAITING.text}</p>
+        </>
+      )}
 
-      <form className="sec" onSubmit={(e) => { e.preventDefault(); if (!busy && asked) void add(asked); }}>
+      <form className="sec" onSubmit={(e) => { e.preventDefault(); if (!busy && asked && !waiting) void add(asked); }}>
         <label>Name this passkey
           <input type="text" name="name" autoComplete="off" maxLength={NAME_MAX} value={name} disabled={busy} onChange={(e) => setName(e.target.value)} />
         </label>
-        <div className="acts"><button type="submit" className="btn pri" disabled={busy || !asked}>Add a passkey</button></div>
+        <div className="acts"><button type="submit" className="btn pri" disabled={busy || !asked || !!waiting}>Add a passkey</button></div>
         <p className="fine">{`Adding or removing a passkey needs ${label} first.`}</p>
       </form>
 
@@ -186,6 +219,7 @@ export function Passkeys() {
       {card && (
         <ApprovalSheet
           decision={today?.waiting.find((d) => d.id === card.id)}
+          note={card.kind === 'add' && started ? keyLine(started.keyCode) : undefined}
           onClose={() => closeCard(card)}
           onApproved={() => void approved(card)}
         />

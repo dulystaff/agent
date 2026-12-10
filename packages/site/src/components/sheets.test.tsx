@@ -344,6 +344,39 @@ describe('approving with Face ID', () => {
     fireEvent.click(approveButton());
     expect((await screen.findByRole('alert')).textContent).toBe('Your passkey was not accepted. Nothing was approved.');
   });
+  describe('a card that adds a passkey', () => {
+    const LATE = 'This new passkey waited too long, or your approval was not accepted. Nothing was approved. Close this card and start again with Add a passkey.';
+    const add = fixtures.passkeyAddDecision;
+    it('a late approval (422) says the passkey waited too long and to start again, not the generic line', async () => {
+      vi.mocked(approveWithPasskey).mockRejectedValue(new ApiError('refused', 422));
+      open({ decision: add });
+      fireEvent.click(approveButton());
+      const line = await screen.findByRole('alert');
+      expect(line.textContent).toBe(LATE);
+      expect(approveButton().hasAttribute('disabled')).toBe(false);
+    });
+    it('a card the server closed (409) says the same, and not that a push moved it', async () => {
+      vi.mocked(approveWithPasskey).mockResolvedValue('stale');
+      open({ decision: add });
+      fireEvent.click(approveButton());
+      expect((await screen.findByRole('alert')).textContent).toBe(LATE);
+      expect(screen.queryByText(/new push/)).toBeNull();
+    });
+    it('a card that removes a passkey keeps the generic lines', async () => {
+      vi.mocked(approveWithPasskey).mockRejectedValue(new ApiError('refused', 422));
+      open({ decision: fixtures.passkeyDecision });
+      fireEvent.click(approveButton());
+      expect((await screen.findByRole('alert')).textContent).toBe('Your passkey was not accepted. Nothing was approved.');
+    });
+    it('shows the note the caller gives, once, and nothing when there is none', () => {
+      const { unmount } = open({ decision: add, note: 'Your new passkey\'s key code is EAE 75A. Approve the card only if it shows the same code.' });
+      expect(screen.getAllByText('Your new passkey\'s key code is EAE 75A. Approve the card only if it shows the same code.')).toHaveLength(1);
+      expect(screen.getByRole('heading', { name: add.title }).textContent).toContain('key code EAE 75A'); // the server's title, to compare with
+      unmount();
+      open({ decision: add });
+      expect(screen.queryByText(/Your new passkey's key code is/)).toBeNull();
+    });
+  });
   // The server may have approved before the answer was lost, so these must not say that nothing was.
   it('does not claim nothing was approved when the machine does not answer', async () => {
     vi.mocked(approveWithPasskey).mockRejectedValue(new ApiError('down', 502));

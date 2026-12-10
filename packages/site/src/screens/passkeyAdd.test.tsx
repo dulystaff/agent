@@ -2,7 +2,7 @@
 // Only the browser's WebAuthn is replaced, so a second ceremony or a call out of order would show here.
 import type { DecisionCard } from '@dulystaff/contract';
 import { browserSupportsWebAuthn, startAuthentication, startRegistration } from '@simplewebauthn/browser';
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
@@ -45,7 +45,12 @@ it('signed in: one tap, one ceremony, a card, Face ID, and the list shows the ne
   typeName(NAME);
   fireEvent.click(screen.getByRole('button', { name: 'Add a passkey' }));
 
-  expect(await screen.findByRole('dialog', { name: addCard.title })).toBeTruthy();
+  const sheet = await screen.findByRole('dialog', { name: addCard.title });
+  // The key code is worked out in the browser, from the credential the ceremony made (regResponse's "cred-2"): the real SHA-256.
+  const keyLine = "Your new passkey's key code is EAE 75A. Approve the card only if it shows the same code.";
+  expect(within(sheet).getByText(keyLine)).toBeTruthy();
+  expect(screen.getAllByText(keyLine)).toHaveLength(2); // and on the page behind the sheet
+  expect(addCard.title).toContain('key code EAE 75A'); // the server's title carries the same code
   expect(screen.queryByText(NAME)).toBeNull(); // made, but waiting: it is not in the list yet
   expect(vi.mocked(startRegistration)).toHaveBeenCalledTimes(1);
   expect(vi.mocked(startAuthentication)).not.toHaveBeenCalled(); // nothing is approved until the owner does it
@@ -55,6 +60,7 @@ it('signed in: one tap, one ceremony, a card, Face ID, and the list shows the ne
   expect(screen.getByText('Passkey added.')).toBeTruthy();
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Make the passkey' })).toBeNull();
+  expect(screen.queryByText(/key code is/)).toBeNull(); // approved: nothing waits any more
 
   // The signed-in order, with no decision id and no token: options, the passkey, then the card's challenge and approval.
   expect(vi.mocked(startRegistration)).toHaveBeenCalledTimes(1); // no second ceremony

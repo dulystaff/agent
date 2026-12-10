@@ -109,7 +109,7 @@ it('a link the server calls stale (409) says the same', async () => {
   expect(await screen.findByText(EXPIRED)).toBeTruthy();
 });
 it('a server that opens a Face ID card instead of taking the link says the same', async () => {
-  vi.mocked(registerPasskey).mockResolvedValue({ decisionId: 21 });
+  vi.mocked(registerPasskey).mockResolvedValue({ decisionId: 21, keyCode: 'EAE 75A' });
   renderWithApp(<Setup token="old" />);
   make();
   expect(await screen.findByText(EXPIRED)).toBeTruthy();

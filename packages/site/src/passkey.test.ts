@@ -1,8 +1,8 @@
 import { browserSupportsWebAuthn, startAuthentication, startRegistration } from '@simplewebauthn/browser';
-import type { Opened } from '@dulystaff/contract';
+import { createHash } from 'node:crypto';
 import { beforeEach, expect, expectTypeOf, it, vi } from 'vitest';
 import { ApiError } from './api';
-import { approveWithPasskey, registerPasskey, signInWithPasskey, type PasskeyOutcome } from './passkey';
+import { approveWithPasskey, keyCode, registerPasskey, signInWithPasskey, type PasskeyOutcome, type WaitingPasskey } from './passkey';
 import { fakeApi } from './test/fakeApi';
 import { fixtures } from './test/fixtures';
 
@@ -24,7 +24,7 @@ beforeEach(() => {
 it('the helpers promise the outcome names, not a plain string', () => {
   expectTypeOf(approveWithPasskey).returns.resolves.toEqualTypeOf<PasskeyOutcome>();
   expectTypeOf(signInWithPasskey).returns.resolves.toEqualTypeOf<PasskeyOutcome>();
-  expectTypeOf(registerPasskey).returns.resolves.toEqualTypeOf<Exclude<PasskeyOutcome, 'stale'> | Opened>();
+  expectTypeOf(registerPasskey).returns.resolves.toEqualTypeOf<Exclude<PasskeyOutcome, 'stale'> | WaitingPasskey>();
 });
 
 it('approve: asks for the challenge, signs it, sends the response', async () => {
@@ -86,8 +86,29 @@ it('sign-in: cancelled sends nothing, and an unsupported browser asks for nothin
   expect(other.calls).toEqual([]);
 });
 
-const added = { decisionId: fixtures.passkeyAddDecision.id };
-it('register, signed in: options, one ceremony, then the passkey is sent and a card to approve comes back', async () => {
+// The key code of regResponse's credential ID ("cred-2"): the first 6 hex characters of the SHA-256 of its decoded bytes.
+const added = { decisionId: fixtures.passkeyAddDecision.id, keyCode: 'EAE 75A' };
+const sha256Hex = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex').toUpperCase();
+
+it('keyCode: the first 6 characters of the uppercase hex SHA-256 of the credential ID bytes, as "3F9 C2A"', async () => {
+  // SHA-256("abc") is ba7816bf 8f01cfea ...; "abc" in base64url is YWJj. A fixed vector, so the server's can be matched to it.
+  expect(await keyCode('YWJj')).toBe('BA7 816');
+  expect(await keyCode(fixtures.regResponse.rawId)).toBe('EAE 75A');
+});
+it('keyCode: hashes the decoded bytes, not the base64url text, and reads the url alphabet', async () => {
+  const bytes = Buffer.from([0xfb, 0xff, 0xfe, 0x00, 0x3e, 0x3f]); // base64 "+//+AD4/", base64url "-__-AD4_": the characters that differ
+  const rawId = bytes.toString('base64url');
+  expect(rawId).toBe('-__-AD4_');
+  const hex = sha256Hex(bytes);
+  expect(await keyCode(rawId)).toBe(`${hex.slice(0, 3)} ${hex.slice(3, 6)}`);
+  const text = sha256Hex(Buffer.from(rawId));
+  expect(hex.slice(0, 6)).not.toBe(text.slice(0, 6)); // the vector tells the two apart
+  expect(await keyCode('Zg')).toBe(`${sha256Hex(Buffer.from('f')).slice(0, 3)} ${sha256Hex(Buffer.from('f')).slice(3, 6)}`); // no padding needed
+});
+it('keyCode: is 3 + 3 uppercase hex characters, whatever the bytes', async () => {
+  for (const id of ['AA', 'AAAA', 'Y3JlZC0x', 'Y3JlZC0y', '-__-AD4_']) expect(await keyCode(id)).toMatch(/^[0-9A-F]{3} [0-9A-F]{3}$/);
+});
+it('register, signed in: options, one ceremony, then the passkey is sent and a card to approve comes back, with the key code of that passkey', async () => {
   vi.mocked(startRegistration).mockResolvedValue(fixtures.regResponse);
   const api = fakeApi();
   expect(await registerPasskey(api, { name: 'Phone' })).toEqual(added);
@@ -98,6 +119,12 @@ it('register, signed in: options, one ceremony, then the passkey is sent and a c
     { name: 'passkeyOptions', args: [{}] },
     { name: 'addPasskey', args: [{ name: 'Phone', response: fixtures.regResponse }] },
   ]);
+});
+it('register, signed in: a key code that cannot be worked out is thrown before the passkey is sent, so nothing waits on the server', async () => {
+  vi.mocked(startRegistration).mockResolvedValue({ ...fixtures.regResponse, rawId: '!!not base64!!' });
+  const api = fakeApi();
+  await expect(registerPasskey(api, { name: 'Phone' })).rejects.toThrow();
+  expect(names(api)).toEqual(['passkeyOptions']);
 });
 it('register, signed in: no second ceremony is asked for, and no approval is made', async () => {
   vi.mocked(startRegistration).mockResolvedValue(fixtures.regResponse);

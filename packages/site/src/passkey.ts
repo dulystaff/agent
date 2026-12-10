@@ -40,17 +40,30 @@ export const signInWithPasskey = (api: Api) =>
     return 'done';
   });
 
+// The new passkey's key code, "3F9 C2A": the first 6 characters of the uppercase hex SHA-256 of the credential ID's bytes. The
+// server works out the same and puts it in the card's title, so the owner can tell the passkey they made from one made by someone else.
+export async function keyCode(rawId: string): Promise<string> {
+  const bytes = Uint8Array.from(atob(rawId.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)); // base64url; atob takes it without padding
+  const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].slice(0, 3).map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+  return `${hex.slice(0, 3)} ${hex.slice(3)}`;
+}
+
+// The card that activates a new passkey, with that passkey's key code.
+export interface WaitingPasskey extends Opened { keyCode: string }
+
 // Options, one browser prompt, then the passkey. With a setup link (`setupToken`) the server answers with the passkey: 'done'.
-// Signed in, it answers Opened: the new passkey waits, inactive, until the owner approves that card with Face ID. There is no
-// second prompt. A 409 here means "added already" or "the card closed", so it is thrown, not an outcome: nothing moved under the caller.
-export async function registerPasskey(api: Api, body: Omit<AddPasskeyRequest, 'response'>): Promise<'done' | 'cancelled' | 'unsupported' | Opened> {
+// Signed in, it answers Opened: the new passkey waits, inactive, until the owner approves that card with Face ID, and its key
+// code goes back with it. There is no second prompt. A 409 here means "added already", "a passkey waits already" or "the name is
+// taken", so it is thrown, not an outcome: nothing moved under the caller.
+export async function registerPasskey(api: Api, body: Omit<AddPasskeyRequest, 'response'>): Promise<'done' | 'cancelled' | 'unsupported' | WaitingPasskey> {
   if (!browserSupportsWebAuthn()) return 'unsupported';
   try {
     const { name, ...ask } = body; // the options request takes the token, not the name
     const response = await startRegistration({ optionsJSON: await api.passkeyOptions(ask) });
+    const code = await keyCode(response.rawId); // before anything is sent: a failure here leaves nothing waiting on the server
     // The one place a SimpleWebAuthn interface becomes the contract's plain-object WebAuthnJSON.
     const added = await api.addPasskey({ ...body, response: { ...response } });
-    return 'decisionId' in added ? added : 'done';
+    return 'decisionId' in added ? { ...added, keyCode: code } : 'done';
   } catch (error) {
     if (cancelled(error)) return 'cancelled';
     throw error;
