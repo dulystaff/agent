@@ -135,7 +135,8 @@ test('closeForTask closes the task\'s open and approved cards, voids their appro
   assert.equal(d.unusedApproval(m), null);
   assert.throws(() => d.markUsed(a), StaleError);
   assert.equal(approvalById(a).used_at, null);
-  assert.deepEqual(decisionEvents(), [{ id: q, closed: true }, { id: m, closed: true }]);
+  const closed = decisionEvents() as { id: number }[];
+  assert.deepEqual(closed.sort((x, y) => x.id - y.id), [{ id: q, closed: true }, { id: m, closed: true }]); // RETURNING's order is unspecified
   d.closeForTask(t, 'the task stopped');
   assert.equal(decisionEvents().length, 2, 'a second call closes nothing more');
 });

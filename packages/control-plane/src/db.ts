@@ -49,7 +49,12 @@ export function tx<T>(db: Db, fn: () => T): T {
     afterCommitQueue.delete(db); // first: a ROLLBACK that throws must not leave the queue for the next commit
     try {
       if (db.isTransaction) db.exec('ROLLBACK'); // the function may have ended it already
-    } catch (r) { process.stderr.write(`tx: ROLLBACK failed: ${(r as Error | undefined)?.name}\n`); } // the function's own error is the one to raise
+    } catch (r) { // the function's own error is the one to raise
+      const err = r as { name?: unknown; errcode?: unknown } | undefined;
+      process.stderr.write(`tx: ROLLBACK failed: ${err?.name} (SQLite errcode ${err?.errcode})\n`); // never the message: it may hold text from outside
+      // Fail closed: closing rolls the open transaction back on disk, and every later use throws, instead of joining a transaction that never commits.
+      if (db.isTransaction) db.close();
+    }
     throw e;
   }
   const queue = afterCommitQueue.get(db) ?? []; // outside the try: nothing a callback does can roll back what is committed

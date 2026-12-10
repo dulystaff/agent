@@ -196,14 +196,32 @@ test('a ROLLBACK that throws still drops the queued callbacks', () => {
     db.exec = exec;
     assert.equal(db.isTransaction, true);
     exec(sql);
-    throw new Error('rollback failed');
+    throw Object.assign(new Error('rollback failed'), { errcode: 7 });
   };
   const err = stderrOf(() => assert.throws(() => tx(db, () => { afterCommit(db, () => ran.push('stale')); throw new Error('boom'); }), /boom/));
-  assert.equal(err, 'tx: ROLLBACK failed: Error\n'); // the name only: a message may hold text from outside
+  assert.equal(err, 'tx: ROLLBACK failed: Error (SQLite errcode 7)\n'); // the name and code only: a message may hold text from outside
+  assert.equal(db.isOpen, true, 'the transaction did end, so the database stays open');
   assert.equal(db.exec, exec, 'the stub ran');
   tx(db, () => setState(db, 'paused', true));
   assert.deepEqual(ran, []);
   assert.equal(getState(db, 'paused'), true);
+});
+
+test('a ROLLBACK that fails with the transaction still open closes the database, which undoes the writes', () => {
+  // Fail closed: left open, every later tx would join the failed transaction, never commit, and read its partial writes.
+  const file = join(tempDir('db'), 'cp.db');
+  const db = openDb(file);
+  const exec = db.exec.bind(db);
+  db.exec = (sql: string) => {
+    if (sql !== 'ROLLBACK') return exec(sql);
+    db.exec = exec;
+    throw Object.assign(new Error('rollback failed'), { errcode: 7 }); // as on SQLITE_NOMEM: nothing was rolled back
+  };
+  const err = stderrOf(() => assert.throws(() => tx(db, () => { setState(db, 'paused', true); throw new Error('boom'); }), /boom/));
+  assert.equal(db.isOpen, false);
+  assert.throws(() => tx(db, () => setState(db, 'paused', false)), { code: 'ERR_INVALID_STATE' });
+  assert.equal(err, 'tx: ROLLBACK failed: Error (SQLite errcode 7)\n');
+  assert.equal(getState(openDb(file), 'paused'), null, 'the write made inside the failed function is gone');
 });
 
 test('a transaction that ended early still drops the queued callbacks, and its own error is kept', () => {
