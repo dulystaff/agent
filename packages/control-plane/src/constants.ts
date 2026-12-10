@@ -42,3 +42,10 @@ export const GITHUB_PAGE_SIZE = 100; // per_page for the lists the client walks 
 export const GITHUB_ETAG_CACHE_MAX = 500; // entries (one per polled URL and token); the oldest is dropped first
 export const GITHUB_RATE_LIMIT_WAIT_MS = 60_000; // how long polling waits after a 429 or a rate-limit 403 with no Retry-After (GitHub: wait at least a minute)
 export const GITHUB_MAX_PAGES = 200; // the most pages one list is followed through, so a Link that never ends cannot loop for ever
+
+// Task 14: the terms watch
+export const TERMS_FETCH_TIMEOUT_MS = 30_000; // one page fetch, redirects included, gives up after this
+export const TERMS_DIFF_LINES = 20; // the most added lines, and the most removed lines, one terms_changed notice lists
+export const TERMS_MAX_REDIRECTS = 5; // a terms page may redirect this many times, each hop over https
+export const TERMS_LINE_CHARS = 300; // a listed line in a terms_changed notice is cut at this length
+export const TERMS_MAX_BYTES = 2 * 1024 * 1024; // the most bytes of one terms page body; a larger one fails the fetch

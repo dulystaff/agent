@@ -1,6 +1,6 @@
 // The task page: one task's plan, live progress per agent run, evidence, decisions, receipts and Stop. Locked down, it is read-only.
 // Everything the server sends is text, and a link from the data goes out only over https.
-import type { PlanStepName, ProgressLine, StepName, StepState, StepView, TaskDetail, TaskSource, TaskState } from '@dulystaff/contract';
+import type { PlanStepName, ProgressLine, Signal, StepName, StepState, StepView, TaskDetail, TaskSource, TaskState } from '@dulystaff/contract';
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ApiError } from '../api';
 import { DecisionCard, haltedWord } from '../components/DecisionCard';
@@ -34,20 +34,21 @@ const LANE_NAME: Record<StepName, string> = {
   plan: 'planner', coder: 'coder', code_checks: 'code checks', verifier_1: 'verifier, run 1', verifier_2: 'verifier, run 2',
   designer_review: 'designer', designer_directions: 'designer, directions',
 };
-// What a plan row can be: a run's state, or `unreported`. CI and the watch have no run and no signal in the contract yet,
-// so the page neither says they have started nor that they are done. It has no mark, and the step count skips it.
-type RowState = StepState | 'unreported';
+// What a plan row can be: a run's state, `unreported` or `skipped`. CI and the watch have no run: until the task reports them
+// (ci or watchUntil null) the page neither says they have started nor that they are done. Neither has a mark, and the step count skips both.
+type RowState = StepState | 'unreported' | 'skipped';
 const STEP_MARK: Record<RowState, string> = {
-  queued: 'm-todo', running: 'm-run', done: 'm-ok', question: 'm-todo', failed: 'm-stop', stopped: 'm-stop', over_budget: 'm-stop', interrupted: 'm-stop', unreported: '',
+  queued: 'm-todo', running: 'm-run', done: 'm-ok', question: 'm-todo', failed: 'm-stop', stopped: 'm-stop', over_budget: 'm-stop', interrupted: 'm-stop',
+  unreported: '', skipped: '',
 };
 const STEP_SAID: Record<RowState, string> = {
   queued: 'Not started.', running: 'Running.', done: 'Done.', question: 'Asked you a question.', failed: 'Failed.', stopped: 'Stopped.',
-  over_budget: 'Stopped: over its budget.', interrupted: 'Interrupted.', unreported: 'Not reported.',
+  over_budget: 'Stopped: over its budget.', interrupted: 'Interrupted.', unreported: 'Not reported.', skipped: 'Skipped.',
 };
+const CI_ROW: Record<Signal, RowState> = { pending: 'running', pass: 'done', fail: 'failed', skipped: 'skipped' };
 const LANE_SAID: Record<StepState, string> = {
   queued: 'queued', running: 'running', done: 'done', question: 'asked you', failed: 'failed', stopped: 'stopped', over_budget: 'over its budget', interrupted: 'interrupted',
 };
-// No start time: the contract has none, and the first run or receipt may come long after a task was queued or paused.
 const SOURCE: Record<TaskSource, string> = { site: 'started by you', label: 'from your label', undo: 'opened by your Undo', watch: 'opened by a watch' };
 
 const short = (sha: string) => sha.slice(0, 7); // display only: the data keeps all 40
@@ -158,9 +159,10 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
   const steps = detail.steps.map((s): StepView => (s.state === 'running' && halted ? { ...s, state: 'stopped' } : s));
   const newest = (name: PlanStepName) => steps.filter((s) => s.step === name).reduce<StepView | undefined>((a, b) => (!a || b.id > a.id ? b : a), undefined);
   // The PR, CI, the merge and the watch never have a run of their own. The page says only what the task's own fields show:
-  // a PR number, and whether the task is merging or done. CI and the watch have no field, so they are not reported.
+  // a PR number, whether the task is merging or done, the CI result and when the watch ends.
   const own = (name: PlanStepName): RowState => {
-    if (name === 'ci' || name === 'watch') return 'unreported';
+    if (name === 'ci') return detail.ci === null ? 'unreported' : CI_ROW[detail.ci];
+    if (name === 'watch') return detail.watchUntil === null ? 'unreported' : Date.parse(detail.watchUntil) > Date.now() ? 'running' : 'done';
     if (name === 'pr') return task.pr !== null ? 'done' : task.state === 'merging' || task.state === 'done' ? 'unreported' : 'queued'; // a PR must exist by then
     if (name === 'merge') return task.state === 'done' ? 'done' : task.state === 'merging' ? (halted ? 'stopped' : 'running') : 'queued';
     return 'queued'; // a step that has not been queued yet
@@ -176,10 +178,13 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
   const first = plan?.firstNeedsYou ? rows.findIndex((r) => r.name === plan.firstNeedsYou) : -1;
 
   const running = rows.findIndex((r) => r.state === 'running');
-  const next = running >= 0 ? running : rows.findIndex((r) => r.state !== 'done' && r.state !== 'unreported'); // a row that is not reported is not the current step
+  const next = running >= 0 ? running : rows.findIndex((r) => r.state !== 'done' && r.state !== 'unreported' && r.state !== 'skipped'); // nor is a row that is not reported, or skipped
   const step = rows.length ? `step ${next < 0 ? rows.length : next + 1} of ${rows.length}` : '';
   const ing = (word: string) => (step ? `${word}, ${step}` : word); // Running, step 5 of 6
-  const on = (word: string) => (step ? `${word} at ${step}` : word); // Stopped at step 5 of 6
+  const done = `${rows.filter((r) => r.state === 'done').length} of ${rows.length} steps done`;
+  const ended = rows.findIndex((r) => STEP_MARK[r.state] === 'm-stop'); // the first row that really stopped or failed
+  // Stopped at step 5 of 6, only where a row did stop; otherwise how many are done: Stopped, 4 of 6 steps done
+  const on = (word: string) => (ended >= 0 ? `${word} at step ${ended + 1} of ${rows.length}` : rows.length ? `${word}, ${done}` : word);
   const pill = task.state === 'done' ? { text: 'Done', cls: 'st line m-ok' }
     : task.state === 'failed' ? { text: on('Failed'), cls: 'st bad' }
     : task.state === 'stopped' ? { text: on('Stopped'), cls: 'st line m-stop' }
@@ -187,10 +192,10 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
     : task.state === 'planning' ? { text: 'Planning', cls: 'st live m-run' }
     : task.state === 'waiting' ? { text: ing('Waiting on you'), cls: 'st line m-todo' }
     : task.state === 'merging' ? { text: ing('Merging'), cls: 'st live m-run' }
-    // Working with no run going: CI may be what runs, and the page cannot see it, so it names no step, only how many are done.
-    : { text: running >= 0 || !rows.length ? ing('Running') : `Running, ${rows.filter((r) => r.state === 'done').length} of ${rows.length} steps done`, cls: 'st live m-run' };
+    // Working with no run going: CI may be what runs, before it is reported, so it names no step, only how many are done.
+    : { text: running >= 0 || !rows.length ? ing('Running') : `Running, ${done}`, cls: 'st live m-run' };
 
-  const fine = [task.issue !== null && `#${task.issue}`, task.repo, SOURCE[task.source]].filter(Boolean).join(', ');
+  const fine = [task.issue !== null && `#${task.issue}`, task.repo, `${SOURCE[task.source]} at ${clock(detail.startedAt)}`].filter(Boolean).join(', ');
 
   const started = steps.filter((s) => s.state !== 'queued'); // a run that has not started has nothing to report
   const parts = [total(started.map((s) => s.minutes), (n) => `${n} min`), total(started.map((s) => s.planShare), percent)].filter((p): p is string => p !== undefined);
@@ -215,6 +220,10 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
             {!locked && ACTIVE.includes(task.state) && <button type="button" className="btn danger" onClick={() => setStopping(true)}><Icon name="stop" />Stop</button>}
           </div>
         </header>
+
+        {task.source === 'site' && ( // a label's issue, an Undo or a watch: the words are not the owner's
+          <div className="msg you"><span className="who">{`You, ${clock(detail.startedAt)}`}</span><p>{detail.text}</p></div>
+        )}
 
         {(cards.length > 0 || folded.length > 0) && (
           <div className="sec waiting">

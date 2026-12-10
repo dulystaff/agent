@@ -60,12 +60,20 @@ describe('the approval sheet shows the evidence', () => {
       'Not undone by a revert',
       'Migrations: 1, drops 1 column, no way back',
       'Deploys: yes, on merge',
-      'Task #12, head 4e1c9a2',
+      'Repo alex/larch-shop, PR #12, head 4e1c9a2',
       'This approval is for head 4e1c9a2 only. A new push asks again.',
       'No deadline. If you do nothing, nothing happens.',
     ]) expect(screen.getAllByText(text).length, text).toBeGreaterThan(0);
     expect(screen.getByRole('heading', { name: 'Why it waits for you' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'Risk, read from the diff' })).toBeTruthy();
+  });
+  it('names the task when the card names no repo and no PR', () => {
+    open({ decision: { ...card, repo: null, pr: null } });
+    expect(document.querySelector('.sheet header .fine')!.textContent).toBe('Task #12, head 4e1c9a2');
+  });
+  it('names the repo, and the task, when the card has a repo and no PR', () => {
+    open({ decision: { ...card, pr: null } });
+    expect(document.querySelector('.sheet header .fine')!.textContent).toBe('Repo alex/larch-shop, Task #12, head 4e1c9a2');
   });
   it('shows each signal with its word and its detail, and counts the passes', () => {
     open();

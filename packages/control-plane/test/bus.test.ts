@@ -5,7 +5,7 @@ import { createBus, type BusEvent } from '../src/bus.ts';
 import { EVENT_BUFFER } from '../src/constants.ts';
 
 const s: AgentState = {
-  agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 0,
+  agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 0, sessionCap: 5,
   claudeSignedIn: true, tunnelConnected: true, heartbeatAt: null, planWeek: null, notices: [],
 };
 const ids = (r: ReturnType<ReturnType<typeof createBus>['since']>) => (r as { events: BusEvent[] }).events.map((e) => e.id);

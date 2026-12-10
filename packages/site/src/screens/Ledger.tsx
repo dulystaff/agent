@@ -1,16 +1,15 @@
 // The Ledger: every receipt, newest first, and the one place to open any of them. /ledger/<seq> opens the page at that receipt.
 import type { Agent, DecidedBy, LedgerQuery, ReceiptView, RepoView } from '@dulystaff/contract';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from '../components/Link';
 import { UndoButton } from '../components/ReceiptRow';
 import { clock } from '../format';
 import { href, navigate } from '../routes';
 import { useApp } from '../store';
 
-interface Filters { repo: string; agent: '' | Agent; decidedBy: '' | DecidedBy }
+interface Filters { repo: string; agent: '' | NonNullable<LedgerQuery['agent']>; decidedBy: '' | DecidedBy }
 const NO_FILTERS: Filters = { repo: '', agent: '', decidedBy: '' };
 const AGENTS: Agent[] = ['coder', 'verifier', 'designer', 'code_checks'];
-// A receipt with no agent is the agent's own act, and the server has no filter for it: LedgerQuery.agent is an Agent.
 const agentLabel = (a: Agent) => a.replace('_', ' ');
 const short = (sha: string) => sha.slice(0, 7); // display only: the data and the title keep all 40
 
@@ -26,7 +25,7 @@ const Pair = ({ k, cls, children }: { k: string; cls?: string; children: ReactNo
   <div><dt>{k}</dt><dd className={cls}>{children}</dd></div>
 );
 
-function Row({ r, by, agentName, sel }: { r: ReceiptView; by: number | undefined; agentName: string; sel: boolean }) {
+function Row({ r, agentName, sel }: { r: ReceiptView; agentName: string; sel: boolean }) {
   const agent = r.agent ? agentLabel(r.agent) : agentName;
   const you = r.decidedBy === 'owner';
   const facts: { text: string; title?: string }[] = [];
@@ -41,9 +40,9 @@ function Row({ r, by, agentName, sel }: { r: ReceiptView; by: number | undefined
         <span className="c-no">{r.seq}</span><span className="c-time">{clock(r.at)}</span>
         <span className="c-repo">{r.repo ?? 'all repos'}</span><span className="c-agent">{agent}</span>
         <span className="c-what">{r.what}</span><span className={`c-who${you ? ' you' : ''}`}>{r.whoDecided}</span><span className="c-undo">{r.undo}</span>
-        {r.reverted && (by === undefined
-          ? <span className="stamp">Reversed</span> // its revert is not on this page, so there is no number to link
-          : <Link to={href.ledger(by)} className="stamp">{`Reversed by No. ${by}`}</Link>)}
+        {r.reverted && (r.revertedBy === null
+          ? <span className="stamp">Reversed</span>
+          : <Link to={href.ledger(r.revertedBy)} className="stamp">{`Reversed by No. ${r.revertedBy}`}</Link>)}
       </summary>
       <div className="detail">
         <dl className="kv">
@@ -110,7 +109,6 @@ export function Ledger({ seq }: { seq?: number }) {
     void (document.fonts?.ready ?? Promise.resolve()).then(() => row.scrollIntoView({ block: innerWidth < 900 ? 'start' : 'nearest' })); // row heights settle with the fonts
   }, [seq, list]);
 
-  const revertedBy = useMemo(() => new Map(list?.rows.filter((r) => r.status === 'reverted' && r.settles !== null).map((r) => [r.settles!, r.seq])), [list]);
   const showAll = Object.values(filters).some(Boolean);
   const set = (k: keyof Filters) => (e: { target: { value: string } }) => setFilters((f) => ({ ...f, [k]: e.target.value }));
   const agentName = today?.state.agentName ?? 'agent';
@@ -130,6 +128,7 @@ export function Ledger({ seq }: { seq?: number }) {
         </select></label>
         <label>Agent <select name="agent" value={filters.agent} onChange={set('agent')}>
           <option value="">All agents</option>
+          <option value="none">{agentName}</option>
           {AGENTS.map((a) => <option key={a} value={a}>{agentLabel(a)}</option>)}
         </select></label>
         <label>Who decided <select name="decidedBy" value={filters.decidedBy} onChange={set('decidedBy')}>
@@ -147,7 +146,7 @@ export function Ledger({ seq }: { seq?: number }) {
 
       <div className="ledger">
         <div className="lhead"><span>No.</span><span>Time</span><span>Repo</span><span>Agent</span><span>What</span><span>Who decided</span><span>Undo</span></div>
-        {list?.rows.map((r) => <Row key={r.seq} r={r} by={revertedBy.get(r.seq)} agentName={agentName} sel={r.seq === seq} />)}
+        {list?.rows.map((r) => <Row key={r.seq} r={r} agentName={agentName} sel={r.seq === seq} />)}
         {!list && !failed && <p className="empty">Loading receipts.</p>}
         {list?.rows.length === 0 && (showAll
           ? <p className="empty">No receipts match these filters. <button type="button" className="btn sm" onClick={() => setFilters(NO_FILTERS)}>Show all</button></p>
