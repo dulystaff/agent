@@ -1,0 +1,51 @@
+import { createHash } from 'node:crypto';
+import type { ApproveRequest, Sha, WebAuthnJSON } from '@dulystaff/contract';
+import { generateAuthenticationOptions } from '@simplewebauthn/server';
+import type { Config } from './config.ts';
+import { tx, type Db } from './db.ts';
+import type { DecisionRow, Decisions } from './decisions.ts';
+import { NotFoundError, StaleError } from './errors.ts';
+import type { Passkeys } from './passkeys.ts';
+import type { Clock } from './ports.ts';
+
+export interface StepUp {
+  challenge(decisionId: number, sessionId: number): Promise<WebAuthnJSON>;
+  approve(decisionId: number, req: ApproveRequest, sessionId: number): Promise<void>;
+}
+
+// What a Face ID approval signs: SHA-256 over the card's nonce and its action hash, so it is good for that card's one action and head.
+const bound = (nonce: string, actionHash: string) => createHash('sha256').update(Buffer.from(nonce, 'base64url')).update(Buffer.from(actionHash, 'hex')).digest();
+
+// The Face ID check behind every irreversible approval (docs/design.md, "The front door", steps 1 to 5). The signature, origin,
+// rp ID, user verification and revocation are checked here. decisions.acceptVerifiedApproval then checks that the card takes Face ID
+// and that its challenge is open and in time, and uses the challenge up, in the transaction that records the approval. So nothing
+// here may set challenge_used first. Nothing here logs.
+export function createStepUp(deps: {
+  db: Db; config: Pick<Config, 'rpId'>; decisions: Decisions; passkeys: Passkeys; clock: Clock; liveHead: (d: DecisionRow) => Promise<Sha | null>;
+}): StepUp {
+  const { db, config, decisions, passkeys, liveHead } = deps; // the challenge's clock is decisions'
+  return {
+    async challenge(decisionId, _sessionId) {
+      const { nonce, actionHash } = decisions.newChallengeNonce(decisionId); // a new nonce: any challenge before it is void
+      return { ...(await generateAuthenticationOptions({ rpID: config.rpId, challenge: bound(nonce, actionHash), allowCredentials: passkeys.allowed(), userVerification: 'required' })) };
+    },
+    async approve(decisionId, req, sessionId) {
+      const row = decisions.get(decisionId);
+      if (!row) throw new NotFoundError('no such card');
+      if (row.state !== 'open') throw new StaleError('this card is no longer open: reload it');
+      const { passkeyId, counter } = await passkeys.verify(req?.response, bound(row.nonce, row.action_hash).toString('base64url'));
+      if (row.head !== null) { // step 5: the PR head now, from GitHub
+        const head = await liveHead(row);
+        if (head === null) throw new StaleError('the pull request could not be read from GitHub: try again'); // never refresh a card to no head
+        if (head !== row.head) {
+          decisions.refresh(decisionId, { head }); // a new nonce: this approval is void, and the card comes back for the new head
+          throw new StaleError('the pull request has a new commit: the card is back for it');
+        }
+      }
+      tx(db, () => {
+        passkeys.recordUse(passkeyId, counter);
+        decisions.acceptVerifiedApproval(decisionId, { passkeyId, signedResponse: JSON.stringify(req.response), sessionId, nonce: row.nonce });
+      });
+    },
+  };
+}

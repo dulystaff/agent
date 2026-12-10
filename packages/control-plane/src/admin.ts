@@ -2,16 +2,34 @@
 // Admin commands, run on the agent's machine as the control plane's own user: `sudo -u _dulystaff dulystaff-admin <command>`.
 import { mkdirSync, readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
-import { loadConfig } from './config.ts';
-import { dbFile, getState, openDb, setState, tx } from './db.ts';
+import { loadConfig, type Config } from './config.ts';
+import { dbFile, getState, openDb, setState, tx, type Db } from './db.ts';
+import { newSetupLink } from './passkeys.ts';
 
-const USAGE = 'usage: dulystaff-admin init --config <file> --owner-github-id <id> --owner-access-email <email> --owner-name <name> --signing-key <public key file> --trusted-charter <commit>';
+const USAGE = `usage: dulystaff-admin init --config <file> --owner-github-id <id> --owner-access-email <email> --owner-name <name> --signing-key <public key file> --trusted-charter <commit>
+       dulystaff-admin setup-link --config <file>`;
 const PUBLIC_KEY = /^((?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]+={0,2})(?: .*)?$/;
 
 export async function admin(args: string[]): Promise<string> {
   const [command, ...rest] = args;
   if (command === 'init') return init(rest);
+  if (command === 'setup-link') return setupLink(rest);
   throw new Error(USAGE);
+}
+
+function withState<T>(configFile: string, fn: (db: Db, cfg: Config) => T): T {
+  const cfg = loadConfig(configFile);
+  mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 });
+  const db = openDb(dbFile(cfg.stateDir));
+  try { return fn(db, cfg); } finally { db.close(); }
+}
+
+// Passkey recovery: a new one-time setup link, printed here and nowhere else. It replaces any link before it.
+function setupLink(args: string[]): string {
+  const { values } = parseArgs({ args, strict: true, options: { config: { type: 'string' } } });
+  if (!values.config) throw new Error(`missing --config\n${USAGE}`);
+  const link = withState(values.config, (db, cfg) => newSetupLink(db, cfg.origin, { now: Date.now }));
+  return `Open this link on the device that will hold the passkey. It works once, for 15 minutes:\n${link}`;
 }
 
 // First set-up: who the owner is, the Charter signing key to pin, and the Charter commit to trust. Runs once.
@@ -34,17 +52,12 @@ function init(args: string[]): string {
   const signingKey = PUBLIC_KEY.exec(keyText.trim())?.[1];
   if (!signingKey) throw new Error('--signing-key must be a file holding an SSH public key');
 
-  const cfg = loadConfig(config!);
-  mkdirSync(cfg.stateDir, { recursive: true, mode: 0o700 });
-  const db = openDb(dbFile(cfg.stateDir));
-  try {
-    tx(db, () => {
-      if (getState(db, 'owner') !== null) throw new Error('already set up: the owner is set. Nothing was changed.');
-      setState(db, 'owner', { githubId: Number(id), accessEmail: email, name: name!.trim() });
-      setState(db, 'signing_key', signingKey);
-      setState(db, 'trusted_charter', charter);
-    });
-  } finally { db.close(); }
+  withState(config!, (db) => tx(db, () => {
+    if (getState(db, 'owner') !== null) throw new Error('already set up: the owner is set. Nothing was changed.');
+    setState(db, 'owner', { githubId: Number(id), accessEmail: email, name: name!.trim() });
+    setState(db, 'signing_key', signingKey);
+    setState(db, 'trusted_charter', charter);
+  }));
   return `Set up for ${name!.trim()}: the owner, the Charter signing key and the trusted Charter commit are saved.`;
 }
 
