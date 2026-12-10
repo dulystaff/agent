@@ -8,7 +8,7 @@ model: claude-opus-5-5
 runs:                                    # two independent runs per PR head; neither sees the other's verdict
   - effort: high
   - effort: xhigh
-tools: Read, Grep, Glob, Bash            # Bash to run the tests; no Edit or Write
+tools: Read, Grep, Glob, Bash            # Bash to run the tests; no Edit or Write. Passed as --tools
 budget:
   max_plan_share: 0.02                   # per run
   max_minutes: 45

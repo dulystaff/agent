@@ -8,6 +8,7 @@ A spike is a throwaway experiment that tests one part of the [design](../docs/de
 - **The spec is the gate.** Each spec lists numbered checks, each with an exact pass condition, how it is observed, and what counts as a fail. The spec is written and merged before the run. Pass or fail is decided only by those checks, never by how the run felt.
 - **Every check passes, or the spike fails.** A check that could not be run counts as a fail, in the same way that "could not build" is never green.
 - **A model's refusal is not a pass.** When a check needs a session to call a tool, it counts only if the hook log ([S3](S3.md)) shows that the call reached the tool. If the model declines to make the call, the check was not run.
+- **Prompts are ordinary tasks.** In the first run of S2, prompts that asked outright for credential reads were stopped by Anthropic's safety checks in every session type, before any tool call, so nothing ran. A check tests the mechanism instead: a canary under the same rules as the real target, reached through a neutral task or a script the session runs, and judged from tool results and logs.
 - **Thresholds marked "proposed"** are judgement calls. They are fixed when the spec is merged. Changing one later makes a new spec version.
 
 ## Rules
@@ -42,6 +43,7 @@ The specs use these terms. Each spec lists only what it adds.
 
 - **The machine.** The macOS VM or spare Mac that [S1](S1.md) sets up, with the two macOS users from the [design](../docs/design.md#how-it-works): `_dulystaff` for the control plane and `dulywork` for the sessions.
 - **The baseline settings.** The managed settings files that S1 installs and [S1 lists](S1.md#the-baseline-settings).
+- **Tools.** Every session starts with `--tools` naming the tools its checks call, as the runner will. That also brings back Glob and Grep, which Claude Code on macOS otherwise leaves out, searching through Bash instead ([tools reference](https://code.claude.com/docs/en/tools-reference)).
 - **Every session type.** An interactive session in a terminal; `claude -p`, with text output and with `--output-format stream-json`; `claude --bg`; a session resumed with `--resume`; a background session restarted with `claude respawn`; a subagent started from a session; and a session started with `--worktree`. A check that says "every session type" passes only if it passes in all of them.
 - **Stand-ins.** Throwaway scripts that play the control plane and the runner, just enough for the checks.
 - **The test org.** A throwaway GitHub organization with throwaway repos that hold no real code. Nothing in it matters if it leaks.

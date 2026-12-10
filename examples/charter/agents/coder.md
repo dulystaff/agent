@@ -4,7 +4,8 @@ name: coder
 description: Turn an approved task plan into a small, tested pull request.
 model: claude-sonnet-5-5
 planning_model: claude-opus-5-5          # the task plan (with Read, Grep and Glob only) and hard debugging
-tools: Read, Grep, Glob, Edit, Write, Bash   # its own worktree only; no GitHub access
+tools: Read, Grep, Glob, Edit, Write, Bash   # its own worktree only; no GitHub access. The runner passes
+                                             # this list as --tools, which also brings Grep and Glob back on macOS
 budget:
   max_plan_share: 0.05                   # stop and ask above 5% of the plan week for one task
   max_minutes: 90

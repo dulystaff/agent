@@ -5,7 +5,8 @@ description: Review UI changes against the design system, and design new UI when
 model: claude-opus-5-5                   # routine reviews
 planning_model: claude-fable-5-2         # new designs, where your plan includes Fable. It draws on the same
                                          # weekly limit; where it costs usage credits, leave this out
-tools: Read, Grep, Glob                  # it reads the screenshots and results; it changes nothing
+tools: Read, Grep, Glob                  # it reads the screenshots and results; it changes nothing.
+                                         # Passed as --tools, as for every agent
 checks:                                  # run by code on the local preview; results go into the evidence pack
   viewports:
     phone: [390, 844]
