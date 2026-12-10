@@ -32,7 +32,7 @@ export function afterCommit(db: Db, fn: () => void): void {
 }
 
 function runCallback(fn: () => void): void {
-  try { fn(); } catch (e) { process.stderr.write(`afterCommit: a callback failed: ${(e as Error).name}\n`); } // the name only: a message may hold text from outside
+  try { fn(); } catch (e) { process.stderr.write(`afterCommit: a callback failed: ${(e as Error | undefined)?.name}\n`); } // the name only: a message may hold text from outside
 }
 
 // BEGIN IMMEDIATE takes the write lock up front, so two writers wait for each other instead of failing on commit.
@@ -46,8 +46,8 @@ export function tx<T>(db: Db, fn: () => T): T {
     if (result instanceof Promise) throw new Error('tx: the function must be synchronous, or the transaction commits before it finishes');
     db.exec('COMMIT');
   } catch (e) {
+    afterCommitQueue.delete(db); // first: a ROLLBACK that throws must not leave the queue for the next commit
     db.exec('ROLLBACK');
-    afterCommitQueue.delete(db);
     throw e;
   }
   const queue = afterCommitQueue.get(db) ?? []; // outside the try: nothing a callback does can roll back what is committed

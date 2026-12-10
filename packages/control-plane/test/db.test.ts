@@ -177,6 +177,23 @@ test('a callback that throws cannot undo the commit, fail the tx, or stop the ca
   assert.deepEqual(ran, ['after the throw']);
 });
 
+test('a ROLLBACK that throws still drops the queued callbacks', () => {
+  const db = tempDb();
+  const ran: string[] = [];
+  // The function ends the transaction itself, so the ROLLBACK in tx's catch throws "no transaction is active".
+  assert.throws(() => tx(db, () => { afterCommit(db, () => ran.push('stale')); db.exec('ROLLBACK'); throw new Error('boom'); }));
+  tx(db, () => setState(db, 'paused', true));
+  assert.deepEqual(ran, []);
+});
+
+test('a callback that throws null is dropped like any other, and cannot escape', () => {
+  const db = tempDb();
+  const ran: string[] = [];
+  assert.doesNotThrow(() => afterCommit(db, () => { throw null; }));
+  tx(db, () => { afterCommit(db, () => { throw null; }); afterCommit(db, () => ran.push('after the throw')); });
+  assert.deepEqual(ran, ['after the throw']);
+});
+
 test('a callback may start a transaction of its own', () => {
   const db = tempDb();
   tx(db, () => afterCommit(db, () => tx(db, () => setState(db, 'paused', true))));
