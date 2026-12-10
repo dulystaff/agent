@@ -25,17 +25,23 @@ export function createStepUp(deps: {
   db: Db; config: Pick<Config, 'rpId'>; decisions: Decisions; passkeys: Passkeys; clock: Clock; liveHead: (d: DecisionRow) => Promise<Sha | null>;
 }): StepUp {
   const { db, config, decisions, passkeys, clock, liveHead } = deps;
+  // The card, while it can still be approved. A passkey card that can no longer succeed closes first, so it is never signed for,
+  // and the refusal says why (a new passkey that waited too long, say) rather than only that the card is closed.
+  const openRow = (id: number): DecisionRow => {
+    passkeys.sweep();
+    const row = decisions.get(id);
+    if (!row) throw new NotFoundError('no such card');
+    if (row.state !== 'open') throw new StaleError(passkeys.whyDead(row) ?? 'this card is no longer open: reload it');
+    return row;
+  };
   return {
     async challenge(decisionId, _sessionId) {
-      passkeys.sweep(); // a passkey card that can no longer succeed closes now, so it is never signed for
+      openRow(decisionId);
       const { nonce, actionHash } = decisions.newChallengeNonce(decisionId); // a new nonce: any challenge before it is void
       return { ...(await generateAuthenticationOptions({ rpID: config.rpId, challenge: bound(nonce, actionHash), allowCredentials: passkeys.allowed(), userVerification: 'required' })) };
     },
     async approve(decisionId, req, sessionId) {
-      passkeys.sweep();
-      const row = decisions.get(decisionId);
-      if (!row) throw new NotFoundError('no such card');
-      if (row.state !== 'open') throw new StaleError('this card is no longer open: reload it');
+      const row = openRow(decisionId);
       if (row.challenge_used !== 0 || clock.now() - row.nonce_at > CHALLENGE_MS) throw new ProofError('no challenge is open for this card, or it has expired: try again');
       const { passkeyId, counter } = await passkeys.verify(req?.response, bound(row.nonce, row.action_hash).toString('base64url'));
       if (row.head !== null) { // step 5: the PR head now, from GitHub
