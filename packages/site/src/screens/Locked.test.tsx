@@ -37,7 +37,8 @@ it('shows Today read-only, and only Release with Face ID does anything', async (
   for (const d of fixtures.today.waiting) expect(screen.getByText(d.title)).toBeTruthy();
   for (const s of fixtures.today.running) expect(screen.getByText(s.taskTitle)).toBeTruthy();
   expect(screen.getAllByRole('button').map((b) => b.textContent)).toEqual([expect.stringMatching(/^Release with (Face ID|Touch ID|your passkey)$/)]);
-  expect(container.querySelector('a[href^="/"], textarea, input, select')).toBeNull();
+  expect(fixtures.today.state.notices.some((n) => n.link?.startsWith('https:'))).toBe(true); // a notice with a link it could draw
+  expect(container.querySelector('a, textarea, input, select')).toBeNull(); // no link of any kind: Release is the only way off this screen
   expect(screen.getAllByText('Sign here')).toHaveLength(1);
   expect(screen.getByText('No deadline. After release Otto stays paused until you tap Resume.')).toBeTruthy();
   expect(screen.getByText('Read-only. Otto does not poll GitHub while locked down, so this may be out of date.')).toBeTruthy();
