@@ -2,7 +2,7 @@ import { after, afterEach, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { TERMS_DIFF_LINES, TERMS_FETCH_TIMEOUT_MS, TERMS_LINE_CHARS, TERMS_MAX_REDIRECTS } from '../src/constants.ts';
+import { TERMS_DIFF_LINES, TERMS_FETCH_TIMEOUT_MS, TERMS_LINE_CHARS, TERMS_MAX_BYTES, TERMS_MAX_REDIRECTS } from '../src/constants.ts';
 import { getState } from '../src/db.ts';
 import { createNotices } from '../src/notices.ts';
 import type { Guard, GuardAction } from '../src/ports.ts';
@@ -341,4 +341,113 @@ test('more than TERMS_MAX_REDIRECTS redirects fail', async () => {
   await watch.run();
   assert.deepEqual(notices.open().map((n) => n.kind), ['terms_fetch_failed']);
   assert.equal(getState(db, `terms:${URL_A}`), null);
+});
+
+// fix round 1
+const chain = (redirects: number, last = '<p>Rule.</p>') => { // /consumer-terms, then `redirects` redirects, then a page
+  for (let i = 0; i < redirects; i++) { const p = page(i === 0 ? '/consumer-terms' : `/hop-${i}`); p.location = `${HOST}/hop-${i + 1}`; }
+  return page(redirects === 0 ? '/consumer-terms' : `/hop-${redirects}`, last);
+};
+
+test('a chain of exactly TERMS_MAX_REDIRECTS redirects is followed to its page', async () => {
+  const last = chain(TERMS_MAX_REDIRECTS);
+  const { watch, notices, db } = setup();
+  await watch.run();
+  assert.equal(last.hits, 1);
+  assert.deepEqual(notices.open(), []);
+  assert.deepEqual(getState<{ lines: string[] }>(db, `terms:${URL_A}`)!.lines, ['Rule.']);
+});
+
+test('the guard is asked before every request of a redirect chain, not once per page', async () => {
+  chain(2);
+  const { watch, calls } = setup();
+  await watch.run();
+  assert.equal(calls.length, 3);
+  assert.deepEqual(asked, ['terms_fetch', 'terms_fetch', 'terms_fetch']);
+});
+
+test('a guard that refuses the second request of a chain stops there: the target is never requested, and nothing is said or saved', async () => {
+  const target = chain(1);
+  let asks = 0;
+  const guard: Guard = { allows: () => ++asks < 2 }; // allows the first request, refuses the second
+  const { watch, notices, db, calls } = setup([URL_A], { guard });
+  await watch.run();
+  assert.equal(target.hits, 0);
+  assert.deepEqual(calls, [URL_A]);
+  assert.deepEqual(notices.open(), []);
+  assert.equal(getState(db, `terms:${URL_A}`), null);
+});
+
+test('a body of exactly TERMS_MAX_BYTES is read, and one byte more fails', async () => {
+  const lead = '<p>Rule.</p>';
+  const p = page('/consumer-terms', lead + ' '.repeat(TERMS_MAX_BYTES - lead.length));
+  const { watch, notices, db } = setup();
+  await watch.run();
+  assert.deepEqual(notices.open(), []);
+  assert.deepEqual(getState<{ lines: string[] }>(db, `terms:${URL_A}`)!.lines, ['Rule.']);
+  p.html += ' ';
+  await watch.run();
+  assert.deepEqual(notices.open().map((n) => n.kind), ['terms_fetch_failed']);
+  assert.match(notices.open()[0]!.text, /too large/);
+});
+
+test('a body that never ends fails as too large, the stream is cancelled, and nothing is stored', async () => {
+  let pulled = 0; let cancelled = false;
+  const chunk = new Uint8Array(64 * 1024).fill(97);
+  const endless: typeof fetch = async () => new Response(new ReadableStream({
+    pull(c) { pulled++; c.enqueue(chunk); },
+    cancel() { cancelled = true; },
+  }), { status: 200 });
+  const { watch, notices, db } = setup([URL_A], { fetch: endless });
+  await watch.run();
+  assert.equal(cancelled, true);
+  assert.ok(pulled <= TERMS_MAX_BYTES / chunk.length + 3, `read ${pulled} chunks`); // it stopped near the cap, not at the end of the stream
+  assert.deepEqual(notices.open().map((n) => n.kind), ['terms_fetch_failed']);
+  assert.match(notices.open()[0]!.text, /too large/);
+  assert.equal(getState(db, `terms:${URL_A}`), null);
+});
+
+test('text with many "<" and no ">" is read in linear time', () => {
+  for (const html of ['<'.repeat(100_000), '<p '.repeat(50_000), '<br '.repeat(50_000)]) {
+    const t0 = performance.now();
+    pageText(html);
+    const ms = performance.now() - t0;
+    assert.ok(ms < 250, `${html.slice(0, 4)}... took ${Math.round(ms)} ms`);
+  }
+});
+
+test('hard-wrapped HTML source does not split a paragraph: a re-wrap is the same text', () => {
+  const a = '<p>The quick brown fox\njumps over the lazy\ndog today.</p><p>Second\nrule.</p>';
+  const b = '<p>The quick brown\nfox jumps over the lazy dog\ntoday.</p><p>Second rule.</p>';
+  assert.deepEqual(pageText(a), ['The quick brown fox jumps over the lazy dog today.', 'Second rule.']);
+  assert.deepEqual(pageText(a), pageText(b));
+});
+
+test('a re-wrapped page gives no notice, and a one-word edit shows as the whole line added and removed', async () => {
+  const p = page('/consumer-terms', '<p>The quick brown fox\njumps over the lazy\ndog today.</p>');
+  const { watch, notices } = setup();
+  await watch.run();
+  p.html = '<p>The quick brown\nfox jumps over the lazy dog\ntoday.</p>';
+  await watch.run();
+  assert.deepEqual(notices.open(), []);
+  p.html = '<p>The quick brown\ncat jumps over the lazy dog\ntoday.</p>';
+  await watch.run();
+  const text = notices.open()[0]!.text;
+  assert.match(text, /Added: The quick brown cat jumps over the lazy dog today\./);
+  assert.match(text, /Removed: The quick brown fox jumps over the lazy dog today\./);
+});
+
+test('a refusal skips only the page it was asked for: the next page is asked again', async () => {
+  const a = page('/consumer-terms'); const b = page('/aup'); const c = page('/changelog', '<p>Log.</p>');
+  let asks = 0;
+  const guard: Guard = { allows: () => ++asks !== 2 }; // refuses the second ask only
+  const { watch, db } = setup([URL_A, URL_B, `${HOST}/changelog`], { guard });
+  await watch.run();
+  assert.deepEqual([a.hits, b.hits, c.hits], [1, 0, 1]);
+  assert.equal(getState(db, `terms:${URL_B}`), null);
+  assert.notEqual(getState(db, `terms:${HOST}/changelog`), null);
+});
+
+test('spaces each side of a removed inline tag are one space', () => {
+  assert.deepEqual(pageText('<p>one <b> two</b></p>'), ['one two']);
 });

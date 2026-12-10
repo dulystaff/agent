@@ -1,6 +1,6 @@
 import type { Config } from './config.ts';
 import { sha256hex } from './canonical.ts';
-import { TERMS_DIFF_LINES, TERMS_FETCH_TIMEOUT_MS, TERMS_LINE_CHARS, TERMS_MAX_REDIRECTS } from './constants.ts';
+import { TERMS_DIFF_LINES, TERMS_FETCH_TIMEOUT_MS, TERMS_LINE_CHARS, TERMS_MAX_BYTES, TERMS_MAX_REDIRECTS } from './constants.ts';
 import { getState, setState, type Db } from './db.ts';
 import type { Log } from './log.ts';
 import type { Notices } from './notices.ts';
@@ -10,16 +10,19 @@ export interface TermsDeps { db: Db; config: Pick<Config, 'termsPages'>; notices
 interface Saved { hash: string; lines: string[] } // state `terms:<url>`
 
 const BLOCK_TAGS = 'address|article|aside|blockquote|dd|details|dialog|div|dl|dt|fieldset|figcaption|figure|footer|form|h[1-6]|header|hr|li|main|nav|ol|p|pre|section|summary|table|tbody|td|tfoot|th|thead|tr|ul';
-const BREAK = new RegExp(`</?(?:${BLOCK_TAGS})\\b[^>]*>|<br\\b[^>]*>`, 'gi');
+// `[^<>]*`, never `[^>]*`: a run of '<' with no '>' then fails at the next '<', not at the end of the text (quadratic time on a hostile page).
+const BREAK = new RegExp(`</?(?:${BLOCK_TAGS})\\b[^<>]*>|<br\\b[^<>]*>`, 'gi');
 
 // The text of a page, one entry per line: no scripts, styles, comments or tags, so a changed build id does not count as a change.
-// shortcut: HTML entities stay as written (&amp; is not turned into &), and a '<' with no '>' after it is read as text; fine for reading a diff, upgrade if a page needs more.
+// Only a block tag or <br> ends a line: a newline in the HTML source is a space, so re-wrapping the source changes nothing.
+// shortcut: HTML entities stay as written (&amp; is not turned into &), a '<' with no '>' after it is read as text, and a <pre> block is one line; fine for reading a diff, upgrade if a page needs more.
 export function pageText(html: string): string[] {
   return html
+    .replace(/\s+/g, ' ')
     .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
     .replace(/<(script|style)\b[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
     .replace(BREAK, '\n')
-    .replace(/<[^>]*>/g, '')
+    .replace(/<[^<>]*>/g, '')
     .split('\n')
     .map((line) => line.replace(/\s+/g, ' ').trim())
     .filter((line) => line !== '');
@@ -44,13 +47,29 @@ export function createTermsWatch(deps: TermsDeps): { run(): Promise<void> } {
   const { db, config, notices, guard, log } = deps;
   const doFetch = deps.fetch ?? fetch;
 
-  // The lines of one page, or why it could not be read. A reason is our own words: nothing from the other side goes into a notice.
-  async function read(url: string): Promise<{ lines: string[] } | { why: string }> {
+  // The body as text, or null when it is over TERMS_MAX_BYTES: the stream is cancelled at the first chunk that passes the cap.
+  async function bodyText(res: Response): Promise<string | null> {
+    const reader = res.body?.getReader();
+    if (!reader) return '';
+    const chunks: Uint8Array[] = []; let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return new TextDecoder().decode(Buffer.concat(chunks));
+      size += value.byteLength;
+      if (size > TERMS_MAX_BYTES) { await reader.cancel(); return null; }
+      chunks.push(value);
+    }
+  }
+
+  // The lines of one page, or why it could not be read, or 'refused' when the guard said no (nothing is said or saved then). A reason is our own words:
+  // nothing from the other side goes into a notice.
+  async function read(url: string): Promise<{ lines: string[] } | { why: string } | 'refused'> {
     const stop = new AbortController();
     const timer = setTimeout(() => stop.abort(), TERMS_FETCH_TIMEOUT_MS);
     try {
       let at = url;
       for (let hops = 0; ; hops++) {
+        if (!guard.allows('terms_fetch')) return 'refused'; // before every request, a redirect hop too
         if (new URL(at).protocol !== 'https:') return { why: 'its address is not https' }; // every hop, so a redirect to http is never requested
         const res = await doFetch(at, { signal: stop.signal, redirect: 'manual' });
         const location = res.headers.get('location');
@@ -61,7 +80,9 @@ export function createTermsWatch(deps: TermsDeps): { run(): Promise<void> } {
           continue;
         }
         if (!res.ok) { await res.body?.cancel(); return { why: `it answered ${res.status}` }; }
-        const lines = pageText(await res.text());
+        const text = await bodyText(res);
+        if (text === null) return { why: 'it was too large' };
+        const lines = pageText(text);
         return lines.length > 0 ? { lines } : { why: 'it had no text' };
       }
     } catch (e) {
@@ -75,8 +96,8 @@ export function createTermsWatch(deps: TermsDeps): { run(): Promise<void> } {
   return {
     async run() {
       for (const url of config.termsPages) {
-        if (!guard.allows('terms_fetch')) continue;
         const got = await read(url);
+        if (got === 'refused') continue;
         if ('why' in got) { // a failure is not a change: the saved copy stays as it was
           log?.warn('terms page not read', { url, why: got.why });
           notices.raise('terms_fetch_failed', url, `Could not read ${url}: ${got.why}. The terms watch tries again tomorrow.`, url);
