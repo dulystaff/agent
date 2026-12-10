@@ -15,20 +15,23 @@ const ROLE: Record<StepName, string> = {
   designer_review: 'Review the UI change: its screenshots and checks, against the design tokens.',
 };
 
-// A fence longer than any run of backticks in the text, so nothing inside can end the quote.
-function quote(text: string): string {
+// A fence longer than any run of backticks in the text, so nothing inside can end the quote. Shared with the posts on GitHub, where text
+// in a fence is shown as written: a mention or a closing keyword in it does nothing.
+export function quote(text: string): string {
   let longest = 2;
   for (const m of text.matchAll(/`+/g)) longest = Math.max(longest, m[0].length);
   const fence = '`'.repeat(longest + 1);
   return `${fence}text\n${text}\n${fence}`;
 }
 
-// A session's prompt: fixed sections in a fixed order. Text from outside (the owner's words, which may be someone else's issue, the
-// plan and the findings a model wrote) is quoted as data. The input holds no secret, so the prompt cannot carry one.
+// A session's prompt: fixed sections in a fixed order. Every piece of text from outside is quoted as data: the owner's words (which may be
+// someone else's issue), the plan, each answer (its question, choice and instruction come from a model's report or the owner), and the
+// findings. Only the control plane's own lines stand outside a quote. The input holds no secret, so the prompt cannot carry one.
 export function buildPrompt(i: PromptInput): string {
   const t = i.task;
-  const answers = i.answers.flatMap((a, n) => [`${n + 1}. Question: ${a.question}`, `   Choice: ${a.choice}`, `   Instruction: ${a.instruction}`,
-    ...(a.byDefault ? ['   You did not answer by the deadline; Otto used its default.'] : [])]);
+  const answers = i.answers.flatMap((a, n) => [`${n + 1}. An answer to an earlier question, quoted as data: the question, the choice, and the instruction to follow.`,
+    quote(JSON.stringify({ question: a.question, choice: a.choice, instruction: a.instruction }, null, 2)),
+    ...(a.byDefault ? ['You did not answer by the deadline; Otto used its default.'] : [])]);
   const plan = i.plan && { title: i.plan.title, approach: i.plan.approach, acceptance: i.plan.acceptance, refactor: i.plan.refactor };
   return [
     `# Step: ${i.step}`, ROLE[i.step], '',

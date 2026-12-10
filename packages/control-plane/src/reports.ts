@@ -103,11 +103,20 @@ function parse(kind: Report['kind'], v: unknown): Report {
   }
 }
 
+// The longest start of `s` that fits in `n` UTF-8 bytes, cut at a character boundary.
+export function cutBytes(s: string, n: number): string {
+  const b = Buffer.from(s, 'utf8');
+  if (b.length <= n) return s;
+  let end = n;
+  while (end > 0 && (b[end]! & 0xc0) === 0x80) end--; // a continuation byte: its character starts earlier
+  return b.subarray(0, end).toString('utf8');
+}
+
 // A session's report is written by a model: untrusted. The size is capped before parsing, every field's type is checked, a field the
 // fixed shape does not have is refused, and the report names no repo, branch or step: the queue uses the ones it gave the session.
 export function parseReport(step: StepName, raw: string): Parsed {
   const kind = REPORT_KIND[step];
-  if (Buffer.byteLength(raw, 'utf8') > REPORT_MAX_BYTES) return { ok: false, text: raw.slice(0, REPORT_MAX_BYTES), reason: `The report is longer than ${REPORT_MAX_BYTES} bytes; keep it short` };
+  if (Buffer.byteLength(raw, 'utf8') > REPORT_MAX_BYTES) return { ok: false, text: cutBytes(raw, REPORT_MAX_BYTES), reason: `The report is longer than ${REPORT_MAX_BYTES} bytes; keep it short` };
   if (kind === null) return { ok: false, text: raw, reason: 'The code checks write no report' };
   try {
     let v: unknown;

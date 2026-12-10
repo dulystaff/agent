@@ -1,22 +1,23 @@
 import type { Sha } from '@dulystaff/contract';
 import type { BranchPublisher, Effect, EffectContext, EffectResult, Effects, RunChecks, RunnerEvents, RunnerPort, StartStep, StepOutcome, StopWhy } from '../../src/ports.ts';
 
-// Every effect answers done: issues and PRs get rising numbers. `before` runs first, for a test that acts while an effect is in flight;
-// `reply` overrides the answer.
+// Every effect answers done: issues and PRs get rising numbers. `before` runs first, for a test that acts while an effect is in flight
+// (a promise it returns holds the effect until it settles); `reply` overrides the answer. `results` holds each answer, in call order.
 export interface FakeEffects extends Effects {
-  calls: Effect[]; contexts: EffectContext[];
-  before: ((e: Effect) => void) | null; reply: ((e: Effect) => EffectResult | null) | null;
+  calls: Effect[]; contexts: EffectContext[]; results: EffectResult[];
+  before: ((e: Effect, ctx: EffectContext) => void | Promise<void>) | null; reply: ((e: Effect) => EffectResult | null) | null;
 }
 export function fakeEffects(): FakeEffects {
   let receipt = 0, number = 0;
   const f: FakeEffects = {
-    calls: [], contexts: [], before: null, reply: null,
+    calls: [], contexts: [], results: [], before: null, reply: null,
     async perform(effect, ctx) {
       f.calls.push(effect); f.contexts.push(ctx);
-      f.before?.(effect);
-      const own = f.reply?.(effect);
-      if (own) return own;
-      return { status: 'done', receipt: ++receipt, data: effect.kind === 'open_issue' || effect.kind === 'open_pr' ? { number: ++number } : {} };
+      await f.before?.(effect, ctx);
+      const r: EffectResult = f.reply?.(effect)
+        ?? { status: 'done', receipt: ++receipt, data: effect.kind === 'open_issue' || effect.kind === 'open_pr' ? { number: ++number } : {} };
+      f.results.push(r);
+      return r;
     },
   };
   return f;

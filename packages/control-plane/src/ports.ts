@@ -38,14 +38,15 @@ export type StopWhy = 'stop' | 'pause' | 'lockdown' | 'token_revoked';
 export type PathKey = 'tests' | 'docs' | 'ui' | 'manifests' | 'lockfiles' | 'migrations' | 'auth';
 export interface RepoFile { test: string; newTests: string | null; docsBuild: string | null; preview: string | null; designTokens: string | null;
   paths: Record<PathKey, string[]> }
-// repoFile: the commands and paths the code checks run with. The runner never reads the file itself.
-export interface RunChecks { taskId: number; base: Sha; head: Sha; refactor: boolean; designer: boolean; repoFile: RepoFile }
+// repoFile: the commands and paths the code checks run with. The runner never reads the file itself. stepId: the code_checks step, which
+// status() lists in `running` while the checks run.
+export interface RunChecks { stepId: number; taskId: number; base: Sha; head: Sha; refactor: boolean; designer: boolean; repoFile: RepoFile }
 
 export interface RunnerPort {
   startStep(m: StartStep): Promise<void>; // a second start for a running step starts nothing
   stopStep(stepId: number, why: StopWhy): Promise<void>;
   stopAll(why: StopWhy): Promise<void>;
-  status(): Promise<{ running: number[]; signedIn: boolean | null }>;
+  status(): Promise<{ running: number[]; signedIn: boolean | null }>; // running: step IDs, the code checks' included
   runChecks(m: RunChecks): Promise<void>;
   cleanup(taskId: number): Promise<void>;
 }
