@@ -57,6 +57,7 @@ it('the instruction and the button follow the option until you edit', async () =
   fireEvent.click(screen.getByRole('radio', { name: new RegExp(`^${A.id}: `) }));
   expect(box().value).toBe('Use B, and log every blocked post.'); // the edit stays
   expect(screen.getByRole('button', { name: `Use ${A.id}` })).toBeTruthy(); // the button follows the option, the words are yours
+  expect(screen.queryByText(/options changed/)).toBeNull(); // your own taps are not the card changing
 });
 it('sends the instruction only when you edited it', async () => {
   const { api } = page();
@@ -116,8 +117,9 @@ it('a stale answer reloads the card, says so, keeps your edit, and the next try 
   fireEvent.click(screen.getByRole('button', { name: `Use ${B.id}` }));
   await waitFor(() => expect(answers(api)).toHaveLength(2));
   expect(answers(api)[1]!.args[1]).toMatchObject({ nonce: 'n14-new', choice: B.id, instruction: 'Use B, and log every blocked post.' });
+  expect(screen.queryByText(/options changed/)).toBeNull(); // the options did not move, so nothing is said
 });
-it('if the reload drops the option you chose, the recommended one takes its place', async () => {
+it('if the reload drops the option you chose, the recommended one takes its place, and the page says so', async () => {
   let loads = 0;
   const api = fakeApi({
     today: async () => (++loads === 1 ? fixtures.today : { ...fixtures.today, waiting: [{ ...Q, options: [A] }, fixtures.approval12, fixtures.planOk16] }),
@@ -130,6 +132,77 @@ it('if the reload drops the option you chose, the recommended one takes its plac
   expect(await screen.findByRole('button', { name: `Use ${A.id}` })).toBeTruthy();
   expect(screen.queryByRole('button', { name: `Use ${B.id}` })).toBeNull();
   expect(box().value).toBe(A.instruction);
+  expect(screen.getByText('The options changed.')).toBeTruthy(); // there was no edit to clear
+  expect(screen.queryByText(/edit was cleared/)).toBeNull();
+});
+it('words written for a dropped option are cleared, and never go out for the recommended one', async () => {
+  let loads = 0;
+  let tries = 0;
+  const api = fakeApi({
+    today: async () => (++loads === 1 ? fixtures.today : { ...fixtures.today, waiting: [{ ...Q, nonce: 'n14-new', options: [A] }, fixtures.approval12, fixtures.planOk16] }),
+    answer: () => (++tries === 1 ? Promise.reject(new ApiError('stale', 409)) : Promise.resolve(undefined)),
+  });
+  page(14, api);
+  fireEvent.click(await radio(B.id));
+  fireEvent.change(box(), { target: { value: 'Use B, and log every blocked post.' } });
+  fireEvent.click(screen.getByRole('button', { name: `Use ${B.id}` }));
+  const said = await screen.findByText('The options changed, so your edit was cleared.');
+  expect(said.getAttribute('role')).toBe('status');
+  expect(box().value).toBe(A.instruction);
+  fireEvent.click(screen.getByRole('button', { name: `Use ${A.id}` }));
+  await waitFor(() => expect(answers(api)).toHaveLength(2));
+  expect(answers(api)[1]!.args).toStrictEqual([14, { nonce: 'n14-new', head: null, choice: A.id }]); // no instruction: B's words stay behind
+});
+it('an option that was dropped does not come back as your pick when the card offers it again', async () => {
+  let loads = 0;
+  const api = fakeApi({
+    today: async () => (++loads === 2 ? { ...fixtures.today, waiting: [{ ...Q, options: [A] }, fixtures.approval12, fixtures.planOk16] } : fixtures.today),
+    answer: () => Promise.reject(new ApiError('stale', 409)),
+  });
+  page(14, api);
+  fireEvent.click(await radio(B.id));
+  fireEvent.click(screen.getByRole('button', { name: `Use ${B.id}` }));
+  await screen.findByText('The options changed.');
+  expect(screen.queryByRole('radio', { name: new RegExp(`^${B.id}: `) })).toBeNull();
+  act(() => grabApp().publish({ type: 'decision', data: { id: 99, closed: true } })); // the third load has both options again
+  expect((await radio(B.id)).checked).toBe(false);
+  expect((await radio(A.id)).checked).toBe(true);
+  expect(box().value).toBe(A.instruction);
+});
+it('words written under the recommended option are cleared when the card recommends another', async () => {
+  let flipped = false;
+  const other = [{ ...A, recommended: false }, { ...B, recommended: true }];
+  const api = fakeApi({
+    today: async () => (flipped ? { ...fixtures.today, waiting: [{ ...Q, options: other }, fixtures.approval12, fixtures.planOk16] } : fixtures.today),
+  });
+  page(14, api);
+  await radio(A.id);
+  fireEvent.change(box(), { target: { value: 'Use A, only on the contact form.' } });
+  flipped = true;
+  act(() => grabApp().publish({ type: 'decision', data: { id: 99, closed: true } })); // any decision event makes the store load Today again
+  expect(await screen.findByText('The options changed, so your edit was cleared.')).toBeTruthy();
+  expect((await radio(B.id)).checked).toBe(true);
+  expect(box().value).toBe(B.instruction);
+  fireEvent.click(screen.getByRole('button', { name: `Use ${B.id}` }));
+  await waitFor(() => expect(answers(api)).toHaveLength(1));
+  expect(answers(api)[0]!.args[1]).toStrictEqual({ nonce: Q.nonce, head: Q.head, choice: B.id });
+});
+it.each([
+  ['pick', () => fireEvent.click(screen.getByRole('radio', { name: new RegExp(`^${A.id}: `) }))],
+  ['write', () => fireEvent.change(box(), { target: { value: 'Use B, but only on the contact form.' } })],
+] as const)('the note about changed options goes when you %s again', async (_what, act2) => {
+  let flipped = false;
+  const other = [{ ...A, recommended: false }, { ...B, recommended: true }];
+  const api = fakeApi({
+    today: async () => (flipped ? { ...fixtures.today, waiting: [{ ...Q, options: other }, fixtures.approval12, fixtures.planOk16] } : fixtures.today),
+  });
+  page(14, api);
+  await radio(A.id);
+  flipped = true;
+  act(() => grabApp().publish({ type: 'decision', data: { id: 99, closed: true } }));
+  await screen.findByText('The options changed.');
+  act2();
+  expect(screen.queryByText(/options changed/)).toBeNull();
 });
 it('says when the site refused the answer, and when it cannot know', async () => {
   const refused = page(14, fakeApi({ answer: () => Promise.reject(new ApiError('refused', 423)) }));
@@ -188,6 +261,15 @@ it('names the default option, not the one you picked', async () => {
   page();
   fireEvent.click(await radio(B.id));
   expect(screen.getByText('If you do not answer, Otto uses A at 18:00.')).toBeTruthy();
+});
+it('names the default option even when it is not the recommended one', async () => {
+  page(14, withCard({ deadline: { ...Q.deadline!, optionId: B.id } })); // A is recommended and preselected; B is what happens at the deadline
+  expect(await screen.findByText('If you do not answer, Otto uses B at 18:00.')).toBeTruthy();
+  expect(screen.queryByText(/uses A at/)).toBeNull();
+  fireEvent.click(screen.getByRole('radio', { name: new RegExp(`^${B.id}: `) }));
+  fireEvent.click(screen.getByRole('radio', { name: new RegExp(`^${A.id}: `) })); // you pick A on purpose
+  expect(screen.getByRole('button', { name: `Use ${A.id}` })).toBeTruthy();
+  expect(screen.getByText('If you do not answer, Otto uses B at 18:00.')).toBeTruthy(); // what you pick does not change the default
 });
 it.each([
   ['paused', fixtures.statePaused, 'The deadline waits while Otto is paused.'],

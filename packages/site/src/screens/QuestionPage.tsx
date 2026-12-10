@@ -4,7 +4,7 @@
 import type { DecisionCard as Decision } from '@dulystaff/contract';
 import { Fragment, useEffect, useId, useRef, useState } from 'react';
 import { ApiError } from '../api';
-import { DecisionCard, foldedLine, haltedWord } from '../components/DecisionCard';
+import { DeadlineLines, DecisionCard, foldedLine, readOnlyNote, ref } from '../components/DecisionCard';
 import { Link } from '../components/Link';
 import { failed } from '../components/Sheet';
 import { Slip } from '../components/Slip';
@@ -12,14 +12,11 @@ import { clock, httpsOnly } from '../format';
 import { href } from '../routes';
 import { useApp } from '../store';
 
-const ref = (d: Decision) => (d.taskId === null ? 'Decision' : `#${d.taskId}`);
-
 // A tap question with its form. The instruction in the box is the chosen option's own until you edit it; `note` is undefined until then,
 // so an unedited answer sends no instruction and the server uses the option's. The state lives here, so lock down and release keep your edit.
 function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDecided(line: string): void }) {
   const { api, today, reloadToday } = useApp();
   const name = today?.state.agentName ?? 'Otto';
-  const halted = haltedWord(today?.state);
   const [pick, setPick] = useState<string>();
   const [note, setNote] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -31,6 +28,16 @@ function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDe
   // Read again from the card at each render: after a reload that drops the option you picked, the recommended one takes its place.
   const chosen = d.options.find((o) => o.id === pick) ?? d.options.find((o) => o.recommended) ?? d.options[0];
   const readOnly = locked || !chosen;
+  // `shown` is the option the page last showed as chosen. Only a tap moves it. When the card moves the choice (the option you picked is gone,
+  // or the recommended one changed), an edit written for the old option would go out for the new one, so the edit is dropped and the page says so.
+  const [shown, setShown] = useState(chosen?.id);
+  const [moved, setMoved] = useState<string>();
+  if (chosen?.id !== shown) {
+    setShown(chosen?.id);
+    setPick(undefined); // a pick that is gone must not come back if the card offers it again
+    setNote(undefined);
+    if (shown !== undefined) setMoved(note === undefined ? 'The options changed.' : 'The options changed, so your edit was cleared.');
+  }
   const text = note ?? chosen?.instruction ?? '';
   const blank = text.trim() === ''; // the server refuses an edited instruction with nothing in it
 
@@ -50,7 +57,6 @@ function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDe
   }
 
   const sources = d.links.flatMap((l) => { const url = httpsOnly(l.url); return url ? [{ ...l, url }] : []; });
-  const deadline = d.deadline ?? undefined;
   return (
     <Slip tone="wait" stub={<><b>{ref(d)}</b><span>{`asked ${clock(d.openedAt)}`}</span></>}>
       <h1>{d.title}</h1>
@@ -69,14 +75,14 @@ function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDe
       {readOnly ? (
         <>
           {d.options.length > 0 && <dl className="opts">{d.options.map((o) => <div key={o.id}><dt>{o.id}</dt><dd>{o.label}</dd></div>)}</dl>}
-          {locked && <p className="fine">{`Read-only. ${name} does not poll GitHub while locked down, so this may be out of date.`}</p>}
+          {locked && <p className="fine">{readOnlyNote(name)}</p>}
         </>
       ) : (
         <>
           <div className="opt-grid" role="radiogroup" aria-label="Your options">
             {d.options.map((o, i) => (
               <div className="opt" key={o.id}>
-                <input type="radio" id={`${group}${i}`} name={group} value={o.id} checked={o.id === chosen.id} onChange={() => setPick(o.id)} />
+                <input type="radio" id={`${group}${i}`} name={group} value={o.id} checked={o.id === chosen.id} onChange={() => { setPick(o.id); setShown(o.id); setMoved(undefined); }} />
                 <div>
                   <label className="opt-h" htmlFor={`${group}${i}`}>{`${o.id}: ${o.label}`}{o.recommended && <span className="st">recommended</span>}</label>
                 </div>
@@ -85,7 +91,7 @@ function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDe
           </div>
           <div className="sec">
             <label className="lbl" htmlFor={noteId}>{`What ${name} will do. Edit it before you answer`}</label>
-            <textarea id={noteId} rows={3} value={text} aria-describedby={blank ? hintId : undefined} onChange={(e) => setNote(e.target.value)} />
+            <textarea id={noteId} rows={3} value={text} aria-describedby={blank ? hintId : undefined} onChange={(e) => { setNote(e.target.value); setMoved(undefined); }} />
           </div>
           <div className="acts">
             <button type="button" className="btn pri" disabled={busy || blank} onClick={() => void answer(chosen.id)}>{`Use ${chosen.id}`}</button>
@@ -94,13 +100,9 @@ function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDe
           {blank && <p className="fine" id={hintId}>{`Write what ${name} should do.`}</p>}
         </>
       )}
+      {moved && <p className="note" role="status">{moved}</p>}
       {problem && <p className="note" role="alert">{problem}</p>}
-      {deadline ? (
-        <>
-          <p>{halted ? `The deadline waits while ${name} is ${halted}.` : `If you do not answer, ${name} uses ${deadline.optionId} at ${clock(deadline.at)}.`}</p>
-          <p className="fine">{deadline.undo}</p>
-        </>
-      ) : <p className="fine">No deadline. If you do nothing, nothing happens.</p>}
+      <DeadlineLines decision={d} />
     </Slip>
   );
 }
