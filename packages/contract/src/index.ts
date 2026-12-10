@@ -1,0 +1,147 @@
+// @dulystaff/contract: the site's HTTP API and its event stream, named as in docs/design.md, "The site's API".
+// Shared by packages/control-plane and packages/site. Types, plus the few constants both sides need. No dependencies.
+
+export type Iso = string; // ISO 8601, UTC
+export type Sha = string; // a full commit SHA
+
+export type TaskType = 'change' | 'new_design' | 'revert';
+export type TaskSource = 'site' | 'label' | 'undo' | 'watch';
+export type TaskMode = 'start' | 'plan_first';
+export type TaskState = 'planning' | 'waiting' | 'working' | 'merging' | 'done' | 'stopped' | 'failed';
+export type ChangeKind = 'behaviour' | 'refactor' | 'dependency' | 'docs';
+export type StepName = 'plan' | 'coder' | 'code_checks' | 'verifier_1' | 'verifier_2' | 'designer_review' | 'designer_directions';
+export type PlanStepName = StepName | 'pr' | 'ci' | 'merge' | 'watch';
+export type StepState = 'queued' | 'running' | 'done' | 'question' | 'failed' | 'stopped' | 'over_budget' | 'interrupted';
+export type Proof = 'tap' | 'face_id';
+export type DecisionKind = 'question' | 'plan_ok' | 'merge_approval' | 'unknown_action' | 'release'
+  | 'end_return_to_asking' | 'passkey_change' | 'trusted_charter_commit' | 'signing_key_change';
+export type ReceiptStatus = 'intended' | 'done' | 'failed' | 'unknown' | 'reverted';
+export type Signal = 'pass' | 'fail' | 'pending' | 'skipped';
+export type Agent = 'coder' | 'verifier' | 'designer' | 'code_checks'; // which agent did the work a receipt records
+export type DecidedBy = 'owner' | 'rule'; // you (a tap or Face ID), or a rule in code or the Charter
+
+export interface Link { label: string; url: string }
+export interface Notice { id: number; kind: string; text: string; at: Iso; link: string | null } // show text; kind is for styling
+export interface PlanWeek { used: number; pace: number; resetsAt: Iso } // shares of the weekly limit, 0 to 1
+// The site's state on load: Today.state from GET /api/today, then every `state` event.
+export interface AgentState {
+  agentName: string; // "Otto"
+  paused: boolean; lockedDown: boolean; pauseReason: 'owner' | 'token_revoked' | null; // Resume is a tap in both cases; release of Lock down is Face ID
+  sessionsRunning: number;
+  claudeSignedIn: boolean | null; tunnelConnected: boolean | null; // null: not known yet
+  heartbeatAt: Iso | null; // the last heartbeat pushed to the ledger repo
+  planWeek: PlanWeek | null; // null until the runner reports usage
+  notices: Notice[];
+}
+export interface Option { id: string; label: string; instruction: string; recommended: boolean }
+export interface EvidenceItem { name: string; result: Signal; detail: string }
+// A question's default and when it applies. Only a question has one: an approval or a plan OK never times out.
+// `at` is when the default applies if you have not answered. The clock behind it stops while paused, locked down or down,
+// so the control plane sends the card again with a later `at` after a resume or a release.
+export interface QuestionDeadline { at: Iso; optionId: string; undo: string } // the default option, and how to undo what it leads to
+export interface DecisionCard {
+  id: number; taskId: number | null; kind: DecisionKind; proof: Proof;
+  title: string; // what will happen, in one line: "Merge PR #39 into main at 3f9c2a1"
+  why: string; // why it needs you: "adds migrations/0042_drop_legacy_token.sql: a migration"
+  options: Option[]; // questions and plan OKs; empty for Face ID approvals
+  evidence: EvidenceItem[]; risk: string[]; cost: string | null; undo: string | null; links: Link[];
+  githubReviewNeeded: boolean; // branch protection also wants your review in GitHub
+  deadline: QuestionDeadline | null; // null on every kind but `question`
+  nonce: string; head: Sha | null; openedAt: Iso;
+}
+export interface RunningRow { stepId: number; taskId: number; step: StepName; taskTitle: string; branch: string | null; minutes: number; planShare: number | null }
+export interface ReceiptView {
+  seq: number; at: Iso; taskId: number | null; repo: string | null; agent: Agent | null; status: ReceiptStatus; settles: number | null;
+  what: string; whoDecided: string; decidedBy: DecidedBy; evidence: string[]; cost: string | null; undo: string;
+  model: string | null; charter: Sha | null; base: Sha | null; head: Sha | null;
+  undoable: boolean; // Undo can open a revert for it
+  reverted: boolean; // a later entry reverted it: show it struck through
+}
+export interface Today { headline: string; state: AgentState; waiting: DecisionCard[]; running: RunningRow[]; doneToday: ReceiptView[] }
+export interface TaskSummary {
+  id: number; repo: string; issue: number | null; title: string; type: TaskType; source: TaskSource; mode: TaskMode;
+  state: TaskState; kind: ChangeKind | null; branch: string | null; pr: number | null; head: Sha | null; updatedAt: Iso;
+}
+export interface PlanStepView { name: PlanStepName; undoable: boolean; needsYou: boolean }
+export interface PlanView { approach: string; acceptance: string[]; refactor: boolean; steps: PlanStepView[]; firstNeedsYou: PlanStepName | null; costEstimate: string | null }
+export interface StepView { id: number; taskId: number; step: StepName; state: StepState; startedAt: Iso | null; endedAt: Iso | null; minutes: number | null; planShare: number | null; fromCommit: Sha | null; lastCommit: Sha | null }
+export interface ProgressLine { stepId: number; taskId: number; at: Iso; tool: string; target: string } // a file or command name, never content or arguments
+export interface TaskDetail { task: TaskSummary; plan: PlanView | null; steps: StepView[]; progress: ProgressLine[]; evidence: EvidenceItem[]; links: Link[]; decisions: DecisionCard[]; receipts: ReceiptView[] }
+export interface RepoView { fullName: string; private: boolean }
+// GET /api/ledger?before=<seq>&limit=<1 to 200, default 50>&repo=<owner/name>&agent=<Agent>&decidedBy=<DecidedBy>
+export interface LedgerQuery { before?: number; limit?: number; repo?: string; agent?: Agent; decidedBy?: DecidedBy }
+export interface LedgerPage { receipts: ReceiptView[]; nextBefore: number | null } // pass nextBefore as `before` for the next page
+export interface PasskeyView { id: number; name: string; addedAt: Iso; addedHow: 'setup_link' | 'face_id'; lastUsedAt: Iso | null }
+
+export type WebAuthnJSON = Record<string, unknown>; // SimpleWebAuthn's JSON options and responses, passed through unchanged
+export interface StartTaskRequest { repo: string; text: string; mode: TaskMode; requestId: string }
+export interface StopTaskRequest { reason?: string }
+export interface AnswerRequest { nonce: string; head: Sha | null; choice: string; instruction?: string }
+export interface ApproveRequest { response: WebAuthnJSON }
+export interface SignInRequest { response: WebAuthnJSON }
+export interface PasskeyOptionsRequest { setupToken?: string; decisionId?: number }
+export interface AddPasskeyRequest { name: string; setupToken?: string; decisionId?: number; response: WebAuthnJSON }
+export interface Ok { ok: true }
+export interface Opened { decisionId: number }
+export type ErrorCode = 'bad_request' | 'session' | 'access' | 'origin' | 'proof' | 'not_found' | 'stale' | 'too_large' | 'locked_down';
+export interface ApiError { error: ErrorCode; message: string }
+
+export interface Api {
+  'POST /api/session/options': { req: null; res: WebAuthnJSON };
+  'POST /api/session': { req: SignInRequest; res: Ok };
+  'DELETE /api/session': { req: null; res: Ok };
+  'GET /api/today': { req: null; res: Today }; // while locked down: the whole Today as it was, with state.lockedDown true; the site shows it read-only
+  'GET /api/events': { req: null; res: never }; // server-sent events: see Events
+  'GET /api/repos': { req: null; res: RepoView[] };
+  'POST /api/tasks': { req: StartTaskRequest; res: TaskSummary };
+  'GET /api/tasks/{id}': { req: null; res: TaskDetail };
+  'POST /api/tasks/{id}/stop': { req: StopTaskRequest; res: TaskSummary };
+  'GET /api/ledger': { req: LedgerQuery; res: LedgerPage }; // req travels as the query string
+  'POST /api/decisions/{id}/answer': { req: AnswerRequest; res: Ok };
+  'POST /api/decisions/{id}/challenge': { req: null; res: WebAuthnJSON };
+  'POST /api/decisions/{id}/approve': { req: ApproveRequest; res: Ok };
+  'POST /api/receipts/{seq}/undo': { req: null; res: TaskSummary };
+  'POST /api/pause': { req: null; res: Ok };
+  'POST /api/lockdown': { req: null; res: Ok };
+  'POST /api/resume': { req: null; res: Ok }; // a tap: resumes after Pause at once; 423 while locked down
+  'POST /api/release': { req: null; res: Opened };
+  'GET /api/passkeys': { req: null; res: PasskeyView[] };
+  'POST /api/passkeys/options': { req: PasskeyOptionsRequest; res: WebAuthnJSON | Opened }; // {} opens a Face ID decision first
+  'POST /api/passkeys': { req: AddPasskeyRequest; res: PasskeyView };
+  'DELETE /api/passkeys/{id}': { req: null; res: Opened };
+  'POST /api/notices/{id}/dismiss': { req: null; res: Ok }; // not in the design's table: open point 6
+}
+export type Route = keyof Api;
+export const ROUTES = [
+  'POST /api/session/options', 'POST /api/session', 'DELETE /api/session', 'GET /api/today', 'GET /api/events',
+  'GET /api/repos', 'POST /api/tasks', 'GET /api/tasks/{id}', 'POST /api/tasks/{id}/stop', 'GET /api/ledger',
+  'POST /api/decisions/{id}/answer', 'POST /api/decisions/{id}/challenge', 'POST /api/decisions/{id}/approve',
+  'POST /api/receipts/{seq}/undo', 'POST /api/pause', 'POST /api/lockdown', 'POST /api/resume', 'POST /api/release',
+  'GET /api/passkeys', 'POST /api/passkeys/options', 'POST /api/passkeys', 'DELETE /api/passkeys/{id}',
+  'POST /api/notices/{id}/dismiss',
+] as const satisfies readonly Route[];
+const routesComplete: Exclude<Route, (typeof ROUTES)[number]> extends never ? true : never = true; // a route missing from ROUTES fails tsc
+void routesComplete;
+
+export interface Closed { id: number; closed: true }
+export interface Events {
+  task: TaskSummary; step: StepView; progress: ProgressLine; decision: DecisionCard | Closed;
+  receipt: ReceiptView; state: AgentState; reload: { reason: 'too_old' | 'restarted' };
+}
+export type EventName = keyof Events;
+export const EVENT_NAMES = ['task', 'step', 'progress', 'decision', 'receipt', 'state', 'reload'] as const satisfies readonly EventName[];
+
+// 401: no site session, show sign-in. 403: only Cloudflare Access refused, reload the page. 409: the card is stale, reload it.
+// 422: Face ID was not accepted (or a tap was sent for a Face ID card). 423: locked down.
+export const STATUS = { badRequest: 400, session: 401, access: 403, notFound: 404, stale: 409, tooLarge: 413, proof: 422, lockedDown: 423 } as const;
+
+// The site's own pages. Alert issues in the ledger repo link to `${origin}${paths.decision(id)}` for a card,
+// and to `${origin}${paths.today}` for a notice. The server answers every path outside /api/ with the site.
+export const paths = { today: '/', decision: (id: number) => `/decisions/${id}`, task: (id: number) => `/tasks/${id}`, setup: '/setup' } as const;
+
+// Passkeys. The one-time setup link is `${origin}/setup#token=<token>`: a fragment never reaches a server or a log.
+// The site reads it and sends it as `setupToken` to POST /api/passkeys/options, then to POST /api/passkeys.
+// Adding one later: POST /api/passkeys/options with {} returns Opened; approve that card with Face ID (challenge, approve);
+// then POST /api/passkeys/options with { decisionId } returns the registration options, and POST /api/passkeys with
+// { name, decisionId, response } adds it within 2 minutes. Removing: DELETE /api/passkeys/{id} returns Opened, and the
+// Face ID approval revokes it. Release works the same way: it returns Opened, and the approval acts. Resume returns Ok at once.
