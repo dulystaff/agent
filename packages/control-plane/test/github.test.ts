@@ -215,10 +215,19 @@ test('installations lists where the App is installed, with the repos in each', a
 });
 
 test('repos lists what Otto can push to, with the App\'s installation or null', async () => {
-  assert.deepEqual(await gh.repos(), [
+  assert.deepEqual((await gh.repos()).map(({ id: _, ...r }) => r), [
     { fullName: 'alex/site', private: false, installation: 7 }, { fullName: 'alex/no-app', private: true, installation: null },
     { fullName: 'larch-org/shop', private: true, installation: 8 },
   ]);
+});
+
+test('repos carries GitHub\'s numeric repo ID, which stays the same when the repo is renamed', async () => {
+  const before = (await gh.repos()).find((r) => r.fullName === 'alex/site')!;
+  assert.ok(Number.isSafeInteger(before.id) && before.id > 0);
+  fake.renameRepo('alex/site', 'alex/web');
+  const after = await gh.repos();
+  assert.equal(after.find((r) => r.fullName === 'alex/web')?.id, before.id);
+  assert.equal(after.some((r) => r.fullName === 'alex/site'), false);
 });
 
 test('repos lists every page, and not a repo Otto can only read', async () => {
@@ -243,6 +252,14 @@ test('a broken App does not stop the repo list: the repos come back with no inst
   fake.failNext('GET', '/app/installations', 401, { message: 'A JSON web token could not be decoded' });
   assert.deepEqual((await gh.repos()).map((r) => [r.fullName, r.installation]), [['alex/site', null], ['alex/no-app', null], ['larch-org/shop', null]]);
   assert.ok(logged.some((l) => l.includes('"warn"')));
+});
+
+test('a response carries GitHub\'s own time, from its Date header, a 304 included', async () => {
+  const first = await gh.request('GET', '/repos/alex/site', { repo: 'alex/site', etag: true });
+  assert.equal(first.date, new Date(clock.now()).toUTCString());
+  clock.advance(5_000);
+  const again = await gh.request('GET', '/repos/alex/site', { repo: 'alex/site', etag: true });
+  assert.deepEqual([again.notModified, again.date], [true, new Date(clock.now()).toUTCString()]);
 });
 
 test('the end date of each of Otto\'s tokens is read from GitHub\'s header', async () => {

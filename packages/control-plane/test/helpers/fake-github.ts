@@ -34,7 +34,7 @@
 // Fail a call once: fake.failNext('GET', '/repos', 500) (the first call whose path starts with that), or 'network' for a dropped connection.
 //
 // Not modelled (add it when a task needs it): webhooks, forks, reviews, branch creation by push, merge methods other than recording
-// the call, GraphQL queries other than revertPullRequest (use fake.route('POST', '/graphql', ...)).
+// the call, GraphQL queries other than revertPullRequest and the issue's edits (use fake.route('POST', '/graphql', ...)).
 import { createHash, generateKeyPairSync, randomBytes, verify, type KeyObject } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -54,7 +54,9 @@ export interface FakeRequest {
 export interface FakeResponse { status: number; body?: unknown; headers?: Record<string, string> }
 export type FakeHandler = (req: FakeRequest) => FakeResponse | Promise<FakeResponse>;
 
-export interface FakeIssue { number: number; title: string; body: string; state: 'open' | 'closed'; authorId: number; labels: string[] }
+export interface FakeIssue { number: number; title: string; body: string; state: 'open' | 'closed'; authorId: number; labels: string[];
+  edits?: FakeWho[]; renames?: FakeWho[] } // who edited the body, and who renamed the title, oldest first
+export type FakeWho = number | 'bot'; // a user's account ID, or an account that is not a User (a bot or an App)
 export interface FakePull {
   number: number; nodeId: string; title: string; body: string; state: 'open' | 'closed'; merged: boolean; mergeCommit: string | null;
   branch: string; head: string; base: string; approved: boolean; // base: the branch it merges into; approved: a GitHub review approved it
@@ -68,7 +70,7 @@ export interface FakeFile { filename: string; status: string; previous_filename?
 // An entry of a commit's tree as GitHub's trees API lists it: mode 100644 a file, 100755 an executable, 120000 a symlink, 160000 a submodule.
 export interface FakeTreeEntry { path: string; mode: string }
 export interface FakeRepo {
-  id: number; // GitHub's repo id: the fake names a repo's next pages /repositories/{id}/..., as GitHub does
+  id: number; // GitHub's numeric repo ID, made from the name when the repo is added and kept when it is renamed; next pages are /repositories/{id}/...
   fullName: string; private: boolean; installation: number | null; defaultBranch: string;
   push: boolean; // Otto can push (GET /user/repos says so)
   accessible: boolean; // false after removeCollaborator: Otto gets 404 and the repo leaves GET /user/repos
@@ -101,6 +103,9 @@ export interface FakeGitHub {
   addIssue(repo: string, o: { number: number; authorId: number; title: string; body: string }): void;
   label(repo: string, issue: number, actorId: number, label: string): void; // makes the issue (by actorId) when there is none
   unlabel(repo: string, issue: number, actorId: number, label: string): void;
+  editIssue(repo: string, issue: number, editor: FakeWho): void; // an edit of the body, as GraphQL's userContentEdits lists it
+  renameIssue(repo: string, issue: number, actor: FakeWho, title: string): void; // a RenamedTitleEvent
+  renameRepo(from: string, to: string): void; // a rename or a transfer: the repo keeps its numeric ID
   addPull(repo: string, o: { number: number; head: string; branch: string; body?: string }): void;
   setHead(repo: string, pr: number, head: string): void;
   checkRun(repo: string, head: string, name: string, conclusion: string | null, appId?: number): void; // appId defaults to ACTIONS_APP_ID
@@ -203,8 +208,9 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   const pullFor = (r: FakeRepo, n: number) => r.pulls[n] ?? fail(404, 'Not Found');
   const exists = (r: FakeRepo, n: number) => r.issues[n] !== undefined || r.pulls[n] !== undefined;
 
+  const repoId = (fullName: string) => Math.abs(createHash('sha1').update(fullName).digest().readInt32BE(0));
   const repoJson = (r: FakeRepo) => ({
-    id: r.id, name: r.fullName.split('/')[1], full_name: r.fullName, private: r.private,
+    id: r.id ?? repoId(r.fullName), name: r.fullName.split('/')[1], full_name: r.fullName, private: r.private,
     owner: { login: ownerOf(r.fullName) }, default_branch: r.defaultBranch, permissions: { admin: false, push: r.push, pull: true },
   });
   const issueJson = (r: FakeRepo, i: FakeIssue) => ({
@@ -214,7 +220,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   const pullJson = (r: FakeRepo, p: FakePull) => ({
     number: p.number, node_id: p.nodeId, title: p.title, body: p.body, state: p.state, merged: p.merged, merge_commit_sha: p.mergeCommit, draft: false,
     user: user(state.otto.id), html_url: web(r, `pull/${p.number}`), mergeable: true,
-    head: { ref: p.branch, sha: p.head }, base: { ref: p.base, sha: branchSha(r, p.base) },
+    head: { ref: p.branch, sha: p.head }, base: { ref: p.base, sha: branchSha(r, p.base), repo: { id: r.id ?? repoId(r.fullName) } },
   });
   const commentJson = (r: FakeRepo, c: FakeComment) => ({ id: c.id, body: c.body, user: user(c.userId), created_at: c.at, html_url: web(r, `issues/${c.issue}#issuecomment-${c.id}`), issue_url: `${url()}/repos/${r.fullName}/issues/${c.issue}` });
   const checkRunJson = (r: FakeRepo, c: FakeCheckRun) => ({
@@ -427,6 +433,17 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   // --- GraphQL: revertPullRequest only. The PR is found by the node id in any variable. ---
   add('POST', '/graphql', 'otto', (req) => {
     const query = req.body['query']; const variables = (req.body['variables'] ?? {}) as Record<string, unknown>;
+    if (typeof query === 'string' && query.includes('userContentEdits')) { // the issue, its repo, author, body edits and title renames: the first 100 of each list
+      const r = findRepo(`${String(variables['owner'])}/${String(variables['name'])}`);
+      if (!r || !r.accessible || lower(ownerOf(r.fullName)) !== lower(req.owner ?? '')) return { status: 200, body: { data: { repository: null }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a Repository' }] } };
+      const i = r.issues[Number(variables['number'])];
+      if (!i) return { status: 200, body: { data: { repository: { databaseId: r.id ?? repoId(r.fullName), issue: null } }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to an Issue' }] } };
+      const who = (w: FakeWho) => (w === 'bot' ? {} : { databaseId: w }); // `... on User { databaseId }` gives nothing for a bot
+      const conn = (list: FakeWho[], key: string) => ({ totalCount: list.length, nodes: list.slice(0, 100).map((w) => ({ [key]: who(w) })) });
+      return { status: 200, body: { data: { repository: { databaseId: r.id ?? repoId(r.fullName), issue: { number: i.number, title: i.title, body: i.body, state: i.state.toUpperCase(),
+        repository: { databaseId: r.id ?? repoId(r.fullName) }, labels: { nodes: i.labels.slice(0, 100).map((name) => ({ name })) }, author: who(i.authorId),
+        userContentEdits: conn(i.edits ?? [], 'editor'), timelineItems: conn(i.renames ?? [], 'actor') } } } } };
+    }
     if (typeof query !== 'string' || !query.includes('revertPullRequest')) return { status: 200, body: { errors: [{ message: 'the fake GitHub answers revertPullRequest only: add a route for POST /graphql' }] } };
     const ids = Object.values(variables);
     const hit = Object.values(state.repos).filter((r) => r.accessible && lower(ownerOf(r.fullName)) === lower(req.owner ?? ''))
@@ -487,7 +504,8 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     const send = (status: number, payload: unknown, extra: Record<string, string> = {}) => {
       const out: Record<string, string> = {
         'x-ratelimit-limit': String(state.rate.limit), 'x-ratelimit-remaining': String(state.rate.remaining), 'x-ratelimit-reset': String(state.rate.reset),
-        'x-ratelimit-used': String(state.rate.limit - state.rate.remaining), 'x-ratelimit-resource': 'core', ...extra,
+        'x-ratelimit-used': String(state.rate.limit - state.rate.remaining), 'x-ratelimit-resource': 'core',
+        date: new Date(now()).toUTCString(), ...extra, // the fake's own clock, as GitHub sends its own time
       };
       const end = info?.owner ? ends.get(lower(info.owner)) : undefined;
       if (end && info?.valid) out['github-authentication-token-expiration'] ??= fmtEnd(end); // a route's own header wins
@@ -534,6 +552,13 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     setTokenEnd: (owner, at) => { if (at === null) ends.delete(lower(owner)); else ends.set(lower(owner), at); },
     calls, state, addRepo, addIssue, setHead,
     label: labelEvent('labeled'), unlabel: labelEvent('unlabeled'),
+    editIssue(repo, n, editor) { const i = issueFor(needRepo(repo), n); i.edits = [...(i.edits ?? []), editor]; },
+    renameIssue(repo, n, actor, title) { const i = issueFor(needRepo(repo), n); i.title = title; i.renames = [...(i.renames ?? []), actor]; },
+    renameRepo(from, to) {
+      const key = Object.keys(state.repos).find((k) => lower(k) === lower(from)) ?? fail(404, `the fake has no repo ${from}`);
+      const r = state.repos[key]!; r.id ??= repoId(r.fullName);
+      delete state.repos[key]; r.fullName = to; state.repos[to] = r;
+    },
     addPull(repo, o) {
       const r = needRepo(repo); claim(r, o.number);
       r.branches[o.branch] = { sha: o.head };

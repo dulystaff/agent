@@ -86,3 +86,8 @@ export const PASSKEY_NAME_MAX = 64; // the longest name a passkey may have (the 
 
 // Task 17: the task queue, review round 1
 export const TOOL_NAME_MAX = 100; // the longest tool name an unknown-action card takes from the runner
+
+// Task 18: polling GitHub
+export const ISSUE_TEXT_MAX_BYTES = 64 * 1024; // the most bytes of a labelled issue's title and body a task keeps
+export const POLL_FAIL_NOTICE_MS = 5 * 60_000; // proposed: a repo, or the repo list, that has failed to poll for this long raises a notice
+export const ISSUE_READ_LIST_MAX = 100; // the body edits or title renames one read of an issue lists (GitHub's most); more means plan first
