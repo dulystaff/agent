@@ -67,6 +67,17 @@ it('navigate adds a history entry', () => {
   expect(history.length).toBe(before + 1);
 });
 
+it('navigate with replace swaps the current entry, and still tells the subscribers', () => {
+  history.replaceState(null, '', '/setup#tok1');
+  render(<Where />);
+  expect(screen.getByText('{"name":"setup","token":"tok1"}')).toBeTruthy();
+  const before = history.length;
+  act(() => navigate('/', { replace: true }));
+  expect(history.length).toBe(before);
+  expect(location.pathname + location.hash).toBe('/'); // the token is gone from the address bar
+  expect(screen.getByText('{"name":"today"}')).toBeTruthy();
+});
+
 it('every listener useRoute adds is removed again on unmount', () => {
   const added = vi.spyOn(window, 'addEventListener');
   const removed = vi.spyOn(window, 'removeEventListener');

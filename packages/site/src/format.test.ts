@@ -26,9 +26,15 @@ it('minutesAgo', () => {
   expect(minutesAgo('2026-12-10T07:42:00Z', now)).toBe('1 h 30 min ago');
   expect(minutesAgo('2026-12-10T08:12:00Z', now)).toBe('1 h ago');
 });
-it('percent', () => {
-  expect(percent(31)).toBe('31%'); expect(percent(0.4)).toBe('under 1%'); expect(percent(0)).toBe('0%');
-  expect(percent(30.6)).toBe('31%'); expect(percent(100)).toBe('100%');
+it('percent takes a share from 0 to 1, as the contract has it', () => {
+  expect(percent(0.31)).toBe('31%'); expect(percent(0.34)).toBe('34%'); expect(percent(0.02)).toBe('2%');
+  expect(percent(0)).toBe('0%'); expect(percent(1)).toBe('100%');
+  expect(percent(0.004)).toBe('under 1%');
+  expect(percent(0.0099)).toBe('under 1%'); // just under 1% never rounds up to "1%"
+  expect(percent(0.01)).toBe('1%');
+  expect(percent(0.306)).toBe('31%'); // rounds to the nearest whole percent
+  expect(percent(0.996)).toBe('100%'); // near the limit it rounds up, like any other share
+  expect(percent(0.994)).toBe('99%');
 });
 it('passkeyLabel', () => {
   expect(passkeyLabel('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', 5)).toBe('Face ID');

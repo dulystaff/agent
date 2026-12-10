@@ -44,8 +44,9 @@ function subscribe(cb: () => void) {
 }
 
 // In-app navigation: pushState fires no event, so announce the change the way the back button does.
-export function navigate(to: string) {
-  history.pushState(null, '', to);
+// `replace` swaps the current history entry instead of adding one: Setup uses it to scrub /setup#<token> after the token is used.
+export function navigate(to: string, opts: { replace?: boolean } = {}) {
+  if (opts.replace) history.replaceState(null, '', to); else history.pushState(null, '', to);
   window.dispatchEvent(new PopStateEvent('popstate'));
 }
 

@@ -33,8 +33,12 @@ export function minutesAgo(iso: string, now: Date): string {
   return min % 60 ? `${h} h ${min % 60} min ago` : `${h} h ago`;
 }
 
-// n is already a percentage: percent(31) is '31%'. A share from the contract (0 to 1) is percent(share * 100).
-export const percent = (n: number): string => (n > 0 && n < 1 ? 'under 1%' : `${Math.round(n)}%`);
+// A share of the weekly limit, 0 to 1, as the contract has it (PlanWeek.used and pace, RunningRow.planShare): percent(0.31) is '31%'.
+// Anything above 0 and below 1% is 'under 1%'; the rest rounds to the nearest whole percent, so 0.996 reads '100%'.
+export function percent(share: number): string {
+  const n = share * 100;
+  return n > 0 && n < 1 ? 'under 1%' : `${Math.round(n)}%`;
+}
 
 // What the passkey prompt will ask for. iPadOS reports itself as a Mac, so a Mac with a touch screen is an iPad.
 export function passkeyLabel(userAgent: string, maxTouchPoints: number): 'Face ID' | 'Touch ID' | 'your passkey' {
