@@ -41,9 +41,11 @@ An approval is an approving review from your GitHub account on the PR's current 
 **This is weaker than a passkey.** A review proves that someone was signed in to your GitHub account, not that you were there. A stolen session, an unlocked phone with GitHub's app, or a personal access token on your account can approve. A passkey with Face ID asks for you at each approval; it comes with the web app in v0.2. What protects a review in v0.1:
 
 - **Your account's 2FA.** Required. A passkey or security key as the second factor resists phishing better than codes.
-- **Branch protection, set by you.** The App gets no admin rights, so it cannot change it. In each repo, a `CODEOWNERS` file names you for the irreversible-set paths (migrations, CI and deploy config, auth settings), with code owner review required and stale approvals dismissed on a new push. GitHub itself then refuses those merges without your fresh review, even if Dulystaff's code is wrong. Your Charter repo gets the same for every file.
+- **Branch protection, set by you.** The App gets no admin rights, so it cannot change it. In each repo, a `CODEOWNERS` file names you for the irreversible-set paths (migrations, CI and deploy config, auth settings), with code owner review required and stale approvals dismissed on a new push. GitHub itself then refuses those merges without your fresh review, even if Dulystaff's code is wrong.
 
-Branch protection on private repos needs a paid GitHub plan. Without it, only Dulystaff's own code enforces the review.
+Branch protection on private repos needs a paid GitHub plan. Without it, only Dulystaff's own code enforces the review on your code repos.
+
+**The Charter does not need a paid plan.** The agent will get no write access to your Charter repo: the control plane will read it with a read-only deploy key, and the GitHub App will not be installed on it. Otto proposes a Charter change as a patch, in an issue in your private ledger repo, and you review and apply it yourself. Code will accept a Charter commit only when it is signed with your own SSH or GPG key. If any other commit reaches the Charter's main branch, code will not load it: Otto stops and asks you. This check is in Dulystaff's code, not in GitHub's settings. Its limit: anyone who steals your signing key, or takes over the computer you sign on, can get past it. With GitHub Pro you can add branch protection and `CODEOWNERS` to the Charter repo as an extra layer; it is optional.
 
 ## Risks you accept by running it
 

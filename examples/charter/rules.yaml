@@ -29,7 +29,7 @@ irreversible_set:
   - destructive_migration               # dropping a column or a table, deleting rows
   - secrets                             # creating, rotating or deleting a secret
   - permissions_and_auth_settings       # repo permissions, branch protection, OAuth apps
-  - charter_change                      # any change to this repo, including loosening a rule
+  - charter_change                      # any change to this repo, including loosening a rule; only a commit you sign counts
 
 merge:
   evidence_required:                    # every signal must pass on the current PR head

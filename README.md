@@ -44,7 +44,7 @@ v0.1 starts with the GitHub loop, so its first users will build in GitHub.
 - Approvals as GitHub reviews, from your phone too
 - Rules in plain files
 
-It will work at its own desk: a macOS VM or a spare Mac, never your daily Mac, and its own GitHub App. Your personal accounts are not given to it. Only you give it work, and in v0.1 all of it happens in GitHub. Code, not the model, will run the checks and the merge. What a revert cannot undo, and any change to its rules, waits for your approving review.
+It will work at its own desk: a macOS VM or a spare Mac, never your daily Mac, and its own GitHub App. Your personal accounts are not given to it. Only you give it work, and in v0.1 all of it happens in GitHub. Code, not the model, will run the checks and the merge. What a revert cannot undo waits for your approving review. It can only propose changes to its own rules; you apply them yourself.
 
 Next, in v0.2: a web chat, Telegram and Face ID approvals. Later: client workspaces, its own mailbox and browser, Slack, a researcher and agents of your own, a learning loop, and work that runs for weeks. The order, and the experiments that come first, are in [ROADMAP.md](ROADMAP.md).
 

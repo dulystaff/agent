@@ -13,6 +13,7 @@ The project's defaults as of 2026-12-10. Most are a setting in your Charter. If 
 | Plan share | Up to 97% of the weekly limit, paced across the week | A lower share, for example 70% | Pacing spreads the work across the week. Start lower if you use Claude Code a lot yourself. |
 | Merging | Merge on evidence, one PR at a time per repo | Ask before every merge | One owner can read evidence for every PR, not every diff. |
 | What needs your approval | The irreversible set, which includes every Charter change | Approval for every deploying merge | If everything needs approval, it becomes a reflex. |
+| Charter gate | Read-only for the agent; only your signed commits count ([how](security.md#approvals-in-v01)) | Branch protection with GitHub Pro | Works on a free plan, and the agent cannot push to its own rules at all. |
 | How trust starts | The first merge in each repo asks you | A week of proposals only | A real example to judge, without a week of no work. |
 | After a revert | The repo goes back to asking before each merge, until 5 clean merges and your approving review | Keep merging on evidence | A revert shows the evidence missed something in that repo. |
 | Evidence for a change | By kind of change, set from the diff: a behaviour change needs a new test that fails on the base commit; refactors, dependency updates and docs get their own checks ([design](design.md#how-it-works)) | One rule for every change | No failing test can exist for a refactor, a dependency update or a docs fix. Each kind gets the strongest check that fits it. |

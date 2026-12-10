@@ -81,7 +81,7 @@ Outside, there is one identity. Each agent signs its work, and each receipt reco
 | **Never** | Does not run. The receipt names the nearest allowed option. |
 | **Hold** (v0.2) | Shown in "Going out soon" in the web app for 15 minutes with Edit and Cancel, then runs. |
 
-**Approvals.** In v0.1 an approval is an approving review from your GitHub account on the PR's current head; a new push needs a new one. The **irreversible set** always needs it: destructive migrations, secrets, permission and auth settings, and any change to the Charter, including loosening a rule. An approval has no deadline: if you do nothing, nothing happens. A review is weaker than the Face ID (a passkey) that v0.2 adds; [security.md](security.md#approvals-in-v01) says what protects it, and [what the agent never does](security.md#what-it-never-does) at all.
+**Approvals.** In v0.1 an approval is an approving review from your GitHub account on the PR's current head; a new push needs a new one. The **irreversible set** always needs your approval: destructive migrations, secrets, permission and auth settings, and any change to the Charter, including loosening a rule. For a Charter change, the approval is a commit you sign yourself, not a review ([Knowledge](#knowledge)). An approval has no deadline: if you do nothing, nothing happens. A review is weaker than the Face ID (a passkey) that v0.2 adds; [security.md](security.md#approvals-in-v01) says what protects it, and [what the agent never does](security.md#what-it-never-does) at all.
 
 **Merge on evidence.** You judge a PR by its results, not its diff. The evidence pack is bound to the PR head, so a new push runs it again. The gate merges one PR at a time per repo. When a PR touches the irreversible set, it waits for your review. The first merge in each repo asks you. A revert sends that repo back to asking before each merge. After 5 clean merges (no revert, no changes requested), Otto will propose merge on evidence again, and your approving review turns it on. A clean revert with passing CI merges at once, the one merge without verifier runs. Branch protection is always respected, so a required review on every PR means every merge waits for you. Mistakes can still land on main; the watch and the undo step make them shorter, not impossible. To approve every merge yourself, set `merge: ask` in `rules.yaml`.
 
@@ -99,7 +99,7 @@ UNDO         Revert: PR #43
 
 ## Knowledge
 
-In v0.1, what Otto knows is in the Charter: `BRAIN.md` (the agent's identity file), `owner.md` (you) and the agent briefs. A labelled issue that says "Remember that ..." becomes a PR on your Charter repo. It is a Charter change, so it applies only with your approving review. When you reject a plan or a PR, the ledger keeps your reason. Later versions add a learning loop that reads those reasons, and knowledge about your business; see the [roadmap](../ROADMAP.md).
+In v0.1, what Otto knows is in the Charter: `BRAIN.md` (the agent's identity file), `owner.md` (you) and the agent briefs. A labelled issue that says "Remember that ..." becomes a proposed patch to your Charter, which you review and apply yourself. Otto cannot write to the Charter, and code counts only commits you sign ([how](security.md#approvals-in-v01)). When you reject a plan or a PR, the ledger keeps your reason. Later versions add a learning loop that reads those reasons, and knowledge about your business; see the [roadmap](../ROADMAP.md).
 
 ## Your Claude plan and Anthropic's terms
 
