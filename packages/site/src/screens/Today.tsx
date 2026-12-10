@@ -15,7 +15,7 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
   const [folded, setFolded] = useState<string[]>([]); // decided cards, as the lines they became; they stay where the cards stood
   const [last, setLast] = useState<Record<number, string>>({}); // the newest progress line of each step
   const [stopping, setStopping] = useState<RunningRow>();
-  const [fresh, setFresh] = useState<string[]>([]); // cards that arrived after the first load, said aloud once
+  const [said, setSaid] = useState(''); // the last thing said aloud: a card that arrived after the first load, or a card just decided
   const seen = useRef<Set<number>>(undefined);
   const waitId = useId();
   const runId = useId();
@@ -30,8 +30,10 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
     const known = seen.current;
     seen.current = new Set(today.waiting.map((d) => d.id));
     const added = known ? today.waiting.filter((d) => !known.has(d.id)).map((d) => d.title) : [];
-    if (added.length) setFresh((f) => [...f, ...added]);
+    if (added.length) setSaid(`New: ${added.join('. ')}`);
   }, [today]);
+  const locked = readOnly || today?.state.lockedDown; // locked down: the same data, nothing to press
+  if (locked && stopping) setStopping(undefined); // a sheet open at lock down closes before anything is drawn, and stays closed on release
 
   if (!today) {
     return (
@@ -44,7 +46,6 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
   }
 
   const { state, waiting, running, doneToday } = today;
-  const locked = readOnly || state.lockedDown; // locked down: the same data, nothing to press
   const halted = haltedWord(state);
   const reversed = doneToday.filter((r) => r.reverted).length;
   const Heading = locked ? 'h2' : 'h1';
@@ -67,11 +68,9 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
 
         <section className="sec waiting" aria-labelledby={waitId}>
           <h2 className="lbl" id={waitId}>Waiting on you <b className={waiting.length ? 'n' : 'n zero'}>{waiting.length}</b></h2>
-          <div role="status" aria-atomic="false">
-            {folded.map((line, i) => <p className="folded you print m-ok" key={`f${i}`}>{line}</p>)}
-            {fresh.map((title, i) => <p className="vh" key={`n${i}`}>{`New: ${title}`}</p>)}
-          </div>
-          {waiting.map((d) => <DecisionCard key={d.id} decision={d} readOnly={locked} onDecided={(line) => setFolded((f) => [...f, line])} />)}
+          <p className="vh" role="status">{said}</p>
+          {folded.map((line, i) => <p className="folded you print m-ok" key={i}>{line}</p>)}
+          {waiting.map((d) => <DecisionCard key={d.id} decision={d} readOnly={locked} onDecided={(line) => { setFolded((f) => [...f, line]); setSaid(line); }} />)}
           {waiting.length === 0 && <p className="calm">Nothing needs you.</p>}
         </section>
 

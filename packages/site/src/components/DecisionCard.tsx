@@ -25,13 +25,15 @@ export function foldedLine(d: Decision, choice?: string): string {
 
 // A card that waits for the owner: a question or a plan OK answers in place with a tap; a Face ID card opens its sheet.
 // Read-only (locked down) draws the same card with nothing to press and nothing to follow.
-export function DecisionCard({ decision: d, onDecided, readOnly }: { decision: Decision; onDecided?(line: string): void; readOnly?: boolean }) {
+export function DecisionCard({ decision: d, onDecided, readOnly: asked }: { decision: Decision; onDecided?(line: string): void; readOnly?: boolean }) {
   const { api, today, reloadToday } = useApp();
+  const readOnly = asked || today?.state.lockedDown; // locked down: only Release does anything, however the card was drawn
   const name = today?.state.agentName ?? 'Otto';
   const halted = haltedWord(today?.state);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();
   const [sheet, setSheet] = useState(false);
+  if (readOnly && sheet) setSheet(false); // a sheet open at lock down closes before anything is drawn, and stays closed on release
   const titleId = useId(); // the buttons are described by it: "Use A" on three cards needs telling apart
 
   const faceId = d.proof === 'face_id';

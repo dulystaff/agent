@@ -17,7 +17,9 @@ export function NewTaskForm({ roomy }: { roomy?: boolean }) {
   const [planFirst, setPlanFirst] = useState(false);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();
-  const requestId = useRef<string>(undefined); // one per task: a retry after a lost answer carries the same one, so the task cannot start twice
+  // One ID per task. A retry after a lost answer carries the same one, so the task cannot start twice; but only for the same
+  // task: if the repo, the text or Plan first changed, the server would hand back the first task with the old text.
+  const sent = useRef<{ id: string; same: string }>(undefined);
   const noteId = useId();
 
   const load = useCallback(() => {
@@ -44,10 +46,12 @@ export function NewTaskForm({ roomy }: { roomy?: boolean }) {
     if (!body) return setProblem(`Say what ${name} should do.`);
     setBusy(true);
     setProblem(undefined);
-    requestId.current ??= crypto.randomUUID();
+    const mode = planFirst ? 'plan_first' : 'start';
+    const same = JSON.stringify([chosen, body, mode]);
+    if (sent.current?.same !== same) sent.current = { id: crypto.randomUUID(), same };
     try {
-      const task = await api.createTask({ repo: chosen, text: body, mode: planFirst ? 'plan_first' : 'start', requestId: requestId.current });
-      requestId.current = undefined;
+      const task = await api.createTask({ repo: chosen, text: body, mode, requestId: sent.current.id });
+      sent.current = undefined;
       setText('');
       setPlanFirst(false);
       navigate(href.task(task.id));

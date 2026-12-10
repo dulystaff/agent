@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ApiError } from '../api';
 import { approveWithPasskey } from '../passkey';
@@ -136,6 +136,14 @@ it('an approval card opens the sheet, and answers nothing by itself', async () =
   fireEvent.click(screen.getByRole('button', { name: /^Approve with/ }));
   expect(await screen.findByRole('heading', { name: /Evidence pack/ })).toBeTruthy();
   expect(api.calls.filter((c) => c.name === 'answer')).toHaveLength(0);
+});
+it('an open sheet closes when the site locks down, even for a card drawn on its own', async () => {
+  renderWithApp(<DecisionCard decision={fixtures.approval12} />);
+  fireEvent.click(screen.getByRole('button', { name: /^Approve with/ }));
+  await screen.findByRole('dialog');
+  act(() => grabApp().publish({ type: 'state', data: fixtures.stateLocked }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryAllByRole('button')).toHaveLength(0);
 });
 it('a tap card never opens the sheet', () => {
   renderWithApp(<DecisionCard decision={fixtures.question14} />);

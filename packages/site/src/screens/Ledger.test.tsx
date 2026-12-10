@@ -156,9 +156,9 @@ it('Undo is in the detail only where a revert can undo it', async () => {
   expect(screen.getAllByRole('button', { name: /Undo/, hidden: true })).toHaveLength(1); // 2321 alone, even closed
   const row = rows.find((r) => r.id === 'r2321') as HTMLDetailsElement;
   open(row);
-  fireEvent.click(within(row).getByRole('button', { name: 'Undo: revert this' }));
+  fireEvent.click(within(row).getByRole('button', { name: 'Undo' }));
   await waitFor(() => expect(api.calls.find((c) => c.name === 'undo')?.args).toEqual([2321]));
-  expect(await within(row).findByText('Revert opened. Its receipt shows here when it runs.')).toBeTruthy();
+  expect(await within(row).findByText('Revert opened.')).toBeTruthy();
   expect(within(row).queryByRole('button', { name: /Undo/ })).toBeNull(); // pressed once is enough
   const reversed = screen.getAllByRole('group').find((r) => r.id === 'r2316')!;
   expect(within(reversed).queryByRole('button', { name: /Undo/ })).toBeNull();
@@ -174,25 +174,25 @@ it('Undo is pressed once at a time, and its answer is not kept', async () => {
   renderWithApp(<Ledger />, { api });
   await screen.findAllByRole('group');
   open(rowOf(2321));
-  const button = within(rowOf(2321)).getByRole('button', { name: 'Undo: revert this' });
+  const button = within(rowOf(2321)).getByRole('button', { name: 'Undo' });
   fireEvent.click(button);
   fireEvent.click(button);
   expect(api.calls.filter((c) => c.name === 'undo')).toHaveLength(1);
   expect((button as HTMLButtonElement).disabled).toBe(true);
   await act(async () => { resolve(fixtures.revertTask); });
-  expect(within(rowOf(2321)).getByText('Revert opened. Its receipt shows here when it runs.')).toBeTruthy();
+  expect(within(rowOf(2321)).getByText('Revert opened.')).toBeTruthy();
 });
 it.each([
-  [new ApiError('refused', 423), 'Locked down. Undo is off until you release it.'],
-  [new ApiError('down', 0), 'Undo did not go through. Try again.'],
+  [new ApiError('refused', 423), 'The site is locked down. Undo did not go through.'],
+  [new ApiError('down', 0), 'The machine does not answer. Check Today before you try again.'], // a lost answer may hide an opened revert
 ])('when Undo fails (%s) it says so and can be pressed again', async (error, line) => {
   const api = fakeApi({ undo: () => Promise.reject(error) });
   renderWithApp(<Ledger />, { api });
   await screen.findAllByRole('group');
   open(rowOf(2321));
-  fireEvent.click(within(rowOf(2321)).getByRole('button', { name: 'Undo: revert this' }));
+  fireEvent.click(within(rowOf(2321)).getByRole('button', { name: 'Undo' }));
   expect(await within(rowOf(2321)).findByText(line)).toBeTruthy();
-  expect((within(rowOf(2321)).getByRole('button', { name: 'Undo: revert this' }) as HTMLButtonElement).disabled).toBe(false);
+  expect((within(rowOf(2321)).getByRole('button', { name: 'Undo' }) as HTMLButtonElement).disabled).toBe(false);
 });
 
 it('/ledger/2316 opens the page at that receipt and selects it', async () => {

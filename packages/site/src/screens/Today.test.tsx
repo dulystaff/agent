@@ -143,13 +143,16 @@ it('a decided card folds into a line where it stood', async () => {
   });
   renderWithApp(<Today />, { api });
   fireEvent.click(await screen.findByRole('button', { name: 'Use A' }));
+  const status = document.querySelector('.waiting [role="status"]')!; // there before the line, or a screen reader would miss it
   await waitFor(() => expect(screen.queryByRole('button', { name: 'Use A' })).toBeNull()); // the card is gone
   expect(document.querySelector('.waiting .folded')?.textContent).toMatch(/^#14 answered: A\. Decided by you, a tap, \d\d:\d\d\.$/);
   const titles = [...document.querySelectorAll('.waiting .slip h2')].map((h) => h.textContent);
   expect(titles).toEqual([fixtures.approval12.title, fixtures.planOk16.title]);
   const folded = document.querySelector('.waiting .folded')!;
   expect(folded.compareDocumentPosition(document.querySelector('.waiting .slip')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy(); // before the cards
-  expect(folded.closest('[role="status"]')).toBeTruthy(); // announced, because a screen reader cannot see it appear
+  expect(document.querySelector('.waiting [role="status"]')).toBe(status); // the same live region, not a new one
+  expect(status.textContent).toBe(folded.textContent); // said aloud
+  expect(status.contains(folded)).toBe(false); // the visible line is plain text in the list; the live region takes no room
   expect(screen.getByRole('heading', { name: /Waiting on you 2/ })).toBeTruthy();
 });
 it('a decided last card leaves its line and Nothing needs you.', async () => {
@@ -183,12 +186,28 @@ it('says a card that arrives later aloud, once, and not the ones that were there
   const api = fakeApi({ today: async () => ({ ...fixtures.today, waiting: ++calls > 1 ? [...fixtures.today.waiting, later] : fixtures.today.waiting }) });
   renderWithApp(<Today />, { api });
   await screen.findByRole('heading', { level: 1 });
-  const said = () => [...document.querySelectorAll('.waiting [role="status"] .vh')].map((p) => p.textContent);
-  expect(said()).toEqual([]); // the first load says nothing
+  const status = document.querySelector('.waiting [role="status"]')!;
+  expect(status.textContent).toBe(''); // the first load says nothing
+  expect(status.className).toBe('vh'); // out of sight, and not a box in the list
   await act(() => grabApp().reloadToday());
-  expect(said()).toEqual(['New: Plan: a later card']);
+  expect(status.textContent).toBe('New: Plan: a later card');
   await act(() => grabApp().reloadToday());
-  expect(said()).toEqual(['New: Plan: a later card']); // not again
+  expect(status.textContent).toBe('New: Plan: a later card'); // the same card is not news twice
+  expect(document.querySelector('.waiting [role="status"]')).toBe(status);
+});
+it('says each later card in turn, not the old ones again', async () => {
+  const card = (id: number) => ({ ...fixtures.planOk16, id, taskId: id, title: `Plan: card ${id}` });
+  let extra = 0;
+  const api = fakeApi({ today: async () => ({ ...fixtures.today, waiting: [...fixtures.today.waiting, ...Array.from({ length: extra }, (_, i) => card(30 + i))] }) });
+  renderWithApp(<Today />, { api });
+  await screen.findByRole('heading', { level: 1 });
+  const status = document.querySelector('.waiting [role="status"]')!;
+  extra = 1;
+  await act(() => grabApp().reloadToday());
+  expect(status.textContent).toBe('New: Plan: card 30');
+  extra = 2;
+  await act(() => grabApp().reloadToday());
+  expect(status.textContent).toBe('New: Plan: card 31');
 });
 it('an approval card opens its sheet from Today', async () => {
   renderWithApp(<Today />);
@@ -244,6 +263,28 @@ it('is not read-only when it is not locked down', async () => {
   expect(await screen.findByLabelText('What should Otto do?')).toBeTruthy();
   expect(container.querySelector('form')).toBeTruthy();
 });
+it('closes an open approval sheet when the site locks down, and does not open it again on release', async () => {
+  renderWithApp(<Today />);
+  fireEvent.click(await screen.findByRole('button', { name: /^Approve with/ }));
+  const sheet = await screen.findByRole('dialog');
+  expect(within(sheet).getByRole('button', { name: /^Approve with/ })).toBeTruthy();
+  act(() => grabApp().publish({ type: 'state', data: fixtures.stateLocked }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByRole('button', { name: /^Approve with/ })).toBeNull(); // only Release does anything while locked down
+  act(() => grabApp().publish({ type: 'state', data: fixtures.statePaused })); // released
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
+it('closes an open Stop sheet when the site locks down, and does not open it again on release', async () => {
+  renderWithApp(<Today />);
+  const row = (await screen.findByText(fixtures.today.running[0]!.taskTitle)).closest('.rrow') as HTMLElement;
+  fireEvent.click(within(row).getByRole('button', { name: 'Stop' }));
+  expect(screen.getByRole('button', { name: 'Stop the task' })).toBeTruthy();
+  act(() => grabApp().publish({ type: 'state', data: fixtures.stateLocked }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Stop the task' })).toBeNull();
+  act(() => grabApp().publish({ type: 'state', data: fixtures.statePaused }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+});
 it('goes read-only the moment a state event says locked down', async () => {
   renderWithApp(<Today />);
   await screen.findByLabelText('What should Otto do?'); // the form is there
@@ -253,7 +294,12 @@ it('goes read-only the moment a state event says locked down', async () => {
   expect(screen.getByRole('heading', { level: 2, name: fixtures.today.headline })).toBeTruthy();
 });
 
-// ---- the stylesheet: targets the size of a thumb on a phone ----
+// ---- the stylesheet ----
+it('has no display:contents, which Safari can use to drop the role of a live region', () => {
+  expect(css).not.toContain('display:contents');
+});
+
+// ---- targets the size of a thumb on a phone ----
 // The body of every `@media (max-width:899px){...}`: brace matching, so a rule outside the block cannot pass for one inside it.
 function phoneRules(): string[] {
   const out: string[] = [];

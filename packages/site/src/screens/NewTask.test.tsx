@@ -78,17 +78,55 @@ it('a second tap while it sends sends nothing more', async () => {
   await waitFor(() => expect(location.pathname).toBe('/tasks/15'));
   expect(createTask).toHaveBeenCalledTimes(1);
 });
-it('the next task after a success has a new request ID', async () => {
+it('the next task after a success has a new request ID, even with the same words', async () => {
   const createTask = vi.fn((_body: StartTaskRequest) => Promise.resolve(fixtures.task15.task));
   renderWithApp(<NewTask />, { api: fakeApi({ createTask }) });
   fireEvent.change(await textBox(), { target: { value: 'One' } });
   fireEvent.click(screen.getByRole('button', { name: 'Start' }));
   await waitFor(() => expect(createTask).toHaveBeenCalledTimes(1));
   await waitFor(() => expect((screen.getByLabelText('What should Otto do?') as HTMLTextAreaElement).value).toBe('')); // sent, so cleared
-  fireEvent.change(screen.getByLabelText('What should Otto do?'), { target: { value: 'Two' } });
+  fireEvent.change(screen.getByLabelText('What should Otto do?'), { target: { value: 'One' } });
   fireEvent.click(screen.getByRole('button', { name: 'Start' }));
   await waitFor(() => expect(createTask).toHaveBeenCalledTimes(2));
   expect(createTask.mock.calls[1]![0].requestId).not.toBe(createTask.mock.calls[0]![0].requestId);
+});
+// A retry after "did not answer" is the same task only if nothing changed. Otherwise the server would hand back the first task, with the old text.
+async function failOnceThenEdit(edit: () => void) {
+  let n = 0;
+  const createTask = vi.fn((_body: StartTaskRequest) => (n++ === 0 ? Promise.reject(new ApiError('down', 0)) : Promise.resolve(fixtures.task15.task)));
+  renderWithApp(<NewTask />, { api: fakeApi({ createTask }) });
+  fireEvent.change(await textBox(), { target: { value: 'Fix it' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+  await screen.findByText('Otto did not answer. Try again; the task will not start twice.');
+  edit();
+  fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+  await waitFor(() => expect(createTask).toHaveBeenCalledTimes(2));
+  return createTask.mock.calls.map((c) => c[0]);
+}
+it.each([
+  ['the text', () => fireEvent.change(screen.getByLabelText('What should Otto do?'), { target: { value: 'Fix it, and add a test' } })],
+  ['the repo', () => fireEvent.change(screen.getByLabelText('Repo'), { target: { value: 'alex/larch-shop' } })],
+  ['Plan first', () => fireEvent.click(screen.getByLabelText('Plan first, ask me before starting'))],
+] as const)('a retry after %s changed is a new task, with a new request ID', async (_what, edit) => {
+  const [first, second] = await failOnceThenEdit(edit);
+  expect(second!.requestId).not.toBe(first!.requestId);
+});
+it('a retry that changes only the spaces around the text is the same task', async () => {
+  const [first, second] = await failOnceThenEdit(() => fireEvent.change(screen.getByLabelText('What should Otto do?'), { target: { value: '  Fix it ' } }));
+  expect(second!.requestId).toBe(first!.requestId);
+  expect(second!.text).toBe('Fix it');
+});
+it('a retry that changes nothing keeps the request ID', async () => {
+  const [first, second] = await failOnceThenEdit(() => {});
+  expect(second).toEqual(first);
+});
+it('changing a field and changing it back is the same task', async () => {
+  const [first, second] = await failOnceThenEdit(() => {
+    const box = screen.getByLabelText('What should Otto do?');
+    fireEvent.change(box, { target: { value: 'Something else' } });
+    fireEvent.change(box, { target: { value: 'Fix it' } });
+  });
+  expect(second!.requestId).toBe(first!.requestId);
 });
 it('keeps the text, and says the task was not started, when the site refuses', async () => {
   const createTask = vi.fn((_body: StartTaskRequest) => Promise.reject(new ApiError('refused', 423)));
