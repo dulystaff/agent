@@ -55,10 +55,10 @@ export const GITHUB_COMPARE_FILES_MAX = 300; // GitHub's compare API lists at mo
 export const DIFF_PATH_MAX_CHARS = 512;
 export const DIFF_SEGMENT_MAX_CHARS = 255; // NAME_MAX, for one segment
 // classify checks it between files; once spent, each file not yet checked counts as irreversible. Measured on Node 26 with the
-// matcher in repo-file.ts, over 299 renamed files: the fixture repo file with ordinary paths takes about 45 ms, and round 4's worst
-// (64 two-star patterns against one-segment names at the 255 cap) about 250 ms, both checking every file. The worst found for this
-// matcher, 64 patterns of about 120 `?` or 25 `**` against names at the caps, cost 8 to 20 ms a file, so 171 to 267 files are left
-// unchecked; one such file takes at most 25 ms in a fresh process.
+// matcher in repo-file.ts, over 299 renamed files: the fixture repo file with ordinary paths takes about 45 ms, round 4's worst (64
+// two-star patterns against one-segment names at the 255 cap) about 230 ms, and 64 long negated classes about 440 ms, all checking
+// every file. The worst found for this matcher, 64 patterns of about 120 `?` or 25 `**` against names at the caps, cost 8 to 24 ms a
+// file, so 194 to 265 files are left unchecked; one such file takes at most 36 ms in a fresh process.
 export const CLASSIFY_BUDGET_MS = 1_000;
 // A glob in the repo file is matched against every path of a diff, and the paths come from the PR. The matcher's cost is bounded by
 // these caps (the bound is beside it in repo-file.ts). Under path.matchesGlob, three stars in one segment took 17 ms, four took
@@ -68,7 +68,7 @@ export const REPO_GLOB_MAX_BRACES = 4; // `{` groups in one glob, so `{src,lib}/
 // Patterns the braces expand to: four groups of 15 alternatives fit in 128 characters and make 50,625. Each pattern is matched on its own.
 export const REPO_GLOB_MAX_EXPANSIONS = 16;
 export const REPO_GLOB_MAX_STARS = 2; // `*` in one path segment, counted after the braces expand; kept from the regular-expression matcher, though the table's cost does not grow with stars
-export const REPO_FILE_MAX_PATTERNS = 64; // patterns summed over every glob of every key: each costs a renamed file at most about 0.3 ms at the caps
+export const REPO_FILE_MAX_PATTERNS = 64; // patterns summed over every glob of every key: each costs a renamed file at most about 0.4 ms at the caps
 
 // Task 17: the task queue
 export const REPORT_MAX_BYTES = 64 * 1024; // the most bytes a session's report may hold; a longer one fails its step, and only this much of it is kept
@@ -91,3 +91,8 @@ export const TOOL_NAME_MAX = 100; // the longest tool name an unknown-action car
 export const ISSUE_TEXT_MAX_BYTES = 64 * 1024; // the most bytes of a labelled issue's title and body a task keeps
 export const POLL_FAIL_NOTICE_MS = 5 * 60_000; // proposed: a repo, or the repo list, that has failed to poll for this long raises a notice
 export const ISSUE_READ_LIST_MAX = 100; // the body edits or title renames one read of an issue lists (GitHub's most); more means plan first
+
+// Task 8, final follow-up: the queue's UI flag
+// The changed files whose paths the UI flag checks one by one (GitHub's compare limit); more count as a UI change, so the designer runs.
+// 300 files against 57 long negated classes in the ui paths took about 0.3 s (5.3 s before classes were built once).
+export const UI_CHECK_FILES_MAX = 300;

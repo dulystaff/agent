@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { Sha, TaskSummary } from '@dulystaff/contract';
 import { createBus, type Bus, type BusEvent } from '../src/bus.ts';
 import { canonical, sha256hex } from '../src/canonical.ts';
-import { DAY_MS, LOGIN_WARN_MS, REPORT_MAX_BYTES, TASK_TITLE_MAX } from '../src/constants.ts';
+import { DAY_MS, DIFF_SEGMENT_MAX_CHARS, LOGIN_WARN_MS, REPORT_MAX_BYTES, TASK_TITLE_MAX, UI_CHECK_FILES_MAX } from '../src/constants.ts';
 import { createControl, type Control } from '../src/control.ts';
 import { getState, tx, type Db } from '../src/db.ts';
 import { createDecisions, type ApprovalRow, type Decisions } from '../src/decisions.ts';
@@ -530,6 +530,25 @@ test('UI paths go through the repo-file matcher: a ** glob costs a checks result
     await q.tick();
     assert.ok(ms < 50, `${ms} ms`); assert.ok(stepNames(t.id).includes('designer_review'));
   } finally { repoFile.paths.ui = before; }
+});
+
+test('more than UI_CHECK_FILES_MAX changed files count as a UI change without checking each; that many are checked', async () => {
+  assert.equal(UI_CHECK_FILES_MAX, 300);
+  const many = q.create(siteTask(0))!; await startCoder(); await finishCoder(many);
+  runner.checksEnded(many.id, H1, true, { files: Array.from({ length: UI_CHECK_FILES_MAX + 1 }, (_, i) => `src/f${i}.ts`) }); await q.tick();
+  assert.ok(stepNames(many.id).includes('designer_review'));
+  const fits = q.create(siteTask(1))!; await q.tick(); runner.end(lastStarted().stepId, 'done', planReport()); await q.tick(); await finishCoder(fits);
+  runner.checksEnded(fits.id, H1, true, { files: Array.from({ length: UI_CHECK_FILES_MAX }, (_, i) => `src/f${i}.ts`) }); await q.tick();
+  assert.ok(!stepNames(fits.id).includes('designer_review'));
+});
+
+test('a changed path with a segment too long to check counts as a UI change, also when it is too long only in NFC', async () => {
+  const long = q.create(siteTask(0))!; await startCoder(); await finishCoder(long);
+  runner.checksEnded(long.id, H1, true, { files: ['src/a.ts', `src/${'a'.repeat(DIFF_SEGMENT_MAX_CHARS + 1)}.ts`] }); await q.tick();
+  assert.ok(stepNames(long.id).includes('designer_review'));
+  const nfc = q.create(siteTask(1))!; await q.tick(); runner.end(lastStarted().stepId, 'done', planReport()); await q.tick(); await finishCoder(nfc);
+  runner.checksEnded(nfc.id, H1, true, { files: [`src/${'क़'.repeat(128)}.ts`] }); await q.tick(); // 131 code units raw, 259 in NFC
+  assert.ok(stepNames(nfc.id).includes('designer_review'));
 });
 
 test('verifiers run in parallel after the code checks; the PR opens after both pass, with one check run per signal', async () => {

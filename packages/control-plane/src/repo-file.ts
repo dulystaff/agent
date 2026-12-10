@@ -2,7 +2,8 @@
 // set (docs/design.md, "Repos in v0.1" and "Evidence by kind of change"). Every doubt fails safe:
 //   the repo file is read at the base commit, never the head, so a change cannot rewrite the rules it is judged by;
 //   a diff that cannot be read in full is refused, never classified as smaller;
-//   the irreversible set and the risk match any spelling of a protected path, while a kind other than behaviour needs a strict match.
+//   the irreversible set and the risk match any spelling of a protected path, dot files included, while a kind other than behaviour
+//   needs a strict match, with minimatch's rule that a wildcard skips a leading dot.
 import { posix } from 'node:path';
 import { parse } from 'yaml';
 import type { ChangeKind, Sha } from '@dulystaff/contract';
@@ -29,7 +30,8 @@ export const BUILT_IN_IRREVERSIBLE: Record<'repo_file' | 'permissions_and_auth_s
     '**/fly.toml', '**/vercel.json', '**/netlify.toml', '**/wrangler.toml', '**/serverless.yml', '**/serverless.yaml', '**/Procfile', '**/render.yaml', // hosting
     '**/railway.json', '**/railway.toml', '**/firebase.json', '**/heroku.yml', '**/apprunner.yaml', '**/amplify.yml',
     '**/serverless.ts', '**/serverless.json', '**/serverless.js', '**/cloudbuild.yml', '**/cloudbuild.json', // more hosting and build
-    '**/Pulumi.yaml', '**/Pulumi.*.yaml', '**/cdk.json', '**/buildspec.yml', '**/appspec.yml', // Pulumi, AWS CDK, CodeBuild and CodeDeploy (not app.yaml: too generic)
+    '**/Pulumi.yaml', '**/Pulumi.yml', '**/Pulumi.*.yaml', '**/cdk.json', '**/buildspec.yml', '**/appspec.yml', '**/appspec.yaml', // Pulumi, AWS CDK, CodeBuild
+    '**/taskdef.json', // CodeDeploy and ECS (not app.yaml: too generic)
     '**/k8s/**', '**/kubernetes/**', '**/skaffold.yaml', '**/skaffold.yml', '**/kustomization.yaml', '**/kustomization.yml', '**/Kustomization', // Kubernetes
     // Helm: any helm or werf .helm folder, a chart's own files and folders, and charts/ at the root; a UI folder named charts elsewhere
     // is not Helm. diffFiles also marks each file under a folder whose tree holds a Chart.yaml, wherever it sits.
@@ -247,32 +249,46 @@ const cut = (p: string) => p.split('/').map((s) => s.slice(0, DIFF_SEGMENT_MAX_C
 // Dynamic programming, never backtracking. Braces expand first (at most REPO_GLOB_MAX_EXPANSIONS patterns). A pattern and a path are
 // lists of segments: `**` takes zero or more whole segments (one or more at the end, as in minimatch, so `a/**` does not take `a`);
 // any other segment takes one path segment, through a table over its tokens (a literal, `?`, `*` or a class) and that segment's
-// characters. One pattern costs at most (pattern segments + 1) x (path segments + 1) cells plus, for each segment cell, tokens x
-// characters: at the caps under 128 x 512 + 65 x 257, about 82,000 steps (a lower-cased spelling can be up to twice as long). No case
-// is exponential. Unlike minimatch, `*`, `?` and `**` take a leading dot like any other character: that matches more, never less,
-// which fails safe for the irreversible set. Case counts the same on every platform, as the matcher does not ask the platform
-// (path.matchesGlob ignored case in wildcard segments on macOS); the wide match adds the lower-case spellings itself.
+// characters. Each class is built once, with its glob, into a regular-expression character class, so testing one character costs
+// about one step whatever the class's length. One pattern costs at most (pattern segments + 1) x (path segments + 1) cells plus, for
+// each segment cell, tokens x characters such steps: at the caps under 128 x 512 + 65 x 257, about 82,000 (a lower-cased spelling can
+// be up to twice as long). No case is exponential.
+// Dots: in strict mode (dot false) a wildcard or class at a segment's start, or a `**`, does not take a leading dot, as in minimatch;
+// an explicit dot, or a one-character class such as [.], does. It serves whatever would ask for less: the docs and dependency kinds,
+// and whether a moved test still sits in the test paths. Wide mode (dot true) takes a leading dot like any other character, for
+// whatever asks for more: the irreversible set, the risk fields, tests removed and the queue's UI flag. Case counts the same on every
+// platform, as the matcher does not ask the platform (path.matchesGlob ignored case in wildcard segments on macOS); the wide match
+// adds the lower-case spellings itself.
 type Token = null | ((ch: string) => boolean); // null is `*`
-type Segment = string | Token[]; // `**`, a literal segment, or tokens
+interface Wild { tokens: Token[]; dotFirst: boolean } // a segment with wildcards; dotFirst: it starts with an explicit dot
+type Segment = string | Wild; // `**`, a literal segment, or a segment with wildcards
+// A class, parsed once into a regular-expression character class. A range out of order takes nothing, and a class left with nothing
+// takes nothing even when negated, as in minimatch.
 function classOf(body: string): (ch: string) => boolean {
   const not = body[0] === '!' || body[0] === '^'; const b = not ? body.slice(1) : body;
-  const has = (ch: string) => {
-    for (let i = 0; i < b.length; i++) {
-      if (b[i + 1] === '-' && i + 2 < b.length) { if (b[i]! <= ch && ch <= b[i + 2]!) return true; i += 2; } else if (b[i] === ch) return true;
-    }
-    return false;
-  };
-  return not ? (ch) => b !== '' && !has(ch) : has;
+  const esc = (c: string) => c.replace(/[\\\]^-]/, '\\$&');
+  let set = '';
+  for (let i = 0; i < b.length; i++) {
+    if (b[i + 1] === '-' && i + 2 < b.length) { if (b[i]! <= b[i + 2]!) set += `${esc(b[i]!)}-${esc(b[i + 2]!)}`; i += 2; } else set += esc(b[i]!);
+  }
+  if (set === '') return () => false;
+  const re = new RegExp(`[${not ? '^' : ''}${set}]`);
+  return (ch) => re.test(ch);
 }
 function segmentOf(s: string): Segment {
   if (s === '**' || !/[*?[]/.test(s)) return s;
-  const tokens: Token[] = [];
+  const tokens: Token[] = []; let dotFirst = false;
+  const literal = (c: string) => { if (tokens.length === 0) dotFirst = c === '.'; tokens.push((ch) => ch === c); };
   for (let i = 0; i < s.length; i++) {
     const c = s[i]!; const end = c === '[' ? s.indexOf(']', i + 2) : -1; // a ] first in a class is one of its characters
     if (c === '*') { if (tokens.at(-1) !== null) tokens.push(null); } else if (c === '?') tokens.push(() => true);
-    else if (end > 0) { tokens.push(classOf(s.slice(i + 1, end))); i = end; } else tokens.push((ch) => ch === c);
+    else if (end > 0) {
+      const body = s.slice(i + 1, end); const one = /^([^!^])(?:-\1)?$/.exec(body); // a class of one character is that character, as in minimatch
+      if (one) literal(one[1]!); else tokens.push(classOf(body));
+      i = end;
+    } else literal(c);
   }
-  return tokens;
+  return { tokens, dotFirst };
 }
 function segmentHit(tokens: Token[], s: string): boolean {
   if (!tokens.includes(null)) return tokens.length === s.length && tokens.every((t, k) => t !== null && t(s[k]!)); // no star: one character each
@@ -286,66 +302,79 @@ function segmentHit(tokens: Token[], s: string): boolean {
   }
   return row[s.length] === 1;
 }
-function patternHit(segments: Segment[], parts: string[], seen: Memo['segmentHits']): boolean {
+function patternHit(segments: Segment[], parts: string[], tables: Memo['tables'], dot: boolean): boolean {
   const fixed = segments.filter((s) => s !== '**').length + (segments.at(-1) === '**' ? 1 : 0); // each takes one path segment, a final ** one or more
   if (segments.includes('**') ? fixed > parts.length : fixed !== parts.length) return false;
+  const hidden = (j: number) => !dot && parts[j]!.startsWith('.'); // a leading dot, which strict mode's wildcards and ** do not take
   let reach = new Uint8Array(parts.length + 1); reach[0] = 1; // reach[j]: the segments so far take the first j path segments
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!; const next = new Uint8Array(parts.length + 1); let any = 0;
     if (seg === '**') {
-      const last = i === segments.length - 1;
-      for (let j = 0; j <= parts.length; j++) { const before = any; any |= reach[j]!; next[j] = last ? before : any; }
+      const last = i === segments.length - 1; let carry = 0; // carry: a start k <= j from which ** can take the path segments k to j - 1
+      for (let j = 0; j <= parts.length; j++) {
+        const before = carry; carry |= reach[j]!; next[j] = last ? before : carry; any |= next[j]!;
+        if (j < parts.length && hidden(j)) carry = 0;
+      }
     } else {
-      for (let j = 0; j < parts.length; j++) if (reach[j] && (typeof seg === 'string' ? seg === parts[j] : once(seen, seg, parts[j]!))) { next[j + 1] = 1; any = 1; }
+      for (let j = 0; j < parts.length; j++) {
+        if (reach[j] && (typeof seg === 'string' ? seg === parts[j] : (seg.dotFirst || !hidden(j)) && once(tables, seg.tokens, parts[j]!))) { next[j + 1] = 1; any = 1; }
+      }
     }
     if (!any) return false;
     reach = next;
   }
   return reach[parts.length] === 1;
 }
-// A glob segment against a path segment, once per classify call: the patterns braces expand to share most of their segments.
-function once(seen: Memo['segmentHits'], seg: Token[], part: string): boolean {
-  let parts = seen.get(seg); if (parts === undefined) seen.set(seg, (parts = new Map()));
-  let hit = parts.get(part); if (hit === undefined) parts.set(part, (hit = segmentHit(seg, part)));
+// A glob segment's table against a path segment, once per classify call: the patterns braces expand to share most of their segments.
+function once(tables: Memo['tables'], tokens: Token[], part: string): boolean {
+  let parts = tables.get(tokens); if (parts === undefined) tables.set(tokens, (parts = new Map()));
+  let hit = parts.get(part); if (hit === undefined) parts.set(part, (hit = segmentHit(tokens, part)));
   return hit;
 }
 
-// One match per pair of path form and glob in a classify call: a rename, the strict match inside the wide one, the kind's own checks
-// and a glob listed under two keys would otherwise ask for the same pair again. Each glob's patterns, and each segment, compile once.
+// One match per path form, glob and mode in a classify call: a rename, the strict match inside the wide one, the kind's own checks
+// and a glob listed under two keys would otherwise ask for the same one again. hits has one map per mode. tables needs none: it holds
+// a segment's tokens against a path segment, which the mode cannot change, since the mode's dot rule is applied before it is read.
+// Each glob's patterns, and each segment, compile once.
 interface Memo {
-  hits: Map<string, Map<string, boolean>>; patterns: Map<string, Segment[][]>; segments: Map<string, Segment>; segmentHits: Map<Token[], Map<string, boolean>>;
+  hits: [strict: Map<string, Map<string, boolean>>, wide: Map<string, Map<string, boolean>>];
+  patterns: Map<string, Segment[][]>; segments: Map<string, Segment>; tables: Map<Token[], Map<string, boolean>>;
 }
-const newMemo = (): Memo => ({ hits: new Map(), patterns: new Map(), segments: new Map(), segmentHits: new Map() });
+const newMemo = (): Memo => ({ hits: [new Map(), new Map()], patterns: new Map(), segments: new Map(), tables: new Map() });
 // An object, so a test can count the calls.
 export const globMatcher = {
-  match(path: string, glob: string, memo: Memo = newMemo()): boolean {
+  match(path: string, glob: string, dot = false, memo: Memo = newMemo()): boolean {
     const segmentOnce = (s: string) => { let seg = memo.segments.get(s); if (seg === undefined) memo.segments.set(s, (seg = segmentOf(s))); return seg; };
     let patterns = memo.patterns.get(glob);
     if (patterns === undefined) memo.patterns.set(glob, (patterns = expand(glob).map((p) => p.split('/').map(segmentOnce))));
     const parts = path.split('/');
-    return patterns.some((segments) => patternHit(segments, parts, memo.segmentHits));
+    return patterns.some((segments) => patternHit(segments, parts, memo.tables, dot));
   },
 };
-function globHit(memo: Memo, form: string, glob: string): boolean {
-  let forms = memo.hits.get(glob); if (forms === undefined) memo.hits.set(glob, (forms = new Map()));
-  let hit = forms.get(form); if (hit === undefined) forms.set(form, (hit = globMatcher.match(form, glob, memo)));
+function globHit(memo: Memo, form: string, glob: string, dot: boolean): boolean {
+  const byGlob = memo.hits[dot ? 1 : 0];
+  let forms = byGlob.get(glob); if (forms === undefined) byGlob.set(glob, (forms = new Map()));
+  let hit = forms.get(form); if (hit === undefined) forms.set(form, (hit = globMatcher.match(form, glob, dot, memo)));
   return hit;
 }
-const strictly = (memo: Memo, p: string, globs: string[]) => globs.some((g) => globHit(memo, p, g));
+const strictly = (memo: Memo, p: string, globs: string[], dot: boolean) => globs.some((g) => globHit(memo, p, g, dot));
 
-// The strict match the kind uses: the path as GitHub lists it, case and all, in NFC. `*.md` matches only the top level.
-export const matches = (path: string, globs: string[]): boolean => strictly(newMemo(), cut(nfc(path)), globs.map(nfc));
+// The strict match: the path as GitHub lists it, case and all, in NFC, with minimatch's dot rule unless dot is true. `*.md` matches
+// only the top level.
+export const matches = (path: string, globs: string[], dot = false): boolean => strictly(newMemo(), cut(nfc(path)), globs.map(nfc), dot);
+// A path too long to check, as classify counts it ("a file path too long to check").
+export const pathTooLong = (path: string): boolean => tooLong(nfc(path));
 
 // The wide match the irreversible set and the risk use, for a path and globs already in NFC. It always covers the strict match, and
 // adds every spelling that could be the protected path: any case, \ as a separator, . and .. resolved (and not), and the path as a
-// folder, so a submodule or a symlink standing where a protected folder goes counts. A dot file needs no spelling of its own, since the
-// matcher's wildcards take a leading dot. Matching more only asks the owner more often.
+// folder, so a submodule or a symlink standing where a protected folder goes counts. A dot file needs no spelling of its own: wide
+// mode's wildcards take a leading dot. Matching more only asks the owner more often.
 function touches(memo: Memo, p: string, globs: string[]): boolean {
-  if (strictly(memo, p, globs)) return true;
+  if (strictly(memo, p, globs, true)) return true;
   const l = p.toLowerCase().replaceAll('\\', '/');
   const n = posix.normalize(l).replace(/^(?:\.{1,2}\/|\/)+/, '');
   const forms = [...new Set([l, n, `${n}/x`])];
-  return globs.some((g) => { const lower = g.toLowerCase(); return forms.some((form) => globHit(memo, form, lower)); });
+  return globs.some((g) => { const lower = g.toLowerCase(); return forms.some((form) => globHit(memo, form, lower, true)); });
 }
 
 export type RiskField = 'migration' | 'repo_file' | 'auth' | 'dependency' | 'ui' | 'tests_changed' | 'tests_removed';
@@ -382,8 +411,8 @@ export function classify(files: DiffFile[], rf: RepoFile, refactor: boolean, clo
     if (clock.now() - start > CLASSIFY_BUDGET_MS) { whole = false; irreversible.add('unchecked'); why.push(`${line}: ${REASON.unchecked}`); continue; }
     const normal = pathsOf(f).map(nfc); const unreadable = normal.some(tooLong); const paths = normal.map(cut);
     whole &&= !unreadable;
-    docs &&= paths.every((p) => pathOk(p) && strictly(memo, p, docsGlobs));
-    dependency &&= paths.every((p) => pathOk(p) && strictly(memo, p, deps));
+    docs &&= paths.every((p) => pathOk(p) && strictly(memo, p, docsGlobs, false));
+    dependency &&= paths.every((p) => pathOk(p) && strictly(memo, p, deps, false));
     const hit = (globs: string[]) => paths.some((p) => touches(memo, p, globs));
     const on = IRREVERSIBLE.filter((i) => (i === 'links_and_submodules' ? f.link : i === 'path_unreadable' ? unreadable : i === 'unchecked' ? false
       : i === 'ci_and_deploy' ? f.chart || hit(globsOf[i]) : hit(globsOf[i])));
@@ -392,7 +421,7 @@ export function classify(files: DiffFile[], rf: RepoFile, refactor: boolean, clo
     if (hit(ui)) risk.add('ui');
     if (hit(tests)) risk.add('tests_changed');
     // A test removed, or moved where the test paths (strictly) do not reach, is a test gone: 0 is the path, 1 the old path.
-    const gone = f.status === 'removed' ? 0 : f.status === 'renamed' && paths.length === 2 && !strictly(memo, paths[0]!, tests) ? 1 : -1;
+    const gone = f.status === 'removed' ? 0 : f.status === 'renamed' && paths.length === 2 && !strictly(memo, paths[0]!, tests, false) ? 1 : -1;
     if (gone >= 0 && touches(memo, paths[gone]!, tests)) testsRemoved.push(pathsOf(f)[gone]!);
     if (on.length > 0) why.push(`${line}: ${on.map((i) => REASON[i]).join('; ')}`);
   }

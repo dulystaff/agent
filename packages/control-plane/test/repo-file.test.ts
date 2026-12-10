@@ -222,6 +222,27 @@ test('one file costs at most 50 ms whatever its ** segments and dot segments: ev
       assert.ok(ms <= 50, `${ms.toFixed(1)} ms: ${glob(0)}`); assert.ok(c.irreversible.includes('migration'), glob(0)); // each glob takes the path now
     }
   }
+  // a long negated class, 64 globs, on a renamed file with two 255-character names: 85 to 90 ms a file when each test scanned the class
+  const r = repoFile((i) => `**/*[!${String.fromCharCode(0x4e00 + i)}${'Q'.repeat(116)}]*/C`);
+  const two = (c: string, i: number) => `${c.repeat(255)}/${c.repeat(249)}${String(i).padStart(6, '0')}`;
+  for (let i = 0; i < 3; i++) { const { ms } = timed(r, moved(two('A', i), two('B', i))); assert.ok(ms <= 50, `${ms.toFixed(1)} ms: a long class`); }
+});
+
+test('dot files do not loosen the kind: a wildcard or ** in a docs or dependency glob skips a leading dot, while the irreversible set and the risk fields take it', () => {
+  for (const p of ['docs/.vitepress/config.ts', 'docs/.vitepress/theme/index.ts', 'docs/.storybook/main.js', 'docs/.eslintrc.cjs']) { // docs kind skips the verifiers
+    const c = classify([f(p)], rf, false); assert.equal(c.kind, 'behaviour', p); assert.deepEqual(c.irreversible, [], p);
+  }
+  for (const p of ['docs/.env', 'docs/.npmrc']) { const c = classify([f(p)], rf, false); assert.equal(c.kind, 'behaviour', p); assert.deepEqual(c.irreversible, ['secrets'], p); }
+  assert.equal(classify([f('docs/.vitepress/config.ts')], only('docs', 'docs/.vitepress/**'), false).kind, 'docs'); // an explicit dot still matches
+  assert.equal(classify([f('.config/package.json')], only('manifests', '**/package.json'), false).kind, 'behaviour');
+  assert.equal(classify([f('tools/package.json')], only('manifests', '**/package.json'), false).kind, 'dependency');
+  assert.ok(classify([f('test/.fixtures/a.json')], rf, false).risk.includes('tests_changed'));
+  assert.ok(classify([f('web/.storybook/preview.js')], rf, false).ui);
+  assert.deepEqual(classify([f('test/.old/a.test.ts', 'removed')], rf, false).testsRemoved, ['test/.old/a.test.ts']);
+  assert.deepEqual(classify([moved('test/a.test.ts', 'test/.old/a.test.ts')], rf, false).testsRemoved, ['test/a.test.ts']); // where the test paths do not strictly reach
+  assert.deepEqual(classify([f('migrations/.0042.sql')], rf, false).irreversible, ['migration']);
+  // the spelling as listed is matched wide too: lower-cased, .A would fail [!a], so only the listed spelling with its dot taken matches
+  assert.deepEqual(classify([f('migrations/.A')], only('migrations', 'migrations/*[!a]'), false).irreversible, ['migration']);
 });
 
 test('the matcher follows minimatch where a glob can say it: ** at the end takes a segment, a brace group with no comma or after $ is text', () => {
@@ -231,7 +252,14 @@ test('the matcher follows minimatch where a glob can say it: ** at the end takes
   assert.equal(matches('x${a,b}', ['x${a,b}']), true); assert.equal(matches('x$a', ['x${a,b}']), false); assert.equal(matches('xa', ['x{a,b}']), true);
   assert.equal(matches('a-', ['[a-]?']), true); assert.equal(matches('-', ['[-a]']), true); assert.equal(matches('b', ['[z-a]']), false); assert.equal(matches('b', ['[!a]']), true);
   assert.equal(matches('x', ['[!]']), false); assert.equal(matches('ab', ['?']), false); assert.equal(matches('docs/ab.md', ['docs/?.md']), false); // as minimatch
-  assert.equal(matches('.env', ['*']), true); assert.equal(matches('a/.x/b', ['a/**/b']), true); assert.equal(matches('.x', ['?x']), true); // dots: more, never less
+  // dots: the strict mode keeps minimatch's rule (a wildcard or ** at a segment's start skips a leading dot; an explicit dot, or a
+  // one-character class, takes it); the wide mode takes it
+  for (const [p, g, strict] of [['.env', '*', false], ['a/.x/b', 'a/**/b', false], ['.x', '?x', false], ['.env', '[!a]env', false], ['.env', '[.a]env', false],
+    ['.env', '*.env', false], ['.a/b', '**/b', false], ['.env', '[.]env', true], ['.env', '[.-.]env', true], ['.env', '.*', true], ['a/.b/c', '**/.b/**', true],
+    ['.env', '{.env,x}', true], ['x.y', 'x?y', true]] as const) {
+    assert.equal(matches(p, [g]), strict, `${p} ~ ${g}`); assert.equal(matches(p, [g], true), true, `${p} ~ ${g}, wide`);
+  }
+  assert.equal(matches('b', ['[z-ab]']), true); assert.equal(matches('b', ['[!z-a]']), false); assert.equal(matches('c', ['[!z-ab]']), true); // an out-of-order range takes nothing
   for (const g of ['{a}/x', 'x${a,b}']) parseRepoFile(withMigrations(g)); // both stand in a repo file, as text
 });
 
@@ -241,7 +269,8 @@ const TABLE_GLOBS = ['{src,lib}/**/*.{test,spec}.{ts,js}', '{a,b}/{c,d}/{e,f}/{g
   'migrations/*{.sql,.js}', 'config/app{.json,.yml}', 'migrations/**', 'src/auth/*{.ts,.js}', '.env{,.local}', 'config/secrets{.json,.yml}', 'db/schema{.sql,.rb}',
   'src/[.]env', 'src/\\.env', 'src/@(.env|x)', '{.github,ci}/**', 'db/*.sql', '**/migrations/**', 'src/auth/**/*.{ts,js}', 'src/auth/**/*@(.ts|.js)', '*.md', 'docs/?.md',
   'migrations/auth/**', '**/auth/**', 'deps/**', 'test/**', 'web/**', 'docs/**', 'package.json', 'package-lock.json', 'src/auth/**',
-  '**/*{A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P}*/**/*.A*/**/.B*/**/*.SQL', '**/*{A,B}*/**/*{E,F}*/**/*{I,J}*/**/*{K,L}*/**/*.SQL', '{a}/x', 'x${a,b}'];
+  '**/*{A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P}*/**/*.A*/**/.B*/**/*.SQL', '**/*{A,B}*/**/*{E,F}*/**/*{I,J}*/**/*{K,L}*/**/*.SQL', '{a}/x', 'x${a,b}',
+  'docs/.vitepress/**', '**/package.json', '.*/**', '[.]env', '[.a]env', '?env', '[!a]env', '*.env', 'docs/*', 'docs/*/**', 'test/*/**']; // the last line: dots and the kind
 const TABLE_PATHS = ['Migrations/0042.sql', 'MIGRATIONS/0042.SQL', './migrations/0042.sql', 'src/../migrations/0042.sql', 'migrations/../src/a.ts', '/migrations/0042.sql',
   'migrations//0042.sql', 'migrations\\0042.sql', 'migrations/.0042.sql', 'migrations/.hidden/0042.sql', 'SRC/Auth/login.ts', 'src/auth/.htaccess', '.Dulystaff/Repo.yaml',
   './.dulystaff/repo.yaml', 'x/../.dulystaff/repo.yaml', 'migrations/0042.sql', 'migrations/0042.js', 'src/auth/login.ts', '.env.local', '.env', 'config/secrets.json',
@@ -250,9 +279,11 @@ const TABLE_PATHS = ['Migrations/0042.sql', 'MIGRATIONS/0042.SQL', './migrations
   'docs/github/ci.md', 'src/keyboard.ts', 'src/env.ts', 'src/components/charts/Bar.tsx', 'web/charts/line.ts', 'deploy/helm/api/templates/_helpers.tpl',
   'ops/charts/web/templates/secret.yaml', 'deploy/helm/api/values.prod.yaml', 'Charts/api/templates/x.yaml', 'deploy/kustomize/base/deployment.yaml', 'helmfile.yaml',
   'src/helm/icon.svg', 'docs/a.md', 'package.json', 'package-lock.json', 'src/a.ts', 'Docs/a.md', 'README.MD', './docs/a.md', 'docs/../src/a.ts', 'docs/./a.md', 'docs//a.md',
-  'PACKAGE.json', 'src/auth', 'migrations', '.github', 'test/a.test.ts', 'web/app.css', 'Config/App.TOML', 'docs/secrets.md', 'docs/a/b.md', 'src/a.md', '{a}/x', 'x${a,b}', 'x$a'];
+  'PACKAGE.json', 'src/auth', 'migrations', '.github', 'test/a.test.ts', 'web/app.css', 'Config/App.TOML', 'docs/secrets.md', 'docs/a/b.md', 'src/a.md', '{a}/x', 'x${a,b}', 'x$a',
+  'docs/.vitepress/config.ts', 'docs/.vitepress/theme/index.ts', 'docs/.storybook/main.js', 'docs/.eslintrc.cjs', 'docs/.env', 'docs/.npmrc', '.devcontainer/package.json',
+  '.config/package.json', 'test/.fixtures/a.json', 'test/.old/a.test.ts', 'web/.storybook/preview.js', 'aenv', '.a/b'];
 
-test('the matcher agrees with path.matchesGlob on every repo-file glob and path in these tests, except where it matches more: dots, and paths GitHub never lists', () => {
+test('the strict matcher agrees with path.matchesGlob exactly on every listed path in these tests; the wide one only adds dot files, and the irreversible set takes all it takes', () => {
   // path.matchesGlob as on Linux, on any platform: on macOS it ignores case in wildcard segments, so A to Z become caseless symbols first
   const caseless = (s: string) => s.replace(/[A-Z]/g, (c) => String.fromCharCode(0x2460 + c.charCodeAt(0) - 65));
   const was = (p: string, g: string) => posix.matchesGlob(caseless(p), caseless(g));
@@ -261,19 +292,20 @@ test('the matcher agrees with path.matchesGlob on every repo-file glob and path 
   const accepted = (g: string) => { try { parseRepoFile(withMigrations(g)); return true; } catch { return false; } };
   const globs = [...new Set([...Object.values(BUILT_IN_IRREVERSIBLE).flat(), ...Object.values(rf.paths).flat(), ...TABLE_GLOBS])].filter(accepted);
   const paths = [...new Set([...Object.values(SAMPLES), ...TABLE_PATHS])];
+  const takes = (p: string, g: string) => classify([f(p)], only('migrations', g), false).irreversible.includes('migration');
   const more: string[] = []; let same = 0;
   for (const g of globs) {
     for (const p of paths) {
-      const before = was(p, g), now = matches(p, [g]);
-      if (before === now) { same += 1; continue; }
-      if (now) { more.push(`${p} ~ ${g}`); assert.ok(!listed(p) || dotted(p), `${p} ~ ${g}: more, on a path with no dot segment`); continue; }
-      // less: only for a path GitHub never lists, which minimatch rewrote first; the irreversible set still takes it, through its resolved spelling
-      assert.ok(!listed(p), `${p} ~ ${g}: the strict match takes less`);
-      assert.ok(classify([f(p)], only('migrations', g), false).irreversible.includes('migration'), `${p} ~ ${g}: the irreversible set takes less`);
+      const before = was(p, g), strict = matches(p, [g]), wide = matches(p, [g], true);
+      if (listed(p)) { assert.equal(strict, before, `${p} ~ ${g}: the strict match`); same += 1; } // the kind's match: minimatch's, exactly
+      else if (before && !strict) assert.ok(takes(p, g), `${p} ~ ${g}: the irreversible set takes less`); // minimatch rewrote the path first
+      if (wide && !before) { more.push(`${p} ~ ${g}`); assert.ok(!listed(p) || dotted(p), `${p} ~ ${g}: more, on a path with no dot segment`); }
+      if (before && !wide) assert.ok(!listed(p) && takes(p, g), `${p} ~ ${g}: the wide match takes less`);
+      if (wide) assert.ok(takes(p, g), `${p} ~ ${g}: the irreversible set takes less than the wide match`);
     }
   }
-  assert.ok(globs.length >= 150 && paths.length >= 170 && same > 25_000, `${globs.length} globs, ${paths.length} paths, ${same} the same`);
-  assert.ok(more.length > 0);
+  assert.ok(globs.length >= 150 && paths.length >= 180 && same > 25_000, `${globs.length} globs, ${paths.length} paths, ${same} the same`);
+  assert.ok(more.some((m) => m.startsWith('docs/.vitepress/config.ts ~ docs/**')));
 });
 
 // --- matching ---
@@ -510,8 +542,8 @@ test('a name NFC makes longer, before a protected folder, is matched in full wit
 });
 
 test('no path form and glob pair is matched twice in one classify call', (t) => {
-  const real = globMatcher.match; const seen = new Map<string, number>();
-  t.mock.method(globMatcher, 'match', (p: string, g: string, c?: Parameters<typeof real>[2]) => { const k = JSON.stringify([p, g]); seen.set(k, (seen.get(k) ?? 0) + 1); return real(p, g, c); });
+  const real = globMatcher.match; const seen = new Map<string, number>(); // the key holds the flag too: a pair may be matched once strict and once wide
+  t.mock.method(globMatcher, 'match', (...a: Parameters<typeof real>) => { const k = JSON.stringify([a[0], a[1], a[2]]); seen.set(k, (seen.get(k) ?? 0) + 1); return real(...a); });
   const both: RepoFile = { ...rf, paths: { ...rf.paths, ui: ['test/**', 'web/**'], docs: ['docs/**', '*.md', 'package.json'] } }; // one glob under two keys
   classify([moved('test/a.test.ts', 'Old/A.test.ts'), f('package.json'), f('package.json', 'removed'), f('test/b.test.ts', 'removed'), moved('docs/A.md', 'docs/a.md')],
     both, false, { now: () => 0 });
@@ -572,7 +604,7 @@ const SAMPLES: Record<string, string> = {
     '**/serverless.ts': 'serverless.ts', '**/serverless.json': 'api/serverless.json', '**/serverless.js': 'serverless.js', '**/cloudbuild.yml': 'cloudbuild.yml', // round 5
     '**/cloudbuild.json': 'deploy/cloudbuild.json', '**/skaffold.yml': 'skaffold.yml', '**/Pulumi.yaml': 'infra/Pulumi.yaml', '**/Pulumi.*.yaml': 'infra/Pulumi.prod.yaml',
     '**/buildspec.yml': 'buildspec.yml', '**/appspec.yml': 'appspec.yml', '**/amplify.yml': 'amplify.yml', '**/cdk.json': 'infra/cdk.json', '**/heroku.yml': 'heroku.yml',
-    '**/apprunner.yaml': 'apprunner.yaml',
+    '**/apprunner.yaml': 'apprunner.yaml', '**/appspec.yaml': 'deploy/appspec.yaml', '**/taskdef.json': 'ecs/taskdef.json', '**/Pulumi.yml': 'infra/Pulumi.yml',
 };
 
 test('built-in irreversible paths apply whatever the repo file says, and each glob in the list is needed', () => {
