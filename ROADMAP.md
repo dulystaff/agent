@@ -8,14 +8,14 @@ Throwaway experiments on a real Mac, before any product code. No build plan unti
 
 | Spike | Proves |
 |---|---|
-| S1 | The agent runs in a macOS VM (or on a spare Mac) with Claude Code's managed settings; background sessions survive a reboot; FileVault and restart behaviour, and Apple's licence terms for macOS VMs, are documented |
-| S2 | No session can read your Claude credentials or another token |
-| S3 | The policy hook applies to every session, cannot be overridden, and blocks on failure or timeout |
-| S4 | Worktrees and a week of plan-usage signals at the default pacing |
-| S5 | Pushes from a git bundle, refused stale merges, the code checks and an evidence pack end to end, a planted bad merge reverted |
-| S6 | The GitHub loop with no open port: a label starts a task, and only your approving review on the current head counts (not the App's, not another account's, not one on an older commit) |
-| S7 | The installer with one admin prompt; update and rollback |
-| S8 | 50 synthetic issues with planted instructions steer no session; 10 outside PRs reviewed without running them |
+| [S1](spikes/S1.md) | The agent runs in a macOS VM (or on a spare Mac) with Claude Code's managed settings; background sessions survive a reboot; FileVault and restart behaviour, and Apple's licence terms for macOS VMs, are documented |
+| [S2](spikes/S2.md) | No session can read your Claude credentials or another token |
+| [S3](spikes/S3.md) | The policy hook applies to every session, cannot be overridden, and blocks on failure or timeout |
+| [S4](spikes/S4.md) | Worktrees and a week of plan-usage signals at the default pacing |
+| [S5](spikes/S5.md) | Pushes from a git bundle, refused stale merges, the code checks and an evidence pack end to end, a planted bad merge reverted |
+| [S6](spikes/S6.md) | The GitHub loop with no open port: a label starts a task, and only your approving review on the current head counts (not the App's, not another account's, not one on an older commit) |
+| [S7](spikes/S7.md) | The installer with one admin prompt; update and rollback |
+| [S8](spikes/S8.md) | 50 synthetic issues with planted instructions steer no session; 10 outside PRs reviewed without running them |
 
 **Open question.** How often the verifier catches a planted bug, and whether the second run adds catches, is not measured yet. It will be measured and published before merge on evidence ships as the default.
 
