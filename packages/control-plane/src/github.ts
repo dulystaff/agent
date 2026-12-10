@@ -106,22 +106,27 @@ export function createGitHub(deps: GitHubDeps): GitHub {
 
   const ask = (action: GuardAction) => { if (!guard.allows(action)) throw new GuardRefused(action); };
 
-  // One HTTP request, and the only place that sends one: it asks the guard first. Never throws for an HTTP status; throws GitHubError
-  // with status 0 when there is no answer.
+  // One HTTP request, and the only place that sends one: it asks the guard first. Throws GitHubError with status 0 when there is no
+  // answer, and for a redirect, which is never followed: the token would go with it, unchecked. Any other HTTP status is returned.
   async function http(method: string, path: string, bearer: string, action: GuardAction, o: { body?: unknown; ifNoneMatch?: string } = {}): Promise<Raw> {
     ask(action);
     const headers: Record<string, string> = { accept: 'application/vnd.github+json', 'x-github-api-version': API_VERSION, 'user-agent': 'dulystaff', authorization: `Bearer ${bearer}` };
     if (o.body !== undefined) headers['content-type'] = 'application/json';
     if (o.ifNoneMatch) headers['if-none-match'] = o.ifNoneMatch;
+    let res: Response; let text: string;
     try {
-      const res = await fetch(base + path, { method, headers, body: o.body === undefined ? undefined : JSON.stringify(o.body), signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS) });
-      const text = await res.text();
-      let data: unknown = null;
-      if (text !== '') { try { data = JSON.parse(text); } catch { data = text; } }
-      return { status: res.status, headers: res.headers, data };
+      res = await fetch(base + path, { method, headers, body: o.body === undefined ? undefined : JSON.stringify(o.body), redirect: 'manual', signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS) });
+      text = await res.text();
     } catch {
       throw new GitHubError(method, path, 0, null, 'got no answer (no connection, or it took too long)');
     }
+    if (res.status >= 300 && res.status < 400 && res.status !== 304) { // GitHub redirects the API calls of a renamed or moved repo
+      const repo = /^\/repos\/([^/]+\/[^/?#]+)/.exec(path)?.[1] ?? 'the repo';
+      throw new GitHubError(method, path, res.status, null, `answered ${res.status}, a redirect, which is not followed: ${repo} was renamed or moved, so update the repo name in the settings`);
+    }
+    let data: unknown = null;
+    if (text !== '') { try { data = JSON.parse(text); } catch { data = text; } }
+    return { status: res.status, headers: res.headers, data };
   }
   const okOrThrow = (method: string, path: string, r: Raw): Raw => { if (r.status >= 400) throw new GitHubError(method, path, r.status, r.data); return r; };
 
@@ -294,6 +299,20 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     if (at === null || !APP_LOOKUP_PATH.test(at)) throw new WrongCredential(`the check-run App may not call GET ${path.split('?')[0]}`);
     return path;
   };
+  // The next page of a list Otto's token reads. GitHub names a repo's own next page by the repo's id (/repositories/{id}/...), a path
+  // whose owner only a lookup could tell, so that URL is never called: the next page is the path asked for (`at`, resolved) asked again,
+  // with the link's paging query in place of its own. A link to any other path is refused.
+  function ottoNext(verb: string, route: string, at: string, path: string, link: string): string {
+    const next = new URL(link, baseUrl.origin); const lower = next.pathname.toLowerCase();
+    const rest = /^\/repos\/[^/]+\/[^/]+(\/.*)?$/.exec(at.toLowerCase());
+    const byId = /^\/repositories\/\d+(\/.*)?$/.exec(lower);
+    if (lower !== at.toLowerCase() && !(rest && byId && (byId[1] ?? '') === (rest[1] ?? ''))) {
+      throw new WrongCredential(`GitHub ${verb} ${route}: the next page it names, ${next.pathname}, is not this list`);
+    }
+    const query = new URL(base + path).searchParams;
+    for (const k of ['page', 'per_page', 'after', 'before']) { const v = next.searchParams.get(k); if (v === null) query.delete(k); else query.set(k, v); }
+    return query.size > 0 ? `${at}?${query}` : at;
+  }
 
   async function request<T>(method: string, path: string, o: RequestOptions = {}): Promise<GitHubResponse<T>> {
     const verb = method.toUpperCase(); const route = path.split('?')[0]!; const as = o.as ?? 'otto';
@@ -343,7 +362,8 @@ export function createGitHub(deps: GitHubDeps): GitHub {
       log.warn('github call failed', { method: verb, path: route, status: r.status, as });
       throw new GitHubError(verb, path, r.status, r.data);
     }
-    const etag = r.headers.get('etag'); const next = nextOf(r.headers);
+    const etag = r.headers.get('etag'); const link = nextOf(r.headers);
+    const next = link !== null && as === 'otto' ? ottoNext(verb, route, at, path, link) : link;
     if (o.etag && verb === 'GET' && etag) { // the copy kept is not the one returned, so a caller cannot change what the next 304 returns
       etags.delete(key); etags.set(key, { etag, data: structuredClone(r.data), next });
       if (etags.size > GITHUB_ETAG_CACHE_MAX) etags.delete(etags.keys().next().value!);

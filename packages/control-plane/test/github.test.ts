@@ -778,3 +778,42 @@ test('R9: a check run goes only to the repo the caller named, whatever the path 
   await gh.request('POST', '/repos/Larch-Org/shop/check-runs', { repo: 'larch-org/shop', as: 'app', write: true, body });
   assert.equal(fake.state.repos['larch-org/shop']!.checkRuns.length, 1);
 });
+
+test('R10: GitHub\'s next link by repo id is followed on the original path with only its paging query, and that URL is never called', async () => {
+  for (let n = 1; n <= 5; n++) fake.label('alex/site', n, 5, 'otto'); // the fake, like GitHub, names the next page /repositories/{id}/...
+  const first = await gh.request('GET', '/repos/alex/site/issues/events?per_page=2', { repo: 'alex/site' });
+  assert.equal(first.next, '/repos/alex/site/issues/events?per_page=2&page=2');
+  const second = await gh.request('GET', first.next!, { repo: 'alex/site' });
+  assert.equal(second.next, '/repos/alex/site/issues/events?per_page=2&page=3');
+  assert.ok(fake.calls.length === 2 && !fake.calls.some((c) => c.path.startsWith('/repositories')));
+  const id = fake.state.repos['alex/site']!.id;
+  const linked = (link: string) => { fake.route('GET', '/repos/alex/site/issues', () => ({ status: 200, body: [], headers: { link: `<${fake.url}${link}>; rel="next"` } })); };
+  linked(`/repositories/${id}/issues?state=closed&page=4&per_page=5&after=Y2&before=X1&labels=evil`); // only page, per_page, after and before are taken
+  assert.equal((await gh.request('GET', '/repos/alex/site/issues?state=all', { repo: 'alex/site' })).next, '/repos/alex/site/issues?state=all&page=4&per_page=5&after=Y2&before=X1');
+  linked('/repos/ALEX/Site/issues?page=2'); // the same path in another case
+  assert.equal((await gh.request('GET', '/repos/alex/site/issues', { repo: 'alex/site' })).next, '/repos/alex/site/issues?page=2');
+  linked(`/repositories/${id}/issues?page=5`); // a paging key the link leaves out goes too
+  assert.equal((await gh.request('GET', '/repos/alex/site/issues?after=X&page=4&state=open', { repo: 'alex/site' })).next, '/repos/alex/site/issues?page=5&state=open');
+});
+
+test('R10: a next link that is neither the same path nor /repositories/{id} with the same rest is refused, and not followed', async () => {
+  const id = fake.state.repos['alex/site']!.id;
+  for (const link of [`/repositories/${id}/pulls`, `/repositories/${id}/issues/extra`, '/repositories/abc/issues', '/repositories/1e3/issues', '/repos/alex/other/issues',
+    '/repos/larch-org/shop/issues', '/user/repos', '/repositories//issues', `/repositories/${id}`]) {
+    fake.calls.length = 0;
+    fake.route('GET', '/repos/alex/site/issues', () => ({ status: 200, body: [], headers: { link: `<${fake.url}${link}?page=2>; rel="next"` } }));
+    await assert.rejects(gh.request('GET', '/repos/alex/site/issues', { repo: 'alex/site' }), WrongCredential, link);
+    assert.equal(fake.calls.length, 1, link);
+  }
+});
+
+test('R10: a redirect is never followed: a renamed or moved repo is an error that says so, and the token goes nowhere else', async () => {
+  const to = { location: `${fake.url}/repositories/42/pulls/1` };
+  fake.failNext('GET', '/repos/alex/site', 301, { message: 'Moved Permanently', url: to.location }, to);
+  await assert.rejects(gh.request('GET', '/repos/alex/site/pulls/1', { repo: 'alex/site' }),
+    (e: unknown) => e instanceof GitHubError && e.status === 301 && e.message.includes('alex/site') && /renamed or moved/.test(e.message) && /settings/.test(e.message));
+  fake.failNext('POST', '/repos/alex/site', 307, { message: 'Temporary Redirect' }, to);
+  await assert.rejects(gh.request('POST', '/repos/alex/site/issues', { repo: 'alex/site', body: { title: 'x' } }), (e: unknown) => e instanceof GitHubError && e.status === 307);
+  assert.equal(fake.calls.length, 2); assert.ok(!fake.calls.some((c) => c.path.startsWith('/repositories')));
+  assert.equal((await read()).status, 200); // nothing else changed
+});

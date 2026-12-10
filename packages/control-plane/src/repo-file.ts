@@ -7,7 +7,7 @@ import { posix } from 'node:path';
 import { parse } from 'yaml';
 import type { ChangeKind, Sha } from '@dulystaff/contract';
 import {
-  GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, REPO_GLOB_MAX_BRACES, REPO_GLOB_MAX_CHARS, REPO_GLOB_MAX_STARS,
+  DIFF_PATH_MAX_CHARS, GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, REPO_GLOB_MAX_BRACES, REPO_GLOB_MAX_CHARS, REPO_GLOB_MAX_EXPANSIONS, REPO_GLOB_MAX_STARS,
 } from './constants.ts';
 import { GitHubError, type GitHub } from './github.ts';
 import type { PathKey, RepoFile } from './ports.ts';
@@ -19,14 +19,17 @@ export type { PathKey, RepoFile } from './ports.ts';
 export const BUILT_IN_IRREVERSIBLE: Record<'repo_file' | 'ci_and_deploy' | 'secrets', string[]> = {
   repo_file: ['.dulystaff/**'], // the whole folder, not only repo.yaml: it moves the paths the policy reads
   ci_and_deploy: [
-    '.github/**', // workflows, CODEOWNERS, dependabot: what runs, who must review, what updates itself
-    '**/Dockerfile', '**/Dockerfile.*', '**/docker-compose*', '**/compose.yaml', '**/compose.yml', // containers
+    '.github/**', 'CODEOWNERS', 'docs/CODEOWNERS', // workflows, dependabot, and CODEOWNERS wherever GitHub reads it: who must review
+    '.gitlab-ci.yml', '.circleci/**', '.buildkite/**', '**/Jenkinsfile', 'azure-pipelines.yml', '**/cloudbuild.yaml', // other CI
+    '**/Dockerfile', '**/Dockerfile.*', '**/Containerfile', '**/docker-compose*', '**/compose.yaml', '**/compose.yml', // containers
     '**/*.tf', '**/*.tfvars', // Terraform
-    '**/fly.toml', '**/vercel.json', '**/netlify.toml', // hosting
-    '**/k8s/**', '**/helm/**', // Kubernetes
+    '**/fly.toml', '**/vercel.json', '**/netlify.toml', '**/wrangler.toml', '**/serverless.yml', // hosting
+    '**/k8s/**', '**/kubernetes/**', '**/helm/**', '**/charts/**', // Kubernetes
   ],
   secrets: [
-    '**/.env*', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/id_rsa*', '**/id_ed25519*',
+    '**/.env*', '**/*.env', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/*.p8', '**/*.jks', '**/*.keystore', // keys and env files
+    '**/id_rsa*', '**/id_ed25519*', '**/id_ecdsa*', '**/id_dsa*', // SSH keys
+    '**/.npmrc', '**/.netrc', '**/.pypirc', '**/.htpasswd', '**/kubeconfig*', '**/*.tfstate', '**/*.tfstate.*', // files that hold tokens
     '**/*credentials*', '**/*credentials*/**', '**/*secret*', '**/*secret*/**',
   ],
 };
@@ -47,14 +50,27 @@ export class DiffError extends Error {
 
 const isMap = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const count = (s: string, re: RegExp) => (s.match(re) ?? []).length;
+// How many patterns the braces expand to, at most: each group multiplies by its number of alternatives (a nested group counts twice).
+function expansions(g: string): number {
+  let total = 1; const open: number[] = [];
+  for (const c of g) {
+    if (c === '{') open.push(1);
+    else if (c === ',' && open.length > 0) open[open.length - 1]! += 1;
+    else if (c === '}' && open.length > 0) total *= open.pop()!;
+  }
+  return total;
+}
 // Why a glob may not stand in the repo file, or null. GitHub lists paths with no leading / or ./ and no . or .. segment, so such a
 // glob never matches, and a protected path written that way would be switched off without a word. Every glob is matched against
-// every path of a PR, and the PR picks the paths, so a glob also stays within the limits that keep that fast.
+// every path of a PR, and the PR picks the paths, so a glob also stays within the limits that keep that fast: brace ranges and
+// extglobs are refused outright (one range took 25.7 s for one file; @(a|a) 21 times about 29 s for 299 files).
 function globProblem(g: string): string | null {
   if (g === '' || g.startsWith('/') || g.split('/').some((s) => s === '.' || s === '..')) return 'is not a glob from the repo root';
   if (g.length > REPO_GLOB_MAX_CHARS) return `is longer than ${REPO_GLOB_MAX_CHARS} characters`;
+  if (/\{[^}]*\.\./.test(g)) return 'has a range (..) in braces, which can expand to any number of patterns';
+  if (/[@?*+!]\(/.test(g)) return 'has an extglob, @( ), ?( ), *( ), +( ) or !( ), which can take exponential time on a crafted file name';
   if (count(g, /\{/g) > REPO_GLOB_MAX_BRACES) return `has more than ${REPO_GLOB_MAX_BRACES} brace groups`;
-  if (/[*+!]\(/.test(g)) return 'has a *( ), +( ) or !( ) pattern, which can take exponential time on a crafted file name';
+  if (expansions(g) > REPO_GLOB_MAX_EXPANSIONS) return `expands to more than ${REPO_GLOB_MAX_EXPANSIONS} patterns`;
   if (g.split('/').some((s) => count(s, /\*/g) > REPO_GLOB_MAX_STARS)) return `has more than ${REPO_GLOB_MAX_STARS} stars in one segment`;
   return null;
 }
@@ -119,10 +135,12 @@ export interface DiffFile { path: string; status: 'added' | 'modified' | 'remove
 const STATUS = new Map<string, DiffFile['status']>([
   ['added', 'added'], ['modified', 'modified'], ['removed', 'removed'], ['renamed', 'renamed'], ['copied', 'added'], ['changed', 'modified'], ['unchanged', 'modified'],
 ]);
+// A path as git stores it: no empty, . or .. segment (git refuses those, so GitHub never lists one), and not longer than any real repo needs.
+const pathOk = (p: unknown): p is string => typeof p === 'string' && p !== '' && p.length <= DIFF_PATH_MAX_CHARS && !/(^|\/)\.{0,2}(\/|$)/.test(p);
 function toDiffFile(f: unknown): DiffFile {
   const m = isMap(f) ? f : {} as Record<string, unknown>;
   const path = m['filename']; const status = typeof m['status'] === 'string' ? STATUS.get(m['status']) : undefined; const prev = m['previous_filename'] ?? null;
-  if (typeof path !== 'string' || path === '' || status === undefined || (prev !== null && (typeof prev !== 'string' || prev === '')) || (status === 'renamed' && prev === null)) {
+  if (!pathOk(path) || status === undefined || (prev !== null && !pathOk(prev)) || (status === 'renamed' && prev === null)) {
     throw new DiffError(`GitHub listed a changed file it did not describe in full: ${JSON.stringify(f)?.slice(0, 200)}`);
   }
   return { path, status, previousPath: prev as string | null, link: false };
@@ -140,18 +158,16 @@ async function linksAt(gh: GitHub, repo: string, sha: Sha): Promise<Set<string>>
 
 // The files changed from base to head, from the compare API, every page, each marked when it is a symlink or a submodule at the head or
 // the base. Refused (DiffError), never cut: a list as long as GitHub's compare limit (it lists the files on the first page only, at most
-// GITHUB_COMPARE_FILES_MAX, and says nothing of the rest; so more than MAX_DIFF_FILES is refused too), a file it did not describe, a
-// tree it cut short, or a next page that is not this comparison (another diff, or another repo of the same owner, with the same token).
+// GITHUB_COMPARE_FILES_MAX, and says nothing of the rest; so any larger diff is refused too), a file it did not describe, or a tree it
+// cut short. A next page that is not this comparison is refused by the client (WrongCredential), which asks this path again.
 export async function diffFiles(gh: GitHub, repo: string, base: Sha, head: Sha): Promise<DiffFile[]> {
   const what = `the diff of ${repo} ${base}...${head}`;
   if (!repoOk(repo) || !SHA.test(base) || !SHA.test(head)) throw new DiffError(`a diff is read for a repo (owner/name) between two full commit SHAs, not ${what}`);
-  const route = `/repos/${repo}/compare/${base}...${head}`;
   const out: DiffFile[] = [];
-  let path: string | null = `${route}?per_page=${GITHUB_PAGE_SIZE}`;
+  let path: string | null = `/repos/${repo}/compare/${base}...${head}?per_page=${GITHUB_PAGE_SIZE}`;
   for (let page = 1; path !== null; page++) {
     if (page > GITHUB_MAX_PAGES) throw new DiffError(`${what} has more than ${GITHUB_MAX_PAGES} pages`);
-    if (path.split('?')[0]!.toLowerCase() !== route.toLowerCase()) throw new DiffError(`GitHub's next page is not ${what}`);
-    const r: { data: unknown; next: string | null } = await gh.request('GET', path, { repo });
+    const r: { data: unknown; next: string | null } = await gh.request('GET', path, { repo }); // next: this path again, or refused there
     const files = isMap(r.data) ? r.data['files'] : undefined;
     if (page === 1 || files !== undefined) { // later pages page the commits; one that does list files is counted, never dropped
       if (!Array.isArray(files)) throw new DiffError(`GitHub sent no list of files for ${what}`);
@@ -171,16 +187,17 @@ export const matches = (path: string, globs: string[]): boolean => globs.some((g
 // The wide match the irreversible set and the risk use. It always covers the strict match, and adds every spelling that could be the
 // protected path: any case, \ as a separator, . and .. resolved (and not), dot files (which a glob's * skips), and the path as a folder,
 // so a submodule or a symlink standing where a protected folder goes counts. Matching more only asks the owner more often.
+// Each spelling and each glob form is tried once (the cost grows with every pair); the folder needs only the resolved spellings.
 const DOT = '\u0001'; // stands in for a dot that starts a segment, in the path and the glob alike
 const undot = (s: string) => s.replace(/(^|[/{,])\./g, `$1${DOT}`);
 function touches(path: string, globs: string[]): boolean {
   if (matches(path, globs)) return true;
   const p = nfc(path).toLowerCase().replaceAll('\\', '/');
   const n = posix.normalize(p).replace(/^(?:\.{1,2}\/|\/)+/, '');
-  const forms = new Set([p, n, undot(p), undot(n)].flatMap((s) => [s, `${s}/x`]));
+  const forms = [...new Set([p, undot(p), n, undot(n), `${n}/x`, `${undot(n)}/x`])];
   return globs.some((g) => {
     const lower = nfc(g).toLowerCase();
-    return [lower, undot(lower)].some((glob) => [...forms].some((form) => posix.matchesGlob(form, glob)));
+    return [...new Set([lower, undot(lower)])].some((glob) => forms.some((form) => posix.matchesGlob(form, glob)));
   });
 }
 

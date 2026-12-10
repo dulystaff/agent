@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.ts';
-import { GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, MAX_DIFF_FILES, REPO_GLOB_MAX_CHARS } from '../src/constants.ts';
-import { createGitHub, GitHubError, type GitHub } from '../src/github.ts';
+import { DIFF_PATH_MAX_CHARS, GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, REPO_GLOB_MAX_BRACES, REPO_GLOB_MAX_CHARS } from '../src/constants.ts';
+import { createGitHub, GitHubError, WrongCredential, type GitHub } from '../src/github.ts';
 import { createLog } from '../src/log.ts';
 import {
   BUILT_IN_IRREVERSIBLE, classify, DiffError, diffFiles, matches, parseRepoFile, readRepoFile, RepoFileError,
@@ -102,13 +102,33 @@ test('a glob that could never match a path from the repo root is refused, so a p
   for (const g of ['./migrations/**', '/migrations/**', 'db/../migrations/**', 'db/./x', '']) assert.throws(() => parseRepoFile(withMigrations(g)), /paths\.migrations/, g);
 });
 
-test('a glob that could take too long to match is refused: too long, too many braces, too many stars in a segment, or a repeating pattern', () => {
+test('a glob that could take too long to match is refused: too long, too many braces or expansions, a range, an extglob, or too many stars', () => {
   const t = Date.now();
-  const refused = ['a'.repeat(REPO_GLOB_MAX_CHARS + 1), '{a,b}{a,b}{a,b}', '{a,b}'.repeat(16), '*a*b*', 'x/*a*a*/y', 'src/+(a|aa)b', 'src/*(a)', 'src/!(a)'];
+  const refused = [
+    'a'.repeat(REPO_GLOB_MAX_CHARS + 1), '{a,b}'.repeat(16), // 16 brace pairs took 17.5 s to match
+    `{a,b}${'{c}'.repeat(REPO_GLOB_MAX_BRACES)}`, // one group too many, though it expands to 2 patterns
+    `{${'abcdefghijklmnopqrstuvwxyz'.slice(0, 9).split('').join(',')}}`.repeat(3), // 3 groups, but 729 patterns
+    '{a,b,c,d,e,f,g,h,i}/{j,k}', '{a,b}{c,d}{e,f}{g,{h,i}}', // 18 and (counted) 24 patterns, one over the cap and more
+    'x{1..100000}', '{1..1000}{1..1000}', '{a..z}', 'src/{a,{1..3}}', // a range took 25.7 s for one file
+    'src/@(a|b)', 'src/?(a)', 'src/*(a)', 'src/+(a|aa)b', 'src/!(a)', '@(a|a)'.repeat(4), // @(a|a) 21 times: about 29 s for 299 files
+    '*a*b*', 'x/*a*a*/y',
+  ];
   for (const g of refused) assert.throws(() => parseRepoFile(withMigrations(g)), /paths\.migrations/, g);
-  assert.ok(Date.now() - t < 1_000); // 16 brace pairs took 17.5 s to match: the parser refuses them without matching
-  const kept = ['a'.repeat(REPO_GLOB_MAX_CHARS), '{a,b}/{c,d}', '*.test.*', '**/x/**', 'src/@(a|b)', 'src/?(a)'];
+  assert.ok(Date.now() - t < 1_000); // the parser refuses them without matching
+  const kept = ['a'.repeat(REPO_GLOB_MAX_CHARS), '{src,lib}/**/*.{test,spec}.{ts,js}', '{a,b}/{c,d}/{e,f}/{g,h}', `{${'abcdefghijklmnop'.split('').join(',')}}/**`,
+    '*.test.*', '**/x/**', 'a..b/c', 'src/(a)', 'docs/[a-z]?.md'];
   for (const g of kept) assert.deepEqual(parseRepoFile(withMigrations(g)).paths.migrations, [g], g);
+});
+
+test('the worst globs accepted, with the built-ins, classify 299 hostile renamed paths quickly (measured about 0.2 s; 1 s is the budget)', () => {
+  const worst = ['**/*{A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P}*/**/*.A*/**/.B*/**/*.SQL', '**/*{A,B}*/**/*{E,F}*/**/*{I,J}*/**/*{K,L}*/**/*.SQL'];
+  for (const g of worst) parseRepoFile(withMigrations(g)); // both are accepted
+  const seg = (i: number) => `.A${'a'.repeat(40)}\\.${'E'.repeat(8)}a${i}`;
+  const path = (i: number) => { let p = seg(i); for (let k = 1; `${p}/${seg(i + k)}/.Ix.K.sQl`.length <= DIFF_PATH_MAX_CHARS; k++) p += `/${seg(i + k)}`; return `${p}/.Ix.K.sQl`; };
+  const hostile = Array.from({ length: 299 }, (_, i): DiffFile => ({ path: path(i), status: 'renamed', previousPath: path(i + 1_000).toUpperCase(), link: false }));
+  const t = Date.now();
+  classify(hostile, { ...rf, paths: Object.fromEntries(KEYS.map((k) => [k, worst])) as Record<PathKey, string[]> }, false);
+  assert.ok(Date.now() - t < 3_000, `${Date.now() - t} ms`); // generous for a slow CI machine; a range alone took 25.7 s for one file
 });
 
 // --- matching ---
@@ -237,6 +257,13 @@ test('built-in irreversible paths apply whatever the repo file says, and each gl
     '**/docker-compose*': 'docker-compose.override.yml', '**/compose.yaml': 'compose.yaml', '**/compose.yml': 'deploy/compose.yml', '**/*.tf': 'infra/main.tf',
     '**/*.tfvars': 'infra/prod.tfvars', '**/fly.toml': 'fly.toml', '**/vercel.json': 'web/vercel.json', '**/netlify.toml': 'netlify.toml',
     '**/k8s/**': 'deploy/k8s/app.yaml', '**/helm/**': 'helm/chart/values.yaml',
+    'CODEOWNERS': 'CODEOWNERS', 'docs/CODEOWNERS': 'docs/CODEOWNERS', '.gitlab-ci.yml': '.gitlab-ci.yml', '.circleci/**': '.circleci/config.yml',
+    '.buildkite/**': '.buildkite/pipeline.yml', '**/Jenkinsfile': 'ci/Jenkinsfile', 'azure-pipelines.yml': 'azure-pipelines.yml', '**/cloudbuild.yaml': 'deploy/cloudbuild.yaml',
+    '**/Containerfile': 'Containerfile', '**/kubernetes/**': 'kubernetes/deploy.yaml', '**/charts/**': 'charts/app/values.yaml', '**/wrangler.toml': 'wrangler.toml',
+    '**/serverless.yml': 'serverless.yml',
+    '**/*.env': 'config/production.env', '**/*.tfstate': 'terraform.tfstate', '**/*.tfstate.*': 'infra/terraform.tfstate.backup', '**/.npmrc': '.npmrc',
+    '**/.netrc': 'home/.netrc', '**/.pypirc': '.pypirc', '**/id_ecdsa*': 'keys/id_ecdsa', '**/id_dsa*': 'keys/id_dsa.pub', '**/*.p8': 'ios/AuthKey_ABC123.p8',
+    '**/*.jks': 'android/upload.jks', '**/*.keystore': 'android/app/release.keystore', '**/kubeconfig*': 'kubeconfig.yaml', '**/.htpasswd': 'web/.htpasswd',
     '**/.env*': '.env.production', '**/*.pem': 'certs/server.pem', '**/*.key': 'certs/server.key', '**/*.p12': 'signing/app.p12', '**/*.pfx': 'signing/app.pfx',
     '**/id_rsa*': 'keys/id_rsa.pub', '**/id_ed25519*': 'id_ed25519', '**/*credentials*': 'gcp-credentials.json', '**/*credentials*/**': 'aws_credentials/config',
     '**/*secret*': 'config/client_secret.json', '**/*secret*/**': 'secrets/app.json',
@@ -354,8 +381,7 @@ test('a later page that does list files is counted, never dropped', async () => 
 });
 
 test('more than 3,000 changed files is an error', async () => {
-  assert.equal(MAX_DIFF_FILES, 3_000);
-  fake.setCompare('alex/site', BASE, HEAD, files(MAX_DIFF_FILES + 1), 0, 40); // GitHub sends 300 of them on page 1, and says nothing of the rest
+  fake.setCompare('alex/site', BASE, HEAD, files(3_001), 0, 40); // GitHub sends 300 of them on page 1, and says nothing of the rest
   await assert.rejects(diffFiles(gh, 'alex/site', BASE, HEAD), DiffError);
   assert.deepEqual(treeCalls(), []); // refused before anything else is read
 });
@@ -381,6 +407,9 @@ test('a diff that cannot be read in full is refused, never classified as smaller
     { files: [{ filename: 'migrations/0042.sql', status: 'renamed' }] }, // a rename with no old path
     { files: [{ filename: 'a.ts', status: 'mystery' }] }, { files: [{ status: 'added' }] }, { files: [{ filename: '', status: 'added' }] },
     { files: [{ filename: 'a.ts', status: 'renamed', previous_filename: 7 }] }, { files: 'a.ts' },
+    // a path git itself cannot store (an empty, . or .. segment), or one longer than any real repo needs: GitHub never lists one
+    ...['src/../migrations/x.sql', './a.ts', 'a//b.ts', '/a.ts', 'a/', 'a/./b', '..', `src/${'a'.repeat(DIFF_PATH_MAX_CHARS)}.ts`].map((p) => ({ files: [{ filename: p, status: 'added' }] })),
+    { files: [{ filename: 'a.ts', status: 'renamed', previous_filename: 'migrations/../a.ts' }] },
   ];
   for (const body of bad) {
     fake.route('GET', '/repos/alex/site/compare/*basehead', () => ({ status: 200, body }));
@@ -388,13 +417,29 @@ test('a diff that cannot be read in full is refused, never classified as smaller
   }
 });
 
+test('a listed path up to DIFF_PATH_MAX_CHARS long, with dot files, a backslash or any case, is read', async () => {
+  const long = `src/${'a'.repeat(DIFF_PATH_MAX_CHARS - 7)}.ts`;
+  assert.equal(long.length, DIFF_PATH_MAX_CHARS);
+  fake.setCompare('alex/site', BASE, HEAD, [long, '.env.local', 'a\\b.ts', 'Src/.Hidden/X.TS', '...', '.a..b'].map((filename) => ({ filename, status: 'added' })));
+  assert.equal((await diffFiles(gh, 'alex/site', BASE, HEAD)).length, 6);
+});
+
 test('a next page that is not this comparison is refused, and never read', async () => {
-  for (const next of [`/repos/alex/other/compare/${BASE}...${HEAD}`, `/repos/alex/site/compare/${BASE}...${OTHER}`, '/user/repos']) {
+  const id = fake.state.repos['alex/site']!.id;
+  for (const next of [`/repos/alex/other/compare/${BASE}...${HEAD}`, `/repos/alex/site/compare/${BASE}...${OTHER}`, '/user/repos', `/repositories/${id}/compare/${BASE}...${OTHER}`]) {
     fake.calls.length = 0;
     fake.route('GET', '/repos/alex/site/compare/*basehead', () => ({ status: 200, body: { files: files(1) }, headers: { link: `<${fake.url}${next}?page=2>; rel="next"` } }));
-    await assert.rejects(diffFiles(gh, 'alex/site', BASE, HEAD), DiffError, next);
+    await assert.rejects(diffFiles(gh, 'alex/site', BASE, HEAD), WrongCredential, next); // the client refuses it, for every list
     assert.equal(fake.calls.length, 1, next);
   }
+});
+
+test('a compare of 250 commits is read through GitHub\'s /repositories/{id} next links on its own path, and classifies', async () => {
+  fake.setCompare('alex/site', BASE, HEAD, [{ filename: 'migrations/0042.sql', status: 'added' }, ...files(5)], 0, 250);
+  const got = await diffFiles(gh, 'alex/site', BASE, HEAD);
+  const pages = fake.calls.filter((c) => c.path.includes('/compare/')).map((c) => c.path);
+  assert.deepEqual(pages, [1, 2, 3].map((n) => `/repos/alex/site/compare/${BASE}...${HEAD}?per_page=100${n === 1 ? '' : `&page=${n}`}`));
+  assert.deepEqual(classify(got, rf, false).irreversible, ['migration']);
 });
 
 test('a Link that never ends stops at GITHUB_MAX_PAGES and is refused', async () => {

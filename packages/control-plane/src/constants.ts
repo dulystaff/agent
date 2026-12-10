@@ -27,7 +27,6 @@ export const QUESTION_DEADLINE_MIN_MS = 3_600_000; // proposed: the shortest dea
 export const QUESTION_DEADLINE_MAX_MS = 7 * DAY_MS; // proposed: the longest
 export const CAP_QUESTION_DEADLINE_MS = DAY_MS; // proposed: the deadline of the cap and direction questions the control plane asks itself
 export const PROGRESS_KEEP = 200; // progress lines kept in memory per task
-export const MAX_DIFF_FILES = 3_000;
 export const LEDGER_PAGE_DEFAULT = 50; // GET /api/ledger: the page size when `limit` is not given
 export const LEDGER_PAGE_MAX = 200; // and the most a page may hold
 
@@ -52,10 +51,14 @@ export const TERMS_MAX_BYTES = 2 * 1024 * 1024; // the most bytes of one terms p
 
 // Task 8: the repo file and the diff
 export const GITHUB_COMPARE_FILES_MAX = 300; // GitHub's compare API lists at most this many files and says nothing when it cuts the rest
+export const DIFF_PATH_MAX_CHARS = 512; // a listed path longer than this refuses the diff: matching cost grows with the length, and no real repo needs it
 // A glob in the repo file is matched against every path of a diff, and the paths come from the PR. Brace groups multiply (16 pairs
 // took 17.5 s), and three stars in one segment took 17 ms on a 255-character name (four took seconds), so a glob stays within these.
 export const REPO_GLOB_MAX_CHARS = 128;
-export const REPO_GLOB_MAX_BRACES = 2; // `{` groups in one glob
+export const REPO_GLOB_MAX_BRACES = 4; // `{` groups in one glob, so `{src,lib}/**/*.{test,spec}.{ts,js}` fits
+// Patterns the braces expand to: four groups of 15 alternatives fit in 128 characters and make 50,625. At 16, the worst glob accepted,
+// with the built-ins, classifies 299 hostile renamed paths in under 1 s (64 took just over).
+export const REPO_GLOB_MAX_EXPANSIONS = 16;
 export const REPO_GLOB_MAX_STARS = 2; // `*` in one path segment, so a `**` segment still fits
 
 // Task 11: the event stream

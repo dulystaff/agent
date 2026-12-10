@@ -15,6 +15,7 @@
 // What it sends: ETag (a matching If-None-Match gets 304), x-ratelimit-* (they never count down: set them with setRateLimit),
 //   and github-authentication-token-expiration for Otto's token once setTokenEnd has been called. Paged routes (per_page, page) send a
 //   Link header with rel="next", "last", "prev" and "first" when there is more than one page; a client must follow rel="next".
+//   On a repo's own routes the links name the repo by id (/repositories/{id}/...), as GitHub's do; the fake serves no such route.
 //   Compare pages its commits, as GitHub does: the files come on the first page only, at most GITHUB_COMPARE_FILES_MAX of them, and
 //   the rest are cut with no word. A tree (setTree) is the whole tree with ?recursive=1, and only the top level without it.
 // What it records: every call, in `calls`, with the credential it carried. `path` includes the query string. The array is plain:
@@ -67,6 +68,7 @@ export interface FakeFile { filename: string; status: string; previous_filename?
 // An entry of a commit's tree as GitHub's trees API lists it: mode 100644 a file, 100755 an executable, 120000 a symlink, 160000 a submodule.
 export interface FakeTreeEntry { path: string; mode: string }
 export interface FakeRepo {
+  id: number; // GitHub's repo id: the fake names a repo's next pages /repositories/{id}/..., as GitHub does
   fullName: string; private: boolean; installation: number | null; defaultBranch: string;
   push: boolean; // Otto can push (GET /user/repos says so)
   accessible: boolean; // false after removeCollaborator: Otto gets 404 and the repo leaves GET /user/repos
@@ -175,7 +177,13 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   const paged = (req: FakeRequest, list: unknown[], wrap: (items: unknown[]) => unknown = (items) => items): FakeResponse => {
     const per = Math.min(100, Number(req.query['per_page']) || 30); const at = Math.max(1, Number(req.query['page']) || 1);
     const last = Math.max(1, Math.ceil(list.length / per));
-    const to = (n: number) => { const u = new URL(req.path, 'http://fake'); u.searchParams.set('page', String(n)); return `<${url()}${u.pathname}${u.search}>`; };
+    // A repo's own pages are named by its id, as GitHub names them: /repos/{owner}/{repo}/x becomes /repositories/{id}/x.
+    const self = /^\/repos\/([^/]+\/[^/]+)(\/.*)?$/.exec(new URL(req.path, 'http://fake').pathname);
+    const r = self ? findRepo(decodeURIComponent(self[1]!)) : undefined;
+    const to = (n: number) => {
+      const u = new URL(req.path, 'http://fake'); u.searchParams.set('page', String(n));
+      return `<${url()}${r ? `/repositories/${r.id}${self![2] ?? ''}` : u.pathname}${u.search}>`;
+    };
     const links = [
       at > 1 ? `${to(Math.min(at - 1, last))}; rel="prev"` : '', at < last ? `${to(at + 1)}; rel="next"` : '',
       at < last ? `${to(last)}; rel="last"` : '', at > 1 ? `${to(1)}; rel="first"` : '',
@@ -196,7 +204,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   const exists = (r: FakeRepo, n: number) => r.issues[n] !== undefined || r.pulls[n] !== undefined;
 
   const repoJson = (r: FakeRepo) => ({
-    id: Math.abs(createHash('sha1').update(r.fullName).digest().readInt32BE(0)), name: r.fullName.split('/')[1], full_name: r.fullName, private: r.private,
+    id: r.id, name: r.fullName.split('/')[1], full_name: r.fullName, private: r.private,
     owner: { login: ownerOf(r.fullName) }, default_branch: r.defaultBranch, permissions: { admin: false, push: r.push, pull: true },
   });
   const issueJson = (r: FakeRepo, i: FakeIssue) => ({
@@ -217,6 +225,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
 
   // --- the public helpers ---
   const newRepoState = (fullName: string, o: AddRepoOptions): FakeRepo => ({
+    id: Math.abs(createHash('sha1').update(lower(fullName)).digest().readInt32BE(0)),
     fullName, private: o.private ?? false, installation: o.installation ?? null, defaultBranch: 'main', push: o.push ?? true, accessible: true,
     protection: { checks: (o.requiredChecks ?? []).map((c) => ({ context: c.context, app_id: c.appId ?? null })), reviewRequired: o.reviewRequired ?? false },
     rules: [], branches: { main: { sha: newSha() } }, issues: {}, pulls: {}, events: [], comments: [], checkRuns: [], statuses: [], contents: {}, compares: {}, trees: {}, next: 1,

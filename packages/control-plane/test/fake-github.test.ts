@@ -142,7 +142,9 @@ test('route() adds a route that beats the stock one; :name and *name give params
 test('R7: paged routes send a Link header as GitHub does: next and last on the first page, all four in the middle, prev and first on the last', async () => {
   for (let n = 1; n <= 5; n++) fake.label(R, n, 11, 'otto');
   const at = (page: number) => otto(`/repos/${R}/issues/events?per_page=2&page=${page}`).then((r) => r.headers.get('link'));
-  const to = (page: number) => `<${fake.url}/repos/${R}/issues/events?per_page=2&page=${page}>`;
+  const id = fake.state.repos[R]!.id; // a repo's own pages are named by its id, as GitHub does
+  assert.equal((await otto(`/repos/${R}`)).body.id, id); assert.notEqual(fake.state.repos['larch-org/shop']!.id, id);
+  const to = (page: number) => `<${fake.url}/repositories/${id}/issues/events?per_page=2&page=${page}>`;
   assert.equal(await at(1), `${to(2)}; rel="next", ${to(3)}; rel="last"`);
   assert.equal(await at(2), `${to(1)}; rel="prev", ${to(3)}; rel="next", ${to(3)}; rel="last", ${to(1)}; rel="first"`);
   assert.equal(await at(3), `${to(2)}; rel="prev", ${to(1)}; rel="first"`);
