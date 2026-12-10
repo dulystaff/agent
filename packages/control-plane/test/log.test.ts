@@ -37,6 +37,37 @@ test('redact matches a secret literally, not as a pattern', () => {
   assert.equal(redact('a.c abc', ['a.c']), '[redacted] abc');
 });
 
+test('redact hides the whole of an address with a long local part', () => {
+  const long = 'a'.repeat(100) + '.' + 'b'.repeat(100);
+  assert.equal(redact(`to ${email(long)} now`, []), 'to [redacted] now');
+});
+
+// redact runs on every log line and on git's stderr, and the text can come from outside (an issue body). It must stay linear.
+const BUDGET_MS = 250;
+const hostile: [string, string][] = [
+  ['a long run of word characters and hyphens (an email local part with no @)', 'a-'.repeat(100_000)],
+  ['repeated eyJ (a JWT start with no dots)', 'eyJ'.repeat(70_000)],
+  ['dotted eyJ segments', 'eyJ.'.repeat(50_000)],
+  ['repeated local parts with @ and no domain', 'a@'.repeat(100_000)],
+  ['a dotted run', 'a.'.repeat(100_000)],
+  ['an @ and a long domain with no dot', 'a@' + 'a'.repeat(200_000)],
+  ['repeated @ and dotted domains', 'a@a.'.repeat(50_000)],
+  ['an @ and a long dotted domain with no top level part', 'x@' + 'a.'.repeat(100_000) + '1'],
+  ['an @ and a long run of hyphens and letters', 'x@' + 'a-'.repeat(100_000)],
+  ['repeated git@', 'git@'.repeat(50_000)],
+  ['repeated key headers with no end line', '-----BEGIN PRIVATE KEY-----'.repeat(7_000)],
+  ['a key header with a long label and no key words', '-----BEGIN ' + 'A '.repeat(100_000)],
+  ['repeated token prefixes', 'ghp_'.repeat(50_000)],
+];
+for (const [name, text] of hostile) {
+  test(`redact stays fast on ${name}`, () => {
+    const start = performance.now();
+    redact(text, ['CANARY-1']);
+    const ms = performance.now() - start;
+    assert.ok(ms < BUDGET_MS, `${ms.toFixed(0)} ms for ${text.length} characters, budget ${BUDGET_MS} ms`);
+  });
+}
+
 test('the log writes one JSON line per call, with the time, level and message', () => {
   const file = join(tempDir('log'), 'cp.log');
   const log = createLog(file, () => []);

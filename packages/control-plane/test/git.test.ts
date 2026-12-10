@@ -23,9 +23,10 @@ test('a repo setting that names a command to run is ignored', async () => {
   assert.equal(existsSync(marker), false);
 });
 
-test('git flushes to disk on every command', async () => {
+test('git flushes commits and refs to disk, with fsync, on every command', async () => {
   const work = await workClone((await bareRemote()).url);
-  assert.equal((await git(['config', '--get', 'core.fsync'], { cwd: work })).trim(), 'all');
+  assert.equal((await git(['config', '--get', 'core.fsync'], { cwd: work })).trim(), 'committed');
+  assert.equal((await git(['config', '--get', 'core.fsyncMethod'], { cwd: work })).trim(), 'fsync');
 });
 
 test('stdout comes back as it is, and input goes to stdin', async () => {

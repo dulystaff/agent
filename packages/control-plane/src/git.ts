@@ -15,8 +15,8 @@ export class GitError extends Error {
   }
 }
 
-// Set first on every call: no hook runs, no fsmonitor command runs, and every write is flushed to disk.
-const SETTINGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.fsync=all'];
+// Set first on every call: no hook runs, no fsmonitor command runs, and objects and refs are flushed to disk with fsync.
+const SETTINGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.fsync=committed', '-c', 'core.fsyncMethod=fsync'];
 const SAFE_PATH = /^[\w@%+=:,./-]+$/; // a key or known hosts path goes into a shell command line, so it holds no space, quote or metacharacter
 
 export interface GitOptions { cwd: string; sshKey?: string; knownHosts?: string; env?: Record<string, string>; input?: string }
