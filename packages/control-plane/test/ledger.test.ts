@@ -4,7 +4,7 @@ import type { ReceiptStatus } from '@dulystaff/contract';
 import { createBus, type BusEvent } from '../src/bus.ts';
 import { canonical, sha256hex } from '../src/canonical.ts';
 import { LEDGER_PAGE_DEFAULT, LEDGER_PAGE_MAX } from '../src/constants.ts';
-import { tx } from '../src/db.ts';
+import { afterCommit, tx } from '../src/db.ts';
 import { createLedger, type EntryKind, type ReceiptBody } from '../src/ledger.ts';
 import { fakeClock } from './helpers/clock.ts';
 import { tempDb } from './helpers/db.ts';
@@ -45,6 +45,21 @@ test('a delete on receipts fails', () => {
   ledger.append(entry()); // a trigger fires per row, so an empty table would not prove it
   assert.throws(() => db.exec('DELETE FROM receipts'), /append-only/);
   assert.equal(ledger.get(1)?.seq, 1);
+});
+
+test('a replace of an existing seq fails and leaves the row unchanged', () => {
+  // INSERT OR REPLACE deletes the old row, and that delete only fires the trigger when recursive_triggers is on.
+  const cols = '(seq, at, task, kind, status, settles, body, prev_hash, hash)';
+  const forged = `VALUES (1, 'x', NULL, 'effect', 'done', NULL, '{}', '${ZEROS}', 'forged')`;
+  for (const sql of [`INSERT OR REPLACE INTO receipts ${cols} ${forged}`, `REPLACE INTO receipts ${cols} ${forged}`,
+    `INSERT INTO receipts ${cols} ${forged} ON CONFLICT(seq) DO UPDATE SET hash = 'forged'`]) {
+    const { db, ledger } = setup();
+    ledger.append(entry());
+    const before = ledger.get(1);
+    assert.throws(() => db.exec(sql), /append-only/, sql);
+    assert.deepEqual(ledger.get(1), before, sql);
+    assert.deepEqual(ledger.verify(), { ok: true });
+  }
 });
 
 // ---- canonical JSON
@@ -293,6 +308,46 @@ test('append publishes a receipt event', () => {
   assert.equal(seen[0]!.name, 'receipt');
   assert.deepEqual(seen[0]!.data, ledger.toView(ledger.get(seq)!));
   assert.equal((seen[0]!.data as { what: string }).what, 'Merged PR #9 into main');
+});
+
+test('an append in a transaction that rolls back publishes nothing, and the next one reuses the seq alone', () => {
+  const { db, bus, ledger } = setup();
+  const seen: BusEvent[] = [];
+  bus.subscribe((e) => seen.push(e));
+  assert.throws(() => tx(db, () => { ledger.append(entry({ what: 'Merged PR #1 into main' })); throw new Error('x'); }), /x/);
+  assert.deepEqual(seen, []);
+  assert.equal(ledger.append(entry({ what: 'Merged PR #2 into main' })), 1);
+  assert.deepEqual(seen.map((e) => (e.data as { what: string }).what), ['Merged PR #2 into main']); // the site never heard of the rolled-back one
+});
+
+test('two appends in one transaction publish two events, and only after the commit', () => {
+  const { db, bus, ledger } = setup();
+  const seen: { seq: number; inTx: boolean }[] = [];
+  bus.subscribe((e) => seen.push({ seq: (e.data as { seq: number }).seq, inTx: db.isTransaction }));
+  tx(db, () => {
+    ledger.append(entry()); ledger.append(entry());
+    assert.deepEqual(seen, []); // nothing has gone out while the transaction is open
+  });
+  assert.deepEqual(seen, [{ seq: 1, inTx: false }, { seq: 2, inTx: false }]); // in order, and the commit is done
+});
+
+test('a callback that throws after the commit does not undo it, and the ones after it still run', () => {
+  const { db, bus, ledger } = setup();
+  const seen: number[] = [];
+  bus.subscribe((e) => seen.push((e.data as { seq: number }).seq));
+  const ran: string[] = [];
+  const seq = tx(db, () => {
+    const s = ledger.append(entry());
+    afterCommit(db, () => { throw new Error('a dead socket'); });
+    afterCommit(db, () => { ran.push('later'); });
+    return s;
+  });
+  assert.equal(seq, 1);
+  assert.equal(ledger.get(1)?.seq, 1); // committed
+  assert.equal(db.isTransaction, false);
+  assert.deepEqual(ran, ['later']);
+  assert.deepEqual(seen, [1]);
+  assert.deepEqual(ledger.verify(), { ok: true });
 });
 
 test('a refused append publishes nothing', () => {

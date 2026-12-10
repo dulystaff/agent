@@ -2,7 +2,7 @@ import type { Agent, DecidedBy, LedgerQuery, ReceiptStatus, ReceiptView } from '
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { LEDGER_PAGE_DEFAULT, LEDGER_PAGE_MAX } from './constants.ts';
-import { tx, type Db } from './db.ts';
+import { afterCommit, tx, type Db } from './db.ts';
 import type { Clock } from './ports.ts';
 
 export type EntryKind = 'effect' | 'decision' | 'owner' | 'step' | 'system';
@@ -59,7 +59,7 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
         insert.run(r.seq, r.at, r.task, r.kind, r.status, r.settles, body, r.prev_hash, hash);
         return { ...r, body, hash } satisfies ReceiptRow;
       });
-      bus.publish('receipt', ledger.toView(row)); // after the insert; inside a caller's transaction it is still before that one commits
+      afterCommit(db, () => bus.publish('receipt', ledger.toView(row))); // inside a caller's transaction: only once it commits
       return row.seq;
     },
     get: (seq) => byseq.get(seq) as ReceiptRow | undefined,
