@@ -2,7 +2,8 @@
 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- JSON values
 CREATE TABLE IF NOT EXISTS repos (full_name TEXT PRIMARY KEY, installation INTEGER, private INTEGER NOT NULL,  -- installation: the check-run App's, null when it is not installed there
   merge_mode TEXT NOT NULL DEFAULT 'ask', asking_after_revert INTEGER NOT NULL DEFAULT 0, clean_merges_since INTEGER NOT NULL DEFAULT 0,
-  merges_total INTEGER NOT NULL DEFAULT 0, last_green_commit TEXT, merges_stopped TEXT, events_cursor INTEGER);
+  merges_total INTEGER NOT NULL DEFAULT 0, last_green_commit TEXT, merges_stopped TEXT, events_cursor INTEGER,
+  lost_at TEXT);  -- lost_at: when Otto's account lost access to the repo; null while it can push. The row stays, so its merge state is there when access comes back
 CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, issue INTEGER, type TEXT NOT NULL, source TEXT NOT NULL,
   mode TEXT NOT NULL, text TEXT NOT NULL, request_id TEXT UNIQUE, issue_author INTEGER, title TEXT, plan TEXT, plan_hash TEXT, kind TEXT,
   state TEXT NOT NULL, stop_reason TEXT, base TEXT, branch TEXT, pr INTEGER, head TEXT, reverts_merge INTEGER,

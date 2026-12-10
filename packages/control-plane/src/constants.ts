@@ -62,3 +62,7 @@ export const SSE_BACKLOG_MAX_BYTES = 1024 * 1024; // the most bytes one stream m
 
 // Task 17: the task queue, review round 1
 export const TOOL_NAME_MAX = 100; // the longest tool name an unknown-action card takes from the runner
+
+// Task 18: polling GitHub
+export const ISSUE_TEXT_MAX_BYTES = 64 * 1024; // the most bytes of a labelled issue's title and body a task keeps
+export const POLL_FAIL_NOTICE_MS = 5 * 60_000; // proposed: a repo, or the repo list, that GitHub has not given for this long raises a notice
