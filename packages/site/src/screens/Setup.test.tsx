@@ -8,7 +8,8 @@ import { Setup } from './Setup';
 
 vi.mock('../passkey', () => ({ registerPasskey: vi.fn(), approveWithPasskey: vi.fn() }));
 
-const EXPIRED = 'This link has expired or has been used. Run the admin command on the machine for a new one.';
+const EXPIRED = 'This link has expired or has been used, or your passkey was not accepted. Run the admin command on the machine for a new link.';
+const DOWN = 'The machine did not answer. Try again in a minute.';
 beforeEach(() => { vi.mocked(registerPasskey).mockReset(); });
 afterEach(() => vi.restoreAllMocks());
 
@@ -18,22 +19,27 @@ const type = (value: string) => fireEvent.change(nameField(), { target: { value 
 const make = (value = 'Phone') => { type(value); fireEvent.click(makeButton()); };
 
 it('is a page that says what it is for, how long the link lasts, and asks for a name', () => {
-  renderWithApp(<Setup token="tok1" />, { route: '/setup#tok1' });
+  renderWithApp(<Setup token="tok1" />, { route: '/setup#token=tok1' });
   expect(screen.getByRole('heading', { level: 1, name: 'Make a passkey for this site' })).toBeTruthy();
   expect(screen.getByText('This link works once, for 15 minutes. Use the device you will approve with.')).toBeTruthy();
   expect(nameField().getAttribute('type')).toBe('text');
   expect(makeButton().textContent).toMatch(/^Make a passkey with (Face ID|Touch ID|your passkey)$/);
 });
 
+it('keeps the name to 64 characters', () => {
+  renderWithApp(<Setup token="tok1" />);
+  expect(nameField().maxLength).toBe(64);
+});
+
 it('makes a passkey with the token from the link; Sign in then leaves the link out of history', async () => {
   vi.mocked(registerPasskey).mockResolvedValue('done');
-  const { api } = renderWithApp(<Setup token="tok1" />, { route: '/setup#tok1' });
+  const { api } = renderWithApp(<Setup token="tok1" />, { route: '/setup#token=tok1' });
   make("Alex's phone");
   await waitFor(() => expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1));
   expect(vi.mocked(registerPasskey).mock.calls[0]).toEqual([api, { name: "Alex's phone", setupToken: 'tok1' }]);
   expect(await screen.findByText(/Passkey added\./)).toBeTruthy();
   expect(screen.getByText('Passkey added. Add a second one from the Passkeys page, on another device or a security key, for when this one is lost.')).toBeTruthy();
-  expect(location.hash).toBe('#tok1'); // the link stays until Sign in: the page that says "added" must stay on screen
+  expect(location.hash).toBe('#token=tok1'); // the link stays until Sign in: the page that says "added" must stay on screen
   const before = history.length;
   fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
   await waitFor(() => expect(location.pathname).toBe('/'));
@@ -45,28 +51,40 @@ it('makes a passkey with the token from the link; Sign in then leaves the link o
 it('Sign in takes the route to Today, so the shell leaves the setup page', async () => {
   vi.mocked(registerPasskey).mockResolvedValue('done');
   function Where() { return <span data-testid="route">{useRoute().name}</span>; }
-  renderWithApp(<><Where /><Setup token="tok1" /></>, { route: '/setup#tok1' });
+  renderWithApp(<><Where /><Setup token="tok1" /></>, { route: '/setup#token=tok1' });
   expect(screen.getByTestId('route').textContent).toBe('setup');
   make();
   fireEvent.click(await screen.findByRole('button', { name: 'Sign in' }));
   await waitFor(() => expect(screen.getByTestId('route').textContent).toBe('today'));
 });
 
+it('the link the installer prints, /setup#token=<token>, reaches registerPasskey as the bare token', async () => {
+  vi.mocked(registerPasskey).mockResolvedValue('done');
+  function Shell() {
+    const route = useRoute();
+    return route.name === 'setup' ? <Setup token={route.token} /> : <p>{route.name}</p>;
+  }
+  renderWithApp(<Shell />, { route: '/setup#token=tok_A-9' });
+  make();
+  await waitFor(() => expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(registerPasskey).mock.calls[0]![1]).toEqual({ name: 'Phone', setupToken: 'tok_A-9' });
+});
+
+it('sends the token it was given, unchanged', async () => {
+  vi.mocked(registerPasskey).mockResolvedValue('done');
+  renderWithApp(<Setup token="token=x" />);
+  make();
+  await waitFor(() => expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(registerPasskey).mock.calls[0]![1]).toEqual({ name: 'Phone', setupToken: 'token=x' });
+});
+
 it('once the passkey is made the form is gone: the link cannot be used twice', async () => {
   vi.mocked(registerPasskey).mockResolvedValue('done');
-  renderWithApp(<Setup token="tok1" />, { route: '/setup#tok1' });
+  renderWithApp(<Setup token="tok1" />, { route: '/setup#token=tok1' });
   make();
   await screen.findByText(/Passkey added\./);
   expect(screen.queryByRole('button', { name: /^Make a passkey with/ })).toBeNull();
   expect(screen.queryByLabelText('Name this passkey')).toBeNull();
-});
-
-it('sends the token the installer made: a "token=" in front of it, as the contract writes the link, is not part of it', async () => {
-  vi.mocked(registerPasskey).mockResolvedValue('done');
-  renderWithApp(<Setup token="token=tok1" />, { route: '/setup#token=tok1' });
-  make();
-  await waitFor(() => expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(1));
-  expect(vi.mocked(registerPasskey).mock.calls[0]![1]).toEqual({ name: 'Phone', setupToken: 'tok1' });
 });
 
 it('an expired or used link says what to do', async () => {
@@ -76,6 +94,13 @@ it('an expired or used link says what to do', async () => {
   const line = await screen.findByText(EXPIRED);
   expect(line.getAttribute('role')).toBe('alert');
   expect(makeButton().disabled).toBe(false);
+});
+it('a used link answers 422, the contract\'s proof refusal, and says the same', async () => {
+  vi.mocked(registerPasskey).mockRejectedValue(new ApiError('refused', 422));
+  renderWithApp(<Setup token="old" />);
+  make();
+  expect(await screen.findByText(EXPIRED)).toBeTruthy();
+  expect(screen.queryByText(/was not accepted\. No passkey/)).toBeNull();
 });
 it('a link the server calls stale says the same', async () => {
   vi.mocked(registerPasskey).mockResolvedValue('stale');
@@ -89,19 +114,31 @@ it('a server that opens a Face ID card instead of taking the link says the same'
   make();
   expect(await screen.findByText(EXPIRED)).toBeTruthy();
 });
-it('does not call a link expired when the machine did not answer, or the site is locked down', async () => {
-  vi.mocked(registerPasskey).mockRejectedValueOnce(new ApiError('down', 0));
+
+it.each([
+  ['no answer', new ApiError('down', 0)], ['a gateway error', new ApiError('down', 502)], ['a server error', new ApiError('server', 500)],
+])('%s: says the machine did not answer, not that the link expired, and never sends the owner to Today, which they cannot open yet', async (_, error) => {
+  vi.mocked(registerPasskey).mockRejectedValue(error);
   renderWithApp(<Setup token="tok1" />);
   make();
-  expect((await screen.findByRole('alert')).textContent).toBe('The machine does not answer. Check Today before you try again.');
+  expect((await screen.findByText(DOWN)).getAttribute('role')).toBe('alert');
   expect(screen.queryByText(EXPIRED)).toBeNull();
-  vi.mocked(registerPasskey).mockRejectedValueOnce(new ApiError('refused', 423));
-  fireEvent.click(makeButton());
+  expect(document.body.textContent).not.toMatch(/Today/);
+  expect(makeButton().disabled).toBe(false);
+});
+it('an error nobody planned for says so in plain words, and has no dead end', async () => {
+  vi.mocked(registerPasskey).mockRejectedValue(new Error('boom'));
+  renderWithApp(<Setup token="tok1" />);
+  make();
+  expect((await screen.findByRole('alert')).textContent).toBe('Something went wrong. No passkey was made. Try again.');
+  expect(document.body.textContent).not.toMatch(/Today|boom/);
+});
+it('locked down: says so and that no passkey was made', async () => {
+  vi.mocked(registerPasskey).mockRejectedValue(new ApiError('refused', 423));
+  renderWithApp(<Setup token="tok1" />);
+  make();
   expect(await screen.findByText('The site is locked down. No passkey was made.')).toBeTruthy();
   expect(screen.queryByText(EXPIRED)).toBeNull();
-  vi.mocked(registerPasskey).mockRejectedValueOnce(new ApiError('refused', 422));
-  fireEvent.click(makeButton());
-  expect(await screen.findByText('Your passkey was not accepted. No passkey was made.')).toBeTruthy();
 });
 
 it('cancelled: says no passkey was made, is not an alert, and the button works again with the same link', async () => {
@@ -169,7 +206,7 @@ it('turns the button off while the prompt is open: a second prompt would cancel 
 it('never shows or logs the token, on the page, after a failure, or after success', async () => {
   const token = 'sEcReT-t0ken_9';
   const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => {}));
-  renderWithApp(<Setup token={token} />, { route: `/setup#${token}` });
+  renderWithApp(<Setup token={token} />, { route: `/setup#token=${token}` });
   const seen = () => document.documentElement.outerHTML + [...document.querySelectorAll('input')].map((i) => i.value).join();
   expect(seen()).not.toContain(token);
   vi.mocked(registerPasskey).mockRejectedValueOnce(new ApiError('refused', 400));

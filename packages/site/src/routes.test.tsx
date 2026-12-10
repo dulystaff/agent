@@ -16,10 +16,12 @@ it.each([
 ])('%s is %o', (path, route) => expect(parseRoute(path)).toEqual(route));
 
 it.each([
-  ['/setup', '#tok_A-9', { name: 'setup', token: 'tok_A-9' }],
-  ['/setup', '#a%2Bb', { name: 'setup', token: 'a+b' }],
-  ['/setup', '#%E0%A4%A', { name: 'missing' }], // a broken escape is a missing page, not a crash
-  ['/setup', '', { name: 'missing' }], ['/setup', '#', { name: 'missing' }],
+  ['/setup', '#token=tok_A-9', { name: 'setup', token: 'tok_A-9' }],
+  ['/setup', '#token=a%2Bb', { name: 'setup', token: 'a+b' }],
+  ['/setup', '#token=%E0%A4%A', { name: 'missing' }], // a broken escape is a missing page, not a crash
+  ['/setup', '', { name: 'missing' }], ['/setup', '#', { name: 'missing' }], ['/setup', '#token=', { name: 'missing' }],
+  ['/setup', '#tok_A-9', { name: 'missing' }], // the link is #token=<token>: a bare fragment is not a setup link
+  ['/setup', '#tokens=tok_A-9', { name: 'missing' }], ['/setup', '#a#token=tok_A-9', { name: 'missing' }],
   ['/ledger', '#top', { name: 'ledger' }], // the fragment means nothing outside setup
 ])('%s with hash %s is %o', (path, hash, route) => expect(parseRoute(path, hash)).toEqual(route));
 
@@ -55,8 +57,8 @@ it('useRoute reads the address, and follows popstate and navigate', () => {
   expect(location.pathname).toBe('/ledger/2316');
   expect(screen.getByText('{"name":"ledger","seq":2316}')).toBeTruthy();
 
-  act(() => navigate('/setup#tok1'));
-  expect(location.pathname + location.hash).toBe('/setup#tok1');
+  act(() => navigate('/setup#token=tok1'));
+  expect(location.pathname + location.hash).toBe('/setup#token=tok1');
   expect(screen.getByText('{"name":"setup","token":"tok1"}')).toBeTruthy();
 });
 
@@ -68,7 +70,7 @@ it('navigate adds a history entry', () => {
 });
 
 it('navigate with replace swaps the current entry, and still tells the subscribers', () => {
-  history.replaceState(null, '', '/setup#tok1');
+  history.replaceState(null, '', '/setup#token=tok1');
   render(<Where />);
   expect(screen.getByText('{"name":"setup","token":"tok1"}')).toBeTruthy();
   const before = history.length;
