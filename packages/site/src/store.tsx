@@ -11,12 +11,13 @@ export interface AppValue {
   error?: ApiError; // the last load failed; cleared by the next good one
   stream: StreamStatus;
   reloadToday(): Promise<ApiError | undefined>; // resolves with this load's error, or undefined when it worked or a newer load took over
+  reloadSoon(): void; // reloadToday, once for every call within 250 ms of the first: a burst of reasons gives one load
   publish(event: SiteEvent): void;
   subscribe(listener: (event: SiteEvent) => void): () => void;
   setStream(status: StreamStatus): void;
 }
 
-const RELOAD_AFTER_MS = 250; // a burst of events gives one reload
+const RELOAD_AFTER_MS = 250;
 const Context = createContext<AppValue | null>(null);
 
 export function useApp(): AppValue {
@@ -52,19 +53,23 @@ export function AppProvider({ api, children }: { api: Api; children: ReactNode }
     }
   }, [api]);
 
+  const reloadSoon = useCallback(() => {
+    if (reloadTimer.current) return;
+    reloadTimer.current = setTimeout(() => {
+      reloadTimer.current = undefined;
+      void reloadToday();
+    }, RELOAD_AFTER_MS);
+  }, [reloadToday]);
+
   const publish = useCallback((event: SiteEvent) => {
     if (event.type === 'state') {
       stateEvent.current = { state: event.data, after: newest.current };
       setToday((t) => t && { ...t, state: event.data });
     }
     for (const listener of [...listeners.current]) listener(event);
-    // `state` carries the new state, `progress` is a line for the task page, `reset` has just reloaded Today.
-    if (event.type === 'state' || event.type === 'progress' || event.type === 'reset' || reloadTimer.current) return;
-    reloadTimer.current = setTimeout(() => {
-      reloadTimer.current = undefined;
-      void reloadToday();
-    }, RELOAD_AFTER_MS);
-  }, [reloadToday]);
+    // `state` carries the new state, `progress` is a line for the task page, `reset` follows a reload already asked for.
+    if (event.type !== 'state' && event.type !== 'progress' && event.type !== 'reset') reloadSoon();
+  }, [reloadSoon]);
 
   const subscribe = useCallback((listener: (event: SiteEvent) => void) => {
     listeners.current.add(listener);
@@ -76,13 +81,13 @@ export function AppProvider({ api, children }: { api: Api; children: ReactNode }
     streamNow.current = status;
     setStreamState(status);
     // A stream that drops may be an ended session or Access login: this load then fails with 401 or 403, which the shell shows.
-    if (was === 'open' && status === 'down') void reloadToday();
+    if (was === 'open' && status === 'down') reloadSoon();
     // Events were missed while it was down, so every screen starts again from the server.
     if (was === 'down' && status === 'open') {
-      void reloadToday();
+      reloadSoon(); // a drop and a return close together give one load
       publish({ type: 'reset' });
     }
-  }, [reloadToday, publish]);
+  }, [reloadSoon, publish]);
 
   useEffect(() => {
     void reloadToday();
@@ -90,8 +95,8 @@ export function AppProvider({ api, children }: { api: Api; children: ReactNode }
   useEffect(() => () => clearTimeout(reloadTimer.current), []);
 
   const value = useMemo<AppValue>(
-    () => ({ api, today, error, stream, reloadToday, publish, subscribe, setStream }),
-    [api, today, error, stream, reloadToday, publish, subscribe, setStream],
+    () => ({ api, today, error, stream, reloadToday, reloadSoon, publish, subscribe, setStream }),
+    [api, today, error, stream, reloadToday, reloadSoon, publish, subscribe, setStream],
   );
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }

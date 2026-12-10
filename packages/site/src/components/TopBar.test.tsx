@@ -256,3 +256,10 @@ it('on a phone the Passkeys link keeps a 44 px target without making the status 
   expect(css).toMatch(/\.status\{[^}]*font:400 11px\/1\.5 /); // a 16.5 px line...
   expect(css).toMatch(/\.status a\{[^}]*padding-block:14px;margin-block:-14px/); // ...and 14 px above and below: a 44.5 px target in no extra room
 });
+it('on a phone the padded Passkeys link cannot take a tap meant for Pause, Resume or Lock down', () => {
+  // The link's target reaches 14 px above its line, past the 6 px gap to the row with the stop buttons, and a later flex
+  // item paints on top. So the stop buttons paint above it, and nothing in the status line paints above them.
+  expect(css).toMatch(/\.top-in\{[^}]*gap:6px 10px/);
+  expect(css).toMatch(/\.kill\{[^}]*position:relative;z-index:1[;}]/);
+  expect(css).not.toMatch(/\.status[^{}]*\{[^}]*(z-index|position:(relative|absolute|fixed|sticky))/);
+});

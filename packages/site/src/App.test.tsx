@@ -1,30 +1,46 @@
 import type { Today } from '@dulystaff/contract';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
-import { beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import page from '../index.html?raw';
 import { ApiError } from './api';
 import { App } from './App';
+import css from './app.css?raw';
 import { connectEvents } from './events';
 import { signInWithPasskey } from './passkey';
+import { navigate } from './routes';
 import { fakeApi } from './test/fakeApi';
 import { fixtures } from './test/fixtures';
 import { grabApp, renderWithApp } from './test/render';
 
-vi.mock('./events', () => ({ connectEvents: vi.fn(() => () => {}) }));
+vi.mock('./events', () => ({ connectEvents: vi.fn() }));
 vi.mock('./passkey', async (real) => ({ ...(await real<typeof import('./passkey')>()), signInWithPasskey: vi.fn() }));
 beforeEach(() => {
-  vi.mocked(connectEvents).mockClear();
+  vi.mocked(connectEvents).mockReset().mockImplementation(() => () => {});
   vi.mocked(signInWithPasskey).mockReset();
   sessionStorage.clear();
+});
+afterEach(() => {
+  vi.restoreAllMocks(); // the spies on Date.now and Storage
+  delete (document as { visibilityState?: unknown }).visibilityState; // back to jsdom's own getter
 });
 
 const withToday = (today: () => Promise<Today>) => fakeApi({ today });
 const todayCalls = (api: { calls: { name: string }[] }) => api.calls.filter((c) => c.name === 'today').length;
 const ACCESS_LINE = 'Cloudflare Access did not let this browser in. Open the site again to sign in to Access.';
+const banner = () => document.querySelector('p.note[role="status"]')!;
 // Today answers well first, then with `then`: a session or a connection that ends while the site is open.
 function goodThen(then: () => Promise<Today>) {
   let n = 0;
   return withToday(() => (n++ === 0 ? Promise.resolve(structuredClone(fixtures.today)) : then()));
+}
+// Today answers well while `session.on`, and 401 otherwise. A sign-in turns it on, as the server's cookie does.
+function withSession(session: { on: boolean }) {
+  vi.mocked(signInWithPasskey).mockImplementation(async () => { session.on = true; return 'done'; });
+  return withToday(() => (session.on ? Promise.resolve(structuredClone(fixtures.today)) : Promise.reject(new ApiError('signed-out', 401))));
+}
+function show(state: DocumentVisibilityState) {
+  Object.defineProperty(document, 'visibilityState', { value: state, configurable: true });
+  act(() => void document.dispatchEvent(new Event('visibilitychange')));
 }
 
 it('no session: only sign-in, no top bar', async () => {
@@ -47,6 +63,28 @@ it('an Access failure reloads once, then explains', async () => {
   expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
   expect(reload).toHaveBeenCalledTimes(1);
 });
+it.each([31_000, -60_000])('the Access line stays when the page draws again with the clock moved %i ms', async (shift) => {
+  sessionStorage.setItem('dulystaff.accessReload', String(Date.now())); // this tab has just reloaded for Access
+  const reload = vi.fn();
+  renderWithApp(<App reload={reload} />, { api: withToday(() => Promise.reject(new ApiError('access', 403))) });
+  await screen.findByText(ACCESS_LINE);
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + shift);
+  act(() => navigate('/ledger')); // any new draw
+  expect(screen.getByText(ACCESS_LINE)).toBeTruthy();
+  expect(reload).not.toHaveBeenCalled();
+});
+it.each(['getItem', 'setItem'] as const)('storage that refuses %s shows the Access line instead of a blank page, and never reloads', async (method) => {
+  vi.spyOn(Storage.prototype, method).mockImplementation(() => { throw new DOMException('The operation is insecure.', 'SecurityError'); });
+  const reload = vi.fn();
+  renderWithApp(<App reload={reload} />, { api: withToday(() => Promise.reject(new ApiError('access', 403))) });
+  expect(await screen.findByText(ACCESS_LINE)).toBeTruthy();
+  expect(reload).not.toHaveBeenCalled();
+});
+it('a signed-in owner with a setup link gets no setup page: that page is for the first passkey', async () => {
+  renderWithApp(<App />, { route: '/setup#token=tok1' });
+  expect(await screen.findByRole('heading', { level: 1, name: 'No such page.' })).toBeTruthy();
+  expect(screen.queryByRole('heading', { name: 'Make a passkey for this site' })).toBeNull();
+});
 it('locked down: the locked screen, with Today read-only and only Release to press', async () => {
   renderWithApp(<App />, { api: withToday(async () => ({ ...fixtures.today, state: fixtures.stateLocked })) });
   expect(await screen.findByRole('button', { name: /^Release with/ })).toBeTruthy();
@@ -54,7 +92,7 @@ it('locked down: the locked screen, with Today read-only and only Release to pre
   expect(screen.queryByRole('navigation')).toBeNull();
   expect(screen.getAllByRole('button')).toHaveLength(1);
 });
-it.each(['/', '/new', '/ledger', '/tasks/13', '/decisions/14', '/passkeys', '/nope'])('locked down, %s shows the locked screen and nothing else', async (route) => {
+it.each(['/', '/new', '/ledger', '/tasks/13', '/decisions/14', '/passkeys', '/setup#token=tok1', '/nope'])('locked down, %s shows the locked screen and nothing else', async (route) => {
   renderWithApp(<App />, { route, api: withToday(async () => ({ ...fixtures.today, state: fixtures.stateLocked })) });
   expect(await screen.findByRole('button', { name: /^Release with/ })).toBeTruthy();
   expect(screen.getAllByRole('heading', { level: 1 }).map((h) => h.textContent)).toEqual(['Locked down.']);
@@ -95,19 +133,64 @@ it('when Otto stops answering, the last data stays and a banner says so', async 
   renderWithApp(<App />, { api: goodThen(() => Promise.reject(new ApiError('down', 0))) });
   await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
   await act(() => grabApp().reloadToday());
-  const banner = document.querySelector('p.note[role="status"]')!;
-  expect(banner.textContent).toMatch(/^Otto is not answering since \d\d:\d\d\. Trying again\.$/);
+  expect(banner().textContent).toMatch(/^Otto is not answering since \d\d:\d\d\. Trying again\.$/);
   expect(screen.getByRole('heading', { level: 1, name: fixtures.today.headline })).toBeTruthy();
 });
-it('the banner also shows while the stream is down, and leaves when it is back', async () => {
+it('the banner is a live region in a landmark, always there, empty while the stream is up', async () => {
   renderWithApp(<App />);
   await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
-  const banner = () => screen.queryByText(/is not answering since/);
-  expect(banner()).toBeNull();
+  const live = banner();
+  expect(live.closest('section')).toBe(screen.getByRole('region', { name: 'Connection' }));
+  expect(live.textContent).toBe('');
   act(() => grabApp().setStream('down'));
-  expect(banner()).toBeTruthy();
+  expect(live.textContent).toMatch(/^Otto is not answering since \d\d:\d\d\. Trying again\.$/);
   act(() => grabApp().setStream('open'));
-  await waitFor(() => expect(banner()).toBeNull());
+  await waitFor(() => expect(live.textContent).toBe(''));
+  expect(banner()).toBe(live); // the same node throughout, so a screen reader hears what arrives in it
+  expect(css).toMatch(/\.banner:empty\{padding:0;border:0;margin-block:0\}/); // empty, it takes no room and draws no box
+});
+it.each([['down', 0], ['server', 500]] as const)('with no Today and a %s failure, the page has one h1 and a way to try again', async (kind, status) => {
+  renderWithApp(<App />, { api: withToday(() => Promise.reject(new ApiError(kind, status))) });
+  expect(await screen.findByRole('button', { name: 'Try again' })).toBeTruthy();
+  expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
+  expect(banner().textContent).toMatch(kind === 'down' ? /^The agent is not answering since \d\d:\d\d\. Trying again\.$/ : /^$/);
+});
+it('opens the stream only once signed in, so a sign-in leads to a shell with no banner, and nothing asks for events while signed out', async () => {
+  const session = { on: false };
+  // As the real stream does: with no session its request answers 401, and it reports down.
+  vi.mocked(connectEvents).mockImplementation(({ onStatus }) => { onStatus(session.on ? 'open' : 'down'); return () => {}; });
+  renderWithApp(<App />, { api: withSession(session) });
+  const signIn = await screen.findByRole('button', { name: /^Sign in with/ });
+  expect(vi.mocked(connectEvents)).not.toHaveBeenCalled();
+  fireEvent.click(signIn);
+  expect(await screen.findByRole('heading', { level: 1, name: fixtures.today.headline })).toBeTruthy();
+  expect(vi.mocked(connectEvents)).toHaveBeenCalledTimes(1);
+  expect(banner().textContent).toBe('');
+});
+it('closes the stream when the session ends, and opens it again once Today loads after sign-in', async () => {
+  const close = vi.fn();
+  vi.mocked(connectEvents).mockImplementation(() => close);
+  const session = { on: true };
+  renderWithApp(<App />, { api: withSession(session) });
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
+  expect(vi.mocked(connectEvents)).toHaveBeenCalledTimes(1);
+  session.on = false;
+  await act(() => grabApp().reloadToday());
+  expect(close).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole('button', { name: /^Sign in with/ }));
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
+  expect(vi.mocked(connectEvents)).toHaveBeenCalledTimes(2);
+  expect(close).toHaveBeenCalledTimes(1);
+});
+it('a tab return and a reconnect together load Today once', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const { api } = renderWithApp(<App />);
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
+  show('visible');
+  act(() => grabApp().setStream('down'));
+  act(() => grabApp().setStream('open'));
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(todayCalls(api)).toBe(2); // the first load, and one for all three
 });
 it('connects the event stream once, to the store, and closes it on unmount', async () => {
   const close = vi.fn();
@@ -125,12 +208,15 @@ it.each([
 ] as const)('the stream going down while Today answers %s reaches the right screen', async (kind, status, find) => {
   sessionStorage.setItem('dulystaff.accessReload', String(Date.now())); // this tab has just reloaded for Access
   const reload = vi.fn();
+  const close = vi.fn();
+  vi.mocked(connectEvents).mockImplementation(() => close);
   renderWithApp(<App reload={reload} />, { api: goodThen(() => Promise.reject(new ApiError(kind, status))) });
   await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
   act(() => grabApp().setStream('down'));
   expect(await find()).toBeTruthy();
   expect(document.querySelector('header.top')).toBeNull();
   expect(reload).not.toHaveBeenCalled();
+  expect(close).toHaveBeenCalledTimes(1); // no session or no Access: the stream would only collect refusals
 });
 it('a sign-in whose session does not hold says the passkey was not accepted, and can be tried again', async () => {
   vi.mocked(signInWithPasskey).mockResolvedValue('done');
@@ -144,19 +230,11 @@ it('a sign-in whose session does not hold says the passkey was not accepted, and
 it('loads Today again when the page comes back into view, the watch for a stream that died quietly', async () => {
   const { api } = renderWithApp(<App />, { api: goodThen(() => Promise.reject(new ApiError('signed-out', 401))) });
   await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
-  const show = (state: DocumentVisibilityState) => {
-    Object.defineProperty(document, 'visibilityState', { value: state, configurable: true });
-    act(() => void document.dispatchEvent(new Event('visibilitychange')));
-  };
-  try {
-    show('hidden');
-    expect(todayCalls(api)).toBe(1);
-    show('visible');
-    expect(await screen.findByRole('button', { name: /^Sign in with/ })).toBeTruthy();
-    expect(todayCalls(api)).toBe(2);
-  } finally {
-    delete (document as { visibilityState?: unknown }).visibilityState; // back to jsdom's own getter
-  }
+  show('hidden');
+  expect(todayCalls(api)).toBe(1);
+  show('visible');
+  expect(await screen.findByRole('button', { name: /^Sign in with/ })).toBeTruthy();
+  expect(todayCalls(api)).toBe(2);
 });
 
 // ---- the page ----

@@ -1,5 +1,6 @@
-// The shell: which screen the owner sees. The gates come first, in order: a setup link, no session, an Access login that
-// ended, nothing loaded yet, lock down. Past them: the top bar, a banner while the machine does not answer, and the page.
+// The shell: which screen the owner sees. The gates come first, in order: no session (sign-in, or the setup link for the
+// first passkey), an Access login that ended, nothing loaded yet, lock down. Past them: the top bar, a banner while the
+// machine does not answer, and the page.
 import { useEffect, useState, type ReactNode } from 'react';
 import { Mark } from './components/Icons';
 import { Link } from './components/Link';
@@ -22,14 +23,21 @@ const ACCESS_RELOAD = 'dulystaff.accessReload'; // the site's one sessionStorage
 const ACCESS_RELOAD_MS = 30_000;
 // What the tab says before the agent's name. Today is the agent's name alone.
 const PLACE: Record<Route['name'], string> = {
-  today: '', new: 'New task', ledger: 'Ledger', task: 'Task', decision: 'Decision', passkeys: 'Passkeys', setup: 'Make a passkey', missing: 'No such page',
+  today: '', new: 'New task', ledger: 'Ledger', task: 'Task', decision: 'Decision', passkeys: 'Passkeys', setup: 'No such page', missing: 'No such page',
 };
 const reloadPage = () => location.reload();
 
-// A reload less than 30 s ago that Access refused again: one more would only loop.
-function reloadedForAccess(): boolean {
-  const age = Date.now() - Number(sessionStorage.getItem(ACCESS_RELOAD));
-  return age >= 0 && age < ACCESS_RELOAD_MS;
+// Whether to reload for Access now. The time is kept first, so a reload Access refuses again is not repeated within 30 s.
+// Storage that is off counts as a reload just made: the line shows, and nothing can loop.
+function mayReloadForAccess(): boolean {
+  try {
+    const age = Date.now() - Number(sessionStorage.getItem(ACCESS_RELOAD));
+    if (age >= 0 && age < ACCESS_RELOAD_MS) return false;
+    sessionStorage.setItem(ACCESS_RELOAD, String(Date.now()));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function screenFor(route: Route): ReactNode {
@@ -40,7 +48,7 @@ export function screenFor(route: Route): ReactNode {
     case 'task': return <TaskPage id={route.id} />;
     case 'decision': return <QuestionPage id={route.id} />;
     case 'passkeys': return <Passkeys />;
-    case 'setup': return <Setup token={route.token} />;
+    case 'setup': // signed in: the setup link is for the first passkey, so it is no page here
     case 'missing': return (
       <main className="page narrow">
         <h1>No such page.</h1>
@@ -51,50 +59,58 @@ export function screenFor(route: Route): ReactNode {
 }
 
 export function App({ reload = reloadPage }: { reload?: () => void }) {
-  const { today, error, stream, publish, setStream, reloadToday } = useApp();
+  const { today, error, stream, publish, setStream, reloadSoon } = useApp();
   const route = useRoute();
+  const signedOut = error?.kind === 'signed-out';
+  const accessFailed = error?.kind === 'access';
   const down = error?.kind === 'down' || stream === 'down';
   const [downSince, setDownSince] = useState<string>();
   if (down && !downSince) setDownSince(new Date().toISOString());
   if (!down && downSince) setDownSince(undefined);
+  const [accessLine, setAccessLine] = useState(false); // the reload for Access was not made: say why instead
+  if (!accessFailed && accessLine) setAccessLine(false);
+  // The stream needs a session and Access. Opened before them it only collects 401s, and its retries keep the site down.
+  const live = today !== undefined && !signedOut && !accessFailed;
 
   useEffect(() => {
-    const close = connectEvents({ onEvent: publish, onStatus: setStream });
+    if (live) return connectEvents({ onEvent: publish, onStatus: setStream });
+  }, [live, publish, setStream]);
+
+  useEffect(() => {
     // The watch for a stream that died without a word: a page that comes back into view asks again.
-    const wake = () => { if (document.visibilityState === 'visible') void reloadToday(); };
+    const wake = () => { if (document.visibilityState === 'visible') reloadSoon(); };
     document.addEventListener('visibilitychange', wake);
-    return () => {
-      close();
-      document.removeEventListener('visibilitychange', wake);
-    };
-  }, [publish, setStream, reloadToday]);
+    return () => document.removeEventListener('visibilitychange', wake);
+  }, [reloadSoon]);
 
-  // An ended Access login: a reload goes through the Access login page again. The time is kept first, so it happens once.
+  // An ended Access login: a reload goes through the Access login page again. Decided once for each failure.
   useEffect(() => {
-    if (error?.kind !== 'access' || reloadedForAccess()) return;
-    sessionStorage.setItem(ACCESS_RELOAD, String(Date.now()));
-    reload();
+    if (error?.kind !== 'access') return;
+    if (mayReloadForAccess()) reload();
+    else setAccessLine(true);
   }, [error, reload]);
 
   const name = today?.state.agentName;
-  const banner = downSince && (
-    <p className="note banner" role="status">{`${name ?? 'The agent'} is not answering since ${clock(downSince)}. Trying again.`}</p>
+  // Always in the tree, so what arrives in it is heard; empty while the machine answers.
+  const banner = (
+    <section aria-label="Connection">
+      <p className="note banner" role="status">{downSince && `${name ?? 'The agent'} is not answering since ${clock(downSince)}. Trying again.`}</p>
+    </section>
   );
 
   let place = PLACE[route.name];
   let shown: ReactNode;
-  if (route.name === 'setup') shown = screenFor(route);
-  else if (error?.kind === 'signed-out') [place, shown] = ['Sign in', <SignIn />];
-  else if (error?.kind === 'access') {
+  if (signedOut) [place, shown] = route.name === 'setup' ? ['Make a passkey', <Setup token={route.token} />] : ['Sign in', <SignIn />];
+  else if (accessFailed) {
     place = 'Sign in to Access';
-    shown = reloadedForAccess() && (
+    shown = accessLine && (
       <main className="page narrow pk">
         <div className="mark"><Mark /></div>
         <h1>Sign in to Access</h1>
         <p>Cloudflare Access did not let this browser in. Open the site again to sign in to Access.</p>
       </main>
     );
-  } else if (!today) shown = error?.kind === 'down' ? <main className="page">{banner}</main> : error && <Today />; // Today has the Try again
+  } else if (!today) shown = error && <>{banner}<Today /></>; // Today says it could not load, with Try again
   else if (today.state.lockedDown) [place, shown] = ['Locked down', <Locked />];
   else shown = <><TopBar />{banner}{screenFor(route)}</>;
 
