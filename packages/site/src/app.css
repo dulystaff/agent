@@ -97,7 +97,7 @@ select{font:400 13px/1.3 var(--mono)}
 /* ---------- top bar: the same on every screen ---------- */
 .top{position:sticky;top:0;z-index:5;background:var(--sheet);border-bottom:1px solid var(--rule)}
 .top-in{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;max-width:1200px;margin-inline:auto;
-  padding:8px max(var(--pad),env(safe-area-inset-right,0px)) 8px max(var(--pad),env(safe-area-inset-left,0px))}
+  padding:6px max(var(--pad),env(safe-area-inset-right,0px)) 6px max(var(--pad),env(safe-area-inset-left,0px))} /* a phone: 6+44+6+33+6+1 = 96 px with the status on two lines */
 .plate{display:inline-flex;align-items:center;gap:8px;color:var(--ink);font:800 17px/1 var(--sans);font-stretch:92%;text-decoration:none}
 .plate svg{width:24px;height:24px}
 .mk-stub{fill:var(--blue)} .mk-body{fill:var(--ink)}

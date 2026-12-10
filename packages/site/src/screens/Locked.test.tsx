@@ -135,11 +135,12 @@ it('Release cannot be tapped twice while the card is being opened', async () => 
   renderWithApp(<Locked />, { api });
   await screen.findByText(fixtures.today.headline);
   fireEvent.click(releaseButton());
-  expect(releaseButton().disabled).toBe(true);
+  expect(releaseButton().getAttribute('aria-disabled')).toBe('true');
+  expect(releaseButton().disabled).toBe(false); // a disabled button drops keyboard focus in the browser, so the sheet could not give it back
   fireEvent.click(releaseButton());
   expect(names(api).filter((n) => n === 'release')).toHaveLength(1);
   act(() => open({ decisionId: fixtures.releaseDecision.id }));
-  await waitFor(() => expect(releaseButton().disabled).toBe(false));
+  await waitFor(() => expect(releaseButton().getAttribute('aria-disabled')).toBeNull());
 });
 it('a Release the server refused says so, and nothing opens', async () => {
   const { api } = renderWithApp(<Locked />, { api: lockedApi({ release: () => Promise.reject(new ApiError('refused', 400)) }) });

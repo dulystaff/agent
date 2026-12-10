@@ -126,10 +126,11 @@ it('Pause cannot be pressed twice while it is on its way', async () => {
   renderWithApp(<TopBar />, { api });
   const pause = await screen.findByRole('button', { name: 'Pause' }) as HTMLButtonElement;
   fireEvent.click(pause);
-  expect(pause.disabled).toBe(true);
+  expect(pause.getAttribute('aria-disabled')).toBe('true');
+  expect(pause.disabled).toBe(false); // a disabled button drops keyboard focus in the browser, and Resume takes its place
   fireEvent.click(pause);
   act(() => done());
-  await waitFor(() => expect(pause.disabled).toBe(false));
+  await waitFor(() => expect(pause.getAttribute('aria-disabled')).toBeNull());
   expect(names(api).filter((n) => n === 'pause')).toHaveLength(1);
 });
 it('a Pause the server refused says so, loads Today again, and can be tried again', async () => {
@@ -212,7 +213,8 @@ it('Resume cannot be pressed twice while it is on its way', async () => {
   const resume = await screen.findByRole('button', { name: 'Resume' }) as HTMLButtonElement;
   fireEvent.click(resume);
   fireEvent.click(resume);
-  expect(resume.disabled).toBe(true);
+  expect(resume.getAttribute('aria-disabled')).toBe('true');
+  expect(resume.disabled).toBe(false); // a disabled button drops keyboard focus in the browser
   act(() => done());
   await waitFor(() => expect(names(api).filter((n) => n === 'today')).toHaveLength(2));
   expect(names(api).filter((n) => n === 'resume')).toHaveLength(1);
