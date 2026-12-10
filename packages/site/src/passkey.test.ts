@@ -95,6 +95,13 @@ it('keyCode: the first 6 characters of the uppercase hex SHA-256 of the credenti
   expect(await keyCode('YWJj')).toBe('BA7 816');
   expect(await keyCode(fixtures.regResponse.rawId)).toBe('EAE 75A');
 });
+// The control plane's vectors: raw credential ID bytes in hex, and the code it works out for them. Both sides must give the same.
+it.each([
+  ['000102030405060708090a0b0c0d0e0f', 'BE4 5CB'],
+  ['a1b2c3d4e5f60718293a4b5c6d7e8f90', 'D6F 99A'],
+])("keyCode: the control plane's vector %s gives %s", async (hex, code) => {
+  expect(await keyCode(Buffer.from(hex, 'hex').toString('base64url'))).toBe(code);
+});
 it('keyCode: hashes the decoded bytes, not the base64url text, and reads the url alphabet', async () => {
   const bytes = Buffer.from([0xfb, 0xff, 0xfe, 0x00, 0x3e, 0x3f]); // base64 "+//+AD4/", base64url "-__-AD4_": the characters that differ
   const rawId = bytes.toString('base64url');

@@ -5,7 +5,7 @@ import { sha256hex } from './canonical.ts';
 import type { Config } from './config.ts';
 import { CHALLENGE_MS, SITE_SESSION_MS } from './constants.ts';
 import { tx, type Db } from './db.ts';
-import type { Passkeys } from './passkeys.ts';
+import { LIVE_SESSION, type Passkeys } from './passkeys.ts';
 import type { Clock } from './ports.ts';
 
 export interface Sessions {
@@ -26,8 +26,7 @@ export function createSessions(deps: { db: Db; config: Pick<Config, 'rpId'>; pas
   const iso = (ms = clock.now()) => new Date(ms).toISOString();
   const pending = new Map<string, number>(); // challenge -> when it was made
   const insert = db.prepare('INSERT INTO sessions (cookie_hash, passkey, created_at, expires_at) VALUES (?, ?, ?, ?)');
-  const live = db.prepare(`SELECT s.id, s.passkey FROM sessions s JOIN passkeys p ON p.id = s.passkey
-    WHERE s.cookie_hash = ? AND s.ended_at IS NULL AND s.expires_at > ? AND p.revoked_at IS NULL`);
+  const live = db.prepare(`SELECT s.id, s.passkey FROM sessions s JOIN passkeys p ON p.id = s.passkey WHERE s.cookie_hash = ? AND ${LIVE_SESSION}`);
   const endOne = db.prepare('UPDATE sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL');
   const inTime = (challenge: string) => {
     const at = pending.get(challenge);
@@ -56,6 +55,9 @@ export function createSessions(deps: { db: Db; config: Pick<Config, 'rpId'>; pas
       const row = value === undefined ? undefined : live.get(sha256hex(value), iso());
       return row ? { sessionId: Number(row['id']), passkeyId: Number(row['passkey']) } : null;
     },
-    end(sessionId) { endOne.run(iso(), sessionId); },
+    end(sessionId) {
+      endOne.run(iso(), sessionId);
+      passkeys.sweep(); // a passkey this session left waiting on a card is dropped with it
+    },
   };
 }

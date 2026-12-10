@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { paths, STATUS, type AddPasskeyRequest, type Opened, type PasskeyOptionsRequest, type PasskeyView, type WebAuthnJSON } from '@dulystaff/contract';
 import {
   generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse, type AuthenticationResponseJSON, type RegistrationResponseJSON,
@@ -7,7 +7,7 @@ import { sha256hex } from './canonical.ts';
 import type { Config } from './config.ts';
 import { CHALLENGE_MS, PASSKEY_NAME_MAX, PENDING_PASSKEY_MS, SETUP_LINK_MS } from './constants.ts';
 import { getState, setState, tx, type Db } from './db.ts';
-import type { Decisions, Shows } from './decisions.ts';
+import type { DecisionRow, Decisions, Shows } from './decisions.ts';
 import { BadRequestError, HttpError, NotFoundError, ProofError, StaleError } from './errors.ts';
 import type { Ledger } from './ledger.ts';
 import type { Log } from './log.ts';
@@ -35,24 +35,40 @@ export interface Passkeys {
   verify(response: unknown, expectedChallenge: string | ((challenge: string) => boolean)): Promise<{ passkeyId: number; counter: number }>;
   recordUse(passkeyId: number, counter: number): void; // in the caller's transaction; refuses a passkey revoked since verify
   sweep(): void; // closes passkey cards that can no longer succeed; step-up calls it first, and the timers may too
+  whyDead(row: Pick<DecisionRow, 'kind' | 'action'>): string | null; // why a passkey card cannot succeed now; null when it can, or is another kind
 }
 
 const NOT_ACCEPTED = 'Face ID was not accepted for this passkey';
 const LAST = 'you cannot remove your last passkey: add another one first';
 const minutes = (ms: number) => `${ms / 60_000} minutes`;
+const WAITED = `this new passkey waited more than ${minutes(PENDING_PASSKEY_MS)}: start again from the Passkeys page`;
+const WAITING = `a passkey is already waiting for approval: approve it on Today, or wait until it expires (${minutes(PENDING_PASSKEY_MS)})`;
+const ENDED = 'the session that made this passkey has ended: start again from the Passkeys page';
+// What to say about a credential that is stored already: added, or removed (a removed one never comes back).
+const known = (row: Record<string, unknown>) => (row['revoked_at'] === null ? 'this passkey is added already' : 'this passkey was removed: make a new one on that device');
+
+// What the owner compares on the card with what their device showed: the first 6 characters of the uppercase hex SHA-256 of the new
+// credential ID's raw bytes, as "3F9 C2A". The site computes the same from the registration response's rawId.
+export function keyCode(credentialId: Uint8Array): string {
+  const h = createHash('sha256').update(credentialId).digest('hex').toUpperCase();
+  return `${h.slice(0, 3)} ${h.slice(3, 6)}`;
+}
 // A new passkey waits in its card's action: the approval's challenge covers the action's hash, so Face ID approves exactly this key.
-type AddAction = { passkey: 'add'; name: string; credentialId: string; publicKey: string; counter: number; session: number; expiresAt: string };
+type AddAction = { passkey: 'add'; name: string; keyCode: string; credentialId: string; publicKey: string; counter: number; session: number; expiresAt: string };
 type Action = AddAction | { passkey: 'remove'; id: number };
 const card = (passkeyChange: Action['passkey'], title: string, why: string, undo: string): Shows =>
   ({ title, why, undo, options: [], evidence: [], risk: [], cost: null, links: [], githubReviewNeeded: false, repo: null, pr: null, passkeyChange });
-// Control characters, and the ones that reorder text, which could make a card's title read as another name.
-const BAD_CHARS = /[\p{Cc}؜‎‏‪-‮⁦-⁩]/u;
+// Control characters, the ones that reorder text (which could make a card's title read as another name), and invisible ones.
+const BAD_CHARS = /[\p{Cc}\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/u;
 
 function checkName(v: unknown): string {
   const name = typeof v === 'string' ? v.trim() : '';
-  if (!name || name.length > PASSKEY_NAME_MAX || BAD_CHARS.test(name)) throw new BadRequestError(`a passkey needs a name of 1 to ${PASSKEY_NAME_MAX} characters, with no control characters`);
+  if (!name || name.length > PASSKEY_NAME_MAX || BAD_CHARS.test(name)) throw new BadRequestError(`a passkey needs a name of 1 to ${PASSKEY_NAME_MAX} characters, with no control or invisible characters`);
   return name;
 }
+
+// A session that still counts (sessions s JOIN passkeys p): not ended, not expired, its passkey not revoked. Shared with sessions.ts.
+export const LIVE_SESSION = 's.ended_at IS NULL AND s.expires_at > ? AND p.revoked_at IS NULL';
 
 // The library accepts crossOrigin: true when no top origin is given, so a page framed by another site is refused here. Unreadable counts as framed.
 function framed(response: unknown): boolean {
@@ -83,13 +99,20 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
   const activeById = db.prepare('SELECT * FROM passkeys WHERE id = ? AND revoked_at IS NULL');
   const active = db.prepare('SELECT * FROM passkeys WHERE revoked_at IS NULL ORDER BY id');
   const activeCount = () => Number(db.prepare('SELECT count(*) n FROM passkeys WHERE revoked_at IS NULL').get()!['n']);
-  const openCards = db.prepare("SELECT id, action FROM decisions WHERE kind = 'passkey_change' AND state = 'open' ORDER BY id");
+  const openCards = db.prepare("SELECT id, kind, action FROM decisions WHERE kind = 'passkey_change' AND state = 'open' ORDER BY id");
+  const liveSession = db.prepare(`SELECT 1 FROM sessions s JOIN passkeys p ON p.id = s.passkey WHERE s.id = ? AND ${LIVE_SESSION}`);
   const insert = db.prepare('INSERT INTO passkeys (credential_id, public_key, counter, name, added_at, added_how) VALUES (?, ?, ?, ?, ?, ?)');
   const revoke = db.prepare('UPDATE passkeys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL');
   const touch = db.prepare('UPDATE passkeys SET counter = max(counter, ?), last_used_at = ? WHERE id = ? AND revoked_at IS NULL');
   const view = (r: PasskeyRow): PasskeyView => ({ id: r.id, name: r.name, addedAt: r.added_at, addedHow: r.added_how, lastUsedAt: r.last_used_at });
   const rows = () => active.all() as unknown as PasskeyRow[];
-  const cards = () => openCards.all().map((r) => ({ id: Number(r['id']), act: JSON.parse(String(r['action'])) as Action }));
+  const cards = () => openCards.all().map((r) => ({ id: Number(r['id']), kind: 'passkey_change' as const, action: String(r['action']), act: JSON.parse(String(r['action'])) as Action }));
+  const waitingAdds = () => cards().flatMap((c) => (c.act.passkey === 'add' ? [c.act] : []));
+  const sameName = (a: string, b: string) => a.normalize('NFC').toLowerCase() === b.normalize('NFC').toLowerCase();
+  // One name per passkey, among the active ones and the ones waiting on a card, so a card's name cannot pass for one you have.
+  function checkNameFree(name: string): void {
+    if (rows().some((r) => sameName(r.name, name)) || waitingAdds().some((a) => sameName(a.name, name))) throw new StaleError('another passkey has this name already: choose another name');
+  }
 
   // The setup token's hash, while the link is the newest one and in time. Its use is in `register`, so a failed try leaves it working.
   function setupHash(token: unknown): string {
@@ -108,7 +131,8 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
 
   // Adds a working passkey and its ledger entry, in the caller's transaction. A credential already stored answers 409, never a 500.
   function add(a: { credentialId: string; publicKey: Uint8Array; counter: number; name: string }, how: PasskeyView['addedHow']): number {
-    if (byCredential.get(a.credentialId)) throw new StaleError('this passkey is added already');
+    const stored = byCredential.get(a.credentialId);
+    if (stored) throw new StaleError(known(stored));
     const id = Number(insert.run(a.credentialId, a.publicKey, a.counter, a.name, iso(), how).lastInsertRowid);
     ledger.append({ task: null, kind: 'owner', status: 'done', settles: null, body: {
       what: `Passkey added: ${a.name}`, whoDecided: `${config.ownerName}, ${how === 'face_id' ? 'with Face ID' : 'with the one-time setup link'}`, decidedBy: 'owner',
@@ -118,21 +142,31 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
     return id;
   }
 
+  function whyDead(row: Pick<DecisionRow, 'kind' | 'action'>): string | null {
+    if (row.kind !== 'passkey_change') return null;
+    const act = JSON.parse(row.action) as Action;
+    if (act.passkey === 'remove') return !activeById.get(act.id) ? 'this passkey was removed already' : activeCount() <= 1 ? LAST : null;
+    const stored = byCredential.get(act.credentialId);
+    if (stored) return known(stored);
+    if (clock.now() > Date.parse(act.expiresAt)) return WAITED;
+    return liveSession.get(act.session, iso()) ? null : ENDED;
+  }
+
   function sweep(): void {
-    for (const { id, act } of cards()) {
-      const dead = act.passkey === 'add'
-        ? clock.now() > Date.parse(act.expiresAt) || byCredential.get(act.credentialId) !== undefined
-        : !activeById.get(act.id) || activeCount() <= 1;
-      if (dead) decisions.close(id, act.passkey === 'add' ? 'the new passkey waited too long, or is added already' : 'this passkey can no longer be removed');
+    for (const c of cards()) {
+      const why = whyDead(c);
+      if (why) decisions.close(c.id, why);
     }
   }
 
   // Both kinds act at once, inside the approval's transaction, then use the approval up. Each checks again here what it checked when
-  // its card opened: two removal cards approved one after the other must not leave no passkey, and a new passkey must still be in time.
+  // its card opened: two removal cards approved one after the other must not leave no passkey, and a new passkey must still be in time,
+  // not added yet, and its session must still count.
   decisions.on('passkey_change', (row, approval) => {
     const act = JSON.parse(row.action) as Action;
     if (act.passkey === 'add') {
-      if (clock.now() > Date.parse(act.expiresAt)) throw new ProofError(`this new passkey waited more than ${minutes(PENDING_PASSKEY_MS)}: add it again`);
+      const why = whyDead(row);
+      if (why) throw new ProofError(why);
       add({ ...act, publicKey: Buffer.from(act.publicKey, 'base64url') }, 'face_id');
     } else {
       if (!activeById.get(act.id)) throw new StaleError('this passkey was removed already');
@@ -174,17 +208,23 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
       if (req.setupToken !== undefined) {
         return tx(db, () => {
           setupHash(req.setupToken); // again, inside the transaction that uses it up
+          checkNameFree(name);
           setState(db, 'setup_token', null);
           return view(byId.get(add(c, 'setup_link')) as unknown as PasskeyRow);
         });
       }
-      if (byCredential.get(c.credentialId)) throw new StaleError('this passkey is added already');
-      const action: AddAction = { passkey: 'add', name, credentialId: c.credentialId, publicKey: Buffer.from(c.publicKey).toString('base64url'),
+      const stored = byCredential.get(c.credentialId);
+      if (stored) throw new StaleError(known(stored));
+      const code = keyCode(Buffer.from(c.credentialId, 'base64url'));
+      const action: AddAction = { passkey: 'add', name, keyCode: code, credentialId: c.credentialId, publicKey: Buffer.from(c.publicKey).toString('base64url'),
         counter: c.counter, session: sessionId!, expiresAt: new Date(clock.now() + PENDING_PASSKEY_MS).toISOString() };
       return tx(db, () => {
-        for (const { id, act } of cards()) if (act.passkey === 'add' && act.session === sessionId) decisions.close(id, 'a newer passkey from the same session');
-        return { decisionId: decisions.open({ kind: 'passkey_change', taskId: null, head: null, action, shows: card('add', `Add the passkey ${name}`,
-          `Approve only if you made this passkey yourself, just now, on the Passkeys page. It will sign in and approve like your others. It waits ${minutes(PENDING_PASSKEY_MS)} for your Face ID, then it is dropped.`,
+        sweep(); // an expired card, or one whose session ended, no longer waits
+        // Never replace a waiting card: a stolen cookie of this session could otherwise swap the owner's card for its own, unseen.
+        if (waitingAdds().some((a) => a.session === sessionId)) throw new StaleError(WAITING);
+        checkNameFree(name);
+        return { decisionId: decisions.open({ kind: 'passkey_change', taskId: null, head: null, action, shows: card('add', `Add the passkey ${name}, key code ${code}`,
+          `Approve only if you just added this passkey and this code matches the one your device showed. It will sign in and approve like your others. It waits ${minutes(PENDING_PASSKEY_MS)} for your Face ID, then it is dropped.`,
           'Remove it on the Passkeys page, with Face ID') }) };
       });
     },
@@ -224,6 +264,7 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
       if (touch.run(counter, iso(), passkeyId).changes === 0) throw new ProofError('this passkey was removed');
     },
     sweep,
+    whyDead,
   };
   return passkeys;
 }
