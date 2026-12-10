@@ -120,6 +120,26 @@ test('a task has one question card: a second one with other questions is refused
   assert.notEqual(d.open(question({ taskId: u })), id);
 });
 
+test('closeForTask closes the task\'s open and approved cards, voids their approvals, and leaves other tasks alone', () => {
+  const t = insertTask(db, { repo: 'alex/site', issue: 1, state: 'waiting' });
+  const u = insertTask(db, { repo: 'alex/site', issue: 2, state: 'waiting' });
+  const q = d.open(question({ taskId: t }));
+  const m = d.open({ ...merge(9), taskId: t }); const a = approveFaceId(d, m);
+  const other = d.open(question({ taskId: u }));
+  events.length = 0;
+  tx(db, () => {
+    d.closeForTask(t, 'the task stopped');
+    assert.deepEqual(events, [], 'nothing before the commit');
+  });
+  assert.deepEqual([d.get(q)!.state, d.get(m)!.state, d.get(other)!.state], ['closed', 'closed', 'open']);
+  assert.equal(d.unusedApproval(m), null);
+  assert.throws(() => d.markUsed(a), StaleError);
+  assert.equal(approvalById(a).used_at, null);
+  assert.deepEqual(decisionEvents(), [{ id: q, closed: true }, { id: m, closed: true }]);
+  d.closeForTask(t, 'the task stopped');
+  assert.equal(decisionEvents().length, 2, 'a second call closes nothing more');
+});
+
 test('close takes a card out of Waiting on you once, and it cannot be answered or refreshed after', () => {
   const id = d.open(question()); const nonce = d.get(id)!.nonce; events.length = 0;
   d.close(id, 'the task stopped'); d.close(id, 'the task stopped');
@@ -217,6 +237,21 @@ test('a card whose text is not text is refused, never a crash', () => {
     { ...q, shows: { ...q.shows, options: 'a, b' } },
     { ...q, shows: { ...q.shows, title: 3 } },
     { ...q, shows: { ...q.shows, why: {} } },
+    { ...q, shows: { ...q.shows, options: [a, { ...b, recommended: 'yes' }] } },
+    { ...q, shows: { ...q.shows, evidence: 'CI passes' } }, // a decision's ledger entry maps the evidence, so this card could never be answered
+    { ...q, shows: { ...q.shows, evidence: [{ name: 'ci', result: 'maybe', detail: '' }] } },
+    { ...q, shows: { ...q.shows, evidence: [{ name: 'ci', result: 'pass' }] } },
+    { ...q, shows: { ...q.shows, evidence: [{ result: 'pass', detail: '' }] } },
+    { ...q, shows: { ...q.shows, evidence: [null] } },
+    { ...q, shows: { ...q.shows, risk: [1] } },
+    { ...q, shows: { ...q.shows, risk: 'a migration' } },
+    { ...q, shows: { ...q.shows, cost: 5 } },
+    { ...q, shows: { ...q.shows, cost: undefined } },
+    { ...q, shows: { ...q.shows, undo: {} } },
+    { ...q, shows: { ...q.shows, links: [{ label: 'PR' }] } },
+    { ...q, shows: { ...q.shows, links: [{ url: 'https://github.com/alex/site/pull/9' }] } },
+    { ...q, shows: { ...q.shows, links: 'https://github.com/alex/site/pull/9' } },
+    { ...q, shows: { ...q.shows, githubReviewNeeded: 'no' } },
   ] as unknown as OpenInput[];
   for (const [n, i] of bad.entries()) assert.throws(() => d.open(i), BadRequestError, `case ${n}`);
   assert.equal(count('decisions'), 0);
@@ -469,6 +504,14 @@ test('a handler that throws rolls the approval back and publishes nothing', () =
   d.on('release', () => { handlerCalls++; });
   approveFaceId(d, r);
   assert.equal(handlerCalls, 1); assert.equal(d.get(r)!.state, 'approved');
+});
+
+test('a handler that brings its card back leaves the card on the site, with no Closed after it', () => {
+  d.on('merge_approval', (card) => { d.refresh(card.id, { head: H2 }); }); // as the gate may, when the head moved
+  const id = d.open(merge(9)); events.length = 0;
+  approveFaceId(d, id);
+  assert.equal(d.get(id)!.state, 'open');
+  assert.deepEqual(decisionEvents(), [{ id, closed: true }, d.card(d.get(id)!)]);
 });
 
 test('an answer, an approval, a refresh or a close in a transaction that rolls back never reaches the site', () => {

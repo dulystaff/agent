@@ -6,6 +6,15 @@ import { insertTask, markTask, tempDb } from './helpers/db.ts';
 import { email } from './helpers/example.ts';
 import { tempDir } from './helpers/tmp.ts';
 
+// What `fn` writes to stderr.
+function stderrOf(fn: () => void): string {
+  const write = process.stderr.write;
+  let out = '';
+  process.stderr.write = ((s: string) => { out += s; return true; }) as typeof process.stderr.write;
+  try { fn(); } finally { process.stderr.write = write; }
+  return out;
+}
+
 test('the schema has every table', () => {
   const names = tempDb().prepare("select name from sqlite_master where type='table'").all().map((r) => r['name']);
   for (const t of ['tasks', 'steps', 'decisions', 'approvals', 'passkeys', 'receipts', 'sessions', 'repos', 'state', 'merges', 'notices', 'alerts'])
@@ -177,11 +186,32 @@ test('a callback that throws cannot undo the commit, fail the tx, or stop the ca
   assert.deepEqual(ran, ['after the throw']);
 });
 
+test('a ROLLBACK that throws still drops the queued callbacks', () => {
+  const db = tempDb();
+  const ran: string[] = [];
+  const exec = db.exec.bind(db);
+  // For one call, ROLLBACK runs (so the next transaction can start) and then throws, while the transaction is still active.
+  db.exec = (sql: string) => {
+    if (sql !== 'ROLLBACK') return exec(sql);
+    db.exec = exec;
+    assert.equal(db.isTransaction, true);
+    exec(sql);
+    throw new Error('rollback failed');
+  };
+  const err = stderrOf(() => assert.throws(() => tx(db, () => { afterCommit(db, () => ran.push('stale')); throw new Error('boom'); }), /boom/));
+  assert.equal(err, 'tx: ROLLBACK failed: Error\n'); // the name only: a message may hold text from outside
+  assert.equal(db.exec, exec, 'the stub ran');
+  tx(db, () => setState(db, 'paused', true));
+  assert.deepEqual(ran, []);
+  assert.equal(getState(db, 'paused'), true);
+});
+
 test('a transaction that ended early still drops the queued callbacks, and its own error is kept', () => {
   const db = tempDb();
   const ran: string[] = [];
-  // The function ends the transaction itself, so a second ROLLBACK would throw "no transaction is active" over its error.
-  assert.throws(() => tx(db, () => { afterCommit(db, () => ran.push('stale')); db.exec('ROLLBACK'); throw new Error('boom'); }), /boom/);
+  // The function ends the transaction itself, so tx must not try a second ROLLBACK, which would fail with "no transaction is active".
+  const err = stderrOf(() => assert.throws(() => tx(db, () => { afterCommit(db, () => ran.push('stale')); db.exec('ROLLBACK'); throw new Error('boom'); }), /boom/));
+  assert.equal(err, '', 'no ROLLBACK was tried, so none failed');
   tx(db, () => setState(db, 'paused', true));
   assert.deepEqual(ran, []);
 });

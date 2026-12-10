@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import type { AnswerRequest, Closed, DecidedBy, DecisionCard, DecisionKind, Proof, Sha } from '@dulystaff/contract';
+import type { AnswerRequest, Closed, DecidedBy, DecisionCard, DecisionKind, Proof, Sha, Signal } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { CHALLENGE_MS, QUESTION_DEADLINE_MAX_MS, QUESTION_DEADLINE_MIN_MS } from './constants.ts';
@@ -40,6 +40,7 @@ export interface Decisions {
   open(i: OpenInput): number;
   refresh(id: number, change: { shows?: Shows; head?: Sha | null; action?: unknown }): void;
   close(id: number, why: string): void; // `why` is for the caller's own entry: a card keeps no reason
+  closeForTask(taskId: number, why: string): void; // Stop: every open or approved card of the task, so no unused approval outlives it
   get(id: number): DecisionRow | null;
   card(row: DecisionRow): DecisionCard;
   openCards(): DecisionCard[];
@@ -58,11 +59,18 @@ export interface Decisions {
 const newNonce = () => randomBytes(32).toString('base64url');
 const isText = (v: unknown): v is string => typeof v === 'string';
 const filled = (v: unknown) => isText(v) && v.trim() !== '';
+const textOrNull = (v: unknown) => v === null || isText(v);
+const listOf = <T>(v: T[], ok: (x: T) => boolean) => Array.isArray(v) && v.every(ok);
+const SIGNAL: Record<Signal, true> = { pass: true, fail: true, pending: true, skipped: true }; // a Record, so a new Signal must be added here
 
-// Card text comes from a model's report or from GitHub: check its types here, so bad input is a refusal and never a crash.
+// Card content comes from a model's report or from GitHub: check every field's type here, so bad input is a refusal and never a crash
+// (or a card that can never be answered, because its ledger entry cannot be written).
 function checkShows(s: Shows): void {
-  if (!isText(s.title) || !isText(s.why) || !Array.isArray(s.options) || !s.options.every((o) => isText(o?.id) && isText(o?.label) && isText(o?.instruction)))
-    throw new BadRequestError('a card needs text for its title, its reason and each option');
+  if (!isText(s.title) || !isText(s.why) || !textOrNull(s.cost) || !textOrNull(s.undo) || typeof s.githubReviewNeeded !== 'boolean'
+    || !listOf(s.options, (o) => isText(o?.id) && isText(o?.label) && isText(o?.instruction) && typeof o?.recommended === 'boolean')
+    || !listOf(s.evidence, (e) => isText(e?.name) && isText(e?.result) && Object.hasOwn(SIGNAL, e.result) && isText(e?.detail))
+    || !listOf(s.risk, isText) || !listOf(s.links, (l) => isText(l?.label) && isText(l?.url)))
+    throw new BadRequestError('a card needs the right type for every field it shows');
 }
 
 // Cards in Waiting on you and the approvals that answer them. A tap answers a question or a plan; everything else needs Face ID.
@@ -82,6 +90,7 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
   const useChallenge = db.prepare('UPDATE decisions SET challenge_used = 1 WHERE id = ?');
   const setState = db.prepare('UPDATE decisions SET state = ?, closed_at = ? WHERE id = ?');
   const closeLive = db.prepare("UPDATE decisions SET state = 'closed', closed_at = ? WHERE id = ? AND state IN ('open', 'approved')");
+  const closeTask = db.prepare("UPDATE decisions SET state = 'closed', closed_at = ? WHERE task = ? AND state IN ('open', 'approved') RETURNING id");
   const openRows = db.prepare("SELECT * FROM decisions WHERE state = 'open' ORDER BY id");
   const openForTask = db.prepare("SELECT * FROM decisions WHERE state = 'open' AND task = ? ORDER BY id");
   const openQuestions = db.prepare("SELECT * FROM decisions WHERE state = 'open' AND kind = 'question' ORDER BY id");
@@ -121,8 +130,8 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
     } });
     const faceId = a.method === 'face_id';
     setState.run(faceId ? 'approved' : 'answered', faceId ? null : at, row.id);
+    afterCommit(db, () => bus.publish('decision', { id: row.id, closed: true } satisfies Closed)); // before the handler, which may bring the card back
     handlers.get(row.kind)?.(row, approvalById.get(id) as unknown as ApprovalRow);
-    afterCommit(db, () => bus.publish('decision', { id: row.id, closed: true } satisfies Closed));
     return id;
   }
 
@@ -173,6 +182,9 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
     },
     close(id) {
       if (closeLive.run(iso(), id).changes > 0) afterCommit(db, () => bus.publish('decision', { id, closed: true } satisfies Closed));
+    },
+    closeForTask(taskId) {
+      for (const r of closeTask.all(iso(), taskId)) { const id = Number(r['id']); afterCommit(db, () => bus.publish('decision', { id, closed: true } satisfies Closed)); }
     },
     get,
     card(row) {
