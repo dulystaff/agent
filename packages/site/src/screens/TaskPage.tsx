@@ -34,12 +34,15 @@ const LANE_NAME: Record<StepName, string> = {
   plan: 'planner', coder: 'coder', code_checks: 'code checks', verifier_1: 'verifier, run 1', verifier_2: 'verifier, run 2',
   designer_review: 'designer', designer_directions: 'designer, directions',
 };
-const STEP_MARK: Record<StepState, string> = {
-  queued: 'm-todo', running: 'm-run', done: 'm-ok', question: 'm-todo', failed: 'm-stop', stopped: 'm-stop', over_budget: 'm-stop', interrupted: 'm-stop',
+// What a plan row can be: a run's state, or `unreported`. CI and the watch have no run and no signal in the contract yet,
+// so the page neither says they have started nor that they are done. It has no mark, and the step count skips it.
+type RowState = StepState | 'unreported';
+const STEP_MARK: Record<RowState, string> = {
+  queued: 'm-todo', running: 'm-run', done: 'm-ok', question: 'm-todo', failed: 'm-stop', stopped: 'm-stop', over_budget: 'm-stop', interrupted: 'm-stop', unreported: '',
 };
-const STEP_SAID: Record<StepState, string> = {
+const STEP_SAID: Record<RowState, string> = {
   queued: 'Not started.', running: 'Running.', done: 'Done.', question: 'Asked you a question.', failed: 'Failed.', stopped: 'Stopped.',
-  over_budget: 'Stopped: over its budget.', interrupted: 'Interrupted.',
+  over_budget: 'Stopped: over its budget.', interrupted: 'Interrupted.', unreported: 'Not reported.',
 };
 const LANE_SAID: Record<StepState, string> = {
   queued: 'queued', running: 'running', done: 'done', question: 'asked you', failed: 'failed', stopped: 'stopped', over_budget: 'over its budget', interrupted: 'interrupted',
@@ -154,16 +157,17 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
   // A pause or a lock down stopped every session at its last commit, whatever a step last reported.
   const steps = detail.steps.map((s): StepView => (s.state === 'running' && halted ? { ...s, state: 'stopped' } : s));
   const newest = (name: PlanStepName) => steps.filter((s) => s.step === name).reduce<StepView | undefined>((a, b) => (!a || b.id > a.id ? b : a), undefined);
-  // The PR, CI, the merge and the watch never have a run of their own, so the task's fields say how far they are.
-  const own = (name: PlanStepName): StepState => {
-    if (task.state === 'done') return 'done';
-    if (task.state === 'merging' && (name === 'pr' || name === 'ci')) return 'done';
-    if (task.state === 'merging' && name === 'merge') return halted ? 'stopped' : 'running';
-    return name === 'pr' && task.pr !== null ? 'done' : 'queued';
+  // The PR, CI, the merge and the watch never have a run of their own. The page says only what the task's own fields show:
+  // a PR number, and whether the task is merging or done. CI and the watch have no field, so they are not reported.
+  const own = (name: PlanStepName): RowState => {
+    if (name === 'ci' || name === 'watch') return 'unreported';
+    if (name === 'pr') return task.pr !== null ? 'done' : 'queued';
+    if (name === 'merge') return task.state === 'done' ? 'done' : task.state === 'merging' ? (halted ? 'stopped' : 'running') : 'queued';
+    return 'queued'; // a step that has not been queued yet
   };
   const rows = (plan?.steps ?? []).map((p) => {
     const view = newest(p.name);
-    const state: StepState = view?.state ?? own(p.name);
+    const state: RowState = view?.state ?? own(p.name);
     const text = view && state === 'done' ? `Done${at(view.endedAt)}.`
       : view && state === 'running' ? `Running${view.startedAt ? `, started ${clock(view.startedAt)}` : ''}.`
       : STEP_SAID[state];
@@ -172,7 +176,7 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
   const first = plan?.firstNeedsYou ? rows.findIndex((r) => r.name === plan.firstNeedsYou) : -1;
 
   let now = rows.findIndex((r) => r.state === 'running');
-  if (now < 0) now = rows.findIndex((r) => r.state !== 'done');
+  if (now < 0) now = rows.findIndex((r) => r.state !== 'done' && r.state !== 'unreported'); // a row that is not reported is not the current step
   const step = rows.length ? `step ${now < 0 ? rows.length : now + 1} of ${rows.length}` : '';
   const ing = (word: string) => (step ? `${word}, ${step}` : word); // Running, step 5 of 6
   const on = (word: string) => (step ? `${word} at ${step}` : word); // Stopped at step 5 of 6

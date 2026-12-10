@@ -98,10 +98,11 @@ it('shows the plan: steps in order, what each says, the first that needs you, th
   expect(texts()).toEqual([
     'Done 08:22. Can be undone.', 'Done 08:52. Can be undone.', 'Done 08:53. Can be undone.', 'Running, started 09:06. Can be undone.',
     'Not started. Can be undone.', 'Not started. Can be undone.', 'Done. Can be undone.', // the PR is open
-    'Not started. Can be undone.', 'Not started. Needs you. Can be undone.', 'Not started. Can be undone.',
+    NONE, 'Not started. Needs you. Can be undone.', NONE, // CI and the watch: nothing on this page says
   ]);
-  expect(marks()).toEqual(['m-ok', 'm-ok', 'm-ok', 'm-run', 'm-todo', 'm-todo', 'm-ok', 'm-todo', 'm-todo', 'm-todo']);
-  expect(steps.map((s) => s.className)).toEqual(['', '', '', '', 'todo', 'todo', '', 'todo', 'needs', 'todo']);
+  expect(marks()).toEqual(['m-ok', 'm-ok', 'm-ok', 'm-run', 'm-todo', 'm-todo', 'm-ok', '', 'm-todo', '']);
+  expect(steps.map((s) => s.className)).toEqual(['', '', '', '', 'todo', 'todo', '', '', 'needs', '']);
+  expect(screen.getByText('CI').nextElementSibling!.textContent).toBe('pass'); // the evidence says CI passed; the row does not say it started or is done, or that it has not
   expect(screen.getByText('First step that needs you: step 9.')).toBeTruthy();
   expect(screen.getByText('10 steps. About 1 h, about 4% of plan week.')).toBeTruthy();
   expect(screen.getByText('So far: 39 min, 4%')).toBeTruthy();
@@ -113,7 +114,10 @@ const finishLate = (t: TaskDetail) => { // the verifiers and the designer, done
   for (const [name, at] of [['verifier_1', '09:20'], ['verifier_2', '09:30'], ['designer_review', '09:40']] as const) finish(t, name, `2026-12-10T${at}:00Z`);
 };
 const WAIT = 'Not started. Can be undone.';
-it('the verifiers are done and the designer is next: the PR, CI, the merge and the watch have not started', async () => {
+const NONE = 'Not reported. Can be undone.';
+const stepOfEvidence = (t: TaskDetail, name: string) => t.evidence.find((e) => e.name === name)!;
+// CI and the watch have no run and no signal in the contract yet: the page does not claim them started, or done.
+it('the verifiers are done and the designer is next: the PR and the merge have not started, CI and the watch are not reported', async () => {
   const task = t13();
   finish(task, 'verifier_1', '2026-12-10T09:20:00Z');
   finish(task, 'verifier_2', '2026-12-10T09:30:00Z');
@@ -123,38 +127,52 @@ it('the verifiers are done and the designer is next: the PR, CI, the merge and t
   await screen.findAllByRole('listitem', { name: /^Step / });
   expect(texts()).toEqual([
     'Done 08:22. Can be undone.', 'Done 08:52. Can be undone.', 'Done 08:53. Can be undone.', 'Done 09:20. Can be undone.', 'Done 09:30. Can be undone.',
-    'Running, started 09:30. Can be undone.', WAIT, WAIT, 'Not started. Needs you. Can be undone.', WAIT,
+    'Running, started 09:30. Can be undone.', WAIT, NONE, 'Not started. Needs you. Can be undone.', NONE,
   ]);
-  expect(marks()).toEqual(['m-ok', 'm-ok', 'm-ok', 'm-ok', 'm-ok', 'm-run', 'm-todo', 'm-todo', 'm-todo', 'm-todo']);
+  expect(marks()).toEqual(['m-ok', 'm-ok', 'm-ok', 'm-ok', 'm-ok', 'm-run', 'm-todo', '', 'm-todo', '']);
   expect(screen.getByText('Running, step 6 of 10')).toBeTruthy();
 });
-it('the PR is open: it is done, and CI is not', async () => {
+it('the PR is open: it is done, CI is not reported, and the count passes it by', async () => {
   const task = t13();
   finishLate(task);
   show(13, withTask(task)); // task.pr is 13
   await screen.findAllByRole('listitem', { name: /^Step / });
-  expect(texts().slice(5)).toEqual(['Done 09:40. Can be undone.', 'Done. Can be undone.', WAIT, 'Not started. Needs you. Can be undone.', WAIT]);
-  expect(marks().slice(5)).toEqual(['m-ok', 'm-ok', 'm-todo', 'm-todo', 'm-todo']);
-  expect(screen.getByText('Running, step 8 of 10')).toBeTruthy(); // nothing runs: the first that is not done
+  expect(texts().slice(5)).toEqual(['Done 09:40. Can be undone.', 'Done. Can be undone.', NONE, 'Not started. Needs you. Can be undone.', NONE]);
+  expect(marks().slice(5)).toEqual(['m-ok', 'm-ok', '', 'm-todo', '']);
+  expect(screen.getByText('Running, step 9 of 10')).toBeTruthy(); // nothing runs: the first that is not done, and CI (step 8) is neither done nor next
 });
-it('merging: the PR and CI are done, the merge is running, the watch has not started', async () => {
+it('merging: the PR is done, the merge is running, CI and the watch are not reported', async () => {
   const task = t13();
   finishLate(task);
   task.task.state = 'merging';
   show(13, withTask(task));
   await screen.findAllByRole('listitem', { name: /^Step / });
-  expect(texts().slice(6)).toEqual(['Done. Can be undone.', 'Done. Can be undone.', 'Running. Needs you. Can be undone.', WAIT]);
-  expect(marks().slice(6)).toEqual(['m-ok', 'm-ok', 'm-run', 'm-todo']);
+  expect(texts().slice(6)).toEqual(['Done. Can be undone.', NONE, 'Running. Needs you. Can be undone.', NONE]);
+  expect(marks().slice(6)).toEqual(['m-ok', '', 'm-run', '']);
   expect(screen.getByText('Merging, step 9 of 10')).toBeTruthy();
 });
-it('merging with no PR number yet: the PR is done all the same', async () => {
+it('merging while CI is still pending: CI is not reported, never done', async () => {
+  const task = t13();
+  finishLate(task);
+  task.task.state = 'merging';
+  stepOfEvidence(task, 'CI').result = 'pending';
+  stepOfEvidence(task, 'CI').detail = '';
+  show(13, withTask(task));
+  await screen.findAllByRole('listitem', { name: /^Step / });
+  expect(texts()[7]).toBe(NONE);
+  expect(marks()[7]).toBe('');
+  expect(screen.getByText('CI').nextElementSibling!.textContent).toBe('pending'); // the gate still waits for it
+  expect(screen.getByText('Merging, step 9 of 10')).toBeTruthy();
+});
+it('merging with no PR number: the page does not claim a PR it has no number for', async () => {
   const task = t13();
   finishLate(task);
   task.task.state = 'merging';
   task.task.pr = null;
   show(13, withTask(task));
   await screen.findAllByRole('listitem', { name: /^Step / });
-  expect(marks().slice(6)).toEqual(['m-ok', 'm-ok', 'm-run', 'm-todo']);
+  expect(texts()[6]).toBe(WAIT);
+  expect(marks().slice(6)).toEqual(['m-todo', '', 'm-run', '']);
 });
 it('merging while paused: the merge reads as stopped, not running', async () => {
   const task = t13();
@@ -165,17 +183,17 @@ it('merging while paused: the merge reads as stopped, not running', async () => 
   expect(texts()[8]).toBe('Stopped. Needs you. Can be undone.');
   expect(marks()[8]).toBe('m-stop');
 });
-it('done: every step is done, whatever has no run of its own', async () => {
+it('done: the merge is done, and the watch and CI are still not reported: the watch runs for an hour after it', async () => {
   const task = t13();
   finishLate(task);
   task.task.state = 'done';
   show(13, withTask(task));
   await screen.findAllByRole('listitem', { name: /^Step / });
-  expect(texts().slice(6)).toEqual(['Done. Can be undone.', 'Done. Can be undone.', 'Done. Needs you. Can be undone.', 'Done. Can be undone.']);
-  expect(marks()).toEqual(Array(10).fill('m-ok'));
-  expect(screen.getByText('Done')).toBeTruthy();
+  expect(texts().slice(6)).toEqual(['Done. Can be undone.', NONE, 'Done. Needs you. Can be undone.', NONE]);
+  expect(marks()).toEqual([...Array(7).fill('m-ok'), '', 'm-ok', '']);
+  expect(screen.getByText('Done')).toBeTruthy(); // the task is done: its pill says it
 });
-it('a revert has only CI and the merge, and neither has started', async () => {
+it('a revert has only CI and the merge: CI is not reported, the merge has not started', async () => {
   const task = t13();
   task.task.type = 'revert';
   task.plan!.steps = task.plan!.steps.filter((s) => s.name === 'ci' || s.name === 'merge');
@@ -184,7 +202,7 @@ it('a revert has only CI and the merge, and neither has started', async () => {
   task.task.pr = null;
   show(13, withTask(task));
   await screen.findAllByRole('listitem', { name: /^Step / });
-  expect(texts()).toEqual([WAIT, 'Not started. Needs you. Can be undone.']);
+  expect(texts()).toEqual([NONE, 'Not started. Needs you. Can be undone.']);
 });
 it('marks the first step that needs you, and says each step that does', async () => {
   const task = t13();
@@ -193,7 +211,7 @@ it('marks the first step that needs you, and says each step that does', async ()
   task.plan!.firstNeedsYou = 'code_checks';
   show(13, withTask(task));
   const steps = await screen.findAllByRole('listitem', { name: /^Step / });
-  expect(steps.map((s) => s.className)).toEqual(['', '', 'needs', '', 'todo', 'todo', '', 'todo', 'todo', 'todo']); // the merge needs you too, but is not the first
+  expect(steps.map((s) => s.className)).toEqual(['', '', 'needs', '', 'todo', 'todo', '', '', 'todo', '']); // the merge needs you too, but is not the first
   expect(steps[2]!.querySelector('span')!.textContent).toBe('Done 08:53. Needs you. Can be undone.');
   expect(steps[3]!.querySelector('span')!.textContent).toBe('Running, started 09:06. Needs you. Can be undone.');
   expect(screen.getByText('First step that needs you: step 3.')).toBeTruthy();
@@ -201,15 +219,15 @@ it('marks the first step that needs you, and says each step that does', async ()
 it('says none when no step needs you, and what cannot be undone', async () => {
   const task = t13();
   task.plan!.steps.forEach((s) => { s.needsYou = false; });
-  task.plan!.steps[9]!.undoable = false;
+  task.plan!.steps[8]!.undoable = false; // the merge
   task.plan!.firstNeedsYou = null;
   task.plan!.costEstimate = null;
   show(13, withTask(task));
   const steps = await screen.findAllByRole('listitem', { name: /^Step / });
   expect(screen.getByText('First step that needs you: none.')).toBeTruthy();
   expect(steps.some((s) => s.classList.contains('needs'))).toBe(false);
-  expect(steps[9]!.className).toBe('todo');
-  expect(steps[9]!.querySelector('span')!.textContent).toBe('Not started. Cannot be undone.');
+  expect(steps[8]!.className).toBe('todo');
+  expect(steps[8]!.querySelector('span')!.textContent).toBe('Not started. Cannot be undone.');
   expect(screen.getByText('10 steps.')).toBeTruthy(); // no estimate to give
 });
 it('says so while there is no plan', async () => {
@@ -248,8 +266,8 @@ it('a task early in its plan: the run is on step 1, the rest has not started', a
   show(15);
   const steps = await screen.findAllByRole('listitem', { name: /^Step / });
   expect(screen.getByText('Running, step 2 of 9')).toBeTruthy();
-  expect(marks()).toEqual(['m-ok', 'm-run', ...Array(7).fill('m-todo')]); // no PR yet, so the PR, CI and the merge have not started
-  expect(steps.map((s) => s.className)).toEqual(['', '', ...Array(7).fill('todo')]);
+  expect(marks()).toEqual(['m-ok', 'm-run', 'm-todo', 'm-todo', 'm-todo', 'm-todo', '', 'm-todo', '']); // no PR yet; CI and the watch are not reported
+  expect(steps.map((s) => s.className)).toEqual(['', '', 'todo', 'todo', 'todo', 'todo', '', 'todo', '']);
   expect(screen.getByText('So far: 13 min, 2%')).toBeTruthy();
   expect(screen.getByText('9 steps. About 25 min, about 3% of plan week.')).toBeTruthy();
   expect(screen.getByText('First step that needs you: none.')).toBeTruthy();
