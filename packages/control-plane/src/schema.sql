@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS approvals (id INTEGER PRIMARY KEY, decision INTEGER N
   signed_response TEXT, session INTEGER REFERENCES sessions, checked_at TEXT NOT NULL, used_at TEXT);
 CREATE TABLE IF NOT EXISTS receipts (seq INTEGER PRIMARY KEY, at TEXT NOT NULL, task INTEGER, kind TEXT NOT NULL, status TEXT NOT NULL,
   settles INTEGER REFERENCES receipts, body TEXT NOT NULL, prev_hash TEXT NOT NULL, hash TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS receipts_settles ON receipts(settles);  -- the revert of an entry, and unsettled()
 CREATE TRIGGER IF NOT EXISTS receipts_no_update BEFORE UPDATE ON receipts BEGIN SELECT RAISE(ABORT, 'receipts are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS receipts_no_delete BEFORE DELETE ON receipts BEGIN SELECT RAISE(ABORT, 'receipts are append-only'); END;
 CREATE TABLE IF NOT EXISTS merges (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, task INTEGER REFERENCES tasks, pr INTEGER NOT NULL,

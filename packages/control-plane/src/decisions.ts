@@ -14,7 +14,7 @@ export const PROOF: Record<DecisionKind, Proof> = {
   passkey_change: 'face_id', trusted_charter_commit: 'face_id', signing_key_change: 'face_id',
 };
 
-export type Shows = Pick<DecisionCard, 'title' | 'why' | 'options' | 'evidence' | 'risk' | 'cost' | 'undo' | 'links' | 'githubReviewNeeded'>;
+export type Shows = Pick<DecisionCard, 'title' | 'why' | 'options' | 'evidence' | 'risk' | 'cost' | 'undo' | 'links' | 'githubReviewNeeded' | 'repo' | 'pr' | 'passkeyChange'>;
 // A question's default: the option, the instruction Otto follows for it, how to undo it, and how much active time it waits.
 export interface QuestionDefault { afterMs: number; optionId: string; instruction: string; undo: string }
 export interface OpenInput { kind: DecisionKind; taskId: number | null; shows: Shows; action: unknown; head: Sha | null; deadline?: QuestionDefault }
@@ -65,12 +65,14 @@ const SIGNAL: Record<Signal, true> = { pass: true, fail: true, pending: true, sk
 
 // Card content comes from a model's report or from GitHub: check every field's type here, so bad input is a refusal and never a crash
 // (or a card that can never be answered, because its ledger entry cannot be written).
-function checkShows(s: Shows): void {
+function checkShows(kind: DecisionKind, s: Shows): void {
   if (!isText(s.title) || !isText(s.why) || !textOrNull(s.cost) || !textOrNull(s.undo) || typeof s.githubReviewNeeded !== 'boolean'
+    || !textOrNull(s.repo) || !(s.pr === null || Number.isSafeInteger(s.pr)) || !(s.passkeyChange === null || s.passkeyChange === 'add' || s.passkeyChange === 'remove')
     || !listOf(s.options, (o) => isText(o?.id) && isText(o?.label) && isText(o?.instruction) && typeof o?.recommended === 'boolean')
     || !listOf(s.evidence, (e) => isText(e?.name) && isText(e?.result) && Object.hasOwn(SIGNAL, e.result) && isText(e?.detail))
     || !listOf(s.risk, isText) || !listOf(s.links, (l) => isText(l?.label) && isText(l?.url)))
     throw new BadRequestError('a card needs the right type for every field it shows');
+  if ((kind === 'passkey_change') !== (s.passkeyChange !== null)) throw new BadRequestError('a passkey change card says add or remove, and no other card does');
 }
 
 // Cards in Waiting on you and the approvals that answer them. A tap answers a question or a plan; everything else needs Face ID.
@@ -138,7 +140,7 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
   // A live card's new content: always a new nonce, and back to open, so any approval given before is void. Call it inside a tx.
   function refreshRow(row: DecisionRow, c: { shows?: Shows; head?: Sha | null; action?: unknown }): void {
     const shows = c.shows ?? showsOf(row);
-    checkShows(shows);
+    checkShows(row.kind, shows);
     if (row.default_option !== null && !shows.options.some((o) => o.id === row.default_option)) throw new BadRequestError("a question's default must stay one of its options");
     const action = c.action === undefined ? row.action : canonical(c.action);
     const hash = sha256hex(action);
@@ -152,7 +154,7 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
     db,
     open(i) {
       const d = i.deadline;
-      checkShows(i.shows);
+      checkShows(i.kind, i.shows);
       if (i.kind === 'question') {
         if (!d || !Number.isSafeInteger(d.afterMs) || d.afterMs < QUESTION_DEADLINE_MIN_MS || d.afterMs > QUESTION_DEADLINE_MAX_MS
           || !i.shows.options.some((o) => o.id === d.optionId) || !filled(d.instruction) || !filled(d.undo))

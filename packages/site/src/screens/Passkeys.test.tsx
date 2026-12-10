@@ -138,6 +138,14 @@ describe('Remove', () => {
     expect(await screen.findByText(WAITING)).toBeTruthy();
     for (const k of fixtures.passkeys) expect((await removeButton(k) as HTMLButtonElement).disabled).toBe(true);
   });
+  it('a waiting card that adds a passkey does not: only a removal could take a second one', async () => {
+    const add = { ...structuredClone(card), id: 22, title: 'Add the passkey "Alex\'s iPad"', passkeyChange: 'add' as const };
+    renderWithApp(<Passkeys />, { api: fakeApi({ today: async () => ({ ...structuredClone(fixtures.today), waiting: [add] }) }) });
+    await screen.findByText(phone.name);
+    await waitFor(() => expect(grabApp().today?.waiting).toHaveLength(1)); // Today has the add card
+    expect(screen.queryByText(WAITING)).toBeNull();
+    for (const k of fixtures.passkeys) expect((await removeButton(k) as HTMLButtonElement).disabled).toBe(false);
+  });
   it('a waiting card of another kind does not', async () => {
     renderWithApp(<Passkeys />); // Today holds a merge, a question and a plan
     await screen.findByText(phone.name);

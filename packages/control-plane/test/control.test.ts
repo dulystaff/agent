@@ -2,7 +2,7 @@ import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AgentState, DecisionCard } from '@dulystaff/contract';
 import { createBus, type BusEvent } from '../src/bus.ts';
-import { ACTIVE_GAP_MAX_MS, ACTIVE_TICK_MS, DAY_MS } from '../src/constants.ts';
+import { ACTIVE_GAP_MAX_MS, ACTIVE_TICK_MS, DAY_MS, SESSION_CAP_DEFAULT } from '../src/constants.ts';
 import { createControl, type Control, type ControlDeps } from '../src/control.ts';
 import { getState, setState, tx, type Db } from '../src/db.ts';
 import { createDecisions, type Decisions } from '../src/decisions.ts';
@@ -227,7 +227,7 @@ test('state says the agent is locked down, and paused, so the site shows Today r
 
 test('state reads the name, sessions, sign-in, tunnel, heartbeat, plan week and notices', () => {
   assert.deepEqual(c.state(), {
-    agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 0, claudeSignedIn: null, tunnelConnected: null,
+    agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 0, sessionCap: 5, claudeSignedIn: null, tunnelConnected: null,
     heartbeatAt: null, planWeek: null, notices: [],
   });
   running = 2; pace = 0.34;
@@ -236,10 +236,20 @@ test('state reads the name, sessions, sign-in, tunnel, heartbeat, plan week and 
   setState(db, 'plan_usage', { used: 0.31, resetsAt: '2026-12-14T00:00:00.000Z' });
   notices.raise('claude_signed_out', 'login', 'Claude is signed out');
   assert.deepEqual(c.state(), {
-    agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 2, claudeSignedIn: true, tunnelConnected: false,
+    agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 2, sessionCap: 5, claudeSignedIn: true, tunnelConnected: false,
     heartbeatAt: '2026-12-10T13:55:00.000Z', planWeek: { used: 0.31, pace: 0.34, resetsAt: '2026-12-14T00:00:00.000Z' },
     notices: [{ id: 1, kind: 'claude_signed_out', text: 'Claude is signed out', at: '2026-12-10T14:00:00.000Z', link: null }],
   });
+});
+
+test('the session cap is the design default until the Charter gives one', () => {
+  assert.equal(SESSION_CAP_DEFAULT, 5);
+  assert.equal(c.state().sessionCap, SESSION_CAP_DEFAULT);
+  let cap = 3;
+  c = createControl({ ...deps, sessionCap: () => cap });
+  assert.equal(c.state().sessionCap, 3);
+  cap = 8; // read each time, so a new Charter shows at once
+  assert.equal(c.state().sessionCap, 8);
 });
 
 test('the plan week needs both the usage and the pace', () => {

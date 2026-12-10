@@ -151,8 +151,8 @@ export function Passkeys() {
   const now = new Date();
   const asked = name.trim();
   const label = passkeyLabel(navigator.userAgent, navigator.maxTouchPoints);
-  // A passkey change waiting on Today (one left open with Not now) could remove a second passkey if the page opened another card.
-  const changeWaiting = today?.waiting.some((d) => d.kind === 'passkey_change') ?? false;
+  // A removal waiting on Today (one left open with Not now) could remove a second passkey if the page opened another card. An add card cannot.
+  const changeWaiting = today?.waiting.some((d) => d.passkeyChange === 'remove') ?? false;
 
   return (
     <main className="page narrow pk">
