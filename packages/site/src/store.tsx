@@ -10,7 +10,7 @@ export interface AppValue {
   today?: Today; // the last good Today, kept while a reload fails
   error?: ApiError; // the last load failed; cleared by the next good one
   stream: StreamStatus;
-  reloadToday(): Promise<void>;
+  reloadToday(): Promise<ApiError | undefined>; // resolves with this load's error, or undefined when it worked or a newer load took over
   publish(event: SiteEvent): void;
   subscribe(listener: (event: SiteEvent) => void): () => void;
   setStream(status: StreamStatus): void;
@@ -46,7 +46,9 @@ export function AppProvider({ api, children }: { api: Api; children: ReactNode }
       setError(undefined);
     } catch (e) {
       if (mine !== newest.current) return;
-      setError(e instanceof ApiError ? e : new ApiError('server', 0));
+      const error = e instanceof ApiError ? e : new ApiError('server', 0);
+      setError(error);
+      return error;
     }
   }, [api]);
 
@@ -73,6 +75,8 @@ export function AppProvider({ api, children }: { api: Api; children: ReactNode }
     const was = streamNow.current;
     streamNow.current = status;
     setStreamState(status);
+    // A stream that drops may be an ended session or Access login: this load then fails with 401 or 403, which the shell shows.
+    if (was === 'open' && status === 'down') void reloadToday();
     // Events were missed while it was down, so every screen starts again from the server.
     if (was === 'down' && status === 'open') {
       void reloadToday();
