@@ -1,0 +1,43 @@
+import type { Api } from '../api';
+import { fixtures } from './fixtures';
+
+export type FakeApi = Api & { calls: { name: keyof Api; args: unknown[] }[] };
+
+// What each method answers. The mapped type ties every answer to the Api's own result type.
+type Answers = { [K in keyof Api]: (...args: Parameters<Api[K]>) => Awaited<ReturnType<Api[K]>> };
+const answers: Answers = {
+  today: () => fixtures.today,
+  repos: () => fixtures.repos,
+  createTask: () => fixtures.task15.task,
+  task: (id) => [fixtures.task13, fixtures.task15].find((t) => t.task.id === id) ?? fixtures.task13,
+  stopTask: () => undefined,
+  ledger: () => fixtures.ledgerPage,
+  answer: () => undefined,
+  challenge: () => fixtures.requestOptions,
+  approve: () => undefined,
+  undo: () => undefined,
+  pause: () => undefined,
+  lockdown: () => undefined,
+  resume: () => undefined,
+  release: () => ({ decisionId: fixtures.releaseDecision.id }),
+  signInOptions: () => fixtures.requestOptions,
+  signIn: () => undefined,
+  signOut: () => undefined,
+  passkeys: () => fixtures.passkeys,
+  passkeyOptions: () => fixtures.creationOptions,
+  addPasskey: () => undefined,
+  removePasskey: () => ({ decisionId: fixtures.passkeyDecision.id }),
+};
+
+// An Api for component tests. Every call is recorded in `calls`, and answers with a copy of a fixture, so a test can change
+// what it got. `overrides` replace single methods (their calls are recorded too).
+export function fakeApi(overrides: Partial<Api> = {}): FakeApi {
+  const calls: FakeApi['calls'] = [];
+  const method = (name: keyof Api) => (...args: unknown[]) => {
+    calls.push({ name, args });
+    const override = overrides[name] as ((...a: unknown[]) => unknown) | undefined;
+    return override ? override(...args) : Promise.resolve(structuredClone((answers[name] as (...a: unknown[]) => unknown)(...args)));
+  };
+  const api = Object.fromEntries((Object.keys(answers) as (keyof Api)[]).map((name) => [name, method(name)])) as unknown as Api;
+  return Object.assign(api, { calls });
+}

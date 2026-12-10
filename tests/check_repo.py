@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parent.parent
-TEXT_EXT = {".md", ".html", ".css", ".yaml", ".yml", ".svg", ".txt"}
+TEXT_EXT = {".md", ".html", ".css", ".yaml", ".yml", ".svg", ".txt", ".ts", ".tsx"}
 
 # Owner rule, 2026-12-10: the landing page shows the end game, not work in progress.
 # Any version string (v0.1, v0.2, v1) also counts; see VERSION below.
@@ -187,6 +187,7 @@ def self_test(yaml):
     cases = [
         ("a. em dash", check_em_dash("x.md", "a \u2014 b"), 1),
         ("a. em dash, clean", check_em_dash("x.md", "a, b"), 0),
+        ("a. code is a text file", [e for e in (".ts", ".tsx") if e not in TEXT_EXT], 0),  # copy in components needs the em dash check
         ("b. links", links_bad, 4),
         ("c. site rules", check_site("x.html", site_bad), 5),
         ("c. site rules, clean", check_site("x.html", site_good), 0),
