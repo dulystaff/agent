@@ -44,7 +44,7 @@ v0.1 keeps GitHub as the code record, so its first users will build in GitHub.
 - Merge on evidence, with a receipt and an undo step
 - Rules in plain files
 
-It will work at its own desk: a macOS VM or a spare Mac, never your daily Mac, and its own GitHub account. Your personal accounts are not given to it. Only you give it work, on its site or with a label in GitHub. Code, not the model, will run the checks and the merge. Every approval it needs asks for your Face ID. It cannot change its own rules; you change them by hand, with signed commits.
+It will work at its own desk: a macOS VM or a spare Mac, never your daily Mac, and its own identity on GitHub. Your personal accounts are not given to it. Only you give it work, on its site or with a label in GitHub. Code, not the model, will run the checks and the merge. Every approval it needs asks for your Face ID. It cannot change its own rules; you change them by hand, with signed commits.
 
 Next, in v0.2: Telegram, a web chat and the 15-minute hold. Later: client workspaces, its own mailbox and browser, Slack, a researcher and agents of your own, a learning loop, and work that runs for weeks. The order, and the experiments that come first, are in [ROADMAP.md](ROADMAP.md).
 
