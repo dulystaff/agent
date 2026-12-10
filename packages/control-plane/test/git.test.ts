@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { git, GitError } from '../src/git.ts';
+import { git, GitError, gitWithStderr } from '../src/git.ts';
 import { sshHost, sshSchemeUrl } from './helpers/example.ts';
 import { bareRemote, identity, workClone } from './helpers/git-fixtures.ts';
 import { tempDir } from './helpers/tmp.ts';
@@ -32,6 +32,11 @@ test('git flushes commits and refs to disk, with fsync, on every command', async
 test('stdout comes back as it is, and input goes to stdin', async () => {
   const dir = tempDir('plain');
   assert.equal(await git(['hash-object', '--stdin'], { cwd: dir, input: 'hello\n' }), 'ce013625030ba8dba906f756967f9e9ca394464a\n');
+});
+
+test('gitWithStderr also returns what git reports on stderr when it succeeds', async () => {
+  const work = await workClone((await bareRemote()).url);
+  assert.deepEqual(await gitWithStderr(['checkout', '-b', 'side'], { cwd: work }), { stdout: '', stderr: "Switched to a new branch 'side'\n" });
 });
 
 test('a failing command throws GitError with its exit code', async () => {
