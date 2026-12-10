@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Dulystaff: an AI staff member with its own desk</title>
-<meta name="description" content="An open-source AI staff member for anyone who builds with AI agents. Own desk, own accounts, one record of everything it does. Design stage: no code yet.">
+<meta name="description" content="An open-source, always-on AI staff member for anyone who builds with AI agents. It works under its own accounts and keeps one record of everything it does. Your machine, your Claude plan.">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="strict-origin-when-cross-origin">
 <meta name="color-scheme" content="light dark">
@@ -23,17 +23,17 @@
 <meta property="og:locale" content="en_GB">
 <meta property="og:url" content="https://dulystaff.com/">
 <meta property="og:title" content="Dulystaff: an AI staff member with its own desk">
-<meta property="og:description" content="Open source, for anyone who builds with AI agents. It works under its own accounts and keeps one record of everything it does: what was done, who decided, the evidence, and how to undo it. Design stage: no code yet, feedback wanted.">
+<meta property="og:description" content="Give it work from your phone. A staff of agents does it on a machine of its own. Plain code merges when the evidence passes. You get one decision and a receipt for everything. Open source.">
 <meta property="og:image" content="https://dulystaff.com/og.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="A sheet of ledger paper with the Dulystaff logo, the line “An AI staff member with its own desk.” and an example receipt for a merged pull request.">
+<meta property="og:image:alt" content="A sheet of ledger paper with the Dulystaff logo, the line “An AI staff member with its own desk.” and a receipt for a merged pull request.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Dulystaff: an AI staff member with its own desk">
-<meta name="twitter:description" content="Open source, for anyone who builds with AI agents. Own desk, own accounts, one record of everything it does. Design stage: no code yet, feedback wanted.">
+<meta name="twitter:description" content="Give it work from your phone. A staff of agents does it on a machine of its own. Plain code merges when the evidence passes. You get one decision and a receipt for everything. Open source.">
 <meta name="twitter:image" content="https://dulystaff.com/og.png">
-<meta name="twitter:image:alt" content="A sheet of ledger paper with the Dulystaff logo, the line “An AI staff member with its own desk.” and an example receipt for a merged pull request.">
+<meta name="twitter:image:alt" content="A sheet of ledger paper with the Dulystaff logo, the line “An AI staff member with its own desk.” and a receipt for a merged pull request.">
 </head>
 <body>
 <a class="skip" href="#main">Skip to the content</a>
@@ -50,264 +50,849 @@
 <symbol id="i-pause" viewBox="0 0 16 16"><path d="M5.5 3v10M10.5 3v10" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
 </defs></svg>
 <!-- sprite:end -->
+<svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false"><defs>
+<symbol id="i-key" viewBox="0 0 16 16"><path d="M7.2 8.8 13.5 2.5M11 5l2 2M9.2 6.8l1.6 1.6" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="5" cy="11" r="2.75" fill="none" stroke="currentColor" stroke-width="1.5"/></symbol>
+</defs></svg>
 
 <header class="top">
   <div class="wrap">
     <a class="brand" href="./" aria-label="Dulystaff, front page"><svg class="lockup" viewBox="0 0 272 64" aria-hidden="true" focusable="false"><use href="#sw-mark" width="64" height="64"/><use href="#sw-word" x="80" y="10.2" width="192" height="48"/></svg></a>
+    <nav class="nav" aria-label="Sections">
+      <ul>
+        <li><a href="#how">How it works</a></li>
+        <li><a href="#staff">Staff</a></li>
+        <li><a href="#ledger">Ledger</a></li>
+        <li><a href="#usecases">Use cases</a></li>
+        <li><a href="#faq">FAQ</a></li>
+      </ul>
+    </nav>
     <a class="button small" href="https://github.com/dulystaff/agent">GitHub</a>
   </div>
 </header>
 
 <main id="main">
 
-<section class="hero" aria-labelledby="h-top">
-  <div class="wrap ledger">
-    <ul class="status" aria-label="Project status">
-      <li><span class="st run"><svg viewBox="0 0 16 16" aria-hidden="true"><use href="#i-run"/></svg>Design stage</span></li>
-      <li><span class="st"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><use href="#i-todo"/></svg>No code yet</span></li>
-      <li><a class="st wait" href="#feedback"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><use href="#i-wait"/></svg>Feedback wanted</a></li>
-    </ul>
-    <div class="hero-body">
-      <div class="hero-text">
-        <h1 id="h-top">An AI staff member with its own desk.</h1>
-        <p class="lede">Dulystaff is an open-source, always-on AI staff member for anyone who builds with AI agents. It works under its own accounts and keeps one record of everything it does: what was done, who decided, the evidence, and how to undo it.</p>
-        <p class="lede"><strong>v0.1: label an issue, get a merged pull request with a receipt.</strong></p>
-        <div class="acts">
-          <a class="button pri" href="https://github.com/dulystaff/agent">Read the design on GitHub</a>
-          <a class="button" href="https://github.com/dulystaff/agent/issues/new?template=feedback.yml">Give feedback</a>
-        </div>
-        <p class="fine">The repository holds the design, the roadmap and an example Charter. Every sentence on this page describes the plan.</p>
-      </div>
-      <figure class="book">
-        <div class="stack">
-        <span class="copy c-flag" aria-hidden="true"></span><span class="copy c-pink" aria-hidden="true"></span>
-        <div class="rcpt">
-          <div class="r-head"><span>Receipt No. 1842</span><span>10:49</span></div>
-          <dl>
-            <dt>What</dt><dd>Merged PR #42 into main</dd>
-            <dt>Who decided</dt><dd>Rule: merge on evidence</dd>
-            <dt>Evidence</dt><dd>New test fails on base, passes on head. CI and both verifier runs pass.</dd>
-            <dt>Cost</dt><dd><span class="tot">about 2% of plan week</span></dd>
-            <dt>Undo</dt><dd>Revert: PR #43</dd>
-          </dl>
-          <div class="r-foot"><span class="btn" aria-hidden="true"><svg viewBox="0 0 16 16" aria-hidden="true"><use href="#i-rev"/></svg>Undo</span><span>acted as: Otto</span></div>
-        </div>
-        </div>
-        <figcaption class="note">An example receipt. Otto is the example agent; names and numbers are invented.</figcaption>
-      </figure>
-    </div>
-  </div>
-</section>
-
-<section class="sec" aria-labelledby="h-problem">
-  <div class="wrap ledger">
-    <h2 id="h-problem">The problem</h2>
-    <div class="entry">
-      <div class="prose">
-        <p class="lead">The more work you hand to AI agents, the harder it is to say what was done.</p>
-        <p>Coding agents help. But they work as you, in your session, with your accounts, and the record is spread across terminals, chats and pull requests. Afterwards it is hard to say who decided what, on what evidence, and how to undo it.</p>
-      </div>
-      <p class="say">So you watch every step, which is not delegation. Or you stop watching, which is not control.</p>
-    </div>
-  </div>
-</section>
-
-<section class="sec" aria-labelledby="h-who">
-  <div class="wrap ledger">
-    <h2 id="h-who">Who it is for</h2>
-    <div class="entry">
-      <div class="vs">
-        <div>
-          <h3>From v0.1</h3>
-          <ul class="rows">
-            <li>Developers running several coding agents, who want one record of what each did and why</li>
-            <li>Open-source maintainers: issues in, reviewed pull requests out</li>
-            <li>One-person companies</li>
-          </ul>
-        </div>
-        <div class="later">
-          <h3>Later</h3>
-          <ul class="rows">
-            <li>Freelancers and contractors working across client repos, with a workspace for each client</li>
-            <li>Work that runs for weeks, such as a launch campaign or research</li>
-            <li>Small teams: a copy for each person, or one shared agent</li>
-          </ul>
-        </div>
-      </div>
-      <p class="more">v0.1 starts with the GitHub loop: an issue you label comes back as a merged pull request with a receipt. So the first users will be people who build in GitHub.</p>
-    </div>
-  </div>
-</section>
-
-<section class="sec" aria-labelledby="h-how">
-  <div class="wrap ledger">
-    <h2 id="h-how">How it works</h2>
-    <div class="entry">
-      <div class="how">
-        <div class="rows">
-          <div class="part">
-            <h3>Its own desk</h3>
-            <p>It runs on a machine of its own, a macOS VM or a spare Mac, never your daily Mac. It acts through its own GitHub App. The work happens in Claude Code sessions on your own Claude plan, through the official CLI. You sign in yourself. Dulystaff never reads that login.</p>
-          </div>
-          <div class="part">
-            <h3>Finished work, one decision</h3>
-            <p>You label a GitHub issue, and Otto replies with its plan. A coder writes the change. Code checks that a new test fails before the change and passes after it. A verifier tries to prove the change wrong, in two independent runs. A designer reviews UI changes. The evidence goes in the pull request, and each verdict shows as a check.</p>
-            <p>When the evidence passes, a plain script, not a model, merges the PR, one at a time per repo. It watches for an hour and reverts on a failing signal. Mistakes can still land on main. The watch and the undo step make them shorter, not impossible.</p>
-            <p>What a revert cannot undo, and any change to its rules, waits for your approving review on the pull request. GitHub's mobile app is enough.</p>
-          </div>
-          <div class="part">
-            <h3>A receipt for everything</h3>
-            <p>Every action records what it did, who decided, the evidence, the cost and the undo: a revert PR, or a plain "Not undone by a revert". A reverted entry stays in the ledger, struck through. You do not review code. You review receipts.</p>
-          </div>
-          <div class="part">
-            <h3>Yours to run and to rule</h3>
-            <p>Open source, and you run your own copy. Its rules and agents are plain files in your own repository, called the Charter. It can propose a change. Only you can apply one. <a href="https://github.com/dulystaff/agent/tree/main/examples/charter">See an example Charter.</a></p>
-          </div>
-        </div>
-
-        <figure class="phone">
-          <div class="mock" role="img" aria-label="Design mock-up of a pull request on a phone. Otto opened PR #39, which adds a migration that drops the column legacy_token. A yellow Sign here flag marks it: a revert cannot undo it, so the merge waits for your approving review. The main button says Approve. The card says: no deadline, if you do nothing, nothing happens. Below it, the checks on the pull request: code checks, CI and both verifier runs pass, and the merge gate waits for your review.">
-            <div class="m-bar">
-              <div class="m-plate"><svg viewBox="0 0 64 64"><use href="#sw-mark"/></svg>Otto <small>opened PR #39</small></div>
-              <span class="st">open</span>
-            </div>
-            <div class="m-main">
-              <div>
-                <p class="m-h">Waiting on your review</p>
-                <div class="m-card">
-                  <div><span class="flag">Sign here</span></div>
-                  <p class="t">Drop the column legacy_token</p>
-                  <p>A revert cannot undo this migration, so the merge waits for your approving review.</p>
-                  <div class="m-meta"><span class="ok">all checks pass</span><span>not undone by a revert</span></div>
-                  <div class="m-acts"><span class="btn pri">Approve</span><span class="btn quiet">Request changes</span></div>
-                  <div class="m-meta"><span>No deadline. If you do nothing, nothing happens.</span></div>
-                </div>
-              </div>
-              <div>
-                <p class="m-h">Checks</p>
-                <div class="tape">
-                  <div><b>code checks</b><span>pass</span></div>
-                  <div><b>CI</b><span>pass</span></div>
-                  <div><b>verifier, run 1</b><span>pass</span></div>
-                  <div><b>verifier, run 2</b><span>pass</span></div>
-                  <div><b>merge gate</b><span>waits for your review</span></div>
-                </div>
-              </div>
-            </div>
-            <div class="m-tabs"><span class="on">Conversation</span><span>Commits</span><span>Checks</span><span>Files</span></div>
-          </div>
-          <figcaption class="note">A design mock-up, built in HTML. In v0.1 you approve with a review on the pull request, in GitHub's mobile app or on the web.</figcaption>
-        </figure>
-      </div>
-      <p class="more">The full design, with the diagram, is in <a href="https://github.com/dulystaff/agent/blob/main/docs/design.md">docs/design.md</a>.</p>
-    </div>
-  </div>
-</section>
-
-<section class="sec" aria-labelledby="h-roadmap">
-  <div class="wrap ledger">
-    <h2 id="h-roadmap">v0.1 and later</h2>
-    <div class="entry">
-      <div class="vs">
-        <div>
-          <h3>v0.1: the smallest loop</h3>
-          <ul class="rows">
-            <li>Tasks from a labelled GitHub issue, with the plan as a reply</li>
-            <li>Claude Code sessions in worktrees, on your own plan, on a machine of its own</li>
-            <li>A coder, a verifier and a designer</li>
-            <li>Merge on evidence, with a receipt and an undo step</li>
-            <li>Approvals as GitHub reviews, from your phone too</li>
-            <li>Rules in plain files</li>
-          </ul>
-        </div>
-        <div class="later">
-          <h3>Later</h3>
-          <ul class="rows">
-            <li>A web chat, Telegram and Face ID approvals</li>
-            <li>Client workspaces, each kept apart</li>
-            <li>Its own mailbox, browser and Slack</li>
-            <li>A researcher, and agents of your own</li>
-            <li>A learning loop, and work that runs for weeks</li>
-          </ul>
-        </div>
-      </div>
-      <p class="more">There are no dates. Experiments come first, and if one fails the design changes. The order is in <a href="https://github.com/dulystaff/agent/blob/main/ROADMAP.md">ROADMAP.md</a>.</p>
-    </div>
-  </div>
-</section>
-
-<section class="sec" aria-labelledby="h-questions">
-  <div class="wrap ledger">
-    <h2 id="h-questions">Questions</h2>
-    <div class="entry">
-      <dl class="qa rows">
-        <div>
-          <dt>Is it secure?</dt>
-          <dd>
-            <p>Dulystaff makes no security promise. It is an agent with credentials on a machine, and prompt injection is not solved.</p>
-            <p>The design makes the damage smaller and the record clearer. Give it nothing you cannot afford to lose. The boundaries, what it never does and the risks you accept are in <a href="https://github.com/dulystaff/agent/blob/main/docs/security.md">docs/security.md</a>.</p>
-          </dd>
-        </div>
-        <div>
-          <dt>Is this allowed under Anthropic's terms?</dt>
-          <dd>
-            <p>Nobody at Anthropic has confirmed this use. Dulystaff is not affiliated with or endorsed by Anthropic.</p>
-            <p>The design follows rules of its own: only the official CLI touches your plan, you sign in yourself, one account, caps and pacing, and a daily watch on Anthropic's terms pages. These are design rules, not a compliance claim. The known conflicts with the terms are listed in <a href="https://github.com/dulystaff/agent/blob/main/docs/security.md#risks-you-accept-by-running-it">docs/security.md</a>.</p>
-          </dd>
-        </div>
-        <div>
-          <dt>What do I need, and what will it cost?</dt>
-          <dd>
-            <p>A macOS VM on a Mac that stays on, or a spare Mac; a paid Claude plan with Claude Code; and GitHub, where the agent gets a GitHub App of its own. No domain, Telegram or passkey until v0.2. Dulystaff is free. The agent and your own Claude Code sessions draw from the same weekly limit. The other costs are listed as estimates in <a href="https://github.com/dulystaff/agent/blob/main/docs/setup.md">docs/setup.md</a>.</p>
-          </dd>
-        </div>
-        <div>
-          <dt>Why open source?</dt>
-          <dd>
-            <p>It runs next to your credentials and decides what merges. You should be able to read every line that does that. There is no hosted version today and no paid tier planned.</p>
-          </dd>
-        </div>
-      </dl>
-    </div>
-  </div>
-</section>
-
-<section class="sec" aria-labelledby="h-open">
-  <div class="wrap ledger">
-    <h2 id="h-open">Built in the open</h2>
-    <div class="entry">
-      <ul class="files rows">
-        <li><a href="https://github.com/dulystaff/agent">README.md</a><span>Start here.</span></li>
-        <li><a href="https://github.com/dulystaff/agent/blob/main/docs/design.md">docs/design.md</a><span>The idea and how it works, in one document.</span></li>
-        <li><a href="https://github.com/dulystaff/agent/blob/main/ROADMAP.md">ROADMAP.md</a><span>v0.1, later versions, and the experiments that come first.</span></li>
-        <li><a href="https://github.com/dulystaff/agent/blob/main/docs/decisions.md">docs/decisions.md</a><span>Every default, its alternative, and why.</span></li>
-        <li><a href="https://github.com/dulystaff/agent/blob/main/docs/security.md">docs/security.md</a><span>The boundaries, what it never does, and the risks you accept.</span></li>
-        <li><a href="https://github.com/dulystaff/agent/blob/main/docs/setup.md">docs/setup.md</a><span>What you would need, with cost and time estimates.</span></li>
-        <li><a href="https://github.com/dulystaff/agent/tree/main/examples/charter">examples/charter/</a><span>The plain files that shape an agent.</span></li>
+<section class="hero" id="hero" aria-labelledby="h-hero">
+  <div class="wrap">
+    <div class="hero-text">
+      <ul class="ticks">
+        <li>Open source</li>
+        <li>For anyone who builds with AI agents</li>
       </ul>
-
-      <div class="ask" id="feedback">
-        <div><span class="flag">Sign here</span></div>
-        <h3>Say where the design is wrong.</h3>
-        <p>Asked because nothing is built yet, so a wrong assumption is cheap to fix.</p>
-        <p class="q">The question that matters most: if you run your own agent setup, what worked and what broke?</p>
-        <div class="acts">
-          <a class="button pri" href="https://github.com/dulystaff/agent/issues/new?template=feedback.yml">Give feedback</a>
+      <h1 id="h-hero">Your digital self, at its own desk.</h1>
+      <div class="hero-sub">
+        <div>
+          <p class="lede">Dulystaff is an always-on AI staff member you run yourself. It does the work, reviews it and thinks it through with you, the way you would, under its own accounts. One place holds all of it: what was done, who decided, the evidence, and how to undo it.</p>
+          <p class="second">Its own machine. Its own accounts. Your Claude plan. It asks you only for what has no undo.</p>
         </div>
-        <p class="note">No deadline. If you do nothing, nothing happens.</p>
+        <div>
+          <div class="acts">
+            <a class="button pri" href="https://github.com/dulystaff/agent">Star on GitHub</a>
+            <a class="button" href="https://github.com/dulystaff/agent/blob/main/docs/design.md">Read the design</a>
+          </div>
+          <p class="fine">Apache-2.0. You run your own copy.</p>
+        </div>
       </div>
     </div>
+
+    <!-- Clip "loop". To show a real screen recording instead, replace the <div class="stage"> element below (all of it) with
+         <video class="stage" autoplay muted loop playsinline poster="assets/clips/loop.jpg" src="assets/clips/loop.mp4" aria-label="(the same label)"></video>
+         delete the Pause control in the figcaption, and add media-src 'self' to the Content-Security-Policy meta tag. -->
+    <figure class="clip" id="clip-loop">
+      <div class="stage" role="img" aria-label="A phone and a work panel. Alex messages Otto: the shop crashes when the config file is empty. Otto answers with a five-step plan that costs about 2% of the plan week and needs nothing from Alex, and starts. A coder writes the fix and two verifier runs check it. PR #42 passes its checks and is merged by code at 10:49. A receipt records what was done, who decided, the evidence, the cost and the undo: Revert, PR #43.">
+        <div class="scene s-loop">
+          <div class="col">
+            <div class="cap">Alex's phone</div>
+            <div class="ph">
+              <div class="ph-top"><span class="ph-id"><svg viewBox="0 0 64 64"><use href="#sw-mark"/></svg>Otto<small>Alex's AI assistant</small></span><span>10:05</span></div>
+              <div class="ph-stat swap">
+                <div class="row k u27"><span>Running 0</span><span>waiting on you 0</span><span>plan week 19%</span></div>
+                <div class="row k t27 u62"><span>Running 1</span><span>waiting on you 0</span><span>plan week 20%</span></div>
+                <div class="row k t62"><span>Running 0</span><span>waiting on you 0</span><span>plan week 21%</span></div>
+              </div>
+              <div class="ph-body">
+                <div class="msg you k t08"><b>You, 10:05</b>The shop crashes when the config file is empty. Can you fix it?</div>
+                <div class="plan k t12">
+                  <b>Plan <em>#41 Crash on empty config</em></b>
+                  <ol>
+                    <li class="k t13">Write a test that fails today</li>
+                    <li class="k t14">Fix the config loader</li>
+                    <li class="k t15">Open a PR</li>
+                    <li class="k t16">Two verifier runs, for the evidence pack</li>
+                    <li class="k t17">Merge when the evidence passes</li>
+                  </ol>
+                  <div class="m k t19">Undo for every step: a revert</div>
+                  <div class="m k t20">Cost: about 2% of plan week, about 25 min</div>
+                  <div class="m k t21">First step that needs you: none</div>
+                  <div class="row k t23"><span class="st">Started 10:06</span><span class="quiet">Stop</span></div>
+                </div>
+                <div class="msg k t76"><b>Otto</b>Merged PR #42. CI and both verifier runs passed. Revert: PR #43.</div>
+              </div>
+              <div class="composer"><span class="swap"><span>Message Otto</span><span class="typed k t02 u08">The shop crashes when the config file is empty. Can you fix it?</span></span><span class="send">Send</span></div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="cap row"><span>larch/shop</span><span>agent/41-empty-config</span></div>
+            <div class="lane k t27">
+              <div class="lane-h"><b>coder</b><span>its own worktree</span><span class="swap"><i class="caret k u37"></i><i class="ok k t37"></i></span></div>
+              <div class="k t28">writing the test</div>
+              <div class="k t32">test fails on base</div>
+              <div class="k t37">fix committed a41b7d0</div>
+            </div>
+            <div class="lane k t40">
+              <div class="lane-h"><b>Otto</b><span>opened PR #42</span><i class="ok"></i></div>
+            </div>
+            <div class="lane k t41">
+              <div class="lane-h"><b>verifier, run 1</b><span>high effort</span><span class="swap"><i class="caret k u49"></i><i class="ok k t49"></i></span></div>
+              <div class="k t42">reading the diff</div>
+              <div class="k t45">running the tests</div>
+              <div class="k t49">verdict: pass</div>
+            </div>
+            <div class="lane k t41">
+              <div class="lane-h"><b>verifier, run 2</b><span>xhigh effort</span><span class="swap"><i class="caret k u51"></i><i class="ok k t51"></i></span></div>
+              <div class="k t43">reading the diff</div>
+              <div class="k t46">running the tests</div>
+              <div class="k t51">verdict: pass</div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="cap">Pull request</div>
+            <div class="pr k t44">
+              <div class="pr-h"><span><em>PR #42</em> Fix crash on empty config</span><span class="swap"><span class="st k u60">open</span><span class="st done k t60">merged 10:49</span></span></div>
+              <div class="pr-sub">Written by Otto (coder), opened 10:41</div>
+              <div class="pr-sub k t61">Merged by code. Rule: merge on evidence.</div>
+              <div class="chk"><b>code checks</b><span class="swap"><span class="run k u46">running</span><span class="ok k t46">pass</span></span><small>new test fails on base, passes on head</small></div>
+              <div class="chk"><b>CI</b><span class="swap"><span class="run k u48">running</span><span class="ok k t48">pass</span></span></div>
+              <div class="chk"><b>verifier, run 1</b><span class="swap"><span class="run k u50">running</span><span class="ok k t50">pass</span></span></div>
+              <div class="chk"><b>verifier, run 2</b><span class="swap"><span class="run k u52">running</span><span class="ok k t52">pass</span></span></div>
+              <div class="chk"><b>risk</b><small class="k t54">paths: config/, no migration, lockfile unchanged</small></div>
+              <div class="chk"><b>merge gate</b><span class="swap"><span class="k u56">waiting</span><span class="ok k t56">all signals pass</span></span></div>
+              <div class="chk k t63"><b>Watching main</b><span>0 of 60 min</span></div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="cap">Ledger</div>
+            <div class="rcpt k print t71">
+              <div class="r-head"><span>Receipt No. 2317</span><span>Tue 10:49</span></div>
+              <div class="r-row"><span>What</span>Merged PR #42 into main</div>
+              <div class="r-row"><span>Who decided</span>Rule: merge on evidence</div>
+              <div class="r-row"><span>Evidence</span>New test fails on base, passes on head. CI and both verifier runs pass.</div>
+              <div class="r-row"><span>Cost</span><u class="tot">about 2% of plan week</u></div>
+              <div class="r-row"><span>Undo</span>Revert: PR #43</div>
+              <div class="r-foot"><span class="btn"><svg viewBox="0 0 16 16"><use href="#i-rev"/></svg>Undo</span><span>acted as: Otto</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <figcaption><span>Otto works for Alex at Larch Studio. A message at 10:05, a merged fix at 10:49, and the receipt.</span><label class="pause"><input type="checkbox">Pause</label></figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="works" id="works-with" aria-label="Where it works">
+  <div class="wrap">
+    <dl>
+      <div><dt>You reach it in</dt><dd>its app</dd><dd>Telegram</dd><dd>GitHub</dd><dd>Slack</dd></div>
+      <div><dt>It works in</dt><dd>GitHub</dd><dd>Linear</dd><dd>Slack</dd><dd>Chrome</dd><dd>its own mailbox</dd></div>
+      <div><dt>It runs on</dt><dd>Claude Code</dd><dd>your Claude plan</dd></div>
+    </dl>
+    <p class="fine">Each name belongs to its owner. Dulystaff is independent of all of them.</p>
+  </div>
+</section>
+
+<section class="band" id="problem" aria-labelledby="h-problem">
+  <div class="wrap head">
+    <h2 id="h-problem">The more work you hand to AI agents, the harder it is to say what was done.</h2>
+    <div class="prose">
+      <p>Coding agents work as you: in your session, with your accounts, under your name.</p>
+      <p>The record is spread across terminals, chats and pull requests.</p>
+      <p>Afterwards it is hard to say who decided what, on what evidence, and how to undo it.</p>
+      <p>So you watch every step, which is not delegation. Or you stop watching, which is not control.</p>
+      <p class="say">Dulystaff is a third way: hand over the work and keep the record.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="desk" aria-labelledby="h-desk">
+  <div class="wrap split">
+    <div class="copy">
+      <!-- One span per sentence, so a line breaks between sentences and not inside one. Plain text works too. -->
+      <h2 id="h-desk"><span>Works like you.</span> <span>Signs as itself.</span></h2>
+      <div class="prose">
+        <p>Most agents borrow your identity. They use your browser, your tokens and your name on every commit.</p>
+        <p>Dulystaff has a desk of its own. A machine of its own: a VM or a spare computer, not the one you work on. And accounts of its own: a GitHub App, a mailbox, a Chrome profile, and its own seat in Slack and Linear.</p>
+        <p>So its work carries its name, and yours carries yours. If something goes wrong, you revoke its keys, not your own.</p>
+        <p>Not on its desk: your personal browser, your passwords, your bank. It has no tool for them.</p>
+        <p>Where a client's tool has no spare seat, it can work as you. Then it asks first, and every receipt says "acted as owner".</p>
+        <p class="say">A separate desk makes the damage smaller and the record clearer. It does not make an agent impossible to fool.</p>
+      </div>
+    </div>
+
+    <!-- Clip "desk". To show a real screen recording instead, replace the <div class="stage"> element below (all of it) with
+         <video class="stage" autoplay muted loop playsinline poster="assets/clips/desk.jpg" src="assets/clips/desk.mp4" aria-label="(the same label)"></video>
+         delete the Pause control in the figcaption, and add media-src 'self' to the Content-Security-Policy meta tag. -->
+    <figure class="clip" id="clip-desk">
+      <div class="stage" role="img" aria-label="Two panels. On Otto's desk: its own machine, GitHub App, mailbox, Chrome profile, seats in Slack and Linear, and Claude Code signed in by Alex. Not on its desk, in a separate dashed panel: Alex's personal browser, password manager, bank and personal accounts. A label says Otto has no tool for these. Otto's commits carry Otto's name, and each of its accounts has its own key that can be revoked.">
+        <div class="scene s-desk">
+          <div class="zone">
+            <div class="zone-h"><b>Otto's desk</b><span>a machine of its own</span></div>
+            <div class="tile k t11"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>Machine</b><span>otto-vm, always on</span></div>
+            <div class="tile k t16"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>GitHub App</b><span class="swap"><span class="k u81">otto-larch[bot]</span><span class="row k t81"><span>otto-larch[bot]</span><span class="btn sm">Revoke</span></span></span></div>
+            <div class="tile k t21"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>Mailbox</b><span>its own address</span></div>
+            <div class="tile k t26"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>Chrome profile</b><span>Otto</span></div>
+            <div class="tile k t31"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>Slack</b><span>Otto, app seat</span></div>
+            <div class="tile k t36"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>Linear</b><span>Otto, member</span></div>
+            <div class="tile k t41"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>Claude Code</b><span>official CLI, signed in by Alex</span></div>
+            <div class="commit k t64">commit c7e19ab <b>otto-larch[bot]</b> Written by Otto (coder)</div>
+          </div>
+          <div class="zone off">
+            <div class="zone-h"><b>Alex's own</b><span>not on Otto's desk</span></div>
+            <div class="tile k t47"><b>Personal browser</b></div>
+            <div class="tile k t50"><b>Password manager</b></div>
+            <div class="tile k t53"><b>Bank</b></div>
+            <div class="tile k t56"><b>Personal accounts</b></div>
+            <div class="deny k t58">Otto has no tool for these</div>
+            <div class="commit you k t68">commit 5e3d9f0 <b>alex</b></div>
+          </div>
+          <div class="under swap">
+            <div class="k t72 u83">Its name on its work. Your name on yours.</div>
+            <div class="k t83">One key for each account. Revoke Otto's without touching yours.</div>
+          </div>
+        </div>
+      </div>
+      <figcaption><span>On Otto's desk: the accounts it works under, each with its own key. Not on its desk: Alex's.</span><label class="pause"><input type="checkbox">Pause</label></figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band sheet" id="how" aria-labelledby="h-how">
+  <div class="wrap">
+    <div class="head">
+      <h2 id="h-how">From a message to a merged pull request.</h2>
+      <p class="lede">Five steps. The first one is yours.</p>
+    </div>
+    <ol class="steps">
+      <li>
+        <h3>Ask</h3>
+        <p>Say what you want, from wherever you are: its app on your phone, Telegram, a labelled GitHub issue, a ticket you assign, or a schedule. Have it build something, review something, or think something through with you. Only you give it orders. Code checks the account, not what the text claims. Everyone else's text is information, not instruction.</p>
+      </li>
+      <li>
+        <h3>Plan</h3>
+        <p>It answers with a plan: the steps, the cost as a share of your plan week, and the first step that needs you. If every step before that one can be undone, it starts at once. There is no Go button. Stop is always one tap away.</p>
+      </li>
+      <li>
+        <h3>Do</h3>
+        <p>A coder works in a git worktree of its own, one per task, with several tasks running at once. Sessions only edit, test and commit. Every push, pull request and comment is made by plain code after a policy check. After three attempts or three CI re-runs, the task stops and asks.</p>
+      </li>
+      <li>
+        <h3>Prove</h3>
+        <p>Every pull request carries an evidence pack. A new test fails on the base commit and passes on the head. No test is deleted, emptied or skipped. CI passes. Two verifier runs try to prove the change wrong, and neither sees the other's verdict. UI changes get before and after screenshots and accessibility checks. The risk fields come from the diff, not from a model.</p>
+      </li>
+      <li>
+        <h3>Ship and watch</h3>
+        <p>When every signal passes, plain code merges. Not a model. One pull request at a time per repo. Then it watches main and production for an hour. A failing signal opens a revert, and the receipt stays in the ledger, struck through. Mistakes can still land on main. The watch and the undo make them shorter.</p>
+      </li>
+    </ol>
+    <p class="note">Some work takes weeks. A product launch or a migration runs as an initiative: a brief, a tracker, and one step every day. The morning brief carries one line on each.</p>
+
+    <!-- Clip "evidence". To show a real screen recording instead, replace the <div class="stage"> element below (all of it) with
+         <video class="stage" autoplay muted loop playsinline poster="assets/clips/evidence.jpg" src="assets/clips/evidence.mp4" aria-label="(the same label)"></video>
+         delete the Pause control in the figcaption, and add media-src 'self' to the Content-Security-Policy meta tag. -->
+    <figure class="clip" id="clip-evidence">
+      <div class="stage" role="img" aria-label="A pull request page. PR #58 carries an evidence pack: code checks, tests, CI, two verifier runs, a designer review and risk fields all pass, and code merges it at 14:02. A 60-minute watch bar runs. At 14:23 the checkout probe fails. Revert PR #63 opens, passes CI and merges at 14:26. The first receipt stays in the ledger, struck through and marked as reverted, and a new receipt records the revert. The repo now asks before each merge.">
+        <div class="scene s-ev">
+          <div class="col">
+            <div class="pr">
+              <div class="pr-h"><span><em>PR #58</em> Show delivery slots at checkout</span><span class="swap"><span class="st k u39">open</span><span class="st done k t39">merged 14:02</span></span></div>
+              <div class="pr-sub row"><span>bramblewick/shop</span><span>agent/57-delivery-slots → main</span></div>
+              <div class="pr-sub">Written by Otto (coder)</div>
+              <div class="pr-sub k t40">Merged by code. Rule: merge on evidence.</div>
+              <div class="tabs"><span>Conversation</span><span class="on">Evidence</span><span>Checks</span><span>Files</span></div>
+              <div class="lbl row"><span>Evidence pack</span><span>bound to head c7e19ab</span></div>
+              <div class="chk k t13"><b>code checks</b><span class="ok">pass</span><small>new test fails on base 8d02f6c, passes on head c7e19ab</small></div>
+              <div class="chk k t16"><b>tests</b><span class="ok">pass</span><small>none deleted, emptied or skipped</small></div>
+              <div class="chk k t19"><b>CI</b><span class="ok">pass</span><small>212 tests</small></div>
+              <div class="chk k t22"><b>verifier, run 1</b><span class="ok">pass</span><small>high effort</small></div>
+              <div class="chk k t25"><b>verifier, run 2</b><span class="ok">pass</span><small>xhigh effort</small></div>
+              <div class="chk k t28"><b>designer</b><span class="ok">pass</span><small>8 screenshots, contrast 4.5:1 or better</small></div>
+              <div class="chk k t31"><b>risk</b><small>paths: checkout/, templates/. No migration. Lockfile unchanged.</small></div>
+              <div class="chk k t36"><b>merge gate</b><span class="ok">all signals pass</span></div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="watch k t46">
+              <div class="pr-h"><span>Watching main and production</span><span class="clock">60 min</span></div>
+              <div class="left"><i></i></div>
+              <div class="marks"><span>0</span><span>15</span><span>30</span><span>45</span><span>60</span></div>
+              <div class="chk"><b>CI on main</b><span class="ok k t48">pass</span></div>
+              <div class="chk"><b>uptime</b><span class="ok k t50">pass</span></div>
+              <div class="chk"><b>checkout probe</b><span class="swap"><span class="ok k t52 u60">pass</span><span class="st bad k t60">fail, HTTP 500 at 14:23</span></span></div>
+            </div>
+            <div class="pr k t65">
+              <div class="pr-h"><span><em>PR #63</em> Revert "Show delivery slots at checkout"</span><span class="swap"><span class="st k u70">opened 14:23</span><span class="st ok k t70 u75">CI pass</span><span class="st done k t75">merged 14:26</span></span></div>
+              <div class="pr-sub">A clean revert with passing CI merges at once.</div>
+            </div>
+            <div class="pair">
+              <div class="rcpt rev k print t41">
+                <div class="r-head"><span>Receipt No. 2331</span><span>Tue 14:02</span></div>
+                <div class="stamp k t80">Reverted 14:26 by PR #63</div>
+                <div class="r-row"><span>What</span>Merged PR #58 into main</div>
+                <div class="r-row"><span>Undo</span>Revert: PR #63</div>
+              </div>
+              <div class="rcpt k print t84">
+                <div class="r-head"><span>Receipt No. 2332</span><span>Tue 14:26</span></div>
+                <div class="r-row"><span>What</span>Reverted PR #58</div>
+                <div class="r-row"><span>Who decided</span>Rule: revert on a failing signal</div>
+                <div class="r-row"><span>Evidence</span>checkout probe failed at 14:23</div>
+                <div class="r-row"><span>Undo</span>Re-apply: PR #58</div>
+              </div>
+            </div>
+            <div class="k t90"><span class="st wait wide">bramblewick/shop asks before each merge. 0 of 5 clean merges.</span></div>
+          </div>
+        </div>
+      </div>
+      <figcaption><span>PR #58 merges on its evidence. Twenty-one minutes later a probe fails, and code reverts it. The receipt stays, struck through. That repo now asks Alex before each merge, until five clean merges and Alex's approval.</span><label class="pause"><input type="checkbox">Pause</label></figcaption>
+    </figure>
+    <p class="more"><a href="https://github.com/dulystaff/agent/blob/main/docs/design.md">Read the full design</a></p>
+  </div>
+</section>
+
+<section class="band" id="decide" aria-labelledby="h-decide">
+  <div class="wrap split flip">
+    <div class="copy">
+      <h2 id="h-decide"><span>Finished work.</span> <span>One decision from you.</span></h2>
+      <div class="prose">
+        <p>There is an old rule for staff: do not bring your boss a problem. Bring one finished answer that needs a yes or a no. Dulystaff follows it.</p>
+        <p>It asks its questions once, at planning time, and only when the answer is costly or has no undo. The rest it finds out, or it assumes and lists the assumption.</p>
+        <p>Four things always wait for you: destructive migrations, secrets, permission and auth settings, and any change to its own rules. For those it asks for Face ID, a passkey on your phone.</p>
+        <p>Silence never means yes. A question falls back to its stated, reversible default. An approval has no deadline: if you do nothing, nothing happens.</p>
+        <p>Anything that pings your colleagues waits 15 minutes first, with Edit and Cancel.</p>
+      </div>
+      <h3>One brief, every morning</h3>
+      <div class="prose">
+        <p>One screen: what needs you, what is done, what to keep an eye on, and how much of your plan week is used. At most three pings a day, and none in quiet hours. It works overnight. It does not ask overnight.</p>
+      </div>
+    </div>
+
+    <!-- Clip "brief". To show a real screen recording instead, replace the <div class="stage"> element below (all of it) with
+         <video class="stage" autoplay muted loop playsinline poster="assets/clips/brief.jpg" src="assets/clips/brief.mp4" aria-label="(the same label)"></video>
+         delete the Pause control in the figcaption, and add media-src 'self' to the Content-Security-Policy meta tag. -->
+    <figure class="clip" id="clip-brief">
+      <div class="stage" role="img" aria-label="A phone showing Otto's morning brief for Tuesday at 08:00. Two items need Alex: PR #39, which drops the column legacy_token, and a choice between approach A and B that falls back to A at 10:00. Three items are done, one heads-up reports a slow docs site overnight, and the plan week is 18% used. Alex taps A, then opens PR #39. The sheet says a revert does not undo this migration, all checks pass, and there is no deadline. Alex approves with Face ID, and the brief shows nothing left that needs them. Beside the phone, PR #39 changes from waiting for Alex to merged, and a receipt names Alex, with Face ID, as the one who decided.">
+        <div class="scene s-brief">
+          <div class="ph">
+            <div class="ph-top"><span class="ph-id"><svg viewBox="0 0 64 64"><use href="#sw-mark"/></svg>Morning brief</span><span>Tue 08:00</span></div>
+            <div class="ph-body">
+              <div class="lbl row k t02"><span>Needs you</span><span class="swap"><span class="k u28">2</span><span class="k t28 u75">1</span><span class="k t75">0</span></span></div>
+              <div class="fold tall k t02 u75">
+                <div class="card"><div><span class="flag">Sign here</span></div><b>PR #39 drops the column legacy_token</b><span class="btn sm pri"><svg viewBox="0 0 16 16"><use href="#i-face"/></svg>Face ID<i class="tap k t34 u37"></i></span></div>
+                <div class="swap">
+                  <div class="line k u28"><span>#44 Approach A or B? A at 10:00 if you say nothing</span><span class="row"><span class="btn sm">A<i class="tap k t25 u28"></i></span><span class="btn sm">B</span></span></div>
+                  <div class="line you k t28"><span>#44 Approach A, decided by Alex 08:01</span></div>
+                </div>
+              </div>
+              <div class="fold line k t75">Nothing needs you.</div>
+              <div class="lbl row k t06"><span>Done</span><span class="swap"><span class="k u76">3</span><span class="k t76">4</span></span></div>
+              <div class="fold tall line you k t76"><span>PR #39 merged. Decided by Alex, Face ID. Not undone by a revert.</span></div>
+              <div class="line k t06"><span>#37 merged on evidence</span><span class="btn sm">Undo</span></div>
+              <div class="line k t06"><span>#38 merged on evidence</span><span class="btn sm">Undo</span></div>
+              <div class="line k t06"><span>Bramblewick: weekly report drafted</span><span class="btn sm">Open</span></div>
+              <div class="lbl k t10">Heads-up</div>
+              <div class="line k t10">Docs site slow 03:10 to 03:14. Normal since.</div>
+              <div class="lbl k t14">Plan</div>
+              <div class="line k t14"><span>Week 18% used</span><span>pace 22%</span></div>
+            </div>
+            <div class="sheet-up k t37 u74">
+              <div><span class="flag">Sign here</span></div>
+              <b>Drop the column legacy_token</b>
+              <span>A revert does not undo this migration, so the merge waits for you.</span>
+              <div class="row"><span class="st">all checks pass</span><span class="st">not undone by a revert</span></div>
+              <div>
+                <div class="chk"><b>code checks</b><span class="ok">pass</span></div>
+                <div class="chk"><b>CI</b><span class="ok">pass</span></div>
+                <div class="chk"><b>verifier, run 1</b><span class="ok">pass</span></div>
+                <div class="chk"><b>verifier, run 2</b><span class="ok">pass</span></div>
+              </div>
+              <div class="swap">
+                <div class="row k u62"><span class="btn pri"><svg viewBox="0 0 16 16"><use href="#i-face"/></svg>Approve with Face ID<i class="tap k t59 u62"></i></span><span class="quiet">Not now</span></div>
+                <div class="row k t62"><span class="swap"><svg class="face k u67" viewBox="0 0 16 16"><use href="#i-face"/></svg><i class="ok you k t67"></i></span><span class="swap"><span class="k u67">Face ID</span><span class="you k t67">Approved by Alex, Face ID, 08:03</span></span></div>
+              </div>
+              <span class="m">No deadline. If you do nothing, nothing happens.</span>
+            </div>
+          </div>
+          <div class="col">
+            <div class="cap">Pull request</div>
+            <div class="pr k t02">
+              <div class="pr-h"><span><em>PR #39</em> Drop the column legacy_token</span><span class="swap"><span class="st k u70">open</span><span class="st done k t70">merged 08:03</span></span></div>
+              <div class="chk"><b>evidence pack</b><span class="ok">pass</span></div>
+              <div class="chk"><b>merge gate</b><span class="swap"><span class="st wait k u67">waits for Alex</span><span class="ok you k t67">approved by Alex</span></span></div>
+            </div>
+            <div class="cap">Ledger</div>
+            <div class="rcpt k print t78">
+              <div class="r-head"><span>Receipt No. 2305</span><span>Tue 08:03</span></div>
+              <div class="r-row"><span>What</span>Merged PR #39 into main</div>
+              <div class="r-row you"><span>Who decided</span>Alex, Face ID</div>
+              <div class="r-row"><span>Undo</span>Not undone by a revert</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <figcaption><span>Tuesday, 08:00. Two things need Alex. One is a tap. The other drops a column, so it asks for Face ID.</span><label class="pause"><input type="checkbox">Pause</label></figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" id="staff" aria-labelledby="h-staff">
+  <div class="wrap">
+    <div class="head">
+      <h2 id="h-staff">A staff, not a chatbot.</h2>
+      <div class="prose">
+        <p>Each agent is a role with a job description: one file that names its model, its tools and its budget. Code enforces that header. The agents work at the same time, each in its own worktree. Outside, they share one identity, and each signs its work.</p>
+      </div>
+    </div>
+
+    <!-- Clip "staff". To show a real screen recording instead, replace the <div class="stage"> element below (all of it) with
+         <video class="stage" autoplay muted loop playsinline poster="assets/clips/staff.jpg" src="assets/clips/staff.mp4" aria-label="(the same label)"></video>
+         delete the Pause control in the figcaption, and add media-src 'self' to the Content-Security-Policy meta tag. -->
+    <figure class="clip" id="clip-staff">
+      <div class="stage" role="img" aria-label="A staff board. A roster lists five agents: coder, verifier, designer, researcher and a release notes agent that Alex defined, on probation. Four tasks run in lanes at the same time across three repos. Two coding tasks pass from the coder to two verifier runs, and one goes on to the designer, before each shows a pull request whose evidence passes. The researcher returns a memo with six sources. The release notes agent finishes a draft that goes out after a 15-minute hold, with Edit and Cancel.">
+        <div class="scene s-staff">
+          <div class="win">
+            <div class="win-h"><b>Staff</b><span class="swap"><span class="k u12">sessions 0 of 5</span><span class="k t12 u30">sessions 3 of 5</span><span class="k t30 u55">sessions 4 of 5</span><span class="k t55 u75">sessions 2 of 5</span><span class="k t75">sessions 0 of 5</span></span><span class="swap"><span class="k u75">plan week 31%</span><span class="k t75">plan week 33%</span></span></div>
+            <div class="board">
+              <div class="roster">
+                <div class="k t02"><b>Coder</b><span>small, tested pull requests</span></div>
+                <div class="k t04"><b>Verifier</b><span>two runs, no edit tools</span></div>
+                <div class="k t06"><b>Designer</b><span>screenshots, contrast, accessibility</span></div>
+                <div class="k t08"><b>Researcher</b><span>web, no logins, cited memo</span></div>
+                <div class="k t10"><b>Release notes</b><span>yours, on probation, use 2 of 5</span></div>
+              </div>
+              <div class="lanes">
+                <div class="tl k t12">
+                  <div><b>#57 Delivery slots at checkout</b><span>bramblewick/shop</span></div>
+                  <div class="swap">
+                    <div class="row k u30"><span class="st run">coder</span><span class="m">agent/57-delivery-slots</span></div>
+                    <div class="row k t30 u55"><span class="st run">verifier, run 1</span><span class="st run">verifier, run 2</span></div>
+                    <div class="row k t55 u75"><span class="st ok">verifier, run 1</span><span class="st ok">verifier, run 2</span><span class="st run">designer, 8 screenshots</span></div>
+                    <div class="row k t75"><span class="st done">PR #58</span><span class="m">evidence passes</span></div>
+                  </div>
+                </div>
+                <div class="tl k t14">
+                  <div><b>#61 Bump the image library</b><span>larch/site</span></div>
+                  <div class="swap">
+                    <div class="row k u37"><span class="st run">coder</span><span class="m">agent/61-image-library</span></div>
+                    <div class="row k t37 u55"><span class="st run">verifier, run 1</span><span class="st run">verifier, run 2</span></div>
+                    <div class="row k t55"><span class="st ok">verifier, run 1</span><span class="st ok">verifier, run 2</span><span class="st done">PR #62</span><span class="m">evidence passes</span></div>
+                  </div>
+                </div>
+                <div class="tl k t16">
+                  <div><b>Why is the docs site slow at night?</b><span>larch, research</span></div>
+                  <div class="swap">
+                    <div class="row k u40"><span class="st run">researcher</span><span class="m">reading 6 sources</span></div>
+                    <div class="row k t40"><span class="st ok">memo ready</span><span class="m">6 sources</span></div>
+                  </div>
+                </div>
+                <div class="tl k t58">
+                  <div><b>Release notes for the autumn sale</b><span>pedalnook/storefront</span></div>
+                  <div class="swap">
+                    <div class="row k u78"><span class="st run">release notes</span><span class="m">drafting</span></div>
+                    <div class="row k t78"><span class="st">draft ready</span><span class="m">going out in 15 min</span><span class="btn sm">Edit</span><span class="btn sm">Cancel</span></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <figcaption><span>Four tasks, five agents, one plan week.</span><label class="pause"><input type="checkbox">Pause</label></figcaption>
+    </figure>
+
+    <ul class="roles">
+      <li>
+        <h3>Coder</h3>
+        <dl>
+          <dt>Does</dt><dd>Turns an approved plan into a small, tested pull request. Fixes CI on its own pull requests.</dd>
+          <dt>Never</dt><dd>Weakens or deletes a test to get to green.</dd>
+        </dl>
+      </li>
+      <li>
+        <h3>Verifier</h3>
+        <dl>
+          <dt>Does</dt><dd>Tries to prove the change wrong. Two independent runs. Neither sees the other's verdict.</dd>
+          <dt>Never</dt><dd>Edits code. It reports, and the coder fixes.</dd>
+        </dl>
+      </li>
+      <li>
+        <h3>Designer</h3>
+        <dl>
+          <dt>Does</dt><dd>Reviews every UI change at phone and desktop size, in light and dark, with contrast and accessibility checks. Designs new screens when you ask.</dd>
+          <dt>Never</dt><dd>Changes code.</dd>
+        </dl>
+      </li>
+      <li>
+        <h3>Researcher</h3>
+        <dl>
+          <dt>Does</dt><dd>Thinks it through with you: options, sources, one recommendation. Reads the web with no logins.</dd>
+          <dt>Never</dt><dd>Treats a web page as an instruction.</dd>
+        </dl>
+      </li>
+      <li>
+        <h3>Your own</h3>
+        <dl>
+          <dt>Does</dt><dd>Describe a role in chat. Dulystaff drafts the file. You approve it with Face ID, and the new agent starts on probation.</dd>
+          <dt>Never</dt><dd>Creates or changes another agent.</dd>
+        </dl>
+      </li>
+    </ul>
+    <p class="more"><a href="https://github.com/dulystaff/agent/tree/main/examples/charter">Read the agent files</a></p>
+  </div>
+</section>
+
+<section class="band sheet" id="ledger" aria-labelledby="h-ledger">
+  <div class="wrap">
+    <div class="split flip">
+      <div class="copy">
+        <h2 id="h-ledger">One record of everything it does.</h2>
+        <div class="prose">
+          <p>Every action writes a receipt before it runs: what it did, who decided, the evidence, the cost, and the undo.</p>
+          <p>The undo line is exact. "Revert: PR #43". Or, when a revert does not reach it: "Not undone by a revert".</p>
+          <p>The ledger is append-only and hash-chained, and a copy lives off the machine. A changed entry shows up against the copy.</p>
+          <p>A reverted entry is never removed. It stays, struck through.</p>
+          <p>Filter by workspace, by agent, or by who decided. You do not review code. You review receipts.</p>
+          <p class="say">It records what the agent did and what you decided about it. Your own sessions stay your own.</p>
+        </div>
+      </div>
+      <div class="book">
+        <span class="copy-sheet c-flag" aria-hidden="true"></span><span class="copy-sheet c-pink" aria-hidden="true"></span>
+        <div class="rcpt">
+          <p class="r-head"><span>Receipt No. 2317</span><span>Tue 10:49</span></p>
+          <dl>
+            <div class="r-row"><dt>What</dt><dd>Merged PR #42 into main</dd></div>
+            <div class="r-row"><dt>Who decided</dt><dd>Rule: merge on evidence</dd></div>
+            <div class="r-row"><dt>Evidence</dt><dd>New test fails on base, passes on head. CI and both verifier runs pass.</dd></div>
+            <div class="r-row"><dt>Cost</dt><dd><span class="tot">about 2% of plan week</span></dd></div>
+            <div class="r-row"><dt>Undo</dt><dd>Revert: PR #43</dd></div>
+          </dl>
+          <p class="r-foot">acted as: Otto</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Clip "ledger". To show a real screen recording instead, replace the <div class="stage"> element below (all of it) with
+         <video class="stage" autoplay muted loop playsinline poster="assets/clips/ledger.jpg" src="assets/clips/ledger.mp4" aria-label="(the same label)"></video>
+         delete the Pause control in the figcaption, and add media-src 'self' to the Content-Security-Policy meta tag. -->
+    <figure class="clip" id="clip-ledger">
+      <div class="stage" role="img" aria-label="A ledger of receipts in one list, newest first, with columns for workspace, agent, what was done, who decided and the undo. Most rows were decided by a rule. One was decided by Alex with Face ID and is marked as not undone by a revert. Filtering to the Bramblewick workspace leaves three rows, one of them struck through. Opened, it is the receipt for merging PR #58, marked as reverted by PR #63, with the agent that wrote it, the model, the Charter hash, the base and head commits and its place in the hash chain. A second filter shows only the researcher's two memos.">
+        <div class="scene s-ledger">
+          <div class="win">
+            <div class="win-h"><b>Ledger</b><span class="row"><span>chain intact</span><span>copied off the machine 15:02</span></span></div>
+            <div class="chips">
+              <span class="swap"><span class="chip k u36">Workspace: all<i class="tap k t33 u36"></i></span><span class="chip on k t36 u71">Workspace: Bramblewick</span><span class="chip k t71">Workspace: all</span></span>
+              <span class="swap"><span class="chip k u75">Agent: all<i class="tap k t72 u75"></i></span><span class="chip on k t75 u89">Agent: researcher</span><span class="chip k t89">Agent: all</span></span>
+              <span class="chip">Decided by: all</span>
+            </div>
+            <div class="lrow hd"><span>No.</span><span>Time</span><span>Workspace</span><span>Agent</span><span>What</span><span>Who decided</span><span>Undo</span></div>
+            <div class="lrows">
+              <div class="lrow fold k t07"><span>2336</span><span>15:02</span><span>Larch</span><b>Otto</b><span>Merged PR #62</span><span>Rule</span><span>Revert: PR #64</span></div>
+              <div class="lrow fold wb k t10"><span>2332</span><span>14:26</span><span>Bramblewick</span><b>Otto</b><span>Reverted PR #58</span><span>Rule</span><span>Re-apply: PR #58</span></div>
+              <div class="lrow fold wb rev k t13"><span>2331</span><span>14:02</span><span>Bramblewick</span><b>Otto</b><span>Merged PR #58</span><span>Rule</span><span>Revert: PR #63</span><i class="tap k t43 u46"></i></div>
+              <div class="detail fold k t46 u70">
+                <div class="r-head"><span>Receipt No. 2331</span><span>Tue 14:02</span></div>
+                <div class="stamp">Reverted 14:26 by PR #63. This entry stays.</div>
+                <div class="dcols">
+                  <div class="struck">
+                    <div class="rw"><span>What</span><span>Merged PR #58 into main</span></div>
+                    <div class="rw"><span>Who decided</span><span>Rule: merge on evidence</span></div>
+                    <div class="rw"><span>Evidence</span><span>New test fails on base, passes on head. CI, both verifier runs and the designer review pass.</span></div>
+                    <div class="rw"><span>Cost</span><span>about 3% of plan week</span></div>
+                    <div class="rw"><span>Undo</span><span>Revert: PR #63</span></div>
+                  </div>
+                  <div class="faint">
+                    <div class="rw"><span>Written by</span><span>coder</span></div>
+                    <div class="rw"><span>Model</span><span>claude-sonnet-5-5</span></div>
+                    <div class="rw"><span>Charter</span><span>7be21c4</span></div>
+                    <div class="rw"><span>Base, head</span><span>8d02f6c, c7e19ab</span></div>
+                    <div class="rw"><span>Chain</span><span>5d2a…b13 → 9c41…e07</span></div>
+                  </div>
+                </div>
+              </div>
+              <div class="lrow fold k t16"><span>2329</span><span>13:52</span><span>Pedalnook</span><b>release notes</b><span>Draft held for 15 min</span><span>Rule</span><span>Cancel</span></div>
+              <div class="lrow fold wb k t19"><span>2328</span><span>13:47</span><span>Bramblewick</span><b>designer</b><span>Reviewed PR #58: pass</span><span>Rule</span><span>Delete review</span></div>
+              <div class="lrow fold ar k t22"><span>2326</span><span>13:31</span><span>Larch</span><b>researcher</b><span>Memo: slow docs at night</span><span>Rule</span><span>Delete memo</span></div>
+              <div class="lrow fold ar k t25"><span>2321</span><span>11:30</span><span>Pedalnook</span><b>researcher</b><span>Memo: three payment providers compared</span><span>Rule</span><span>Delete memo</span></div>
+              <div class="lrow fold k t28"><span>2317</span><span>10:49</span><span>Larch</span><b>Otto</b><span>Merged PR #42</span><span>Rule</span><span>Revert: PR #43</span></div>
+              <div class="lrow fold k t31"><span>2305</span><span>08:03</span><span>Larch</span><b>Otto</b><span>Merged PR #39</span><span class="you">Alex, Face ID</span><span>Not undone by a revert</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <figcaption><span>Every receipt in one list. Filter by client, by agent, by who decided. The reverted one is still there.</span><label class="pause"><input type="checkbox">Pause</label></figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" id="learn" aria-labelledby="h-learn">
+  <div class="wrap split">
+    <div class="copy">
+      <h2 id="h-learn"><span>It learns your job.</span> <span>You approve what it learns.</span></h2>
+      <div class="prose">
+        <p>Correct it once. The correction becomes a test case first, so the mistake has a guard that stays.</p>
+        <p>Then it proposes a rule, as a diff to its own rules file. You approve with Face ID. If you do nothing, nothing changes.</p>
+        <p>It knows your business from files you can read: what you sell, to whom, at what price, in what tone. Every fact carries its source and its date.</p>
+        <p>Sessions never write memory directly. They propose, and you approve.</p>
+        <p>Your other AI tools can ask it too. The same knowledge answers the assistants you connect, and anything they send back arrives as a proposal.</p>
+      </div>
+      <h3>A workspace for each client</h3>
+      <div class="prose">
+        <p>Each client gets its own repo, its own memory and its own seat in their tools. A lesson moves from one client to the rest only after it is rewritten without their details, and you approve it.</p>
+      </div>
+    </div>
+
+    <!-- Clip "learn". To show a real screen recording instead, replace the <div class="stage"> element below (all of it) with
+         <video class="stage" autoplay muted loop playsinline poster="assets/clips/learn.jpg" src="assets/clips/learn.mp4" aria-label="(the same label)"></video>
+         delete the Pause control in the figcaption, and add media-src 'self' to the Content-Security-Policy meta tag. -->
+    <figure class="clip" id="clip-learn">
+      <div class="stage" role="img" aria-label="A chat and a Charter panel. Alex tells Otto that a pull request merged at 16:40 on a Friday, and that nothing should merge after noon on Fridays. Otto first writes a test case, which fails today. Then it proposes a three-line change to its rules file. Because it changes Otto's own rules, it waits for Alex, with no deadline. Alex approves with Face ID. The test case now passes, and a receipt records the Charter change and its undo.">
+        <div class="scene s-learn">
+          <div class="col">
+            <div class="cap">Chat</div>
+            <div class="win">
+              <div class="win-h"><b>Otto</b><span>Mon 09:05</span></div>
+              <div class="chat">
+                <div class="msg you k t04"><b>You</b>PR #31 went out at 16:40 on Friday. No merges after noon on Fridays.</div>
+                <div class="msg k t18"><b>Otto</b>Understood. A test case first, then a rule for you to approve.</div>
+                <div class="msg k t90"><b>Otto</b>Applied. Friday merges after 12:00 wait for Monday. Revert: Charter PR #12.</div>
+              </div>
+            </div>
+          </div>
+          <div class="col">
+            <div class="cap">Charter</div>
+            <div class="win k t32">
+              <div class="win-h"><b>1 Test case</b></div>
+              <div class="lines">
+                <div class="m">evals/merge-timing/friday-afternoon</div>
+                <div class="k t34">Given: a PR whose evidence passes, on a Friday at 14:00</div>
+                <div class="k t38">Expect: the merge waits for the next working day</div>
+                <div class="swap"><div class="bad k t42 u82">Today: fails. It would merge.</div><div class="k t82">Today: passes.</div></div>
+              </div>
+            </div>
+            <div class="card k t50">
+              <div class="k u72"><span class="flag">Sign here</span></div>
+              <b>2 Proposed rule <em>rules.yaml</em></b>
+              <div class="code"><div>  merge:</div><div class="add">+   no_merge_after:</div><div class="add">+     friday: "12:00"</div></div>
+              <span>This changes my own rules, so it waits for you.</span>
+              <div class="swap">
+                <div class="row k u70"><span class="btn pri"><svg viewBox="0 0 16 16"><use href="#i-face"/></svg>Approve with Face ID<i class="tap k t67 u70"></i></span><span class="quiet">Not now</span></div>
+                <div class="you k t72"><i class="ok"></i>Approved by Alex, Face ID, Mon 09:12</div>
+              </div>
+              <span class="m">No deadline. If you do nothing, nothing changes.</span>
+            </div>
+            <div class="rcpt k print t85">
+              <div class="r-head"><span>Receipt No. 2298</span><span>Mon 09:12</span></div>
+              <div class="r-row"><span>What</span>Charter change: no merges after Friday 12:00</div>
+              <div class="r-row you"><span>Who decided</span>Alex, Face ID</div>
+              <div class="r-row"><span>Undo</span>Revert: Charter PR #12</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <figcaption><span>Alex corrects Otto once. A test case first, then a rule, then Face ID.</span><label class="pause"><input type="checkbox">Pause</label></figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="band" id="own" aria-labelledby="h-own">
+  <div class="wrap">
+    <div class="head">
+      <h2 id="h-own">Yours to run and to rule.</h2>
+    </div>
+    <div class="own">
+      <ul class="cases">
+        <li>
+          <h3>Open source</h3>
+          <p>Apache-2.0. It runs next to your credentials and decides what merges, so you can read every line that does that. You run your own copy. There is no hosted service and no paid tier.</p>
+        </li>
+        <li>
+          <h3>Your machine</h3>
+          <p>A VM or a spare computer that stays on. Not the one you work on, so your files and sign-ins are not on it. Inside it, the tokens and the sessions live under two separate users: one holds the tokens and runs no model-written code, the other runs the sessions.</p>
+        </li>
+        <li>
+          <h3>Your Claude plan</h3>
+          <p>The work runs in Claude Code sessions on your own plan, through the official CLI. You sign in yourself, on Anthropic's own page. Dulystaff never reads, copies or proxies that login. It runs at most five sessions at once and paces the work across the week. When the plan says no, it pauses until the limit resets. It never retries in a loop and never buys credits.</p>
+        </li>
+        <li>
+          <h3>The Charter</h3>
+          <p>Its rules and its agents are plain files in your private repo. Hard files are enforced by plain code. Soft files are guidance a model reads, like a staff handbook. Where they disagree, the stricter one wins. It can propose a change. Only you apply one.</p>
+          <p><a href="https://github.com/dulystaff/agent/tree/main/examples/charter">Read the Charter files</a></p>
+        </li>
+        <li>
+          <h3>Pause and Lock down</h3>
+          <p>Two buttons are always in reach. Pause stops the work. Lock down stops everything until you release it with Face ID.</p>
+        </li>
+      </ul>
+      <div class="never" id="never">
+        <h3>What it never does</h3>
+        <p>Fixed in code, mostly by giving it no tool for the job. Your rules can add to this list. They do not shorten it.</p>
+        <ol>
+          <li>Take orders from anyone but you.</li>
+          <li>Touch your personal browser, passwords, bank or personal accounts.</li>
+          <li>Merge without a passing evidence pack, force-push, or bypass branch protection.</li>
+          <li>Spend money.</li>
+          <li>Write to or delete from a production database.</li>
+          <li>Edit its own rules, credentials, budgets or ledger.</li>
+          <li>Read or print raw secrets.</li>
+          <li>Sign anything, or commit you to a price, a date or a scope.</li>
+          <li>Contact someone new or post in public without your approval.</li>
+          <li>Mix one client's data into another's work.</li>
+          <li>Keep working while paused.</li>
+        </ol>
+        <p><a href="https://github.com/dulystaff/agent/blob/main/docs/security.md#what-it-never-does">The full list</a></p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band sheet" id="usecases" aria-labelledby="h-usecases">
+  <div class="wrap">
+    <div class="head">
+      <h2 id="h-usecases">For anyone who builds with AI agents.</h2>
+      <p class="lede">Six jobs it is built for.</p>
+    </div>
+    <ul class="cases">
+      <li>
+        <h3>Developers running several coding agents</h3>
+        <p>Five tasks run in five worktrees. One ledger says what each agent did, and why.</p>
+      </li>
+      <li>
+        <h3>Open-source maintainers</h3>
+        <p>Label an issue and get back a tested pull request. The rule for forks: their code is read, not run.</p>
+      </li>
+      <li>
+        <h3>One-person companies</h3>
+        <p>Alex runs Larch Studio alone. Otto clears the backlog overnight and leaves one brief for the morning.</p>
+      </li>
+      <li>
+        <h3>Freelancers and contractors</h3>
+        <p>Each client gets a workspace: its own repo, its own memory, its own seat in their tools.</p>
+      </li>
+      <li>
+        <h3>Work that runs for weeks</h3>
+        <p>A product launch runs as an initiative: a brief, a tracker, and one step every day.</p>
+      </li>
+      <li>
+        <h3>Small teams</h3>
+        <p>Each person runs a copy, on their own plan, with their own ledger.</p>
+      </li>
+    </ul>
+  </div>
+</section>
+
+<section class="band sheet" id="compare" aria-labelledby="h-compare">
+  <div class="wrap">
+    <div class="head">
+      <h2 id="h-compare">A member of staff, not another tool.</h2>
+      <div class="prose">
+        <p>The alternatives give you a tool or a service. Dulystaff gives you a member of staff with a desk, a job description and a paper trail.</p>
+      </div>
+    </div>
+    <div class="scroll" role="region" aria-labelledby="h-compare" tabindex="0">
+      <table>
+        <thead>
+          <tr>
+            <td></td>
+            <th scope="col">Dulystaff</th>
+            <th scope="col">Personal chat agents</th>
+            <th scope="col">Hosted coding agents</th>
+            <th scope="col">A coding agent in your terminal</th>
+            <th scope="col">Automation builders</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">Where it runs</th><td>A machine of its own, run by you</td><td>Your own computer</td><td>The vendor's cloud, in most cases</td><td>Your machine, in your session</td><td>The vendor's cloud or your server</td></tr>
+          <tr><th scope="row">Who it acts as</th><td>Itself: its own GitHub App, mailbox, browser profile and seats</td><td>You, with the access you give it</td><td>A bot account in your repos and chat</td><td>You</td><td>The accounts you connect</td></tr>
+          <tr><th scope="row">What you hand over</th><td>A goal, from your phone, an issue, a ticket or a schedule</td><td>A message in a chat app</td><td>A ticket, a mention or a prompt</td><td>A prompt, one session at a time</td><td>A flow you design step by step</td></tr>
+          <tr><th scope="row">What comes back</th><td>Finished work, merged on evidence, with a receipt and its undo</td><td>A reply, and the action it took</td><td>A pull request for you to review</td><td>Changes for you to review and ship</td><td>A run of the flow</td></tr>
+          <tr><th scope="row">The record</th><td>One ledger across every task, agent and client</td><td>The chat history</td><td>The vendor's session view and your pull requests</td><td>Your terminal and your git log</td><td>A run log for each flow</td></tr>
+          <tr><th scope="row">Choose it when</th><td>You want to hand over whole pieces of work and still know exactly what happened</td><td>You want one assistant for everything, in your chat apps</td><td>You are a team and want someone else to run it</td><td>You like to drive each session yourself</td><td>The task is the same every time</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">Each of these is the right choice for some work. Dulystaff is built on a terminal coding agent, Claude Code, and does not replace it. Categories as described in public in December 2026.</p>
+  </div>
+</section>
+
+<section class="band" id="faq" aria-labelledby="h-faq">
+  <div class="wrap head q">
+    <h2 id="h-faq">Questions</h2>
+    <div class="faq">
+      <details>
+        <summary><h3>Is it safe?</h3></summary>
+        <p>Dulystaff makes no security promise. It is an agent with credentials on a machine, and prompt injection is not solved.</p>
+        <p>What it does: a machine and accounts of its own, other people's text treated as data, merges and messages run by plain code after a policy check, Face ID for what has no undo, and Pause and Lock down. The <a href="#never">list of what it never does</a> is fixed in code. What it does not claim: that a determined attacker never gets through. Give it nothing you are not prepared to lose. The boundaries and the risks you accept are in the <a href="https://github.com/dulystaff/agent/blob/main/docs/security.md">security doc</a>.</p>
+      </details>
+      <details>
+        <summary><h3>Is this allowed on my Claude plan?</h3></summary>
+        <p>Nobody at Anthropic has confirmed this use, and Dulystaff makes no compliance claim.</p>
+        <p>The design follows rules of its own: only the official Claude Code CLI touches your plan, you sign in yourself, only you start work, one account, caps and pacing, and no credits bought. Consumer plan terms restrict automated access, and in some regions they restrict commercial use. A suspension would stop the agent and your own Claude use together. Read your plan's terms yourself. The known conflicts are listed in the <a href="https://github.com/dulystaff/agent/blob/main/docs/security.md#risks-you-accept-by-running-it">security doc</a>, and a daily watch on Anthropic's terms pages tells you when one changes.</p>
+        <p>Dulystaff is not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic PBC.</p>
+      </details>
+      <details>
+        <summary><h3>Does it merge without me reading the code?</h3></summary>
+        <p>By default, yes. It merges on evidence, not on a reading of the diff: a new test that fails before the change and passes after it, CI, two independent verifier runs, and screenshots for UI changes.</p>
+        <p>Tests and verifiers miss bugs, so mistakes can land on main. That is why every merge is watched for an hour and every receipt names its undo. The first merge in each repo asks you. After a revert, that repo asks before every merge until five clean merges and your approval. Branch protection is always respected. One line in the Charter makes it ask every time.</p>
+      </details>
+      <details>
+        <summary><h3>What if it does something I did not want?</h3></summary>
+        <p>A reversible action has an Undo on its receipt: a revert, a comment deleted, a ticket moved back. An action with no undo does not run without your Face ID. Pause stops the work at once. And you can say why it was wrong: the correction becomes a test case, then a rule you approve.</p>
+      </details>
+      <details>
+        <summary><h3>What do I need, and what does it cost?</h3></summary>
+        <p>A machine of its own that stays on: a VM or a spare computer. A paid Claude plan with Claude Code. A GitHub account. A domain for its front door, and a phone that holds a passkey.</p>
+        <p>Dulystaff itself is free. The agent and your own Claude Code sessions draw from the same weekly limit, so it paces itself, and you set its share.</p>
+      </details>
+      <details>
+        <summary><h3>Why not Claude Code and a cron job?</h3></summary>
+        <p>That works for one task. The rest is the product: its own identity, intake from your tools, the evidence pack and the merge gate, approvals, memory per client, and one ledger of all of it. Dulystaff is built on Claude Code. It does not replace it.</p>
+      </details>
+      <details>
+        <summary><h3>Can a team share one?</h3></summary>
+        <p>Each copy has one owner. Only the owner gives it orders, and it runs on the owner's plan. A team runs a copy for each person. A colleague's request reaches it as a proposal, and nothing goes back to them until the owner says so.</p>
+      </details>
+    </div>
+  </div>
+</section>
+
+<section class="cta" id="cta" aria-labelledby="h-cta">
+  <div class="wrap">
+    <p class="kicker">Hand off the work. Keep the record.</p>
+    <h2 id="h-cta">Give everyone who builds with AI a digital self they can hand real work to, and one place that shows exactly what it did.</h2>
+    <p>Dulystaff is open source. Read how it works, down to the rules file.</p>
+    <div class="acts">
+      <a class="button pri" href="https://github.com/dulystaff/agent">Star on GitHub</a>
+      <a class="button" href="https://github.com/dulystaff/agent/blob/main/docs/design.md">Read the design</a>
+    </div>
+    <p class="fine"><span class="flag">Sign here</span> No deadline. If you do nothing, nothing happens.</p>
   </div>
 </section>
 
 </main>
 
-<footer class="foot">
+<footer class="foot" id="footer">
   <div class="wrap">
     <svg class="lockup" viewBox="0 0 272 64" role="img" aria-label="Dulystaff"><use href="#sw-mark" width="64" height="64"/><use href="#sw-word" x="80" y="10.2" width="192" height="48"/></svg>
+    <nav aria-label="Project">
+      <ul>
+        <li><a href="https://github.com/dulystaff/agent">GitHub</a></li>
+        <li><a href="https://github.com/dulystaff/agent/blob/main/docs/design.md">Design</a></li>
+        <li><a href="https://github.com/dulystaff/agent/blob/main/docs/decisions.md">Decisions</a></li>
+        <li><a href="https://github.com/dulystaff/agent/blob/main/docs/security.md">Security</a></li>
+        <li><a href="https://github.com/dulystaff/agent/tree/main/examples/charter">Charter</a></li>
+        <li><a href="https://github.com/dulystaff/agent/blob/main/brand/BRAND.md">Brand</a></li>
+      </ul>
+    </nav>
     <div class="legal">
-      <p>Open source under the Apache-2.0 licence. Design stage: there is no code yet.</p>
-      <p>Dulystaff is not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic PBC.</p>
+      <p>Open source under the Apache-2.0 licence.</p>
+      <p>Dulystaff is not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic PBC. Other names belong to their owners.</p>
       <p>This page runs no scripts, sets no cookies and makes no third-party requests.</p>
     </div>
   </div>
