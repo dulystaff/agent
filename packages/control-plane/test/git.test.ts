@@ -1,0 +1,130 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { git, GitError } from '../src/git.ts';
+import { sshHost, sshSchemeUrl } from './helpers/example.ts';
+import { bareRemote, identity, workClone } from './helpers/git-fixtures.ts';
+import { tempDir } from './helpers/tmp.ts';
+
+test('a hook in the repo never runs', async () => {
+  const work = await workClone((await bareRemote()).url);
+  writeFileSync(join(work, '.git/hooks/pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  await git(['commit', '--allow-empty', '-m', 'x'], { cwd: work, env: identity });
+});
+
+test('a repo setting that names a command to run is ignored', async () => {
+  const work = await workClone((await bareRemote()).url);
+  const marker = join(work, 'ran');
+  const script = join(tempDir('script'), 'fsmonitor.sh');
+  writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+  await git(['config', 'core.fsmonitor', script], { cwd: work });
+  await git(['status'], { cwd: work });
+  assert.equal(existsSync(marker), false);
+});
+
+test('git flushes commits and refs to disk, with fsync, on every command', async () => {
+  const work = await workClone((await bareRemote()).url);
+  assert.equal((await git(['config', '--get', 'core.fsync'], { cwd: work })).trim(), 'committed');
+  assert.equal((await git(['config', '--get', 'core.fsyncMethod'], { cwd: work })).trim(), 'fsync');
+});
+
+test('stdout comes back as it is, and input goes to stdin', async () => {
+  const dir = tempDir('plain');
+  assert.equal(await git(['hash-object', '--stdin'], { cwd: dir, input: 'hello\n' }), 'ce013625030ba8dba906f756967f9e9ca394464a\n');
+});
+
+test('a failing command throws GitError with its exit code', async () => {
+  const work = await workClone((await bareRemote()).url);
+  await assert.rejects(git(['show', 'nope'], { cwd: work }), (e: GitError) => e instanceof GitError && e instanceof Error && e.code === 128 && /nope/.test(e.stderr));
+});
+
+test('GitError carries the command name in its message but a redacted stderr', async () => {
+  const work = await workClone((await bareRemote()).url);
+  const token = 'ghp_' + 'A1b2'.repeat(9);
+  await assert.rejects(git(['show', token], { cwd: work }), (e: GitError) => {
+    assert.equal(e.code, 128);
+    assert.ok(e.stderr.includes('[redacted]'));
+    assert.ok(!e.stderr.includes(token) && !e.message.includes(token));
+    assert.match(e.message, /git show/);
+    return true;
+  });
+});
+
+test('a command that cannot start throws GitError with code -1', async () => {
+  await assert.rejects(git(['status'], { cwd: tempDir('plain'), env: { PATH: '/nonexistent' } }), (e: GitError) => e instanceof GitError && e.code === -1);
+});
+
+test('a global git config is not read', async () => {
+  const home = tempDir('home');
+  writeFileSync(join(home, '.gitconfig'), '[user]\n\tname = Leaked\n');
+  await assert.rejects(git(['config', 'user.name'], { cwd: await workClone((await bareRemote()).url), env: { HOME: home } }), (e: GitError) => e.code === 1);
+});
+
+test('the caller\'s environment does not reach git, and the env option does', async () => {
+  const work = await workClone((await bareRemote()).url);
+  await git(['config', 'alias.showenv', '!env'], { cwd: work });
+  process.env['CANARY_FROM_PARENT'] = 'leak';
+  try {
+    const out = await git(['showenv'], { cwd: work, env: { CANARY_FROM_CALLER: 'given' } });
+    assert.ok(!out.includes('CANARY_FROM_PARENT'));
+    assert.match(out, /^CANARY_FROM_CALLER=given$/m);
+    assert.match(out, /^GIT_TERMINAL_PROMPT=0$/m);
+  } finally { delete process.env['CANARY_FROM_PARENT']; }
+});
+
+test('a subcommand comes first, so no caller can override the settings above', async () => {
+  const dir = tempDir('plain');
+  await assert.rejects(git(['-c', 'core.hooksPath=.git/hooks', 'status'], { cwd: dir }), /subcommand/);
+  await assert.rejects(git([], { cwd: dir }), /subcommand/);
+});
+
+test('the SSH key and the known hosts file go through GIT_SSH_COMMAND, never the URL', async () => {
+  const bin = tempDir('bin');
+  const argsFile = join(bin, 'args');
+  writeFileSync(join(bin, 'ssh'), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argsFile}'\nexit 255\n`, { mode: 0o755 });
+  const secrets = tempDir('keys');
+  const sshKey = join(secrets, 'deploy_key');
+  const knownHosts = join(secrets, 'known_hosts');
+  const url = sshSchemeUrl('alex/site.git');
+  await assert.rejects(git(['ls-remote', url], { cwd: bin, sshKey, knownHosts, env: { PATH: `${bin}:${process.env['PATH']}` } }), GitError);
+  const args = readFileSync(argsFile, 'utf8').split('\n'); // git adds its own options after ours, then the host
+  assert.deepEqual(args.slice(0, 8), ['-i', sshKey, '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${knownHosts}`]);
+  assert.ok(args.includes(sshHost));
+  assert.equal(args.filter((a) => a.includes(sshKey)).length, 1); // only after -i: not in the host or the repo path ssh is given
+});
+
+test('an SSH key without a known hosts file is refused, because host checking needs one', async () => {
+  await assert.rejects(git(['ls-remote', sshSchemeUrl('alex/site.git')], { cwd: tempDir('plain'), sshKey: '/k' }), /knownHosts/);
+});
+
+test('a key path with a space, a quote or a shell character is refused, because it goes into a shell command line', async () => {
+  for (const bad of ['/keys/deploy key', "/keys/it's", '/keys/a;touch x', '/keys/$(id)', '/keys/a"b'])
+    await assert.rejects(git(['ls-remote', sshSchemeUrl('alex/site.git')], { cwd: tempDir('plain'), sshKey: bad, knownHosts: '/keys/known_hosts' }), /spaces, quotes/, bad);
+});
+
+test('a push works, and a force push never runs', async () => {
+  const remote = await bareRemote();
+  const work = await workClone(remote.url);
+  writeFileSync(join(work, 'a.txt'), 'a\n');
+  await git(['add', 'a.txt'], { cwd: work });
+  await git(['commit', '-m', 'Add a'], { cwd: work, env: identity });
+  await git(['push', 'origin', 'HEAD:refs/heads/agent/a'], { cwd: work });
+  const head = (await git(['rev-parse', 'HEAD'], { cwd: work })).trim();
+  assert.equal((await git(['rev-parse', 'agent/a'], { cwd: remote.dir })).trim(), head);
+
+  await git(['reset', '--hard', 'HEAD~1'], { cwd: work });
+  for (const args of [
+    ['push', '--force', 'origin', 'HEAD:refs/heads/agent/a'], ['push', '-f', 'origin', 'HEAD:refs/heads/agent/a'],
+    ['push', '-uf', 'origin', 'HEAD:refs/heads/agent/a'], ['push', '--force-with-lease', 'origin', 'HEAD:refs/heads/agent/a'],
+    ['push', '--force-with-lease=agent/a', 'origin', 'HEAD:refs/heads/agent/a'], ['push', '--force-if-includes', 'origin', 'HEAD:refs/heads/agent/a'],
+    ['push', 'origin', '+HEAD:refs/heads/agent/a'],
+  ]) await assert.rejects(git(args, { cwd: work }), /force/, args.join(' '));
+  assert.equal((await git(['rev-parse', 'agent/a'], { cwd: remote.dir })).trim(), head);
+});
+
+test('a fetch may still use a forcing refspec', async () => {
+  const remote = await bareRemote();
+  const work = await workClone(remote.url);
+  await git(['fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main'], { cwd: work });
+});
