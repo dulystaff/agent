@@ -1,7 +1,7 @@
 // Today: what waits for the owner, what is running, what just happened. Locked down, the same page is read-only.
 import type { RunningRow } from '@dulystaff/contract';
 import { useEffect, useId, useRef, useState } from 'react';
-import { DecisionCard, haltedWord } from '../components/DecisionCard';
+import { DecisionCard, haltedWord, readOnlyNote } from '../components/DecisionCard';
 import { Link } from '../components/Link';
 import { NewTaskForm } from '../components/NewTaskForm';
 import { ReceiptRow } from '../components/ReceiptRow';
@@ -56,7 +56,7 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
         <header className="hello">
           <Heading>{today.headline}</Heading>
           <p className="fine">{longDay(new Date())}</p>
-          {locked && <p className="fine">{`Read-only. ${state.agentName} does not poll GitHub while locked down, so this may be out of date.`}</p>}
+          {locked && <p className="fine">{readOnlyNote(state.agentName)}</p>}
         </header>
 
         {state.notices.map((n) => {

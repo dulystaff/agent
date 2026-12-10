@@ -13,7 +13,10 @@ import { Slip } from './Slip';
 // Why no deadline runs. Lock down comes first: it pauses too.
 export const haltedWord = (state?: AgentState) => (state?.lockedDown ? 'locked down' : state?.paused ? 'paused' : undefined);
 
-const ref = (d: Decision) => (d.taskId === null ? 'Decision' : `#${d.taskId}`);
+// The line Today and the question page show while the site is locked down: what is on screen is the last thing the site knew.
+export const readOnlyNote = (name: string) => `Read-only. ${name} does not poll GitHub while locked down, so this may be out of date.`;
+
+export const ref = (d: Decision) => (d.taskId === null ? 'Decision' : `#${d.taskId}`);
 const answerName = (d: Decision, choice: string) => (d.kind === 'plan_ok' ? 'Start' : choice);
 
 // What a decided card becomes where it stood. `choice` is the option answered; none means a Face ID approval. The question page uses it too.
@@ -23,13 +26,27 @@ export function foldedLine(d: Decision, choice?: string): string {
   return `${ref(d)} answered: ${answerName(d, choice)}. Decided by you, a tap, ${at}.`;
 }
 
+// The deadline of a card, or that it has none. While paused or locked down no deadline runs: the server moves `at` later, so the site never counts time itself.
+// A question's default shows with how to undo it; an approval or a plan OK says that nothing happens by itself.
+export function DeadlineLines({ decision: d }: { decision: Decision }) {
+  const { today } = useApp();
+  const name = today?.state.agentName ?? 'Otto';
+  const halted = haltedWord(today?.state);
+  const deadline = d.deadline ?? undefined;
+  if (!deadline) return <p className="fine">{d.kind === 'plan_ok' ? 'No deadline. If you do nothing, nothing starts.' : 'No deadline. If you do nothing, nothing happens.'}</p>;
+  return (
+    <>
+      <p>{halted ? `The deadline waits while ${name} is ${halted}.` : `If you do not answer, ${name} uses ${answerName(d, deadline.optionId)} at ${clock(deadline.at)}.`}</p>
+      <p className="fine">{deadline.undo}</p>
+    </>
+  );
+}
+
 // A card that waits for the owner: a question or a plan OK answers in place with a tap; a Face ID card opens its sheet.
 // Read-only (locked down) draws the same card with nothing to press and nothing to follow.
 export function DecisionCard({ decision: d, onDecided, readOnly: asked }: { decision: Decision; onDecided?(line: string): void; readOnly?: boolean }) {
   const { api, today, reloadToday } = useApp();
   const readOnly = asked || today?.state.lockedDown; // locked down: only Release does anything, however the card was drawn
-  const name = today?.state.agentName ?? 'Otto';
-  const halted = haltedWord(today?.state);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();
   const [sheet, setSheet] = useState(false);
@@ -57,7 +74,6 @@ export function DecisionCard({ decision: d, onDecided, readOnly: asked }: { deci
     void reloadToday().finally(() => setBusy(false)); // the card leaves with the reload; if it does not, it can be answered again
   }
 
-  const deadline = d.deadline ?? undefined;
   const when = d.kind === 'question' ? 'asked' : plan ? 'plan ready' : 'waiting since';
   return (
     <Slip tone="wait" stub={<><b>{ref(d)}</b><span>{`${when} ${clock(d.openedAt)}`}</span></>}>
@@ -83,12 +99,7 @@ export function DecisionCard({ decision: d, onDecided, readOnly: asked }: { deci
         </div>
       )}
       {problem && <p className="note" role="alert">{problem}</p>}
-      {deadline ? (
-        <>
-          <p>{halted ? `The deadline waits while ${name} is ${halted}.` : `If you do not answer, ${name} uses ${answerName(d, deadline.optionId)} at ${clock(deadline.at)}.`}</p>
-          <p className="fine">{deadline.undo}</p>
-        </>
-      ) : <p className="fine">{plan ? 'No deadline. If you do nothing, nothing starts.' : 'No deadline. If you do nothing, nothing happens.'}</p>}
+      <DeadlineLines decision={d} />
       {sheet && <ApprovalSheet decision={live} onClose={() => setSheet(false)} onApproved={() => { setSheet(false); onDecided?.(foldedLine(d)); }} />}
     </Slip>
   );
