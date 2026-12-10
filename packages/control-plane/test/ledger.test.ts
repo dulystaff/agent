@@ -256,6 +256,22 @@ test('a reverted entry strikes the original, which can no longer be undone', () 
   assert.deepEqual([ledger.toView(ledger.get(m)!).reverted, ledger.toView(ledger.get(m)!).undoable], [true, false]);
 });
 
+test('a reverted entry names the entry that reverted it, and an ordinary entry that settles it does not count', () => {
+  const { ledger } = setup();
+  const m = ledger.append(entry({ undo: 'Revert: PR #42' }));
+  ledger.append(entry({ kind: 'effect', status: 'done', settles: m })); // settles it, but is not a revert
+  assert.deepEqual([ledger.toView(ledger.get(m)!).reverted, ledger.toView(ledger.get(m)!).revertedBy], [false, null]);
+  const r = ledger.append(entry({ kind: 'effect', status: 'reverted', settles: m }));
+  assert.deepEqual([ledger.toView(ledger.get(m)!).reverted, ledger.toView(ledger.get(m)!).revertedBy], [true, r]);
+  assert.equal(ledger.toView(ledger.get(r)!).revertedBy, null); // the revert itself stands
+});
+
+test('the revert of an entry is found through an index on settles, not a scan of every receipt', () => {
+  const { db } = setup();
+  const plan = db.prepare("EXPLAIN QUERY PLAN SELECT seq FROM receipts WHERE status = 'reverted' AND settles = ? ORDER BY seq LIMIT 1").all(1);
+  assert.match(plan.map((r) => String(r['detail'])).join('\n'), /USING INDEX receipts_settles/);
+});
+
 test('only a done effect whose undo is a revert can be undone', () => {
   const { ledger } = setup();
   const view = (o: Over) => ledger.toView(ledger.get(ledger.append(entry(o)))!);
@@ -267,6 +283,7 @@ test('only a done effect whose undo is a revert can be undone', () => {
   assert.equal(view({ kind: 'owner' }).undoable, false);
   assert.equal(view({ kind: 'decision' }).undoable, false);
   assert.equal(view({}).reverted, false);
+  assert.equal(view({}).revertedBy, null);
 });
 
 test('a revert of one entry does not strike another', () => {
@@ -293,7 +310,7 @@ test('a view carries the receipt fields of the contract, and not the body data',
     seq: 2, at: '2026-12-10T14:00:00.000Z', taskId: 7, repo: 'alex/site', agent: 'coder', status: 'done', settles: 1,
     what: 'Merged PR #42 into main', whoDecided: 'Alex, with Face ID', decidedBy: 'owner', evidence: ['CI passes', 'Both verifier runs pass'],
     cost: 'about 2% of plan week', undo: 'Revert: PR #43', model: 'claude-example', charter: 'c'.repeat(40), base: 'b'.repeat(40), head: 'h'.repeat(40),
-    undoable: true, reverted: false,
+    undoable: true, reverted: false, revertedBy: null,
   });
 });
 
@@ -367,6 +384,15 @@ test('a page filters by repo, agent and who decided, and pages with before', () 
   assert.deepEqual(ledger.page({ decidedBy: 'owner' }).map((r) => r.seq), [2]);
   assert.deepEqual(ledger.page({ agent: 'coder' }).map((r) => r.seq), [1]);
   assert.deepEqual(ledger.page({ before: 2 }).map((r) => r.seq), [1]);
+});
+
+test("agent 'none' selects the agent's own acts, the entries with no agent, and a named agent selects only its own", () => {
+  const { ledger } = setup();
+  ledger.append(entry({ agent: null })); ledger.append(entry({ agent: 'coder' })); ledger.append(entry({ agent: 'verifier' })); ledger.append(entry({ agent: null, repo: 'alex/blog' }));
+  assert.deepEqual(ledger.page({ agent: 'none' }).map((r) => r.seq), [4, 1]);
+  assert.deepEqual(ledger.page({ agent: 'verifier' }).map((r) => r.seq), [3]);
+  assert.deepEqual(ledger.page({ agent: 'none', repo: 'alex/site' }).map((r) => r.seq), [1]);
+  assert.deepEqual(ledger.page({ agent: 'none', before: 4 }).map((r) => r.seq), [1]);
 });
 
 test('a page is newest first, and the filters combine', () => {

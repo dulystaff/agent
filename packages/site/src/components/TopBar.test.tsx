@@ -81,6 +81,11 @@ it('shows the status line', async () => {
   expect(status).toMatch(/heartbeat .*ago/);
   expect(status).toContain('Passkeys');
 });
+it('the session cap is the one the state gives', async () => {
+  renderWithApp(<TopBar />, { api: fakeApi({ today: async () => ({ ...fixtures.today, state: { ...fixtures.today.state, sessionCap: 3 } }) }) });
+  await screen.findByText('31%');
+  expect(document.querySelector('.status')!.textContent).toContain('sessions 2 of 3');
+});
 it('says so when the plan week or the heartbeat is not known yet', async () => {
   const state = { ...fixtures.today.state, planWeek: null, heartbeatAt: null };
   renderWithApp(<TopBar />, { api: withToday({ state }) });

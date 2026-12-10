@@ -28,6 +28,7 @@ const answers: Answers = {
   passkeyOptions: () => fixtures.creationOptions,
   addPasskey: () => fixtures.passkeys[1]!,
   removePasskey: () => ({ decisionId: fixtures.passkeyDecision.id }),
+  dismissNotice: () => undefined,
 };
 
 // An Api for component tests. Every call is recorded in `calls`, and answers with a copy of a fixture, so a test can change

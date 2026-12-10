@@ -5,21 +5,24 @@ import { DecisionCard, haltedWord, readOnlyNote } from '../components/DecisionCa
 import { Link } from '../components/Link';
 import { NewTaskForm } from '../components/NewTaskForm';
 import { ReceiptRow } from '../components/ReceiptRow';
+import { failed } from '../components/Sheet';
 import { StopSheet } from '../components/StopSheet';
 import { clock, httpsOnly, longDay, percent } from '../format';
 import { href } from '../routes';
 import { useApp } from '../store';
 
 export function Today({ readOnly }: { readOnly?: boolean }) {
-  const { today, error, reloadToday, subscribe } = useApp();
+  const { api, today, error, reloadToday, subscribe } = useApp();
   const [folded, setFolded] = useState<string[]>([]); // decided cards, as the lines they became; they stay where the cards stood
   const [last, setLast] = useState<Record<number, string>>({}); // the newest progress line of each step
   const [stopping, setStopping] = useState<RunningRow>();
   const [said, setSaid] = useState(''); // the last thing said aloud: a card that arrived after the first load, or a card just decided
+  const [notDismissed, setNotDismissed] = useState<string>();
   const seen = useRef<Set<number>>(undefined);
   const waitId = useId();
   const runId = useId();
   const doneId = useId();
+  const noticeId = useId();
 
   useEffect(() => subscribe((e) => {
     if (e.type === 'progress') setLast((l) => ({ ...l, [e.data.stepId]: `${e.data.tool} ${e.data.target}` }));
@@ -46,6 +49,15 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
   }
 
   const { state, waiting, running, doneToday } = today;
+  async function dismiss(id: number) {
+    setNotDismissed(undefined);
+    try {
+      await api.dismissNotice(id);
+    } catch (e) {
+      setNotDismissed(failed(e, 'The notice was not dismissed.'));
+    }
+    void reloadToday(); // the notice leaves with the reload; a 423 or a 401 changes what the whole site shows
+  }
   const halted = haltedWord(state);
   const reversed = doneToday.filter((r) => r.reverted).length;
   const Heading = locked ? 'h2' : 'h1';
@@ -61,8 +73,14 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
 
         {state.notices.map((n) => {
           const url = httpsOnly(n.link ?? undefined);
-          return <p className="note" key={n.id}>{n.text}{url && <> <a href={url} target="_blank" rel="noopener noreferrer">Read it</a></>}</p>;
+          return (
+            <p className="note" key={n.id}>
+              <span id={`${noticeId}${n.id}`}>{n.text}</span>{url && <> <a href={url} target="_blank" rel="noopener noreferrer">Read it</a></>}
+              {!locked && <> <button type="button" className="btn" aria-describedby={`${noticeId}${n.id}`} onClick={() => void dismiss(n.id)}>Dismiss</button></>}
+            </p>
+          );
         })}
+        {notDismissed && <p className="note" role="alert">{notDismissed}</p>}
 
         {!locked && <NewTaskForm />}
 
@@ -89,7 +107,7 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
                     </span>
                     <div className="r-body">
                       <b id={`${runId}${s.stepId}`}>{locked ? s.taskTitle : <Link to={href.task(s.taskId)}>{s.taskTitle}</Link>}</b>
-                      {s.branch && <span className="r-meta"><span>{s.branch}</span></span>}
+                      <span className="r-meta"><span>{s.repo}</span>{s.branch && <span>{s.branch}</span>}</span>
                       {last[s.stepId] && <span className="r-last">{last[s.stepId]}<i className="caret" aria-hidden="true" /></span>}
                       {!locked && <div className="acts"><button type="button" className="btn sm" aria-describedby={`${runId}${s.stepId}`} onClick={() => setStopping(s)}>Stop</button></div>}
                     </div>

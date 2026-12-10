@@ -46,7 +46,7 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
   const after = db.prepare('SELECT * FROM receipts WHERE seq > ? ORDER BY seq');
   const open = db.prepare(`SELECT * FROM receipts r WHERE r.kind = 'effect' AND r.status = 'intended'
     AND NOT EXISTS (SELECT 1 FROM receipts s WHERE s.settles = r.seq) ORDER BY r.seq`);
-  const revertOf = db.prepare("SELECT 1 FROM receipts WHERE status = 'reverted' AND settles = ? LIMIT 1");
+  const revertOf = db.prepare("SELECT seq FROM receipts WHERE status = 'reverted' AND settles = ? ORDER BY seq LIMIT 1");
   const all = db.prepare('SELECT * FROM receipts ORDER BY seq');
 
   const ledger: Ledger = {
@@ -68,7 +68,8 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
       const filter = (sql: string, v: string | number | undefined) => { if (v !== undefined) { where.push(sql); args.push(v); } };
       filter('seq < ?', q.before);
       filter("json_extract(body, '$.repo') = ?", q.repo);
-      filter("json_extract(body, '$.agent') = ?", q.agent);
+      if (q.agent === 'none') where.push("json_extract(body, '$.agent') IS NULL"); // the agent's own acts
+      else filter("json_extract(body, '$.agent') = ?", q.agent);
       filter("json_extract(body, '$.decidedBy') = ?", q.decidedBy);
       const limit = Number.isFinite(q.limit) ? Math.min(Math.max(Math.trunc(q.limit!), 1), LEDGER_PAGE_MAX) : LEDGER_PAGE_DEFAULT;
       return db.prepare(`SELECT * FROM receipts ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY seq DESC LIMIT ?`).all(...args, limit) as unknown as ReceiptRow[];
@@ -89,13 +90,14 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
     lineOf: (r) => canonical({ seq: r.seq, at: r.at, task: r.task, kind: r.kind, status: r.status, settles: r.settles, body: JSON.parse(r.body), prev_hash: r.prev_hash, hash: r.hash }),
     toView(r) {
       const b = JSON.parse(r.body) as ReceiptBody;
-      const reverted = revertOf.get(r.seq) !== undefined;
+      const revertedBy = (revertOf.get(r.seq)?.['seq'] as number | undefined) ?? null;
+      const reverted = revertedBy !== null;
       return {
         seq: r.seq, at: r.at, taskId: r.task, repo: b.repo, agent: b.agent, status: r.status, settles: r.settles,
         what: b.what, whoDecided: b.whoDecided, decidedBy: b.decidedBy, evidence: b.evidence, cost: b.cost, undo: b.undo,
         model: b.model, charter: b.charter, base: b.base, head: b.head,
         undoable: r.kind === 'effect' && r.status === 'done' && b.undo.startsWith('Revert:') && !reverted,
-        reverted,
+        reverted, revertedBy,
       };
     },
   };
