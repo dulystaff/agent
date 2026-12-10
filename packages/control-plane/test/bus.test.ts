@@ -5,7 +5,7 @@ import { createBus, type BusEvent } from '../src/bus.ts';
 import { EVENT_BUFFER } from '../src/constants.ts';
 
 const s: AgentState = {
-  agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 0,
+  agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 0, sessionCap: 5,
   claudeSignedIn: true, tunnelConnected: true, heartbeatAt: null, planWeek: null, notices: [],
 };
 const ids = (r: ReturnType<ReturnType<typeof createBus>['since']>) => (r as { events: BusEvent[] }).events.map((e) => e.id);
@@ -77,6 +77,22 @@ test('a subscriber that throws does not stop the publisher or the other subscrib
   bus.publish('state', s);
   assert.deepEqual(heard, [`${bus.bootId}.1`]);
   assert.equal(ids(bus.since(`${bus.bootId}.0`)).length, 1);
+});
+
+test('lastId() is the ID of the newest event, and one the bus can continue from', () => {
+  const bus = createBus();
+  assert.equal(bus.lastId(), `${bus.bootId}.0`);
+  assert.deepEqual(bus.since(bus.lastId()), { events: [] });
+  bus.publish('state', s); bus.publish('state', s);
+  assert.equal(bus.lastId(), `${bus.bootId}.2`);
+  assert.deepEqual(bus.since(bus.lastId()), { events: [] });
+});
+
+test('lastId() still counts events the buffer has dropped', () => {
+  const bus = createBus(3);
+  for (let i = 0; i < 5; i++) bus.publish('state', s);
+  assert.equal(bus.lastId(), `${bus.bootId}.5`);
+  assert.deepEqual(bus.since(bus.lastId()), { events: [] });
 });
 
 test('the event name types the data', () => {

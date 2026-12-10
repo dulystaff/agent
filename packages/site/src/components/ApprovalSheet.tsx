@@ -50,7 +50,11 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
   const label = passkeyLabel(navigator.userAgent, navigator.maxTouchPoints);
   const head = decision.head?.slice(0, 7);
   const links = decision.links.flatMap((l) => { const href = httpsOnly(l.url); return href ? [{ label: l.label, href }] : []; });
-  const where = [decision.taskId !== null && `Task #${decision.taskId}`, head && `head ${head}`].filter(Boolean).join(', ');
+  const where = [
+    decision.repo && `Repo ${decision.repo}`,
+    decision.pr !== null ? `PR #${decision.pr}` : decision.taskId !== null && `Task #${decision.taskId}`,
+    head && `head ${head}`,
+  ].filter(Boolean).join(', ');
 
   const outcomes: Record<Exclude<PasskeyOutcome, 'done'>, Said> = {
     cancelled: { text: `${label[0]!.toUpperCase()}${label.slice(1)} was cancelled. Nothing was approved.` },

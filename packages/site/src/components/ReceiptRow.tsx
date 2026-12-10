@@ -40,12 +40,10 @@ export function UndoButton({ receipt, describedBy }: { receipt: ReceiptView; des
 
 // One line on the tape. What the server sends is text: a receipt never becomes markup.
 export function ReceiptRow({ receipt: r, readOnly }: { receipt: ReceiptView; readOnly?: boolean }) {
-  const { today } = useApp();
   const whatId = useId();
-  // The receipt that reversed this one is the later one that settles it. A reversal always lands the same day or later.
-  const by = today?.doneToday.find((x) => x.status === 'reverted' && x.settles === r.seq)?.seq;
+  const by = r.revertedBy;
   const label = `Reversed by No. ${by}`;
-  const stamp = by === undefined ? <span className="stamp">Reversed</span>
+  const stamp = by === null ? <span className="stamp">Reversed</span>
     : readOnly ? <span className="stamp">{label}</span>
     : <Link to={href.ledger(by)} className="stamp">{label}</Link>;
 

@@ -34,6 +34,15 @@ export const LEDGER_PAGE_MAX = 200; // and the most a page may hold
 export const DB_BUSY_TIMEOUT_MS = 5_000; // how long SQLite waits for a lock before it fails
 export const GIT_OUTPUT_LIMIT = 64 * 1024 * 1024; // the most stdout or stderr one git call may return
 
+// Task 7: the GitHub client
+export const APP_JWT_BACKDATE_S = 60; // the App's JWT starts this long before now, for clock drift
+export const APP_JWT_LIFETIME_S = 540; // and ends this long after now; GitHub allows 600 at most
+export const GITHUB_FETCH_TIMEOUT_MS = 30_000; // one call to GitHub gives up after this long
+export const GITHUB_PAGE_SIZE = 100; // per_page for the lists the client walks itself (the most GitHub allows)
+export const GITHUB_ETAG_CACHE_MAX = 500; // entries (one per polled URL and token); the oldest is dropped first
+export const GITHUB_RATE_LIMIT_WAIT_MS = 60_000; // how long polling waits after a 429 or a rate-limit 403 with no Retry-After (GitHub: wait at least a minute)
+export const GITHUB_MAX_PAGES = 200; // the most pages one list is followed through, so a Link that never ends cannot loop for ever
+
 // Task 14: the terms watch
 export const TERMS_FETCH_TIMEOUT_MS = 30_000; // one page fetch, redirects included, gives up after this
 export const TERMS_DIFF_LINES = 20; // the most added lines, and the most removed lines, one terms_changed notice lists
@@ -43,3 +52,6 @@ export const TERMS_MAX_BYTES = 2 * 1024 * 1024; // the most bytes of one terms p
 
 // Task 12: the ledger copy
 export const LEDGER_BEHIND_NOTICE_MS = 15 * 60_000; // proposed: when LedgerCopy.behindSince() is this old, the startup task raises a notice
+
+// Task 11: the event stream
+export const SSE_BACKLOG_MAX_BYTES = 1024 * 1024; // the most bytes one stream may hold unsent; past it the stream ends with a reload (a full replay of EVENT_BUFFER events fits)

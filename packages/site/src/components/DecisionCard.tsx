@@ -76,7 +76,7 @@ export function DecisionCard({ decision: d, onDecided, readOnly: asked }: { deci
 
   const when = d.kind === 'question' ? 'asked' : plan ? 'plan ready' : 'waiting since';
   return (
-    <Slip tone="wait" stub={<><b>{ref(d)}</b><span>{`${when} ${clock(d.openedAt)}`}</span></>}>
+    <Slip tone="wait" stub={<><b>{ref(d)}</b>{d.repo && <span>{d.repo}</span>}<span>{`${when} ${clock(d.openedAt)}`}</span></>}>
       <h2 id={titleId}>{target ? <Link to={target}>{d.title}</Link> : d.title}</h2>
       {d.kind !== 'question' && d.why && <p>{d.why}</p>}
       {!plan && d.options.length > 0 && (

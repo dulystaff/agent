@@ -9,8 +9,6 @@ import { Link } from './Link';
 import { LockSheet } from './LockSheet';
 import { failed } from './Sheet';
 
-// shortcut: the contract's AgentState carries no session cap, so this is design.md's default (5). Show the real one when the state has it.
-const SESSION_CAP = 5;
 const PLACES = [['today', href.today, 'Today'], ['new', href.new, 'New task'], ['ledger', href.ledger(), 'Ledger']] as const;
 
 // The time, kept fresh, so "2 min ago" does not stand still between events.
@@ -69,7 +67,7 @@ export function TopBar() {
             {state.planWeek
               ? <span>plan <span className="wide">week </span><b>{percent(state.planWeek.used)}</b> (pace {percent(state.planWeek.pace)})</span>
               : <span>plan <span className="wide">week </span><b>not known yet</b></span>}
-            <span>sessions <b>{state.sessionsRunning} of {SESSION_CAP}</b></span>
+            <span>sessions <b>{state.sessionsRunning} of {state.sessionCap}</b></span>
             <span>heartbeat <b>{state.heartbeatAt ? minutesAgo(state.heartbeatAt, now) : 'none yet'}</b></span>
             <Link to={href.passkeys}>Passkeys</Link>
           </p>

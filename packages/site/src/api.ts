@@ -49,6 +49,7 @@ export interface Api {
   passkeyOptions(body: PasskeyOptionsRequest): Promise<PublicKeyCredentialCreationOptionsJSON | Opened>;
   addPasskey(body: AddPasskeyRequest): Promise<PasskeyView>;
   removePasskey(id: number): Promise<Opened>;
+  dismissNotice(id: number): Promise<void>; // hides the notice for good
 }
 
 // 502, 503, 504 and Cloudflare's own 520 to 530: the tunnel, or the machine behind it, does not answer.
@@ -116,5 +117,6 @@ export function httpApi(fetchImpl: typeof fetch = fetch): Api {
     passkeyOptions: (body) => call('POST', '/api/passkeys/options', body), // the creation options, or Opened: the caller tells them apart
     addPasskey: (body) => call('POST', '/api/passkeys', body),
     removePasskey: (id) => call('DELETE', `/api/passkeys/${enc(id)}`),
+    dismissNotice: (id) => done('POST', `/api/notices/${enc(id)}/dismiss`),
   };
 }
