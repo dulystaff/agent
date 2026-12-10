@@ -58,7 +58,7 @@ export interface RunnerEvents {
   // continues from. The runner-link plan calls this after its push succeeds, never on the runner's own report.
   committed(stepId: number, commit: Sha): void;
   progress(stepId: number, at: string, tool: string, target: string): void;
-  usage(used: number, resetsAt: string): void;
+  usage(used: number, resetsAt: string): void; // a step stopped by the plan limit: send the usage that stopped it first, then its stepEnded
   unknownAction(stepId: number, tool: string): void;
   stepEnded(e: { stepId: number; outcome: StepOutcome; report: string; lastCommit: Sha | null; planShare: number | null }): void;
   // files: changed paths, used only to decide whether the designer runs; policy reads the diff from GitHub
