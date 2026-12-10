@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
-import { afterCommit, dbFile, getState, openDb, setState, tx, type StateKey } from '../src/db.ts';
+import { afterCommit, dbFile, getState, openDb, setState, tx, type Db, type StateKey } from '../src/db.ts';
 import { insertTask, markTask, tempDb } from './helpers/db.ts';
 import { email } from './helpers/example.ts';
 import { tempDir } from './helpers/tmp.ts';
@@ -222,6 +222,53 @@ test('a ROLLBACK that fails with the transaction still open closes the database,
   assert.throws(() => tx(db, () => setState(db, 'paused', false)), { code: 'ERR_INVALID_STATE' });
   assert.equal(err, 'tx: ROLLBACK failed: Error (SQLite errcode 7)\n');
   assert.equal(getState(openDb(file), 'paused'), null, 'the write made inside the failed function is gone');
+});
+
+// ROLLBACK fails once with the transaction still open, as with SQLITE_NOMEM: nothing was rolled back.
+function failRollbackOnce(db: Db): void {
+  const exec = db.exec.bind(db);
+  db.exec = (sql: string) => {
+    if (sql !== 'ROLLBACK') return exec(sql);
+    db.exec = exec;
+    throw Object.assign(new Error('rollback failed'), { errcode: 7 });
+  };
+}
+
+test('a close that throws after a failed ROLLBACK cannot hide the function\'s own error', () => {
+  const db = tempDb();
+  failRollbackOnce(db);
+  let closes = 0;
+  db.close = () => { closes++; throw new Error('close failed'); };
+  const err = stderrOf(() => assert.throws(() => tx(db, () => { setState(db, 'paused', true); throw new Error('boom'); }), /boom/));
+  assert.equal(closes, 1, 'the close was tried');
+  assert.equal(err, 'tx: ROLLBACK failed: Error (SQLite errcode 7)\n');
+});
+
+test('a log line that throws after a failed ROLLBACK cannot hide the function\'s own error, or stop the close', () => {
+  const db = tempDb();
+  failRollbackOnce(db);
+  const write = process.stderr.write;
+  process.stderr.write = (() => { throw new Error('stderr is gone'); }) as typeof process.stderr.write;
+  try { assert.throws(() => tx(db, () => { setState(db, 'paused', true); throw new Error('boom'); }), /boom/); } finally { process.stderr.write = write; }
+  assert.equal(db.isOpen, false, 'fail closed: the database was still closed');
+});
+
+test('close() with a transaction open and prepared statements live does not throw: it ends the statements and rolls the transaction back', () => {
+  // What tx relies on when it fails closed. Checked on node:sqlite in a file database, with one statement stopped half way through its rows.
+  const file = join(tempDir('db'), 'cp.db');
+  const db = openDb(file);
+  const rows = db.prepare('SELECT key FROM state');
+  const put = db.prepare("INSERT INTO state (key, value) VALUES ('paused', 'true')");
+  setState(db, 'owner', { name: 'Alex' });
+  db.exec('BEGIN IMMEDIATE');
+  put.run();
+  rows.iterate().next();
+  assert.doesNotThrow(() => db.close());
+  assert.equal(db.isOpen, false);
+  assert.throws(() => rows.get(), { code: 'ERR_INVALID_STATE' }, 'every statement is finalized with the database');
+  const again = openDb(file);
+  assert.equal(getState(again, 'paused'), null, 'the open transaction was rolled back');
+  assert.deepEqual(getState(again, 'owner'), { name: 'Alex' }, 'what was committed is kept');
 });
 
 test('a transaction that ended early still drops the queued callbacks, and its own error is kept', () => {
