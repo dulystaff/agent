@@ -1,0 +1,32 @@
+// Every interval and limit in the control plane lives here. A task that needs a new one adds it here.
+
+export const SESSION_CAP_DEFAULT = 5;
+export const SITE_SESSION_MS = 12 * 3_600_000;
+export const CHALLENGE_MS = 120_000;
+export const SETUP_LINK_MS = 15 * 60_000;
+export const EVENT_BUFFER = 1_000; // proposed
+export const KEEPALIVE_MS = 30_000;
+export const HEARTBEAT_MS = 5 * 60_000; // proposed
+export const HEARTBEAT_STALE_MS = 3_600_000;
+export const TUNNEL_DOWN_ALERT_MS = 30 * 60_000; // proposed
+export const POLL_MS = 30_000; // plan choice: S6 wants a plan reply within 2 minutes
+export const WATCH_POLL_MS = 60_000;
+export const TOKEN_RENEW_BEFORE_MS = 10 * 60_000; // the check-run App's installation tokens only
+export const RATE_LIMIT_FLOOR = 0.2; // S6, proposed
+export const BODY_LIMIT = 64 * 1024;
+export const LEDGER_PUSH_DEBOUNCE_MS = 2_000;
+export const CHARTER_REFRESH_MS = 5 * 60_000;
+export const REPOS_REFRESH_MS = 10 * 60_000;
+export const DAY_MS = 86_400_000; // terms watch, chain check against the copy
+export const ACTIVE_TICK_MS = 5_000;
+export const PACE_SLACK = 0.1; // open point 1
+export const LOGIN_WARN_MS = 7 * DAY_MS; // proposed: warn before the Claude login ends
+export const OTTO_TOKEN_WARN_MS = 14 * DAY_MS; // proposed: a notice this long before Otto's token ends (the design says 14 days)
+export const QUESTION_DEADLINE_MIN_MS = 3_600_000; // proposed: the shortest deadline a question may state
+export const QUESTION_DEADLINE_MAX_MS = 7 * DAY_MS; // proposed: the longest
+export const CAP_QUESTION_DEADLINE_MS = DAY_MS; // proposed: the deadline of the cap and direction questions the control plane asks itself
+export const PROGRESS_KEEP = 200; // progress lines kept in memory per task
+export const MAX_DIFF_FILES = 3_000;
+
+export const DB_BUSY_TIMEOUT_MS = 5_000; // how long SQLite waits for a lock before it fails
+export const GIT_OUTPUT_LIMIT = 64 * 1024 * 1024; // the most stdout or stderr one git call may return

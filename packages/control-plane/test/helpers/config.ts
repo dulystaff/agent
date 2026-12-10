@@ -1,0 +1,49 @@
+import { chmodSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { stringify } from 'yaml';
+import { email, sshUrl } from './example.ts';
+import { tempDir } from './tmp.ts';
+
+export const ALEX_EMAIL = email('alex');
+
+// A valid config file's content, with every secret file on disk at mode 0600.
+// `write(obj)` saves any object as the config file and returns its path; `without('a.b')` is `valid` minus one field.
+export function configFixture() {
+  const dir = tempDir('config');
+  const file = (name: string, text: string) => { const p = join(dir, name); writeFileSync(p, text); chmodSync(p, 0o600); return p; };
+  const keyFile = file('app.pem', 'fake app key\n');
+  const tokenFile = file('larch-org.token', 'fake token\n');
+  const alexTokenFile = file('alex.token', 'fake token\n');
+  const ledgerKeyFile = file('ledger.key', 'fake deploy key\n');
+  const charterKeyFile = file('charter.key', 'fake deploy key\n');
+  const valid = {
+    stateDir: join(dir, 'state'),
+    siteSocket: join(dir, 'site.sock'),
+    siteDist: join(dir, 'site-dist'),
+    origin: 'https://otto.example.com',
+    agentName: 'Otto',
+    ownerName: 'Alex',
+    access: { teamDomain: 'larch.cloudflareaccess.com', aud: 'aud-123' },
+    github: {
+      account: 'otto-agent',
+      tokens: [
+        { owner: 'larch-org', kind: 'fine_grained', file: tokenFile },
+        { owner: 'alex', kind: 'classic', file: alexTokenFile },
+      ],
+      app: { appId: 12345, privateKeyFile: keyFile },
+    },
+    ledgerRepo: { fullName: 'alex/otto-ledger', url: sshUrl('alex/otto-ledger.git'), deployKeyFile: ledgerKeyFile },
+    charterRepo: { url: sshUrl('alex/otto-charter.git'), deployKeyFile: charterKeyFile, branch: 'main' },
+    knownHostsFile: file('known_hosts', 'github.com ssh-ed25519 AAAA\n'),
+  };
+  const write = (obj: unknown): string => { const p = join(dir, 'config.yaml'); writeFileSync(p, stringify(obj)); return p; };
+  const without = (path: string): unknown => {
+    const copy = structuredClone(valid) as Record<string, unknown>;
+    const keys = path.split('.');
+    let at = copy;
+    for (const k of keys.slice(0, -1)) at = at[k] as Record<string, unknown>;
+    delete at[keys[keys.length - 1] as string];
+    return copy;
+  };
+  return { dir, valid, write, without, keyFile, tokenFile, alexTokenFile, ledgerKeyFile, charterKeyFile };
+}
