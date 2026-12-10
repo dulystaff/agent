@@ -8,7 +8,7 @@
 
 **Tech Stack:** Node 26.14 (LTS), TypeScript 7.0.2 for type checks, `node:sqlite`, `node:http`, `node:crypto`, `node:test`, `@simplewebauthn/server` 14.2.0, `yaml` 2.9.1.
 
-**Spec:** [docs/design.md](../design.md), mainly [The control plane](../design.md#the-control-plane), [The front door](../design.md#the-front-door), [Autonomy and approvals](../design.md#autonomy-and-approvals) and [Tests first](../design.md#tests-first). Also [decisions.md](../decisions.md), [security.md](../security.md), the [example Charter](../../examples/charter/README.md) and the [spike specs](../../spikes/README.md).
+**Spec:** [docs/design.md](../design.md), mainly [The control plane](../design.md#the-control-plane), [The front door](../design.md#the-front-door), [Its identity on GitHub](../design.md#its-identity-on-github), [Autonomy and approvals](../design.md#autonomy-and-approvals) and [Tests first](../design.md#tests-first). Also [decisions.md](../decisions.md), [security.md](../security.md), the [example Charter](../../examples/charter/README.md) and the [spike specs](../../spikes/README.md).
 
 **Scope.** In: the control plane, from repo scaffolding to the site's API. Blocked: the runner side, listed at the end; this plan defines the seam it plugs into. Out: the site's front end in `packages/site`, a separate plan that imports `@dulystaff/contract` from Task 1.
 
@@ -20,6 +20,8 @@
 - No framework, no GitHub SDK, no ORM, no test library: `node:http`, `fetch`, `node:crypto`, `node:sqlite`, `node:test` with `node:assert/strict`.
 - Tests use no real network and no real GitHub: GitHub is the fake from Task 7, the runner is the fake from Task 17, anything else is a local server. Fixtures are found through `import.meta.dirname`. Git fixtures set their own author and committer. Unix sockets in tests live under a short folder made with `fs.mkdtempSync('/tmp/ds-')`, because macOS caps a socket path at 104 bytes.
 - Every GitHub write goes through `effects.perform` (Task 16). Nothing else calls a GitHub write.
+- **Two GitHub credentials, and no more** ([identity](../design.md#its-identity-on-github)). Commits, branches, PRs, issues, comments, merges and reverts, and every read, use Otto's token: fine-grained for repos in an organization (one token per organization), classic with only the `repo` scope for repos in a personal account. Only `check_run` effects use the check-run App: its key signs a short-lived JWT, which gets an installation token. The App has `checks: write` and `metadata: read`, and no code access. No other effect, read or poll ever uses the App's token.
+- **The owner's decisions of 2026-12-10.** Resume after Pause is a tap; only releasing Lock down needs Face ID. A question states a default that can be undone and a deadline, and the default applies at the deadline if you have not answered, never while paused, locked down or down; an approval never times out. While locked down, `GET /api/today` returns the whole Today, read-only, and only release changes anything.
 - Never log, return or emit a token, a private key, the Access token, the session cookie or the Claude account's email. `log.ts` redacts; Task 22 searches every output for canaries.
 - Git runs only through `git.ts`: `execFile`, no shell, `-c core.hooksPath=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`. Repos the control plane writes set `core.fsync=committed` and `core.fsyncMethod=fsync`. Never `--force` and never a `+` refspec on a push. Git 2.34 or later, for SSH signatures.
 - No Claude Code tool names anywhere in the control plane. S3's first run found that the tested Claude Code has no tools named Glob or Grep; the tool list belongs to the runner plan.
@@ -33,9 +35,11 @@
 
 1. **A rename that moves a file out of the migration or auth paths.** The old path counts, so the PR still needs Face ID. Test in Task 8.
 2. **A repo file that leaves out one of the seven path keys, or has an unknown key** (a typo such as `migration`). The file is refused, so migrations cannot slip past the irreversible set. Test in Task 8.
-3. **A check run named like a required check but posted by another app, or by Otto's own App.** It does not count as CI. Test in Task 19.
+3. **A check run named like a required check but posted by another app, or by the check-run App.** It does not count as CI. Test in Task 19.
 4. **Removing your last passkey on the site.** Refused, so you cannot lock yourself out of every approval. Test in Task 10.
 5. **A label added while the control plane was down, and the first poll after setup.** Labels from the downtime start their tasks after the restart; labels from before the first poll start nothing. Test in Task 18.
+6. **A question's default applying while you could not answer.** It never applies while paused, locked down or down, and it only picks an instruction: a step the policy asks about still waits for your approval. Tests in Tasks 5, 6 and 17.
+7. **Otto's token revoked, or its account removed from a repo.** Every call as Otto fails, the control plane pauses with the reason `token_revoked`, and a new token does not resume by itself. Test in Task 7.
 
 ## Open points this plan decides provisionally
 
@@ -43,8 +47,8 @@ The design is silent on these. Each is a constant or a small rule, easy to chang
 
 1. **Pacing.** A session step starts only while the week's share used is at most `weekly_share` times the elapsed share of the week plus `PACE_SLACK` (0.10), and below `weekly_share`. S4 decides where usage comes from.
 2. **Merge method.** Squash, so every merge is one commit and a revert is clean when nothing touched the same lines since.
-3. **Reverts** use GitHub's `revertPullRequest` GraphQL mutation, so the control plane runs no local git to revert. S5 checks 11 and 12 must confirm it works with the App's token.
-4. **Required checks** are read from the branch API's `protection` field and from the branch rules API, neither of which needs the administration permission. S5 and S6 confirm the App can read them. A repo with no required check fails the CI signal.
+3. **Reverts** use GitHub's `revertPullRequest` GraphQL mutation with Otto's token, so the control plane runs no local git to revert. S5 checks 11 and 12 must confirm it works with Otto's token, and S5 also decides who signs a commit that GitHub makes for a revert ([signing](../design.md#its-identity-on-github)). If a revert cannot be made this way, this point changes before Task 16 is built.
+4. **Required checks** are read from the branch API's `protection` field and from the branch rules API with Otto's token, neither of which needs the administration permission. S5 and S6 confirm Otto's token can read them, for both token kinds. A repo with no required check fails the CI signal.
 5. **Changing the Charter signing key.** The new key goes in an `allowed_signers` file at the Charter's root, in a commit signed by the old key, which opens the key change decision. The file name is provisional, like every Charter field.
 6. **Notices leave Today** through `POST /api/notices/{id}/dismiss`, a tap. The design's route table has no way to clear a "terms page changed" notice.
 7. **The stream's reload signal** is an event named `reload`. The design says "the stream says so" without a name.
@@ -53,6 +57,8 @@ The design is silent on these. Each is a constant or a small rule, easy to chang
 10. **Three tables beyond the design's list:** `merges` (the watch), `notices` and `alerts`.
 11. **Folder names.** The design's layout says `protocol/` and `web/`; this plan and the site plan use `packages/contract` and `packages/site`, in one npm workspace.
 12. **Status codes the site acts on.** 401 means no site session; 403 means only that Cloudflare Access refused; 409 a stale card; 422 a Face ID response that was not accepted; 423 locked down.
+13. **Question deadlines.** The design says a question states a default that can be undone and a deadline. This plan adds: the session states the deadline in minutes, between `QUESTION_DEADLINE_MIN_MS` (1 hour) and `QUESTION_DEADLINE_MAX_MS` (7 days); one card holds the questions of one report, and takes the earliest deadline and the first question's default; the cap and direction questions the control plane asks itself default to stopping the task and to the first direction, with `CAP_QUESTION_DEADLINE_MS`. The clock is the active clock, so time while paused, locked down or down does not count, and a deadline that came due as Pause began applies after the resume.
+14. **Revoked access.** A `401` from Otto's token, or a repo that Otto's account could push to and no longer can, sets Pause with the reason `token_revoked`. A suspended check-run App sets no pause: it raises the notice `check_runs_stopped`, and check runs fail until it is back.
 
 ## File structure
 
@@ -74,7 +80,7 @@ packages/control-plane/
   src/ledger.ts         receipts and the hash chain
   src/decisions.ts      cards, nonces, tap answers, approvals
   src/control.ts        Pause, Lock down, the guard, the active clock
-  src/github.ts         App JWT, installation tokens, ETags, rate limit, suspension
+  src/github.ts         Otto's tokens by owner, the check-run App's JWT and installation tokens, ETags, rate limit, revocation
   src/repo-file.ts      .dulystaff/repo.yaml at the base commit, the diff, kind and risk
   src/charter.ts        the Charter: signatures, parsing, trusted commit, key change
   src/passkeys.ts       passkeys and the setup link
@@ -205,7 +211,7 @@ export type StepName = 'plan' | 'coder' | 'code_checks' | 'verifier_1' | 'verifi
 export type PlanStepName = StepName | 'pr' | 'ci' | 'merge' | 'watch';
 export type StepState = 'queued' | 'running' | 'done' | 'question' | 'failed' | 'stopped' | 'over_budget' | 'interrupted';
 export type Proof = 'tap' | 'face_id';
-export type DecisionKind = 'question' | 'plan_ok' | 'merge_approval' | 'unknown_action' | 'resume' | 'release'
+export type DecisionKind = 'question' | 'plan_ok' | 'merge_approval' | 'unknown_action' | 'release'
   | 'end_return_to_asking' | 'passkey_change' | 'trusted_charter_commit' | 'signing_key_change';
 export type ReceiptStatus = 'intended' | 'done' | 'failed' | 'unknown' | 'reverted';
 export type Signal = 'pass' | 'fail' | 'pending' | 'skipped';
@@ -218,7 +224,7 @@ export interface PlanWeek { used: number; pace: number; resetsAt: Iso } // share
 // The site's state on load: Today.state from GET /api/today, then every `state` event.
 export interface AgentState {
   agentName: string; // "Otto"
-  paused: boolean; lockedDown: boolean; pauseReason: 'owner' | 'app_suspended' | null;
+  paused: boolean; lockedDown: boolean; pauseReason: 'owner' | 'token_revoked' | null; // Resume is a tap in both cases; release of Lock down is Face ID
   sessionsRunning: number;
   claudeSignedIn: boolean | null; tunnelConnected: boolean | null; // null: not known yet
   heartbeatAt: Iso | null; // the last heartbeat pushed to the ledger repo
@@ -227,6 +233,10 @@ export interface AgentState {
 }
 export interface Option { id: string; label: string; instruction: string; recommended: boolean }
 export interface EvidenceItem { name: string; result: Signal; detail: string }
+// A question's default and when it applies. Only a question has one: an approval or a plan OK never times out.
+// `at` is when the default applies if you have not answered. The clock behind it stops while paused, locked down or down,
+// so the control plane sends the card again with a later `at` after a resume or a release.
+export interface QuestionDeadline { at: Iso; optionId: string; undo: string } // the default option, and how to undo what it leads to
 export interface DecisionCard {
   id: number; taskId: number | null; kind: DecisionKind; proof: Proof;
   title: string; // what will happen, in one line: "Merge PR #39 into main at 3f9c2a1"
@@ -234,6 +244,7 @@ export interface DecisionCard {
   options: Option[]; // questions and plan OKs; empty for Face ID approvals
   evidence: EvidenceItem[]; risk: string[]; cost: string | null; undo: string | null; links: Link[];
   githubReviewNeeded: boolean; // branch protection also wants your review in GitHub
+  deadline: QuestionDeadline | null; // null on every kind but `question`
   nonce: string; head: Sha | null; openedAt: Iso;
 }
 export interface RunningRow { stepId: number; taskId: number; step: StepName; taskTitle: string; branch: string | null; minutes: number; planShare: number | null }
@@ -277,7 +288,7 @@ export interface Api {
   'POST /api/session/options': { req: null; res: WebAuthnJSON };
   'POST /api/session': { req: SignInRequest; res: Ok };
   'DELETE /api/session': { req: null; res: Ok };
-  'GET /api/today': { req: null; res: Today }; // while locked down: state only, empty lists
+  'GET /api/today': { req: null; res: Today }; // while locked down: the whole Today as it was, with state.lockedDown true; the site shows it read-only
   'GET /api/events': { req: null; res: never }; // server-sent events: see Events
   'GET /api/repos': { req: null; res: RepoView[] };
   'POST /api/tasks': { req: StartTaskRequest; res: TaskSummary };
@@ -290,7 +301,7 @@ export interface Api {
   'POST /api/receipts/{seq}/undo': { req: null; res: TaskSummary };
   'POST /api/pause': { req: null; res: Ok };
   'POST /api/lockdown': { req: null; res: Ok };
-  'POST /api/resume': { req: null; res: Opened };
+  'POST /api/resume': { req: null; res: Ok }; // a tap: resumes after Pause at once; 423 while locked down
   'POST /api/release': { req: null; res: Opened };
   'GET /api/passkeys': { req: null; res: PasskeyView[] };
   'POST /api/passkeys/options': { req: PasskeyOptionsRequest; res: WebAuthnJSON | Opened }; // {} opens a Face ID decision first
@@ -331,7 +342,7 @@ export const paths = { today: '/', decision: (id: number) => `/decisions/${id}`,
 // Adding one later: POST /api/passkeys/options with {} returns Opened; approve that card with Face ID (challenge, approve);
 // then POST /api/passkeys/options with { decisionId } returns the registration options, and POST /api/passkeys with
 // { name, decisionId, response } adds it within 2 minutes. Removing: DELETE /api/passkeys/{id} returns Opened, and the
-// Face ID approval revokes it. Resume and release work the same way: they return Opened, and the approval acts.
+// Face ID approval revokes it. Release works the same way: it returns Opened, and the approval acts. Resume returns Ok at once.
 ```
 
 - [ ] **Step 4: Install and run**
@@ -401,7 +412,7 @@ On the pull request, `gh run watch` shows the `checks` job green.
 **Interfaces:**
 - Consumes: `@dulystaff/contract` (Task 1).
 - Produces:
-  - `loadConfig(file: string): Config` with `Config { stateDir; siteSocket; siteDist; origin; rpId; agentName; ownerName; access: { teamDomain; aud }; github: { appId: number; privateKeyFile; apiUrl }; ledgerRepo: { fullName; url; deployKeyFile }; charterRepo: { url; deployKeyFile; branch }; knownHostsFile; cloudflaredMetrics; termsPages: string[] }`. `rpId` is the origin's host name. Defaults: `apiUrl` `https://api.github.com`, `cloudflaredMetrics` `http://localhost:20241/metrics`, `termsPages` the consumer terms (`https://www.anthropic.com/legal/consumer-terms`), the usage policy (`https://www.anthropic.com/legal/aup`) and the Claude Code changelog (`https://code.claude.com/docs/en/changelog`); check each URL answers 200 when you write the default.
+  - `loadConfig(file: string): Config` with `Config { stateDir; siteSocket; siteDist; origin; rpId; agentName; ownerName; access: { teamDomain; aud }; github: { apiUrl; account: string; tokens: { owner: string; kind: 'fine_grained' | 'classic'; file: string }[]; app: { appId: number; privateKeyFile: string } }; ledgerRepo: { fullName; url; deployKeyFile }; charterRepo: { url; deployKeyFile; branch }; knownHostsFile; cloudflaredMetrics; termsPages: string[] }`. `rpId` is the origin's host name. `github.account` is Otto's login. `github.tokens` has one entry per owner (an organization's login, or your personal account's login): `kind` `fine_grained` for an organization, `classic` for a personal account, and `file` holds the token. `github.app` is the check-run App, used for nothing else. A repo's calls use the token whose `owner` is the repo's owner; a repo with no token for its owner is not listed. Defaults: `apiUrl` `https://api.github.com`, `cloudflaredMetrics` `http://localhost:20241/metrics`, `termsPages` the consumer terms (`https://www.anthropic.com/legal/consumer-terms`), the usage policy (`https://www.anthropic.com/legal/aup`) and the Claude Code changelog (`https://code.claude.com/docs/en/changelog`); check each URL answers 200 when you write the default.
   - `openDb(file: string): Db` (a `DatabaseSync`, schema applied, WAL, `foreign_keys`, `busy_timeout` 5000); `tx<T>(db: Db, fn: () => T): T` (`BEGIN IMMEDIATE`, nested calls join the outer one); `getState<T>(db, key): T | null`; `setState(db, key, value: unknown): void`. The database file is `<stateDir>/control-plane.db`.
   - `createLog(file: string | null, secrets: () => string[]): Log` with `info|warn|error(msg: string, fields?: Record<string, unknown>)`; `redact(text: string, secrets: string[]): string`.
   - `createBus(capacity?: number): Bus` with `bootId: string`, `publish<N extends EventName>(name: N, data: Events[N]): void`, `since(lastId: string | null): { events: BusEvent[] } | { reload: 'too_old' | 'restarted' }`, `subscribe(fn: (e: BusEvent) => void): () => void`; `BusEvent { id: string; name: EventName; data: unknown }`; IDs are `<bootId>.<n>`.
@@ -418,10 +429,17 @@ On the pull request, `gh run watch` shows the `checks` job green.
 test('a valid config loads and the rp ID comes from the origin', () => {
   assert.equal(loadConfig(writeConfig(valid)).rpId, 'otto.example.com');
 });
-test('a missing field is named', () => assert.throws(() => loadConfig(writeConfig(without('github.appId'))), /github\.appId/));
+test('a missing field is named', () => assert.throws(() => loadConfig(writeConfig(without('github.app.appId'))), /github\.app\.appId/));
 test('a secret file other users can read is refused', () => {
   chmodSync(keyFile, 0o644);
   assert.throws(() => loadConfig(writeConfig(valid)), /privateKeyFile.*0600/);
+  chmodSync(keyFile, 0o600); chmodSync(tokenFile, 0o644);
+  assert.throws(() => loadConfig(writeConfig(valid)), /tokens\[0\]\.file.*0600/);
+});
+test('tokens are read by owner and kind, and an unknown kind is refused', () => {
+  const c = loadConfig(writeConfig(valid)); // tokens: { owner: 'larch-org', kind: 'fine_grained' }, { owner: 'alex', kind: 'classic' }
+  assert.deepEqual(c.github.tokens.map((t) => [t.owner, t.kind]), [['larch-org', 'fine_grained'], ['alex', 'classic']]);
+  assert.throws(() => loadConfig(writeConfig({ ...valid, github: { ...valid.github, tokens: [{ owner: 'alex', kind: 'oauth', file: tokenFile }] } })), /kind/);
 });
 // db.test.ts
 test('the schema has every table', () => {
@@ -488,7 +506,7 @@ Expected: FAIL, modules not found.
 
 ```sql
 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- JSON values
-CREATE TABLE IF NOT EXISTS repos (full_name TEXT PRIMARY KEY, installation INTEGER NOT NULL, private INTEGER NOT NULL,
+CREATE TABLE IF NOT EXISTS repos (full_name TEXT PRIMARY KEY, installation INTEGER, private INTEGER NOT NULL,  -- installation: the check-run App's, null when it is not installed there
   merge_mode TEXT NOT NULL DEFAULT 'ask', asking_after_revert INTEGER NOT NULL DEFAULT 0, clean_merges_since INTEGER NOT NULL DEFAULT 0,
   merges_total INTEGER NOT NULL DEFAULT 0, last_green_commit TEXT, merges_stopped TEXT, events_cursor INTEGER);
 CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, issue INTEGER, type TEXT NOT NULL, source TEXT NOT NULL,
@@ -506,8 +524,9 @@ CREATE TABLE IF NOT EXISTS passkeys (id INTEGER PRIMARY KEY, credential_id TEXT 
   counter INTEGER NOT NULL, name TEXT NOT NULL, added_at TEXT NOT NULL, added_how TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT);
 CREATE TABLE IF NOT EXISTS decisions (id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, kind TEXT NOT NULL, shows TEXT NOT NULL,
   proof TEXT NOT NULL, action TEXT NOT NULL, action_hash TEXT NOT NULL, head TEXT, nonce TEXT NOT NULL, nonce_at INTEGER NOT NULL,
-  challenge_used INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL, opened_at TEXT NOT NULL, closed_at TEXT);
-CREATE TABLE IF NOT EXISTS approvals (id INTEGER PRIMARY KEY, decision INTEGER NOT NULL REFERENCES decisions, method TEXT NOT NULL,
+  challenge_used INTEGER NOT NULL DEFAULT 1, state TEXT NOT NULL, opened_at TEXT NOT NULL, closed_at TEXT,
+  deadline_active_ms INTEGER, default_option TEXT, default_instruction TEXT, default_undo TEXT);  -- the four are set on a question only, and set together
+CREATE TABLE IF NOT EXISTS approvals (id INTEGER PRIMARY KEY, decision INTEGER NOT NULL REFERENCES decisions, method TEXT NOT NULL,  -- method: 'tap', 'face_id' or 'default'
   choice TEXT, instruction TEXT, action_hash TEXT NOT NULL, head TEXT, nonce TEXT NOT NULL, passkey INTEGER REFERENCES passkeys,
   signed_response TEXT, session INTEGER REFERENCES sessions, checked_at TEXT NOT NULL, used_at TEXT);
 CREATE TABLE IF NOT EXISTS receipts (seq INTEGER PRIMARY KEY, at TEXT NOT NULL, task INTEGER, kind TEXT NOT NULL, status TEXT NOT NULL,
@@ -540,7 +559,7 @@ export const HEARTBEAT_STALE_MS = 3_600_000;
 export const TUNNEL_DOWN_ALERT_MS = 30 * 60_000; // proposed
 export const POLL_MS = 30_000; // plan choice: S6 wants a plan reply within 2 minutes
 export const WATCH_POLL_MS = 60_000;
-export const TOKEN_RENEW_BEFORE_MS = 10 * 60_000;
+export const TOKEN_RENEW_BEFORE_MS = 10 * 60_000; // the check-run App's installation tokens only
 export const RATE_LIMIT_FLOOR = 0.2; // S6, proposed
 export const BODY_LIMIT = 64 * 1024;
 export const LEDGER_PUSH_DEBOUNCE_MS = 2_000;
@@ -550,6 +569,10 @@ export const DAY_MS = 86_400_000; // terms watch, chain check against the copy
 export const ACTIVE_TICK_MS = 5_000;
 export const PACE_SLACK = 0.1; // open point 1
 export const LOGIN_WARN_MS = 7 * DAY_MS; // proposed: warn before the Claude login ends
+export const OTTO_TOKEN_WARN_MS = 14 * DAY_MS; // proposed: a notice this long before Otto's token ends (the design says 14 days)
+export const QUESTION_DEADLINE_MIN_MS = 3_600_000; // proposed: the shortest deadline a question may state
+export const QUESTION_DEADLINE_MAX_MS = 7 * DAY_MS; // proposed: the longest
+export const CAP_QUESTION_DEADLINE_MS = DAY_MS; // proposed: the deadline of the cap and direction questions the control plane asks itself
 export const PROGRESS_KEEP = 200; // progress lines kept in memory per task
 export const MAX_DIFF_FILES = 3_000;
 ```
@@ -569,7 +592,7 @@ export type Effect =
   | { kind: 'close_issue'; repo: string; issue: number }
   | { kind: 'open_pr'; repo: string; branch: string; base: string; title: string; body: string }
   | { kind: 'update_pr'; repo: string; pr: number; body: string }
-  | { kind: 'check_run'; repo: string; head: Sha; name: string; conclusion: 'success' | 'failure' | 'neutral' | 'skipped'; summary: string }
+  | { kind: 'check_run'; repo: string; head: Sha; name: string; conclusion: 'success' | 'failure' | 'neutral' | 'skipped'; summary: string } // the only effect made with the check-run App; every other one uses Otto's token
   | { kind: 'update_branch'; repo: string; pr: number; expectedHead: Sha }
   | { kind: 'merge'; repo: string; pr: number; sha: Sha }
   | { kind: 'revert'; repo: string; pr: number }
@@ -589,7 +612,7 @@ export interface Effects { perform(effect: Effect, ctx: EffectContext): Promise<
 // The runner-link plan adds model, effort, tools, the inbound bundle and the policy table to StartStep.
 export interface StartStep { stepId: number; taskId: number; step: StepName; fromCommit: Sha | null; prompt: string;
   budget: { maxPlanShare: number; maxMinutes: number } }
-export type StopWhy = 'stop' | 'pause' | 'lockdown' | 'app_suspended';
+export type StopWhy = 'stop' | 'pause' | 'lockdown' | 'token_revoked';
 export interface RunChecks { taskId: number; base: Sha; head: Sha; refactor: boolean; designer: boolean }
 export interface RunnerPort {
   startStep(m: StartStep): Promise<void>; // a second start for a running step starts nothing
@@ -722,26 +745,29 @@ git commit -m "The ledger: append-only receipts in a hash chain"
 - Produces:
   - `PROOF: Record<DecisionKind, Proof>`: `question` and `plan_ok` are `tap`; every other kind is `face_id` (the design's "Tap or Face ID" table).
   - `type Shows = Pick<DecisionCard, 'title' | 'why' | 'options' | 'evidence' | 'risk' | 'cost' | 'undo' | 'links' | 'githubReviewNeeded'>`.
-  - `createDecisions(db, ledger, bus, clock, ownerName: string): Decisions` with:
-    - `open(i: { kind: DecisionKind; taskId: number | null; shows: Shows; action: unknown; head: Sha | null }): number` (`action_hash = sha256hex(canonical(action))`; an open card with the same kind and action hash is returned instead of a new one; publishes `decision`)
+  - `createDecisions(db, ledger, bus, clock, ownerName: string, active: () => number): Decisions` with (`active` is the active clock of Task 6, which stops while paused, locked down or down; main passes `control.activeNow`, tests pass a counter):
+    - `open(i: { kind: DecisionKind; taskId: number | null; shows: Shows; action: unknown; head: Sha | null; deadline?: { afterMs: number; optionId: string; instruction: string; undo: string } }): number` (`action_hash = sha256hex(canonical(action))`; an open card with the same kind and action hash is returned instead of a new one; publishes `decision`). A `question` needs a `deadline`, with `afterMs` between `QUESTION_DEADLINE_MIN_MS` and `QUESTION_DEADLINE_MAX_MS`, an `optionId` that is one of `shows.options`, and a non-empty `undo` (else `BadRequestError`); every other kind refuses one. It stores `deadline_active_ms = active() + afterMs`.
     - `refresh(id, change: { shows?: Shows; head?: Sha | null; action?: unknown }): void` (always a new nonce)
     - `close(id, why: string): void` (publishes `Closed`)
     - `get(id): DecisionRow | null`, `card(row): DecisionCard`, `openCards(): DecisionCard[]` (oldest first), `forTask(taskId): DecisionCard[]`
     - `answer(id, req: AnswerRequest, sessionId: number): void`
+    - `due(): number[]` (ids of open questions with `deadline_active_ms <= active()`; nothing else ever comes due) and `applyDefault(id): void` (the same path as a tap answer with the stored default option and instruction: one approval with method `default`, a `decision` entry with `decidedBy: 'rule'` and `whoDecided: 'Default, applied at its deadline'`, the handler, the card closed; throws on a card with no deadline)
+    - `republishQuestions(): void` (publishes every open question again, so the site gets its `at` after the clock has started again)
     - `acceptVerifiedApproval(id, a: { passkeyId: number; signedResponse: string; sessionId: number; nonce: string }): number` (only `stepup.ts` calls it, after it has verified the signature)
     - `on(kind: DecisionKind, handler: (d: DecisionRow, a: ApprovalRow) => void): void` (runs inside the approval's transaction; a throw rolls the approval back)
     - `unusedApproval(id): ApprovalRow | null`, `markUsed(approvalId): void` (throws when already used)
     - `newChallengeNonce(id): { nonce: string; actionHash: string }` (sets `nonce_at` to now and `challenge_used` to 0)
-  - Test helper `approveFaceId(decisions, id): number` in `test/helpers/db.ts`: calls `acceptVerifiedApproval` with a made-up verified passkey, as `stepup.ts` will after a real check. Tasks 6, 9, 10, 19 and 20 use it.
-  - Cards have no deadline: nothing in this module expires a card.
+  - Test helper `approveFaceId(decisions, id): number` in `test/helpers/db.ts`: calls `acceptVerifiedApproval` with a made-up verified passkey, as `stepup.ts` will after a real check. Tasks 6, 9, 10, 19 and 20 use it. The same file builds `open()` inputs: `question(o?: { afterMs?: number; optionId?: string; undo?: string; taskId?: number })` (options `a` and `b`; by default option `a` is the default, after one hour, with the undo "Switch to b in a later PR."), `planOk()` and `release()`.
+  - `card(row)` sets `deadline` to `{ at, optionId, undo }` for a question, with `at = clock.now() + (deadline_active_ms - active())` as an ISO time, and to `null` for every other kind. An approval never times out: nothing in this module closes or answers one by itself, and `applyDefault` refuses one.
 
 - [ ] **Step 1: Write the failing tests**
 
 ```ts
 test('proof follows the design table', () => {
   assert.equal(PROOF.question, 'tap'); assert.equal(PROOF.plan_ok, 'tap');
-  for (const k of ['merge_approval', 'unknown_action', 'resume', 'release', 'end_return_to_asking', 'passkey_change', 'trusted_charter_commit', 'signing_key_change'] as const)
+  for (const k of ['merge_approval', 'unknown_action', 'release', 'end_return_to_asking', 'passkey_change', 'trusted_charter_commit', 'signing_key_change'] as const)
     assert.equal(PROOF[k], 'face_id');
+  assert.equal('resume' in PROOF, false); // Resume after Pause is a tap on a route, not a card
 });
 test('a tap answer with the current nonce is recorded once and runs the handler', () => {
   const id = d.open(question()); const { nonce } = d.get(id)!;
@@ -760,13 +786,44 @@ test('a moved head is refused', () => {
   assert.throws(() => d.answer(id, { nonce: d.get(id)!.nonce, head: 'b'.repeat(40), choice: 'a' }, 1), StaleError);
 });
 test('a tap on a Face ID decision is refused', () => {
-  const id = d.open(resume());
+  const id = d.open(release());
   assert.throws(() => d.answer(id, { nonce: d.get(id)!.nonce, head: null, choice: 'ok' }, 1), ProofError);
+});
+test('a question carries its default and its deadline, and nothing else does', () => {
+  const q = d.card(d.get(d.open(question({ afterMs: 3_600_000 })))!);
+  assert.deepEqual(q.deadline, { at: new Date(clock.now() + 3_600_000).toISOString(), optionId: 'a', undo: 'Switch to b in a later PR.' });
+  assert.equal(d.card(d.get(d.open(release()))!).deadline, null);
+  assert.equal(d.card(d.get(d.open(planOk()))!).deadline, null);
+});
+test('a question without a default or a deadline is refused, and so is a deadline on an approval', () => {
+  assert.throws(() => d.open({ ...question(), deadline: undefined }), BadRequestError);
+  assert.throws(() => d.open(question({ optionId: 'zzz' })), BadRequestError);
+  assert.throws(() => d.open(question({ undo: '' })), BadRequestError);
+  assert.throws(() => d.open(question({ afterMs: 1_000 })), BadRequestError); // under QUESTION_DEADLINE_MIN_MS
+  assert.throws(() => d.open({ ...release(), deadline: { afterMs: 3_600_000, optionId: 'a', instruction: 'x', undo: 'y' } }), BadRequestError);
+});
+test('the default applies once at the deadline, and is recorded as the default, not as your answer', () => {
+  const id = d.open(question({ afterMs: 3_600_000 })); active = 3_599_999; assert.deepEqual(d.due(), []);
+  active = 3_600_000; assert.deepEqual(d.due(), [id]); d.applyDefault(id);
+  assert.equal(handlerCalls, 1); assert.equal(d.get(id)!.state, 'answered'); assert.deepEqual(d.due(), []);
+  assert.equal(approvalRow(id).method, 'default'); assert.equal(approvalRow(id).choice, 'a');
+  assert.match(ledger.page(null, 1)[0].body, /Default, applied at its deadline/); assert.match(ledger.page(null, 1)[0].body, /"decidedBy":"rule"/);
+  assert.throws(() => d.applyDefault(id), StaleError);
+});
+test('an approval never comes due, and the default is never applied to one', () => {
+  const id = d.open(release()); active = 10 * DAY_MS;
+  assert.deepEqual(d.due(), []); assert.throws(() => d.applyDefault(id), BadRequestError); assert.equal(d.get(id)!.state, 'open');
+});
+test('the deadline moves later while the active clock is stopped', () => {
+  const id = d.open(question({ afterMs: 3_600_000 })); const first = Date.parse(d.card(d.get(id)!).deadline!.at);
+  clock.advance(5 * 3_600_000); // five hours pass while the active clock does not move: paused, locked down or down
+  assert.equal(Date.parse(d.card(d.get(id)!).deadline!.at) - first, 5 * 3_600_000);
+  assert.deepEqual(d.due(), []);
 });
 test('a choice that is not an option is refused', () => { /* BadRequestError */ });
 test('opening the same action twice gives the same card', () => assert.equal(d.open(question()), d.open(question())));
 test('a handler that throws leaves no approval and no ledger entry', () => {
-  d.on('resume', () => { throw new Error('no'); });
+  d.on('release', () => { throw new Error('no'); });
   assert.throws(() => d.acceptVerifiedApproval(id, verified));
   assert.equal(db.prepare('select count(*) n from approvals').get().n, 0);
 });
@@ -780,7 +837,7 @@ Expected: FAIL, module not found.
 
 - [ ] **Step 3: Implement `createDecisions`**
 
-Nonces are 32 random bytes in base64url. `answer` checks, in order: the card exists and is open (else `StaleError`), its proof is `tap` (else `ProofError`), the nonce and head match (else `StaleError`), the choice is one of `shows.options` (else `BadRequestError`); then, in one `tx`, it inserts the approval, appends a `decision` entry (`whoDecided: "<ownerName>, by tap"`), runs the handler and closes the card. `acceptVerifiedApproval` does the same for Face ID, records the signed response, and leaves `merge_approval` cards approved but unused for the gate.
+Nonces are 32 random bytes in base64url. `answer` checks, in order: the card exists and is open (else `StaleError`), its proof is `tap` (else `ProofError`), the nonce and head match (else `StaleError`), the choice is one of `shows.options` (else `BadRequestError`); then, in one `tx`, it inserts the approval, appends a `decision` entry (`whoDecided: "<ownerName>, by tap"`), runs the handler and closes the card. `acceptVerifiedApproval` does the same for Face ID, records the signed response, and leaves `merge_approval` cards approved but unused for the gate. `applyDefault` does the same from the stored default, with no nonce and no session, for a question only. It does not ask the guard: the queue calls it only while `start_step` is allowed (Task 17).
 
 - [ ] **Step 4: Run the tests and see them pass**
 
@@ -805,9 +862,10 @@ git commit -m "Decisions: cards with nonces, tap answers, approvals used once"
 **Interfaces:**
 - Consumes: `Decisions` (Task 5), `Ledger` (Task 4), `Notices`, `Bus`, `Clock`, `Guard`, `RunnerPort` (Task 3).
 - Produces: `createControl(deps: { db; decisions; ledger; notices; bus; clock; agentName: string; runner: Pick<RunnerPort, 'stopAll'>; pace: () => number | null; sessionsRunning: () => number }): Control`, where `Control extends Guard` and adds:
-  - `pause(by: 'owner' | 'app_suspended'): Promise<void>` (calls `runner.stopAll('pause' or 'app_suspended')`, appends an `owner` or `system` entry, publishes `state`)
+  - `pause(by: 'owner' | 'token_revoked'): Promise<void>` (calls `runner.stopAll('pause' or 'token_revoked')`, appends an `owner` or `system` entry, publishes `state`)
   - `lockDown(): Promise<void>` (pause, then sets `ended_at` on every open row of `sessions` in the same `tx`, calls `runner.stopAll('lockdown')`)
-  - `openResume(): number`, `openRelease(): number` (Face ID decisions; their handlers clear `paused`, or clear `locked_down` and leave `paused` on)
+  - `resume(): Promise<void>`: a tap, no Face ID. It clears `paused` and `pause_reason`, appends an `owner` entry ("<ownerName>, by tap"), publishes `state`, and calls `decisions.republishQuestions()` so the site gets each question's later deadline. It throws `LockedError` while locked down, and does nothing when not paused.
+  - `openRelease(): number` (a Face ID decision; its handler clears `locked_down` and leaves `paused` on, then calls `decisions.republishQuestions()`)
   - `state(): AgentState` (reads the state keys and `notices.open()`; `agentName` from the config; `heartbeatAt` from `heartbeat_at`; `planWeek` from `plan_usage` and Task 17's `paceNow`, and `sessionsRunning` from the queue, passed in as the deps `pace: () => number | null` and `sessionsRunning: () => number`)
   - `publishState(): void`, `tick(): void`, `activeNow(): number`
 
@@ -842,21 +900,35 @@ test('release leaves the agent paused', async () => {
   await c.lockDown(); approveFaceId(decisions, c.openRelease());
   assert.deepEqual([c.state().lockedDown, c.state().paused], [false, true]);
 });
-test('resume and release refuse a tap', () => {
-  const id = c.openResume();
+test('release refuses a tap', () => {
+  const id = c.openRelease();
   assert.throws(() => decisions.answer(id, { nonce: decisions.get(id)!.nonce, head: null, choice: 'ok' }, 1), ProofError);
 });
-test('a suspended App pauses with its reason, and nothing resumes by itself', async () => {
-  await c.pause('app_suspended');
-  assert.equal(c.state().pauseReason, 'app_suspended');
+test('resume is a tap: no card, no Face ID, and the agent is no longer paused', async () => {
+  await c.pause('owner'); await c.resume();
+  assert.equal(c.state().paused, false); assert.equal(decisions.openCards().length, 0);
+  assert.match(ledger.page(null, 1)[0].body, /by tap/);
+});
+test('resume is refused while locked down; release needs Face ID, and then Resume is a tap', async () => {
+  await c.lockDown(); await assert.rejects(c.resume(), LockedError);
+  approveFaceId(decisions, c.openRelease()); assert.equal(c.state().paused, true); await c.resume(); assert.equal(c.state().paused, false);
+});
+test('a revoked token pauses with its reason, and nothing resumes by itself', async () => {
+  await c.pause('token_revoked');
+  assert.equal(c.state().pauseReason, 'token_revoked');
   clock.advance(DAY_MS); c.tick();
   assert.equal(c.state().paused, true);
 });
 test('the active clock stops while paused and while the process is down', async () => {
   clock.advance(10_000); c.tick(); assert.equal(c.activeNow(), 10_000);
   await c.pause('owner'); clock.advance(60_000); c.tick(); assert.equal(c.activeNow(), 10_000);
-  approveFaceId(decisions, c.openResume()); clock.advance(3_600_000);
+  await c.resume(); clock.advance(3_600_000);
   const after = createControl(sameDeps); after.tick(); assert.equal(after.activeNow(), 10_000); // a restart counts no downtime
+});
+test('a question\'s deadline does not pass while paused, and resumes where it was', async () => {
+  const id = decisions.open(question({ afterMs: 3_600_000 })); clock.advance(1_800_000); c.tick(); // 30 minutes used
+  await c.pause('owner'); clock.advance(10 * 3_600_000); c.tick(); assert.deepEqual(decisions.due(), []);
+  await c.resume(); assert.equal(Date.parse(decisions.card(decisions.get(id)!).deadline!.at) - clock.now(), 1_800_000); // 30 minutes left
 });
 ```
 
@@ -867,7 +939,7 @@ Expected: FAIL, module not found.
 
 - [ ] **Step 3: Implement `createControl`**
 
-`tick()` adds `now - active_tick_at` to `active_ms` only when neither paused nor locked down, then sets `active_tick_at = now`. Creating a control sets `active_tick_at = now` without adding, so downtime never counts. The resume handler throws while locked down.
+`tick()` adds `now - active_tick_at` to `active_ms` only when neither paused nor locked down, then sets `active_tick_at = now`. Creating a control sets `active_tick_at = now` without adding, so downtime never counts. `resume` throws `LockedError` while locked down. `createDecisions` is built before `createControl` and needs `activeNow`, so main passes it `() => control.activeNow()`, a closure over a variable that main sets right after.
 
 - [ ] **Step 4: Run the tests and see them pass**
 
@@ -892,30 +964,51 @@ git commit -m "Pause, Lock down, the guard every module asks, and a clock that s
 **Interfaces:**
 - Consumes: `Config`, `Clock`, `Guard`, `Log` (Task 3).
 - Produces:
-  - `createGitHub(deps: { config; clock; guard; log; onSuspended: () => Promise<void> }): GitHub` with:
-    - `request<T>(method: string, path: string, o?: { repo?: string; installation?: number; body?: unknown; etag?: boolean; write?: boolean }): Promise<{ status: number; data: T; notModified: boolean }>` (installation from `repo` through the repo map; `write: true` asks `guard.allows('github_write')`, everything else `github_read`, before any HTTP call)
-    - `graphql<T>(query: string, variables: Record<string, unknown>, repo: string): Promise<T>`
-    - `installations(): Promise<{ id: number; account: string }[]>`, `repos(): Promise<{ fullName: string; private: boolean; installation: number }[]>`
+  - `createGitHub(deps: { config; clock; guard; log; onRevoked: (owner: string) => Promise<void>; onAppSuspended: () => void }): GitHub` with:
+    - `request<T>(method: string, path: string, o?: { repo?: string; owner?: string; as?: 'otto' | 'app'; body?: unknown; etag?: boolean; write?: boolean }): Promise<{ status: number; data: T; notModified: boolean }>`. The default is `as: 'otto'`: the token of `owner`, or of the repo's owner, from `config.github.tokens`; no token for that owner throws `NoToken`. `as: 'app'` is allowed for exactly two things, `POST /repos/{r}/check-runs` and the `/app` and `/installation` routes that find the installation; any other path with `as: 'app'` throws `WrongCredential`. For a check run it uses the installation token of the repo's installation, and throws `AppNotInstalled` when the repo has none. `write: true` asks `guard.allows('github_write')`, everything else `github_read`, before any HTTP call.
+    - `graphql<T>(query: string, variables: Record<string, unknown>, repo: string): Promise<T>` (Otto's token)
+    - `installations(): Promise<{ id: number; account: string; repos: string[] }[]>` (the App's JWT: where the check-run App is installed), `repos(): Promise<{ fullName: string; private: boolean; installation: number | null }[]>` (what Otto's tokens can push to, each with the App's installation or `null`)
     - `pollAllowed(): boolean` (false while the remaining rate limit is under `RATE_LIMIT_FLOOR` of the limit, until its reset, or before a `retry-after` time)
-    - `secrets(): string[]` (current token values, for the log's redaction)
-  - Errors: `Suspended`, `GuardRefused`, `GitHubError { status: number; body: unknown }`.
-  - `startFakeGitHub(): Promise<FakeGitHub>`, a local server that answers like GitHub's REST and GraphQL APIs, checks the App JWT's RS256 signature with its own test key, issues tokens that expire in one hour, sends `etag` headers and answers `304` to a matching `If-None-Match`, sends `x-ratelimit-*` headers, and records every call. Its interface: `url`, `appId`, `appKeyFile`, `calls: { method; path; body; auth; headers }[]`, `state` (plain objects other tasks may edit), `addRepo(fullName, o?: { private?; installation?; requiredChecks?: { context: string; appId?: number }[]; reviewRequired?: boolean })`, `addIssue(repo, o: { number; authorId; title; body })`, `label(repo, issue, actorId, label)`, `addPull(repo, o: { number; head; branch; body? })`, `setHead(repo, pr, head)`, `checkRun(repo, head, name, conclusion: string | null, appId?)`, `setContents(repo, ref, path, text)`, `setCompare(repo, base, head, files, behindBy?)`, `setRateLimit(remaining, limit, resetEpochSec)`, `suspend()`, `unsuspend()`, `failNext(method, pathPrefix, status: number | 'network', body?, headers?)`, `revertConflicts: boolean`, `route(method, pattern, handler)`, `close()`. Stock routes: installation tokens, `GET /app/installations` and `/app/installations/{id}`, `GET /installation/repositories`, issue events, issues and their comments, `GET /repos/{o}/{r}/issues/comments`, pulls, `PUT .../pulls/{n}/merge` (409 when `sha` is not the head), `PUT .../pulls/{n}/update-branch`, check runs and combined status for a commit, `POST .../check-runs`, contents at a ref, compare with paged files, `GET .../branches/{b}`, `GET .../rules/branches/{b}`, and `POST /graphql` for `revertPullRequest` (with a conflict mode).
+    - `tokenEnds(): { owner: string; at: Iso | null }[]` (from the `github-authentication-token-expiration` header of the last call with each of Otto's tokens)
+    - `secrets(): string[]` (current token values of Otto's tokens and the App's, for the log's redaction)
+  - Errors: `TokenRevoked`, `NoToken`, `WrongCredential`, `AppNotInstalled`, `GuardRefused`, `GitHubError { status: number; body: unknown }`.
+  - `startFakeGitHub(): Promise<FakeGitHub>`, a local server that answers like GitHub's REST and GraphQL APIs, checks the App JWT's RS256 signature with its own test key, issues installation tokens that expire in one hour, accepts only the tokens it issued for Otto (one per owner, fine-grained or classic), sends `etag` headers and answers `304` to a matching `If-None-Match`, sends `x-ratelimit-*` and `github-authentication-token-expiration` headers, and records every call with the credential it carried (`'otto'`, `'installation'` or `'jwt'`). Its interface: `url`, `appId`, `appKeyFile`, `ottoToken(owner)`, `issueOttoToken(owner)` (a new valid token for that owner; the old one stops working), `setTokenEnd(owner, iso)`, `calls: { method; path; body; auth; credential; headers }[]`, `state` (plain objects other tasks may edit), `addRepo(fullName, o?: { private?; installation?; requiredChecks?: { context: string; appId?: number }[]; reviewRequired?: boolean })`, `addIssue(repo, o: { number; authorId; title; body })`, `label(repo, issue, actorId, label)`, `addPull(repo, o: { number; head; branch; body? })`, `setHead(repo, pr, head)`, `checkRun(repo, head, name, conclusion: string | null, appId?)`, `setContents(repo, ref, path, text)`, `setCompare(repo, base, head, files, behindBy?)`, `setRateLimit(remaining, limit, resetEpochSec)`, `revokeOtto(owner)` (that owner's token answers `401`), `removeCollaborator(repo)` (the repo leaves `GET /user/repos` and answers `404` to Otto), `suspendApp()`, `unsuspendApp()`, `failNext(method, pathPrefix, status: number | 'network', body?, headers?)`, `revertConflicts: boolean`, `route(method, pattern, handler)`, `close()`. Stock routes: installation tokens, `GET /app/installations` and `/app/installations/{id}`, `GET /installation/repositories`, `GET /user/repos`, issue events, issues and their comments, `GET /repos/{o}/{r}/issues/comments`, pulls, `PUT .../pulls/{n}/merge` (409 when `sha` is not the head), `PUT .../pulls/{n}/update-branch`, check runs and combined status for a commit, `POST .../check-runs` (accepts an installation token only: a user token gets `403`, as on GitHub), contents at a ref, compare with paged files, `GET .../branches/{b}`, `GET .../rules/branches/{b}`, and `POST /graphql` for `revertPullRequest` (with a conflict mode).
 
 - [ ] **Step 1: Write the failing tests**
 
 ```ts
+test('Otto\'s calls carry the token of the repo\'s owner, and never the App\'s', async () => {
+  await gh.request('GET', '/repos/larch-org/shop', { repo: 'larch-org/shop' }); await gh.request('GET', '/repos/alex/site', { repo: 'alex/site' });
+  assert.deepEqual(fake.calls.map((c) => [c.credential, c.auth]), [['otto', `Bearer ${fake.ottoToken('larch-org')}`], ['otto', `Bearer ${fake.ottoToken('alex')}`]]);
+});
+test('the App is used for check runs and its own lookups only', async () => {
+  await assert.rejects(gh.request('GET', '/repos/alex/site', { repo: 'alex/site', as: 'app' }), WrongCredential);
+  await assert.rejects(gh.request('PUT', '/repos/alex/site/pulls/9/merge', { repo: 'alex/site', as: 'app', write: true }), WrongCredential);
+  await checkRun(); await gh.repos();
+  assert.ok(fake.calls.filter((c) => c.credential !== 'otto').every((c) => /\/check-runs$|^\/app\b|^\/installation\b/.test(c.path)));
+  assert.ok(fake.calls.filter((c) => /\/check-runs$/.test(c.path)).every((c) => c.credential === 'installation'));
+});
+test('a repo without the App installed cannot get a check run, and nothing else changes', async () => {
+  await assert.rejects(checkRunOn('alex/no-app'), AppNotInstalled); assert.equal(fake.calls.length, 0);
+});
 test('the App JWT is RS256, names the App, and lives at most 10 minutes', async () => {
-  await gh.request('GET', '/repos/alex/site', { repo: 'alex/site' });
+  await checkRun();
   const jwt = fake.calls.find((c) => c.path.endsWith('/access_tokens'))!.auth.replace('Bearer ', '');
   const [h, p] = jwt.split('.').slice(0, 2).map((s) => JSON.parse(Buffer.from(s, 'base64url').toString()));
   assert.equal(h.alg, 'RS256'); assert.equal(p.iss, fake.appId); assert.ok(p.exp - p.iat <= 600);
 });
 test('an installation token is renewed 10 minutes before it expires, not earlier', async () => {
-  await read(); clock.advance(49 * 60_000); await read(); assert.equal(tokenRequests(), 1);
-  clock.advance(2 * 60_000); await read(); assert.equal(tokenRequests(), 2);
+  await checkRun(); clock.advance(49 * 60_000); await checkRun(); assert.equal(tokenRequests(), 1);
+  clock.advance(2 * 60_000); await checkRun(); assert.equal(tokenRequests(), 2);
 });
 test('no token reaches the log', async () => {
-  await read(); for (const s of gh.secrets()) assert.ok(!readFileSync(logFile, 'utf8').includes(s));
+  await read(); await checkRun(); for (const s of gh.secrets()) assert.ok(!readFileSync(logFile, 'utf8').includes(s));
+});
+test('repos lists what Otto can push to, with the App\'s installation or null', async () => {
+  assert.deepEqual(await gh.repos(), [{ fullName: 'alex/site', private: false, installation: 7 }, { fullName: 'alex/no-app', private: true, installation: null }, { fullName: 'larch-org/shop', private: true, installation: 8 }]);
+});
+test('the end date of each of Otto\'s tokens is read from GitHub\'s header', async () => {
+  fake.setTokenEnd('alex', '2027-03-01T00:00:00Z'); await read(); assert.deepEqual(gh.tokenEnds().find((t) => t.owner === 'alex'), { owner: 'alex', at: '2027-03-01T00:00:00.000Z' });
 });
 test('polling sends If-None-Match, and a 304 returns the cached body', async () => {
   const a = await gh.request('GET', events, { repo, etag: true }); const b = await gh.request('GET', events, { repo, etag: true });
@@ -929,9 +1022,17 @@ test('a secondary rate limit waits for retry-after', async () => {
   fake.failNext('GET', '/repos', 403, { message: 'secondary rate limit' }, { 'retry-after': '60' });
   await assert.rejects(read()); assert.equal(gh.pollAllowed(), false);
 });
-test('a suspended installation calls onSuspended once', async () => {
-  fake.suspend(); await assert.rejects(read(), Suspended); await assert.rejects(read(), Suspended);
-  assert.equal(suspendedCalls, 1);
+test('a revoked token calls onRevoked once, and a call as Otto then throws TokenRevoked', async () => {
+  fake.revokeOtto('alex'); await assert.rejects(read(), TokenRevoked); await assert.rejects(read(), TokenRevoked);
+  assert.deepEqual(revokedOwners, ['alex']);
+});
+test('a new token in the file is picked up after a 401, and that is not a revocation', async () => {
+  fake.revokeOtto('alex'); writeFileSync(tokenFile('alex'), fake.issueOttoToken('alex')); await read();
+  assert.deepEqual(revokedOwners, []);
+});
+test('a suspended App stops only check runs: Otto still reads and writes, and one notice is raised', async () => {
+  fake.suspendApp(); await assert.rejects(checkRun()); await assert.rejects(checkRun()); await read();
+  assert.equal(appSuspendedCalls, 1); assert.deepEqual(revokedOwners, []);
 });
 test('while locked down no token is used', async () => {
   guard.locked = true; await assert.rejects(read(), GuardRefused); assert.equal(fake.calls.length, 0);
@@ -946,7 +1047,11 @@ Expected: FAIL, module not found.
 
 - [ ] **Step 3: Implement `createGitHub` and the fake**
 
-The JWT: header `{ alg: 'RS256', typ: 'JWT' }`, payload `{ iat: now - 60, exp: now + 540, iss: appId }`, signed with `crypto.sign('sha256', ...)` from the key file. Tokens: `POST /app/installations/{id}/access_tokens`, cached per installation, renewed when less than `TOKEN_RENEW_BEFORE_MS` is left. ETags and bodies are cached in memory per URL. On a 401 or 403 from an installation call, read `GET /app/installations/{id}` with the JWT; when `suspended_at` is set, call `onSuspended` once and throw `Suspended`. Headers on every call: `accept: application/vnd.github+json`, `x-github-api-version: 2022-11-28`, `user-agent: dulystaff`.
+Otto's tokens: read from `config.github.tokens[].file` at start, one per owner, sent as `authorization: Bearer <token>`. A `401` from a call as Otto: read that owner's token file once more; if it holds a different token, retry the call with it. If the answer is still `401`, call `onRevoked(owner)` once (main pauses with `token_revoked`) and throw `TokenRevoked`; later calls with that token throw it at once, without a request, until the file changes. The `github-authentication-token-expiration` header of each answer sets that owner's end date.
+
+The App, for check runs only: the JWT has header `{ alg: 'RS256', typ: 'JWT' }` and payload `{ iat: now - 60, exp: now + 540, iss: appId }`, signed with `crypto.sign('sha256', ...)` from the key file. Tokens: `POST /app/installations/{id}/access_tokens`, cached per installation, renewed when less than `TOKEN_RENEW_BEFORE_MS` is left. On a 401 or 403 from an installation call, read `GET /app/installations/{id}` with the JWT; when `suspended_at` is set, call `onAppSuspended` once and throw the error. A suspended App never pauses the agent: it stops the check runs, and nothing else.
+
+ETags and bodies are cached in memory per URL. Headers on every call: `accept: application/vnd.github+json`, `x-github-api-version: 2022-11-28`, `user-agent: dulystaff`.
 
 - [ ] **Step 4: Run the tests and see them pass**
 
@@ -957,7 +1062,7 @@ Expected: PASS.
 
 ```bash
 git add packages/control-plane/src/github.ts packages/control-plane/test/helpers/fake-github.ts packages/control-plane/test/github.test.ts
-git commit -m "GitHub client: App tokens, ETags, the rate-limit floor and suspension, with a fake GitHub"
+git commit -m "GitHub client: Otto's tokens, the check-run App for check runs only, ETags, the rate-limit floor and revocation, with a fake GitHub"
 ```
 
 ---
@@ -1602,17 +1707,17 @@ git commit -m "Policy: do, ask or never for every effect, computed by code"
 - Consumes: `GitHub` (Task 7), `Ledger` (Task 4), `Decisions` (Task 5), `Guard` (Task 6), `decide` and `PolicyFacts` (Task 15), `Effects`, `EffectContext`, `EffectResult` (Task 3).
 - Produces: `createEffects(deps: { db; gh; ledger; decisions; guard; charterCommit: () => Sha | null; facts: (effect: Effect, ctx: EffectContext) => PolicyFacts }): Effects & { settleUnfinished(): Promise<{ settled: number; pending: number }> }`. `MARKER(seq) = '<!-- dulystaff:receipt:<seq> -->'`, appended to every body written; check runs carry `external_id: String(seq)`.
 
-  | Effect | GitHub call |
-  |---|---|
-  | `open_issue` | `POST /repos/{r}/issues` |
-  | `comment` | `POST /repos/{r}/issues/{n}/comments` |
-  | `close_issue` | `PATCH /repos/{r}/issues/{n}` with `state: closed` |
-  | `open_pr`, `update_pr` | `POST /repos/{r}/pulls`, `PATCH /repos/{r}/pulls/{n}` |
-  | `check_run` | `POST /repos/{r}/check-runs` with `head_sha`, `status: completed`, `conclusion` |
-  | `update_branch` | `PUT /repos/{r}/pulls/{n}/update-branch` with `expected_head_sha` |
-  | `merge` | `PUT /repos/{r}/pulls/{n}/merge` with `sha` and `merge_method: squash` |
-  | `revert` | GraphQL `revertPullRequest(input: { pullRequestId, title, body })` |
-  | `push_branch` | not here: the runner-link plan |
+  | Effect | GitHub call | Credential |
+  |---|---|---|
+  | `open_issue` | `POST /repos/{r}/issues` | Otto's token |
+  | `comment` | `POST /repos/{r}/issues/{n}/comments` | Otto's token |
+  | `close_issue` | `PATCH /repos/{r}/issues/{n}` with `state: closed` | Otto's token |
+  | `open_pr`, `update_pr` | `POST /repos/{r}/pulls`, `PATCH /repos/{r}/pulls/{n}` | Otto's token |
+  | `check_run` | `POST /repos/{r}/check-runs` with `head_sha`, `status: completed`, `conclusion` | the check-run App: the one use of its token |
+  | `update_branch` | `PUT /repos/{r}/pulls/{n}/update-branch` with `expected_head_sha` | Otto's token |
+  | `merge` | `PUT /repos/{r}/pulls/{n}/merge` with `sha` and `merge_method: squash` | Otto's token |
+  | `revert` | GraphQL `revertPullRequest(input: { pullRequestId, title, body })` | Otto's token (S5 confirms) |
+  | `push_branch` | not here: the runner-link plan, with Otto's token and its signing key | Otto's token |
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1636,6 +1741,17 @@ test('an approval is marked used in the same transaction as the intended receipt
 });
 test('an approval for another action is refused', async () => { /* approval for pr 9, perform pr 10 */ });
 test('while paused nothing goes out', async () => { guard.paused = true; assert.equal((await fx.perform(comment, ctx)).status, 'held'); assert.equal(writes(), 0); });
+test('a check run goes out with the App, and every other effect with Otto\'s token', async () => {
+  for (const e of [openIssue, comment, closeIssue, openPr, updatePr, updateBranch, mergeWithApproval, revert, checkRun]) await fx.perform(e, ctxFor(e));
+  for (const c of fake.calls.filter((c) => c.method !== 'GET' && !c.path.startsWith('/app/') && !c.path.endsWith('/access_tokens')))
+    assert.equal(c.credential, /\/check-runs$/.test(c.path) ? 'installation' : 'otto', `${c.method} ${c.path}`);
+});
+test('a repo without the check-run App settles its check run failed, with a notice, and the merge gate is not stopped by it', async () => {
+  const r = await fx.perform(checkRunOn('alex/no-app'), ctx); assert.equal(r.status, 'failed'); assert.equal(notices.open()[0].kind, 'app_not_installed');
+});
+test('a revoked token settles the receipt failed and sends nothing more', async () => {
+  fake.revokeOtto('alex'); assert.equal((await fx.perform(comment, ctx)).status, 'failed'); assert.equal((await fx.perform(comment, ctx)).status, 'failed'); assert.equal(writes(), 0);
+});
 test('after a crash, unfinished receipts are settled from GitHub', async () => {
   const c = intendedComment({ markerPresent: true }); const m = intendedMerge({ merged: false, approval: true }); const k = intendedCheckRun({ found: true });
   assert.deepEqual(await fx.settleUnfinished(), { settled: 3, pending: 0 });
@@ -1658,9 +1774,9 @@ Expected: FAIL, module not found.
 2. `decide(effect, facts(effect, ctx))`. Never: append a failed `effect` entry with the rule and the nearest option, return `refused`. Ask without `approvalId`: return `needs_approval`.
 3. With `approvalId`: the approval must be unused, and its action hash must equal `sha256hex(canonical(effect))`; else `needs_approval`.
 4. In one `tx`: `markUsed` (when there is an approval) and append the intended entry. The receipt body comes from `ctx`, with `charter: charterCommit()`, `repo` from the effect, `agent: null` (code acted), and `decidedBy` `owner` with an approval or `rule` without.
-5. Make the call. A 2xx appends `done` with the data; a 4xx appends `failed`; a network error or 5xx appends `unknown`. Each settles the intended entry.
+5. Make the call, with the credential in the table above: `gh.request(..., { as: 'app' })` for `check_run` only, Otto's token for the rest. A 2xx appends `done` with the data; a 4xx appends `failed`; a network error or 5xx appends `unknown`. `TokenRevoked` and `AppNotInstalled` append `failed` (for a repo without the App, with the notice `app_not_installed`, once per repo). Each settles the intended entry.
 
-`settleUnfinished` looks up each unsettled intended entry: bodies by their marker (issues by the App since the receipt time, comments, PRs); check runs by `external_id`; a merge by the PR's `merged` and `merge_commit_sha`; `close_issue` by the issue's state; `update_branch` by whether the head moved from `expectedHead`, else `unknown`. When a merge did not happen and its approval was used, the card reopens with a new nonce. On a GitHub error it stops and returns what is pending.
+`settleUnfinished` looks up each unsettled intended entry: bodies by their marker (issues by Otto since the receipt time, comments, PRs); check runs by `external_id`, read with Otto's token; a merge by the PR's `merged` and `merge_commit_sha`; `close_issue` by the issue's state; `update_branch` by whether the head moved from `expectedHead`, else `unknown`. When a merge did not happen and its approval was used, the card reopens with a new nonce. On a GitHub error it stops and returns what is pending.
 
 - [ ] **Step 4: Run the tests and see them pass**
 
@@ -1690,17 +1806,19 @@ git commit -m "Effects: every write passes policy and gets an intended receipt; 
   - `interface NewTask { repo: string; source: TaskSource; mode: TaskMode; text: string; type?: TaskType; issue?: number; issueAuthor?: number; requestId?: string; pr?: number; revertsMerge?: number }`
   - `createQueue(deps: { db; bus; ledger; decisions; control; notices; effects; runner: RunnerPort; publisher: BranchPublisher; settings: () => QueueSettings; clock; ownerName: string }): Queue` with `create(t: NewTask): TaskSummary | null` (null when an open task holds that issue; the same `requestId` returns the same task), `stop(id, reason: string | null): Promise<TaskSummary>`, `tick(): Promise<void>`, `recover(): Promise<void>`, `events: RunnerEvents`, `toMerging(taskId: number): void`, `ciFailed(taskId: number, head: Sha, failing: string[]): void`, `headMoved(taskId: number, head: Sha): void`, `summary(id): TaskSummary`, `steps(id): StepView[]`, `progress(id): ProgressLine[]`, `running(): RunningRow[]`.
   - `paceNow(usage: { used: number; resetsAt: string } | null, weeklyShare: number, now: number): number | null` and `canStart(usage, weeklyShare, now): boolean` (open point 1; no usage yet allows).
-  - `reports.ts`: `type Report = PlanReport | ChangeReport | VerdictReport | DirectionsReport` and `parseReport(step: StepName, text: string): { ok: true; report: Report } | { ok: false; text: string }`, with:
+  - `reports.ts`: `type Report = PlanReport | ChangeReport | VerdictReport | DirectionsReport` and `parseReport(step: StepName, text: string): { ok: true; report: Report } | { ok: false; text: string; reason: string }` (`reason` becomes a finding in the next prompt; a question with no `default`, an `undo` that is empty, a default option that is not one of its options, or a `deadlineMinutes` outside the `QUESTION_DEADLINE` limits is a parse failure with a reason such as "Each question needs a default that can be undone, and a deadline"), with:
 
 ```ts
-interface Question { id: string; text: string; options: { id: string; label: string; instruction: string }[]; recommended: string; evidence: string }
+// default: the option that applies if you do not answer, and how to undo it. deadlineMinutes: how long to wait for you, within the QUESTION_DEADLINE limits.
+interface Question { id: string; text: string; options: { id: string; label: string; instruction: string }[]; recommended: string;
+  default: { optionId: string; undo: string }; deadlineMinutes: number; evidence: string }
 interface PlanReport { kind: 'plan'; title: string; approach: string; acceptance: string[]; refactor: boolean; questions: Question[] }
 interface ChangeReport { kind: 'change'; summary: string; testing: string; owed: string[]; questions: Question[] }
 interface VerdictReport { kind: 'verdict'; verdict: 'pass' | 'fail'; findings: { file: string; line: number | null; text: string; confirmed: boolean }[]; checked: string[] }
 interface DirectionsReport { kind: 'directions'; directions: { id: string; title: string; summary: string }[] } // 1 to 3
 ```
 
-  - `prompt.ts`: `buildPrompt(i: { step: StepName; task: TaskSummary & { text: string }; plan: PlanReport | null; answers: { question: string; choice: string; instruction: string }[]; lastCommit: Sha | null; findings: string[] }): string` (fixed sections in a fixed order; the runner plan adds the agent brief and owns the wording, with eval cases).
+  - `prompt.ts`: `buildPrompt(i: { step: StepName; task: TaskSummary & { text: string }; plan: PlanReport | null; answers: { question: string; choice: string; instruction: string; byDefault: boolean }[]; lastCommit: Sha | null; findings: string[] }): string` (fixed sections in a fixed order; an answer with `byDefault` says "You did not answer by the deadline; Otto used its default" in the prompt; the runner plan adds the agent brief and owns the wording, with eval cases).
   - `fakeEffects(): Effects & { calls: Effect[] }` (every effect answers `done`, issues and PRs get rising numbers) and `fakePublisher(head: Sha): BranchPublisher`, in `test/helpers/fake-runner.ts`.
   - `fakeRunner(): RunnerPort & { started: StartStep[]; stopped: [number, StopWhy][]; checks: RunChecks[]; statusReply: { running: number[]; signedIn: boolean | null }; attach(e: RunnerEvents): void; end(stepId: number, outcome: StepOutcome, report: object | string, lastCommit?: Sha): void; checksEnded(taskId: number, head: Sha, pass: boolean, o?: { files?: string[]; testsWeakened?: boolean }): void; login(signedIn: boolean): void }`
 
@@ -1734,9 +1852,51 @@ test('a question parks the task in one card; the answer starts a new step from t
   answer(decisions, t.id, 'b'); await q.tick();
   assert.equal(lastStarted().fromCommit, C1); assert.match(lastStarted().prompt, /Use the new endpoint/);
 });
-test('a task at 3 attempts stops and opens one question card', async () => {
+test('a task at 3 attempts stops and opens one question card, whose default is to stop the task', async () => {
   for (let i = 0; i < 3; i++) { await q.tick(); runner.end(lastStarted().stepId, 'failed', 'x'); }
   await q.tick(); assert.equal(coderRuns(t.id), 3); assert.equal(decisions.forTask(t.id).length, 1);
+  assert.equal(decisions.forTask(t.id)[0].deadline!.optionId, 'stop');
+});
+test('a question card carries the first question\'s default and the earliest deadline', async () => {
+  runner.end(coderStep, 'question', changeReport({ questions: [q1({ deadlineMinutes: 240 }), q2({ deadlineMinutes: 120 })] }), C1);
+  const d = decisions.forTask(t.id)[0].deadline!; assert.equal(d.optionId, q1().default.optionId); assert.equal(Date.parse(d.at) - clock.now(), 120 * 60_000);
+});
+test('a report with a question that has no default or deadline fails the step, and the session is asked again', async () => {
+  runner.end(coderStep, 'question', changeReport({ questions: [{ ...q1(), default: undefined }] }), C1);
+  assert.equal(stepRow(coderStep).state, 'failed'); assert.equal(decisions.forTask(t.id).length, 0); assert.match(lastStarted().prompt, /default and a deadline/);
+});
+test('at its deadline an unanswered question takes its default: one step queued from the last commit, with the default marked in its prompt', async () => {
+  runner.end(coderStep, 'question', changeReport({ questions: [q1({ deadlineMinutes: 60 })] }), C1);
+  clock.advance(59 * 60_000); control.tick(); await q.tick(); assert.equal(runner.started.length, startedBefore);
+  clock.advance(60_000); control.tick(); await q.tick();
+  assert.equal(lastStarted().fromCommit, C1); assert.match(lastStarted().prompt, /did not answer by the deadline/); assert.match(lastStarted().prompt, new RegExp(q1().options[0].instruction));
+  assert.equal(approvalRowFor(t.id).method, 'default'); assert.equal(taskRow(t.id).attempts, 1); // not a new attempt
+});
+test('no default applies while paused or locked down, and the time left carries over', async () => {
+  runner.end(coderStep, 'question', changeReport({ questions: [q1({ deadlineMinutes: 60 })] }), C1);
+  clock.advance(30 * 60_000); control.tick(); await control.pause('owner'); clock.advance(10 * 3_600_000); control.tick(); await q.tick();
+  assert.equal(runner.started.length, startedBefore); assert.equal(decisions.forTask(t.id)[0].kind, 'question');
+  await control.resume(); clock.advance(29 * 60_000); control.tick(); await q.tick(); assert.equal(runner.started.length, startedBefore);
+  clock.advance(60_000); control.tick(); await q.tick(); assert.equal(runner.started.length, startedBefore + 1);
+});
+test('no default applies while locked down either', async () => {
+  runner.end(coderStep, 'question', changeReport({ questions: [q1({ deadlineMinutes: 60 })] }), C1);
+  await control.lockDown(); clock.advance(10 * 3_600_000); control.tick(); await q.tick();
+  assert.equal(runner.started.length, startedBefore); assert.equal(decisions.forTask(t.id)[0].kind, 'question');
+});
+test('a deadline that came due as Pause began waits, and applies after the resume', async () => {
+  runner.end(coderStep, 'question', changeReport({ questions: [q1({ deadlineMinutes: 60 })] }), C1);
+  clock.advance(60 * 60_000); await control.pause('owner'); await q.tick(); assert.equal(runner.started.length, startedBefore);
+  await control.resume(); await q.tick(); assert.equal(runner.started.length, startedBefore + 1);
+});
+test('an answer before the deadline wins, and the default never applies after it', async () => {
+  runner.end(coderStep, 'question', changeReport({ questions: [q1({ deadlineMinutes: 60 })] }), C1);
+  answer(decisions, t.id, 'b'); clock.advance(2 * 3_600_000); control.tick(); await q.tick();
+  assert.equal(approvalsFor(t.id).length, 1); assert.equal(approvalsFor(t.id)[0].method, 'tap');
+});
+test('a default that leads to a step the policy asks about still waits for your approval', async () => { /* default applies; the merge card still opens and nothing merges */ });
+test('an approval card never times out: days pass and it is still open', async () => {
+  const id = openMergeCard(); clock.advance(30 * DAY_MS); control.tick(); await q.tick(); assert.equal(decisions.get(id)!.state, 'open');
 });
 test('a task at 3 CI re-runs stops and opens one question card', async () => { /* q.ciFailed three times */ });
 test('after a restart, a running step the runner does not know starts again from its last commit, not as an attempt', async () => {
@@ -1779,6 +1939,11 @@ test('verifiers run in parallel after the code checks; the PR opens after both p
 test('stop ends running steps, closes the task\'s cards, and writes a receipt with the reason', async () => { /* stopStep 'stop'; cleanup */ });
 // reports.test.ts
 test('each report kind parses, and a wrong shape fails with its text kept', () => { /* one per kind, plus a directions report with 4 entries */ });
+test('a question needs a default that can be undone and a deadline in range', () => {
+  for (const bad of [{ default: undefined }, { default: { optionId: 'a', undo: '' } }, { default: { optionId: 'zzz', undo: 'x' } }, { deadlineMinutes: 5 }, { deadlineMinutes: 60 * 24 * 30 }, { deadlineMinutes: undefined }])
+    assert.match((parseReport('coder', JSON.stringify(changeReport({ questions: [{ ...q1(), ...bad }] }))) as { reason: string }).reason, /default that can be undone, and a deadline/);
+  assert.equal(parseReport('coder', JSON.stringify(changeReport({ questions: [q1()] }))).ok, true);
+});
 ```
 
 - [ ] **Step 2: Run them and see them fail**
@@ -1793,12 +1958,12 @@ States: `planning` while the plan step is queued or running; `waiting` while a c
 How a task moves (each move is a `tx` that also appends a `step` or `owner` entry and publishes `task` and `step`):
 - Plan done: store the plan and `plan_hash = sha256hex(canonical(plan))`. Mode `plan_first`: open `plan_ok`. Else start the work.
 - Starting the work: a site task performs `open_issue` (title from the plan) and stores the number; every task then performs `comment` with the plan; then queue the coder (for `new_design`, `designer_directions` first; its directions become a question card with up to three options).
-- A step ends `question`: open one `question` card for the task with every question in the report. An answer queues the same step from its last commit, with the answers in its prompt.
-- A step ends `failed` or `over_budget`, the code checks fail, or a verifier fails: queue the coder again from the last commit, with the findings in its prompt. `attempts` counts coder runs; when it is already at the cap, open one question card instead ("Stopped after 3 attempts", options "Try 3 more" and "Stop").
+- A step ends `question`: open one `question` card for the task with every question in the report. Its `deadline` is the earliest of the questions' `deadlineMinutes`, and its default option and undo are the first question's. An answer queues the same step from its last commit, with the answers in its prompt. If nobody answers, the default does the same at the deadline (see `tick`), with `byDefault` set on the answers.
+- A step ends `failed` or `over_budget`, the code checks fail, or a verifier fails: queue the coder again from the last commit, with the findings in its prompt. `attempts` counts coder runs; when it is already at the cap, open one question card instead ("Stopped after 3 attempts", options "Try 3 more" and "Stop"; the default is "Stop", with the undo "Start the task again; the branch is kept", and the deadline is `CAP_QUESTION_DEADLINE_MS`). The CI cap's card works the same way. The directions question of a `new_design` task has the first direction as its default, with the undo "Ask for new directions", and the same deadline.
 - Coder done: `runner.runChecks`. Checks pass: both verifiers (and the designer when a changed path is a UI path) start together. All pass: `publisher.publish`, then `open_pr` or `update_pr` with the evidence and receipts in the body, one `check_run` per signal, then state `merging`.
 - `ciFailed`: like a failing step, counted in `ci_reruns`.
 - `recover`: every step marked running that `runner.status()` does not list becomes `interrupted`, and a new step of the same kind is queued from its last commit; this is not an attempt.
-- `tick`: guard `start_step`; while signed out, start nothing; sessions running below `maxSessions`; `canStart` for session steps; the budget from `settings().budget(step)`.
+- `tick`: guard `start_step`. If it is not allowed (paused or locked down), nothing below happens, so no default applies. Otherwise, first `decisions.due()`: each question that has come due takes its default through `decisions.applyDefault`, and its handler queues the next step exactly as an answer does. Then: while signed out, start nothing; sessions running below `maxSessions`; `canStart` for session steps; the budget from `settings().budget(step)`.
 - A step that ends `stopped` while neither you nor Pause stopped it (the plan limit, for example) is queued again from its last commit; this is not an attempt, and pacing holds it until the reset.
 - `events.usage` stores `plan_usage`; `events.login` sets `claude_signed_in`, raises or clears `claude_signed_out`, and raises `claude_login_expiring` when `until` is less than `LOGIN_WARN_MS` away; both call `control.publishState()`.
 - `events.progress` keeps the last `PROGRESS_KEEP` lines per task in memory and publishes `progress`. `events.unknownAction` opens one `unknown_action` card for the task; the approval stays unused until the runner-link plan adds it to the next `start_step`'s table.
@@ -1825,7 +1990,7 @@ git commit -m "Task queue: fixed steps, the session cap, pacing, questions and c
 
 **Interfaces:**
 - Consumes: `GitHub` and the fake (Task 7), `Queue` (Task 17), `Guard` (Task 6), `Decisions` (Task 5).
-- Produces: `createPoller(deps: { db; gh; queue; decisions; guard; gate: { tick(repo: string): Promise<void> }; label: () => string | null; ownerId: () => number }): { pollOnce(): Promise<void>; refreshRepos(): Promise<void> }`. Main runs `pollOnce` every `POLL_MS` and `refreshRepos` every `REPOS_REFRESH_MS`.
+- Produces: `createPoller(deps: { db; gh; queue; decisions; guard; notices; clock; onRevoked: (owner: string) => Promise<void>; gate: { tick(repo: string): Promise<void> }; label: () => string | null; ownerId: () => number }): { pollOnce(): Promise<void>; refreshRepos(): Promise<void> }`. Every call here is made as Otto, with its token. Main runs `pollOnce` every `POLL_MS` and `refreshRepos` every `REPOS_REFRESH_MS`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1837,7 +2002,7 @@ test('your label on your own issue starts planning in start mode', async () => {
 test('your label on someone else\'s issue starts planning in plan-first mode', async () => { /* authorId OUTSIDER */ });
 test('labels from anyone else start nothing', async () => {
   await poller.pollOnce(); // the first poll sets the cursor
-  fake.label(R, 2, OUTSIDER, 'otto'); fake.label(R, 3, APP_BOT, 'otto'); fake.label(R, 4, OUTSIDER, 'otto'); fake.label(R, 5, ALEX, '0tto');
+  fake.label(R, 2, OUTSIDER, 'otto'); fake.label(R, 3, OTTO_ID, 'otto'); fake.label(R, 4, OUTSIDER, 'otto'); fake.label(R, 5, ALEX, '0tto');
   fake.label(R, 6, ALEX, 'otto'); // the control case must start
   await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [6]);
 });
@@ -1856,7 +2021,17 @@ test('a new push on a task\'s PR moves its head and refreshes its cards', async 
 });
 test('the gate looks at each repo with a task in merging', async () => { /* gate.tick called with R */ });
 test('nothing is polled while locked down', async () => { guard.locked = true; await poller.pollOnce(); assert.equal(fake.calls.length, 0); });
-test('refreshRepos stores the repos the App is installed on', async () => { /* rows in repos */ });
+test('refreshRepos stores the repos Otto can push to, with the check-run App\'s installation or null', async () => { /* rows in repos; a repo Otto cannot push to is not listed */ });
+test('a repo that was listed and is gone pauses with token_revoked and raises one notice', async () => {
+  await poller.refreshRepos(); fake.removeCollaborator('alex/site'); await poller.refreshRepos(); await poller.refreshRepos();
+  assert.deepEqual(revokedOwners, ['alex']); assert.equal(notices.open().filter((n) => n.kind === 'repo_access_lost').length, 1);
+});
+test('a token that ends within 14 days raises one notice, and a new end date clears it', async () => {
+  fake.setTokenEnd('alex', new Date(clock.now() + OTTO_TOKEN_WARN_MS - 1).toISOString()); await poller.refreshRepos(); await poller.refreshRepos();
+  assert.equal(notices.open().filter((n) => n.kind === 'otto_token_ending').length, 1);
+  fake.setTokenEnd('alex', new Date(clock.now() + 90 * DAY_MS).toISOString()); await poller.refreshRepos();
+  assert.equal(notices.open().filter((n) => n.kind === 'otto_token_ending').length, 0);
+});
 ```
 
 - [ ] **Step 2: Run them and see them fail**
@@ -1866,7 +2041,7 @@ Expected: FAIL, module not found.
 
 - [ ] **Step 3: Implement**
 
-For each repo: `GET /repos/{r}/issues/events?per_page=100` with ETags, paged until an event at or below `events_cursor`. With no cursor yet, store the newest event's ID and act on nothing. Act on `labeled` events where `label.name === label()` (exact) and `actor.id === ownerId()`; fetch the issue for its author, title and body; `queue.create` with mode `start` when the author is you and `plan_first` otherwise. The cursor moves forward only after the task row is written. For each task in `merging`: `GET /repos/{r}/pulls/{n}`; a head that differs from the task's calls `queue.headMoved` and refreshes the task's open cards; then `gate.tick(repo)`. Skip a repo whenever `gh.pollAllowed()` is false.
+For each repo: `GET /repos/{r}/issues/events?per_page=100` with ETags, paged until an event at or below `events_cursor`. With no cursor yet, store the newest event's ID and act on nothing. Act on `labeled` events where `label.name === label()` (exact) and `actor.id === ownerId()`; fetch the issue for its author, title and body; `queue.create` with mode `start` when the author is you and `plan_first` otherwise. The cursor moves forward only after the task row is written. For each task in `merging`: `GET /repos/{r}/pulls/{n}`; a head that differs from the task's calls `queue.headMoved` and refreshes the task's open cards; then `gate.tick(repo)`. Skip a repo whenever `gh.pollAllowed()` is false. `refreshRepos` stores `gh.repos()` (what Otto's tokens can push to, with the App's installation or null). A repo that was listed before and is gone now means Otto's account lost access to it: call `onRevoked(owner)` once and raise `repo_access_lost`, as a revoked token does. It also raises `otto_token_ending` for each owner whose `gh.tokenEnds()` is less than `OTTO_TOKEN_WARN_MS` away, and clears it when the end date moves out.
 
 - [ ] **Step 4: Run the tests and see them pass**
 
@@ -1893,9 +2068,9 @@ git commit -m "Polling: only your label starts a task; PR heads and checks feed 
 - Produces:
   - `interface RequiredCheck { context: string; appId: number | null }`
   - `interface EvidencePack { head: Sha; base: Sha; kind: ChangeKind; items: EvidenceItem[]; pass: boolean; pending: boolean; failing: string[]; irreversible: string[]; why: string[]; testsWeakened: boolean; ui: boolean }`
-  - `createGate(deps: { db; gh; effects; decisions; queue; notices; control; charter: () => Charter | null; clock; appId: number }): Gate` with `tick(repo: string): Promise<void>`, `evidence(taskId: number): Promise<EvidencePack>`, `requiredChecks(repo: string, branch: string): Promise<RequiredCheck[]>`, `ci(repo: string, head: Sha): Promise<{ result: Signal; failing: string[] }>`, `liveHead(repo: string, pr: number): Promise<Sha>` (main passes it to Task 10's `StepUp` for merge cards).
+  - `createGate(deps: { db; gh; effects; decisions; queue; notices; control; charter: () => Charter | null; clock; appId: number /* the check-run App's, from config.github.app.appId */ }): Gate` with `tick(repo: string): Promise<void>`, `evidence(taskId: number): Promise<EvidencePack>`, `requiredChecks(repo: string, branch: string): Promise<RequiredCheck[]>`, `ci(repo: string, head: Sha): Promise<{ result: Signal; failing: string[] }>`, `liveHead(repo: string, pr: number): Promise<Sha>` (main passes it to Task 10's `StepUp` for merge cards).
 
-  Evidence by kind (the design's table): behaviour, refactor and dependency need `code_checks`, `ci`, `verifier_1`, `verifier_2`, and `designer_review` when UI paths changed; docs needs `code_checks` and `ci`; a revert task needs `ci`. A signal counts only from a step whose `head` is the PR's current head. CI is every required check (from `protection.required_status_checks` in `GET /repos/{r}/branches/{base}` and `required_status_checks` rules in `GET /repos/{r}/rules/branches/{base}`), met by a check run or a commit status on the head with that name, not posted by Otto's App, and from the required app when the check names one. `success`, `neutral` and `skipped` pass, as in GitHub's branch protection.
+  Evidence by kind (the design's table): behaviour, refactor and dependency need `code_checks`, `ci`, `verifier_1`, `verifier_2`, and `designer_review` when UI paths changed; docs needs `code_checks` and `ci`; a revert task needs `ci`. A signal counts only from a step whose `head` is the PR's current head. CI is every required check (from `protection.required_status_checks` in `GET /repos/{r}/branches/{base}` and `required_status_checks` rules in `GET /repos/{r}/rules/branches/{base}`), met by a check run or a commit status on the head with that name, not posted by the check-run App (its check runs are our own verdicts, never CI), and from the required app when the check names one. `success`, `neutral` and `skipped` pass, as in GitHub's branch protection.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1906,7 +2081,7 @@ test('a check run for another head is not counted', async () => {
 test('only required checks count as CI', async () => {
   fake.checkRun(R, H1, 'test', 'success'); fake.checkRun(R, H1, 'lint-optional', 'failure'); assert.equal((await gate.ci(R, H1)).result, 'pass');
 });
-test('a required name posted by another app, or by Otto\'s App, is not CI', async () => {
+test('a required name posted by another app, or by the check-run App, is not CI', async () => {
   fake.addRepo(R2, { requiredChecks: [{ context: 'test', appId: 15368 }] });
   fake.checkRun(R2, H1, 'test', 'success', 999); assert.equal((await gate.ci(R2, H1)).result, 'pending');
   fake.checkRun(R, H1, 'test', 'success', APP_ID); assert.notEqual((await gate.ci(R, H1)).result, 'pass');
@@ -2009,7 +2184,7 @@ test('after 5 clean merges one decision proposes ending it, and Face ID ends it'
 });
 test('the watch window stops while paused and goes on after resume', async () => {
   await merged(9); clock.advance(30 * 60_000); control.tick(); await control.pause('owner');
-  clock.advance(3 * 3_600_000); control.tick(); resume(); mainFails(); await watch.tick(); assert.deepEqual(revertCalls(), [9]);
+  clock.advance(3 * 3_600_000); control.tick(); await control.resume(); mainFails(); await watch.tick(); assert.deepEqual(revertCalls(), [9]);
 });
 test('a failure with no merge of ours since the last green run reverts nothing and raises a notice', async () => { /* main_failing */ });
 test('Undo opens a revert for a done merge, and refuses one that a revert cannot undo', async () => {
@@ -2154,14 +2329,31 @@ test('a Face ID approval through the routes', async () => {
   const opts = await call('POST', `/api/decisions/${id}/challenge`, { session });
   assert.equal((await call('POST', `/api/decisions/${id}/approve`, { session, body: { response: auth.sign(opts.json) } })).status, 200);
 });
-test('locked down: only sign-in, release, its approval and Today answer, and Today shows only the state', async () => {
-  await control.lockDown();
-  assert.equal((await call('POST', '/api/tasks', { session: newSession })).status, 423);
-  assert.deepEqual((await call('GET', '/api/today', { session: newSession })).json.waiting, []);
+test('locked down: Today comes back whole, and every change but sign-in, sign-out and release gets 423', async () => {
+  const card = openQuestionCard(); await control.lockDown();
+  const today = (await call('GET', '/api/today', { session: newSession })).json;
+  assert.equal(today.state.lockedDown, true); assert.deepEqual(today.waiting.map((c) => c.id), [card]);
+  for (const [method, path] of [['POST', '/api/tasks'], ['POST', '/api/pause'], ['POST', '/api/resume'], ['POST', `/api/decisions/${card}/answer`], ['POST', '/api/receipts/1/undo'],
+    ['POST', '/api/tasks/1/stop'], ['POST', '/api/passkeys/options'], ['DELETE', '/api/passkeys/1'], ['POST', '/api/notices/1/dismiss']] as const)
+    assert.equal((await call(method, path, { session: newSession })).status, 423, `${method} ${path}`);
   assert.equal((await call('POST', '/api/release', { session: newSession })).status, 200);
 });
+test('Resume is a tap: a session and the site\'s origin are enough, with no passkey and no challenge', async () => {
+  await control.pause('owner');
+  assert.equal((await call('POST', '/api/resume', { session: null })).status, 401);
+  assert.equal((await call('POST', '/api/resume', { session, origin: 'https://evil.example' })).status, 400);
+  assert.equal(control.state().paused, true);
+  assert.equal((await call('POST', '/api/resume', { session })).status, 200); assert.equal(control.state().paused, false);
+  assert.equal(calls.filter((c) => c.path.endsWith('/challenge')).length, 0);
+});
+test('Today carries a question\'s default and deadline, and no other card has one', async () => {
+  const q = openQuestionCard(); const m = openMergeCard();
+  const waiting = (await call('GET', '/api/today', { session })).json.waiting;
+  assert.deepEqual(Object.keys(waiting.find((c) => c.id === q).deadline).sort(), ['at', 'optionId', 'undo']);
+  assert.equal(waiting.find((c) => c.id === m).deadline, null);
+});
 test('no response, event or log line holds a token, a key, the Access token or the session cookie', async () => {
-  await exerciseEveryRoute(); // canaries: the App key file, an installation token from the fake, the tunnel token file, both deploy keys
+  await exerciseEveryRoute(); // canaries: Otto's token files, the App key file, an installation token from the fake, the tunnel token file, both deploy keys
   for (const c of [...canaries, accessToken, cookieValue]) { assert.ok(!allResponses().includes(c)); assert.ok(!allEvents().includes(c)); assert.ok(!logText().includes(c)); }
 });
 test('lock down closes open event streams', async () => { /* the stream ends */ });
@@ -2176,9 +2368,9 @@ Expected: FAIL, modules not found.
 
 Access: the token is the `cf-access-jwt-assertion` header; keys come from `https://<teamDomain>/cdn-cgi/access/certs`, cached, fetched again for an unknown `kid` at most once a minute; RS256 only; `iss` is `https://<teamDomain>`, `aud` includes `config.access.aud`, `exp` is in the future, and `email` equals `ownerEmail()`. This check needs no token, so it runs while locked down too.
 
-The server, for every request in this order: the Access check (else 403 `access`); a path outside `/api/` is a static file from `siteDist`, resolved and checked to stay inside it, with `index.html` as the fallback and the headers `content-security-policy` (as in the test), `x-content-type-options: nosniff` and `referrer-policy: no-referrer`; `POST` and `DELETE` need `Origin` equal to `config.origin` (else 400 `origin`); a session from the cookie, except for the sign-in routes and passkey routes carrying a `setupToken` (else 401); while locked down, only `POST /api/session/options`, `POST /api/session`, `DELETE /api/session`, `GET /api/today`, `POST /api/release`, and the challenge and approve routes of the release card (else 423); bodies over `BODY_LIMIT` get 413; then the route. `HttpError` maps to `ApiError`; anything else is a 500 with a fixed message, and the error goes to the log, redacted.
+The server, for every request in this order: the Access check (else 403 `access`); a path outside `/api/` is a static file from `siteDist`, resolved and checked to stay inside it, with `index.html` as the fallback and the headers `content-security-policy` (as in the test), `x-content-type-options: nosniff` and `referrer-policy: no-referrer`; `POST` and `DELETE` need `Origin` equal to `config.origin` (else 400 `origin`); a session from the cookie, except for the sign-in routes and passkey routes carrying a `setupToken` (else 401); while locked down, a `GET` answers as usual (so `GET /api/today` returns the whole Today, with `state.lockedDown` true, and the site shows it read-only), and every other route answers 423 except `POST /api/session/options`, `POST /api/session`, `DELETE /api/session`, `POST /api/release`, and the challenge and approve routes of the release card; bodies over `BODY_LIMIT` get 413; then the route. `HttpError` maps to `ApiError`; a `GuardRefused` from a read that needs GitHub, such as the task page's live evidence, answers 423 `locked_down` while locked down; anything else is a 500 with a fixed message, and the error goes to the log, redacted.
 
-Route notes: `GET /api/today` composes `headline`, `control.state()`, `decisions.openCards()`, `queue.running()`, and today's entries that are not `intended`, newest first. `GET /api/tasks/{id}` adds `planView` and the gate's pack. `POST /api/tasks` refuses a repo that is not in `repos`. `POST /api/receipts/{seq}/undo` calls `watch.undo`. `POST /api/lockdown` also calls the event stream's `closeAll`. `headline` writes one to nine as words and larger numbers as digits.
+Route notes: `GET /api/today` composes `headline`, `control.state()`, `decisions.openCards()`, `queue.running()`, and today's entries that are not `intended`, newest first. `GET /api/tasks/{id}` adds `planView` and the gate's pack. `POST /api/tasks` refuses a repo that is not in `repos`. `POST /api/receipts/{seq}/undo` calls `watch.undo`. `POST /api/lockdown` also calls the event stream's `closeAll`. `POST /api/resume` calls `control.resume()`, a tap with no card and no challenge, and answers `{ ok: true }`; `POST /api/release` calls `control.openRelease()` and answers `{ decisionId }`. `headline` writes one to nine as words and larger numbers as digits.
 
 - [ ] **Step 4: Run the tests and see them pass**
 
@@ -2226,6 +2418,11 @@ test('after a crash, unfinished receipts are settled before any step starts', as
   assert.ok(settledBefore(firstStartStepTime())); await cp.stop();
 });
 test('a control plane that starts locked down stays locked down, and settles only after release', async () => { /* no GitHub call until release */ });
+test('a revoked token pauses with its reason, a new token does not resume, and Resume is a tap', async () => {
+  fake.revokeOtto('alex'); await poll(); assert.deepEqual(pick(await api('GET', '/api/today'), 'state'), { paused: true, pauseReason: 'token_revoked' });
+  writeFileSync(tokenFile('alex'), fake.issueOttoToken('alex')); await poll(); assert.equal((await api('GET', '/api/today')).json.state.paused, true);
+  assert.equal((await api('POST', '/api/resume')).status, 200); assert.equal((await api('GET', '/api/today')).json.state.paused, false);
+});
 test('with no runner, steps wait and a notice says so', async () => { /* notice runner_missing */ });
 test('stop closes the socket and every timer', async () => { /* the process can exit: no open handles */ });
 ```
@@ -2240,7 +2437,7 @@ Expected: FAIL, module not found.
 Start order:
 1. `loadConfig`, `openDb`, `createLog` with every module's `secrets()`.
 2. `ledger.verify()`. A broken local chain: pause, raise `ledger_broken`, and start nothing that writes.
-3. Create every module; register the decision handlers; wire `onSuspended` to `control.pause('app_suspended')` and `StepUp.liveHead` to `gate.liveHead`; create the server and listen on `siteSocket`.
+3. Create every module; register the decision handlers; wire `onRevoked` to `control.pause('token_revoked')` (it also raises the notice `token_revoked`, which a new token does not clear until you resume), `onAppSuspended` to the notice `check_runs_stopped` (it pauses nothing), `decisions`' active clock to `() => control.activeNow()`, and `StepUp.liveHead` to `gate.liveHead`; create the server and listen on `siteSocket`.
 4. Heartbeat and ledger copy start at once, whatever the state; then `ledgerCopy.check()`.
 5. Locked down: wait for release before step 6.
 6. `gh.repos()` into `repos`; `effects.settleUnfinished()` until `pending` is 0, retried every `POLL_MS`; no step starts before this finishes.
@@ -2265,10 +2462,10 @@ git commit -m "Main: start order, loops, and an end-to-end run from label to mer
 
 ## Blocked until S2 and S3 reruns pass
 
-No tasks here until the design-fixes PR lands and S2 and S3 pass again. Each implements a seam from `ports.ts`.
+No tasks here until S2 and S3 pass again; the design fixes are on main. Each implements a seam from `ports.ts`.
 
 - **The runner:** the `dulywork` process that runs sessions, serves the policy socket, runs the code checks in the sandbox, and reports usage and the login state.
-- **The runner link and protocol:** the socket client, message schemas and size limit, the two hand-off folders, the S5 bundle checks and the push from a verified bundle (`RunnerPort`, `RunnerEvents`, `BranchPublisher`).
+- **The runner link and protocol:** the socket client, message schemas and size limit, the two hand-off folders, the S5 bundle checks and the push from a verified bundle (`RunnerPort`, `RunnerEvents`, `BranchPublisher`). The push is made with Otto's token. How a commit made in a session gets Otto's signature without being rewritten is open, and spike S5 decides it, as it decides the signing of a revert.
 - **Session start and the config folder:** a clean environment, no `--settings`, a config folder the runner user cannot rename, `core.fsync` in worktrees, and the prompt wording with its eval cases.
 - **The policy hook script:** a hook that checks its own output so malformed output cannot let a call through, the per-step policy table with current tool names, the `claude` CLI refused inside sessions, and one-time allowances from approved unknown actions.
 - **Sandbox and managed-settings installer:** the managed settings, managed MCP file and locked user settings file, installed and checked.
