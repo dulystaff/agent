@@ -220,7 +220,7 @@
       <h2 id="h-desk"><span>Works like you.</span> <span>Signs as itself.</span></h2>
       <div class="prose">
         <p>Most agents borrow your identity. They use your browser, your tokens and your name on every commit.</p>
-        <p>Dulystaff has a desk of its own. A machine of its own: a VM or a spare computer, not the one you work on. And accounts of its own: a GitHub App, a mailbox, a Chrome profile, and its own seat in Slack and Linear.</p>
+        <p>Dulystaff has a desk of its own. A machine of its own: a VM or a spare computer, not the one you work on. And accounts of its own: a GitHub account, a mailbox, a Chrome profile, and its own seat in Slack and Linear.</p>
         <p>So its work carries its name, and yours carries yours. If something goes wrong, you revoke its keys, not your own.</p>
         <p>Not on its desk: your personal browser, your passwords, your bank. It has no tool for them.</p>
         <p>Where a client's tool has no spare seat, it can work as you. Then it asks first, and every receipt says "acted as owner".</p>
@@ -232,18 +232,18 @@
          <video class="stage" autoplay muted loop playsinline poster="assets/clips/desk.jpg" src="assets/clips/desk.mp4" aria-label="(the same label)"></video>
          delete the Pause control in the figcaption, and add media-src 'self' to the Content-Security-Policy meta tag. -->
     <figure class="clip" id="clip-desk">
-      <div class="stage" role="img" aria-label="Two panels. On Otto's desk: its own machine, GitHub App, mailbox, Chrome profile, seats in Slack and Linear, and Claude Code signed in by Alex. Not on its desk, in a separate dashed panel: Alex's personal browser, password manager, bank and personal accounts. A label says Otto has no tool for these. Otto's commits carry Otto's name, and each of its accounts has its own key that can be revoked.">
+      <div class="stage" role="img" aria-label="Two panels. On Otto's desk: its own machine, GitHub account, mailbox, Chrome profile, seats in Slack and Linear, and Claude Code signed in by Alex. Not on its desk, in a separate dashed panel: Alex's personal browser, password manager, bank and personal accounts. A label says Otto has no tool for these. Otto's commits carry Otto's name, and each of its accounts has its own key that can be revoked.">
         <div class="scene s-desk">
           <div class="zone">
             <div class="zone-h"><b>Otto's desk</b><span>a machine of its own</span></div>
             <div class="tile k t11"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>Machine</b><span>otto-vm, always on</span></div>
-            <div class="tile k t16"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>GitHub App</b><span class="swap"><span class="k u81">otto-larch[bot]</span><span class="row k t81"><span>otto-larch[bot]</span><span class="btn sm">Revoke</span></span></span></div>
+            <div class="tile k t16"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>GitHub account</b><span class="swap"><span class="k u81">otto-larch</span><span class="row k t81"><span>otto-larch</span><span class="btn sm">Revoke</span></span></span></div>
             <div class="tile k t21"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>Mailbox</b><span>its own address</span></div>
             <div class="tile k t26"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>Chrome profile</b><span>Otto</span></div>
             <div class="tile k t31"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>Slack</b><span>Otto, app seat</span></div>
             <div class="tile k t36"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>Linear</b><span>Otto, member</span></div>
             <div class="tile k t41"><svg viewBox="0 0 16 16"><use href="#i-key"/></svg><b>Claude Code</b><span>official CLI, signed in by Alex</span></div>
-            <div class="commit k t64">commit c7e19ab <b>otto-larch[bot]</b> Written by Otto (coder)</div>
+            <div class="commit k t64">commit c7e19ab <b>otto-larch</b> Written by Otto (coder)</div>
           </div>
           <div class="zone off">
             <div class="zone-h"><b>Alex's own</b><span>not on Otto's desk</span></div>
@@ -809,7 +809,7 @@
         </thead>
         <tbody>
           <tr><th scope="row">Where it runs</th><td>A machine of its own, run by you</td><td>Your own computer</td><td>The vendor's cloud, in most cases</td><td>Your machine, in your session</td><td>The vendor's cloud or your server</td></tr>
-          <tr><th scope="row">Who it acts as</th><td>Itself: its own GitHub App, mailbox, browser profile and seats</td><td>You, with the access you give it</td><td>A bot account in your repos and chat</td><td>You</td><td>The accounts you connect</td></tr>
+          <tr><th scope="row">Who it acts as</th><td>Itself: its own GitHub account, mailbox, browser profile and seats</td><td>You, with the access you give it</td><td>A bot account in your repos and chat</td><td>You</td><td>The accounts you connect</td></tr>
           <tr><th scope="row">What you hand over</th><td>A goal, from your phone, an issue, a ticket or a schedule</td><td>A message in a chat app</td><td>A ticket, a mention or a prompt</td><td>A prompt, one session at a time</td><td>A flow you design step by step</td></tr>
           <tr><th scope="row">What comes back</th><td>Finished work, merged on evidence, with a receipt and its undo</td><td>A reply, and the action it took</td><td>A pull request for you to review</td><td>Changes for you to review and ship</td><td>A run of the flow</td></tr>
           <tr><th scope="row">The record</th><td>One ledger across every task, agent and client</td><td>The chat history</td><td>The vendor's session view and your pull requests</td><td>Your terminal and your git log</td><td>A run log for each flow</td></tr>
