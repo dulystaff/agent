@@ -25,6 +25,11 @@ export interface GitOptions { cwd: string; sshKey?: string; knownHosts?: string;
 // pass its own -c over the settings above. The environment is built here: nothing of the process's own reaches git, only `o.env`.
 // A push never forces: no --force flag of any kind, and no + refspec. (Fetching with a + refspec is normal and allowed.)
 export function git(args: string[], o: GitOptions): Promise<string> {
+  return gitWithStderr(args, o).then((r) => r.stdout);
+}
+
+// As git, and resolves with stderr too, unchanged: for a command that reports on stderr when it succeeds, such as verify-commit.
+export function gitWithStderr(args: string[], o: GitOptions): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const sub = args[0];
     if (!sub || sub.startsWith('-')) throw new Error('git: the first argument must be the subcommand');
@@ -58,7 +63,7 @@ export function git(args: string[], o: GitOptions): Promise<string> {
     child.on('close', (code, signal) => {
       const stderr = Buffer.concat(err).toString('utf8');
       if (tooBig) reject(new GitError(sub, -1, `output over ${GIT_OUTPUT_LIMIT} bytes`));
-      else if (code === 0) resolve(Buffer.concat(out).toString('utf8'));
+      else if (code === 0) resolve({ stdout: Buffer.concat(out).toString('utf8'), stderr });
       else reject(new GitError(sub, code ?? -1, signal ? `${stderr}\nkilled by ${signal}` : stderr));
     });
   });

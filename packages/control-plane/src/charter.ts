@@ -9,7 +9,7 @@ import { PUBLIC_KEY } from './admin.ts';
 import type { Config } from './config.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
-import { git, GitError } from './git.ts';
+import { git, GitError, gitWithStderr } from './git.ts';
 import type { Ledger } from './ledger.ts';
 import type { Log } from './log.ts';
 import type { Notices } from './notices.ts';
@@ -177,6 +177,7 @@ function verifyEnv(signers: string): Record<string, string> {
   return Object.fromEntries([['GIT_CONFIG_COUNT', String(settings.length)], ...settings.flatMap(([k, v], i) => [[`GIT_CONFIG_KEY_${i}`, k!], [`GIT_CONFIG_VALUE_${i}`, v!]])]);
 }
 
+// skipped: locked down, or a Face ID approval moved the trust anchor during the run (the reload it queued does the work).
 export type RefreshOutcome = 'loaded' | 'unchanged' | 'stopped' | 'key_change' | 'skipped';
 export interface CharterLoader { refresh(): Promise<RefreshOutcome>; current(): Charter | null }
 export interface CharterDeps { db: Db; config: Config; decisions: Decisions; notices: Notices; ledger: Ledger; guard: Guard; log: Log }
@@ -189,6 +190,7 @@ export function createCharterLoader(deps: CharterDeps): CharterLoader {
   const signers = join(config.stateDir, 'allowed_signers');
   const inBare = { cwd: bare };
   let charter: Charter | null = null;
+  let loadedHead: Sha | null = null; // the head the last full check loaded; useTrusted reads a Charter without the key and notice checks
   let fetched: Sha | null = null; // the branch head the last fetch found
   let queue: Promise<unknown> = Promise.resolve();
 
@@ -209,18 +211,23 @@ export function createCharterLoader(deps: CharterDeps): CharterLoader {
     }
     writeFileSync(signers, `owner namespaces="git" ${key}\n`, { mode: 0o600 });
     for (const sha of (await git(['rev-list', '--reverse', `${trusted}..${head}`], inBare)).split('\n').filter(Boolean)) {
-      try { await git(['verify-commit', sha], { ...inBare, env: verifyEnv(signers) }); } catch (e) {
-        if (e instanceof GitError) return `commit ${short(sha)} is not signed by your pinned key`; // not the error text: it names keys
+      const notSigned = `commit ${short(sha)} is not signed by your pinned key`; // never git's own text: it names keys
+      try {
+        // Exit 0 and ssh-keygen's report that the signer is the one principal in the pinned file.
+        const { stderr } = await gitWithStderr(['verify-commit', sha], { ...inBare, env: verifyEnv(signers) });
+        if (!/^Good "git" signature for owner with /m.test(stderr)) return notSigned;
+      } catch (e) {
+        if (e instanceof GitError) return notSigned;
         throw e;
       }
     }
     return null;
   }
 
-  // Keeps the Charter at the trusted commit in use. After a restart, or a Face ID approval that moved the trusted commit, it is read again from that commit.
-  async function keepTrusted(trusted: Sha, outcome: RefreshOutcome): Promise<RefreshOutcome> {
+  // Keeps the Charter at the trusted commit in use. After a restart, or a Face ID approval that moved the trusted commit, it is read again
+  // from that commit in the local clone. It never throws: a commit that cannot be read or parsed leaves the Charter as it was.
+  async function useTrusted(trusted: Sha): Promise<void> {
     if (charter?.commit !== trusted) charter = await filesAt(trusted).then((f) => parseCharter(f, trusted)).catch(() => charter);
-    return outcome;
   }
 
   // One live card per kind: a newer head or reason refreshes it, with a new nonce, so an approval given before is void. True when it changed.
@@ -232,12 +239,13 @@ export function createCharterLoader(deps: CharterDeps): CharterLoader {
     return true;
   }
   const closeCards = (kind: 'trusted_charter_commit' | 'signing_key_change') => { for (const c of decisions.openCards()) if (c.kind === kind) decisions.close(c.id, 'no longer needed'); };
-  const notice = (kind: 'charter_stopped' | 'charter_invalid', text: string) => {
+  const notice = (kind: 'charter_stopped' | 'charter_invalid' | 'charter_key_unpinned', text: string) => {
     if (notices.open().find((n) => n.kind === kind)?.text === text) return;
     notices.clear(kind, 'charter');
     notices.raise(kind, 'charter', text);
   };
-  const shows = (title: string, why: string, undo: string): Shows => ({ title, why, options: [], evidence: [], risk: [], cost: null, undo, links: [], githubReviewNeeded: false });
+  const shows = (title: string, why: string, undo: string): Shows => ({ title, why, options: [], evidence: [], risk: [], cost: null, undo, links: [], githubReviewNeeded: false,
+    repo: null, pr: null, passkeyChange: null });
   const stopShows = (head: Sha, why: string) => shows(`Trust the Charter at ${short(head)}`,
     `${why}. ${config.agentName} keeps the last trusted Charter until you confirm. Approve only if you made these changes yourself.`,
     'Push a commit signed with your key that restores the rules you want');
@@ -251,51 +259,72 @@ export function createCharterLoader(deps: CharterDeps): CharterLoader {
     const key = getState<string>(db, 'signing_key');
     const trusted = getState<string>(db, 'trusted_charter');
     if (!key || PUBLIC_KEY.exec(key)?.[1] !== key || !trusted || !SHA.test(trusted)) throw new Error('no Charter signing key or trusted commit is set: run dulystaff-admin init');
+    // A Face ID approval can move this anchor while the run awaits git. Then the run writes nothing and returns 'skipped': the reload the
+    // approval queued does the work again from the new anchor. Every write below goes through here.
+    const write = (fn: () => void): boolean => tx(db, () => {
+      if (getState(db, 'signing_key') !== key || getState(db, 'trusted_charter') !== trusted) return false;
+      fn();
+      return true;
+    });
     mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
     if (!existsSync(bare)) await git(['init', '-q', '--bare', bare], { cwd: config.stateDir });
-    // A fetch, never a push: the deploy key is read-only, and nothing here writes to the Charter repo.
-    await git(['fetch', '-q', '--no-tags', config.charterRepo.url, `+refs/heads/${config.charterRepo.branch}:${HEAD_REF}`],
-      { ...inBare, sshKey: config.charterRepo.deployKeyFile, knownHosts: config.knownHostsFile });
+    try { // a fetch, never a push: the deploy key is read-only, and nothing here writes to the Charter repo
+      await git(['fetch', '-q', '--no-tags', config.charterRepo.url, `+refs/heads/${config.charterRepo.branch}:${HEAD_REF}`],
+        { ...inBare, sshKey: config.charterRepo.deployKeyFile, knownHosts: config.knownHostsFile });
+    } finally {
+      await useTrusted(trusted); // also when the fetch fails, such as GitHub being down at startup
+    }
     const head = (await git(['rev-parse', '--verify', `${HEAD_REF}^{commit}`], inBare)).trim();
     fetched = head;
 
     const why = await refusal(trusted, head, key);
     if (why) {
-      tx(db, () => {
+      if (!write(() => {
         notice('charter_stopped', `The Charter at ${short(head)} did not load: ${why}. ${config.agentName} keeps the last trusted Charter until you confirm a new trusted commit with Face ID.`);
         if (card('trusted_charter_commit', head, { head }, stopShows(head, why))) receipt(`Refused the Charter at ${short(head)}: ${why}`, 'Nothing to undo', trusted, head);
-      });
+      })) return 'skipped';
       log.warn('charter load stopped', { head, why });
-      return keepTrusted(trusted, 'stopped');
+      return 'stopped';
     }
-    tx(db, () => { closeCards('trusted_charter_commit'); notices.clear('charter_stopped', 'charter'); });
-    if (head === trusted && charter?.commit === head) { notices.clear('charter_invalid', 'charter'); return 'unchanged'; }
+    if (!write(() => { closeCards('trusted_charter_commit'); notices.clear('charter_stopped', 'charter'); })) return 'skipped';
+    if (head === trusted && loadedHead === head) { notices.clear('charter_invalid', 'charter'); return 'unchanged'; }
 
     let next: Charter;
+    let unpinned: string | null = null; // a key the head names that is not pinned, which no commit signed with the pinned key brought in
     try {
       const files = await filesAt(head);
-      const newKey = signerKey(files.get('allowed_signers'));
-      if (head !== trusted && newKey !== null && newKey !== key) { // a key change needs a commit signed by the old key, then Face ID
-        card('signing_key_change', head, { head, key: newKey }, shows(`Pin a new Charter signing key: ${fingerprint(newKey)}`,
-          `Commit ${short(head)}, signed with your current key, names this key in allowed_signers. Once pinned, only commits signed with it count.`,
-          'Name your old key in allowed_signers, sign that commit with the new key, and approve the change back'));
-        log.info('charter signing key change waits for Face ID', { head });
-        return keepTrusted(trusted, 'key_change');
+      const named = signerKey(files.get('allowed_signers'));
+      if (named !== null && named !== key) {
+        // A key change counts only when a commit signed with the pinned key made it: the trusted commit names another key, or none. A key
+        // the trusted commit names already came in another way (an unsigned commit trusted with Face ID), so it only raises a notice.
+        const before = head === trusted ? named : await filesAt(trusted).then((f) => signerKey(f.get('allowed_signers'))).catch(() => null);
+        if (before === named) unpinned = named;
+        else {
+          if (!write(() => card('signing_key_change', head, { head, key: named }, shows(`Pin a new Charter signing key: ${fingerprint(named)}`,
+            `Commit ${short(head)}, signed with your current key, names this key in allowed_signers. Once pinned, only commits signed with it count.`,
+            'Name your old key in allowed_signers, sign that commit with the new key, and approve the change back')))) return 'skipped';
+          log.info('charter signing key change waits for Face ID', { head });
+          return 'key_change';
+        }
       }
       next = parseCharter(files, head);
     } catch (e) {
       if (!(e instanceof CharterError)) throw e;
-      tx(db, () => notice('charter_invalid', `The Charter at ${short(head)} has problems, so ${config.agentName} keeps the last trusted one: ${e.problems.join('; ')}`));
+      if (!write(() => notice('charter_invalid', `The Charter at ${short(head)} has problems, so ${config.agentName} keeps the last trusted one: ${e.problems.join('; ')}`))) return 'skipped';
       log.warn('charter has problems', { head, problems: e.problems.length });
-      return keepTrusted(trusted, 'stopped');
+      return 'stopped';
     }
-    tx(db, () => {
+    if (!write(() => {
       setState(db, 'trusted_charter', head);
       closeCards('signing_key_change');
       notices.clear('charter_invalid', 'charter');
+      if (unpinned === null) notices.clear('charter_key_unpinned', 'charter');
+      else notice('charter_key_unpinned', `allowed_signers names the key ${fingerprint(unpinned)}, which is not pinned: no commit signed with your pinned key added it. `
+        + `${config.agentName} counts only commits signed with your pinned key. To pin it, remove it in a commit signed with your pinned key, then add it back in another.`);
       if (head !== trusted) receipt(`Loaded the Charter at ${short(head)}`, 'Not undone by a revert', head, head);
-    });
+    })) return 'skipped';
     charter = next;
+    loadedHead = head;
     log.info('charter loaded', { commit: head });
     return 'loaded';
   }
@@ -316,6 +345,9 @@ export function createCharterLoader(deps: CharterDeps): CharterLoader {
     const { head } = JSON.parse(d.action) as { head: Sha };
     if (fetched !== null && fetched !== head) { // the branch moved since the card was made: show the newer head first
       decisions.refresh(d.id, { head: fetched, action: { head: fetched }, shows: stopShows(fetched, 'New commits arrived after this card opened') });
+      // decisions has written "Approved" for this card already, so the ledger says what came of it
+      receipt(`Did not trust the Charter at ${short(head)}: new commits arrived. The card now asks about ${short(fetched)}`, 'Nothing to undo',
+        getState<string>(db, 'trusted_charter')!, head);
       return;
     }
     setState(db, 'trusted_charter', head);

@@ -1,4 +1,4 @@
-import { beforeEach, test } from 'node:test';
+import { beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -51,7 +51,9 @@ test('the example Charter parses', () => {
   assert.equal(c.rules.merge.noMergeAfter.friday, '12:00');
   assert.equal(c.rules.autonomy.first_merge_in_a_repo, 'ask');
   assert.deepEqual(c.rules.claudePlan, { maxParallelSessions: 5, weeklyShare: 0.97 });
-  assert.deepEqual(c.agents.get('coder')!.tools, ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash']);
+  const toolsLine = /^tools: ([^#\n]+)/m.exec(readFileSync(join(EXAMPLE, 'agents/coder.md'), 'utf8'))![1]!.split(',').map((t) => t.trim());
+  assert.ok(toolsLine.length > 1);
+  assert.deepEqual(c.agents.get('coder')!.tools, toolsLine);
   assert.equal(c.agents.get('coder')!.planningModel, 'claude-opus-5-5');
   assert.equal(c.agents.get('verifier')!.planningModel, null);
   assert.deepEqual(c.agents.get('verifier')!.budget, { maxPlanShare: 0.02, maxMinutes: 45 });
@@ -121,6 +123,22 @@ const cards = () => decisions.openCards().map((c) => [c.kind, c.proof, c.head]);
 const head = async () => (await git(['rev-parse', 'HEAD'], { cwd: work })).trim();
 const refusals = () => ledger.page({ limit: 200 }).filter((r) => (JSON.parse(r.body) as { what: string }).what.startsWith('Refused')).length;
 
+// Puts a program called `name` first on PATH for the rest of the test.
+function onPath(t: TestContext, name: string, script: string) {
+  const bin = tempDir('bin');
+  writeFileSync(join(bin, name), script, { mode: 0o755 });
+  const path = process.env['PATH']!;
+  process.env['PATH'] = `${bin}:${path}`;
+  t.after(() => { process.env['PATH'] = path; });
+}
+
+// Runs `fn` once, during the next refresh, after it has read the trust anchor: config's URL is read just before git fetches.
+function duringNextFetch(fn: () => void) {
+  const url = config.charterRepo.url;
+  let done = false;
+  Object.defineProperty(config.charterRepo, 'url', { get() { if (!done) { done = true; fn(); } return url; } });
+}
+
 // A refused head: the load stops, the last trusted Charter stays in use, and one Face ID card asks about that head.
 async function assertRefused(refused: Sha, why: RegExp) {
   assert.equal(await loader.refresh(), 'stopped');
@@ -160,14 +178,19 @@ test('a commit signed by another key stops the load', async () => {
 
 test('a GPG signature, such as the web editor key, never counts', async (t) => {
   // A gpg that calls every signature good, as a real one does for a key in its keyring.
-  const bin = tempDir('bin');
-  writeFileSync(join(bin, 'gpg'), "#!/bin/sh\ncat > /dev/null\necho '[GNUPG:] NEWSIG'\necho '[GNUPG:] GOODSIG 4AEE18F83AFDEB23 Web editor'\necho '[GNUPG:] TRUST_ULTIMATE 0 pgp'\n", { mode: 0o755 });
-  const path = process.env['PATH']!;
-  process.env['PATH'] = `${bin}:${path}`;
-  t.after(() => { process.env['PATH'] = path; });
+  onPath(t, 'gpg', "#!/bin/sh\ncat > /dev/null\necho '[GNUPG:] NEWSIG'\necho '[GNUPG:] GOODSIG 4AEE18F83AFDEB23 Web editor'\necho '[GNUPG:] TRUST_ULTIMATE 0 pgp'\n");
   const gpgSigned = await commitFiles(work, { 'rules.yaml': looser }, { fakeGpgSignature: true });
   await git(['verify-commit', gpgSigned], { cwd: work }); // git's own defaults call it good
   await assertRefused(gpgSigned, /not signed by your pinned key/);
+});
+
+test('a checker that calls a signature good without naming the pinned signer never counts', async (t) => {
+  const wrong = await commitFiles(work, { 'rules.yaml': looser }, { signWith: other.file });
+  // An ssh-keygen that calls every signature good without a signer, as it does for a valid signature by a key it cannot match.
+  onPath(t, 'ssh-keygen', `#!/bin/sh\ncat > /dev/null\necho 'Good "git" signature with ED25519 key SHA256:fake'\n`);
+  const anyFile = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'gpg.ssh.allowedSignersFile', GIT_CONFIG_VALUE_0: '/dev/null' };
+  await git(['verify-commit', wrong], { cwd: work, env: anyFile }); // git's own defaults call it good
+  await assertRefused(wrong, /not signed by your pinned key/);
 });
 
 test("a key named only in the Charter repo's own allowed_signers never counts", async () => {
@@ -247,6 +270,9 @@ test('a card behind the head the loader fetched is refreshed to that head, not a
   assert.equal(decisions.get(id)!.state, 'open');
   assert.equal(decisions.get(id)!.head, second);
   assert.equal(decisions.unusedApproval(id), null);
+  // The approval's own entry says "Approved"; the ledger's last word on `first` says it was not trusted.
+  const lastOnFirst = ledger.page({ limit: 200 }).map((r) => JSON.parse(r.body) as { what: string; head: string }).find((b) => b.head === first)!;
+  assert.equal(lastOnFirst.what, `Did not trust the Charter at ${first.slice(0, 12)}: new commits arrived. The card now asks about ${second.slice(0, 12)}`);
 });
 
 test('a signed change to allowed_signers opens a key change decision; approval pins the new key', async () => {
@@ -258,9 +284,11 @@ test('a signed change to allowed_signers opens a key change decision; approval p
   assert.deepEqual(cards(), [['signing_key_change', 'face_id', change]]);
   const fingerprint = execFileSync('ssh-keygen', ['-lf', `${newKey.file}.pub`], { encoding: 'utf8' }).split(' ')[1]!;
   assert.ok(decisions.openCards()[0]!.title.includes(fingerprint), 'the card names the new key as ssh-keygen -l shows it');
-  approveFaceId(decisions, decisions.openCards()[0]!.id);
+  const id = decisions.openCards()[0]!.id;
+  approveFaceId(decisions, id);
   assert.equal(getState(db, 'signing_key'), newKey.public);
   assert.equal(trustedNow(), change);
+  assert.equal(decisions.get(id)!.state, 'answered'); // the handler used the approval up (markUsed); left approved, it could be used again
   assert.equal(await loader.refresh(), 'unchanged'); // the approval's own reload loaded it
   assert.equal(loader.current()!.commit, change);
   // From now on only the new key counts.
@@ -291,6 +319,76 @@ test('after a restart while stopped, the last trusted Charter is still the one i
   assert.equal(await loader.refresh(), 'stopped');
   assert.equal(loader.current()!.commit, trusted);
   assert.equal(decisions.openCards().length, 1);
+});
+
+test('an approval that lands during a fetch leaves no refusal for the head it trusts', async () => {
+  const unsigned = await commitFiles(work, { 'owner.md': 'x\n' }, {});
+  assert.equal(await loader.refresh(), 'stopped');
+  const id = decisions.openCards()[0]!.id;
+  const seq = ledger.page({ limit: 1 })[0]!.seq;
+  duringNextFetch(() => approveFaceId(decisions, id));
+  assert.equal(await loader.refresh(), 'skipped'); // it read the anchor before the approval moved it, so it writes nothing
+  assert.equal(await loader.refresh(), 'unchanged'); // the approval's reload loaded the head
+  assert.equal(trustedNow(), unsigned);
+  assert.equal(loader.current()!.commit, unsigned);
+  assert.deepEqual(decisions.openCards(), []);
+  assert.deepEqual(ledger.rowsAfter(seq).map((r) => (JSON.parse(r.body) as { what: string }).what).filter((w) => w.startsWith('Refused')), []);
+});
+
+test('a key change that lands during a fetch: a commit signed by the replaced key is not trusted', async () => {
+  const change = await commitFiles(work, { allowed_signers: `alex namespaces="git" ${newKey.public}\n` }, { signWith: alex.file });
+  assert.equal(await loader.refresh(), 'key_change');
+  const id = decisions.openCards()[0]!.id;
+  const replaced = await commitFiles(work, { allowed_signers: `alex namespaces="git" ${alex.public}\n` }, { signWith: alex.file });
+  duringNextFetch(() => approveFaceId(decisions, id));
+  assert.equal(await loader.refresh(), 'skipped');
+  assert.equal(getState(db, 'signing_key'), newKey.public);
+  trusted = change;
+  await assertRefused(replaced, /not signed by your pinned key/);
+});
+
+test('a run writes nothing when only the pinned key changed during its fetch', async () => {
+  const signed = await commitFiles(work, { 'owner.md': 'x\n' }, { signWith: alex.file });
+  duringNextFetch(() => setState(db, 'signing_key', newKey.public)); // as a key change approved for the commit that is trusted already
+  assert.equal(await loader.refresh(), 'skipped');
+  assert.equal(trustedNow(), trusted);
+  await assertRefused(signed, /not signed by your pinned key/);
+});
+
+// An unsigned commit names `other` in allowed_signers, and the owner trusts it with Face ID. Returns that commit.
+async function trustUnsignedKeyChange(): Promise<Sha> {
+  const unsigned = await commitFiles(work, { allowed_signers: `alex namespaces="git" ${other.public}\n` }, {});
+  assert.equal(await loader.refresh(), 'stopped');
+  approveFaceId(decisions, decisions.openCards()[0]!.id);
+  assert.equal(await loader.refresh(), 'unchanged'); // the approval's reload loaded it
+  return unsigned;
+}
+
+test('a Face ID-trusted head that names another key does not pin it', async () => {
+  const unsigned = await trustUnsignedKeyChange();
+  assert.equal(loader.current()!.commit, unsigned);
+  assert.equal(getState(db, 'signing_key'), alex.public);
+  assert.deepEqual(decisions.openCards(), []);
+  assert.deepEqual(notices.open().map((n) => n.kind), ['charter_key_unpinned']);
+});
+
+test('a key named by an unsigned commit never becomes a key change, even after a signed commit follows it', async () => {
+  await trustUnsignedKeyChange();
+  const signed = await commitFiles(work, { 'owner.md': 'x\n' }, { signWith: alex.file });
+  assert.equal(await loader.refresh(), 'loaded');
+  assert.equal(trustedNow(), signed);
+  assert.deepEqual(decisions.openCards(), []);
+  assert.equal(getState(db, 'signing_key'), alex.public);
+  trusted = signed;
+  const byThatKey = await commitFiles(work, { 'owner.md': 'y\n' }, { signWith: other.file });
+  await assertRefused(byThatKey, /not signed by your pinned key/);
+});
+
+test('a fetch that fails at startup still leaves the trusted Charter in use', async () => {
+  config.charterRepo.url = `file://${join(tempDir('gone'), 'missing.git')}`;
+  loader = make();
+  await assert.rejects(loader.refresh());
+  assert.equal(loader.current()!.commit, trusted);
 });
 
 test('while locked down the Charter is not fetched', async () => {
