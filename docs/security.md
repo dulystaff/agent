@@ -10,9 +10,9 @@
 - **Locked-down sessions.** Claude Code's managed settings: only managed hooks, no bypass mode, no MCP servers, and a sandbox with an egress allowlist for shell commands (not WebFetch or the file tools; permission rules limit those). Managed settings apply to the whole machine, which is why the agent gets one of its own ([spike S1](../ROADMAP.md#prove-it-first)). Keeping sessions away from the Claude credential is spike S2. The limit: settings passed with `--settings`, or in the user settings file, can still take shell commands out of the sandbox (`sandbox.excludedCommands`) or open write paths, because those lists merge across settings and no managed setting locks them. The runner never passes `--settings`, and the user settings file is locked in a folder the runner user cannot replace ([how](design.md#the-runner-protocol)). A process that runs as the runner user outside the sandbox could still start `claude` with `--settings`, so the design runs no such process but the runner itself. Asking Anthropic for a managed lock on those lists is planned.
 - **Rule: code from forks is never run on the machine.** In v0.1 Otto does not review outside or fork PRs at all; they get GitHub's own CI.
 - **Fail closed.** The policy hook is set to block on failure or timeout (Claude Code's `"onFailure": "block"`). That does not cover output Claude Code reads as plain text, such as an answer cut off before its last brace, which with exit code 0 lets the call through. So the hook denies only with exit code 2, and exits 0 only after it has checked its own answer ([how](design.md#the-runner-protocol)). An action the policy does not know waits for you.
-- **A hash-chained ledger,** copied off the machine, so a changed entry shows up against the copy.
+- **A hash-chained ledger,** copied off the machine, so a changed entry shows up against the copy. When the copy shows an edit, the control plane raises a notice and stops pushing; you can accept an intended edit with Face ID ([how](design.md#data)).
 - **The front door.** The site is reached through Cloudflare Access, then a passkey sign-in, then Face ID for each approval ([how](design.md#the-front-door), [risks](#the-front-door)).
-- **Kill paths.** Pause and Lock down on the site; on GitHub, revoking Otto's token or removing its account as a collaborator, which cuts it off in one place and works when the site is down; turning off the site in Cloudflare; shutting down the machine. What each one does is in the [design](design.md#the-front-door). Setup lists where to revoke each credential by hand.
+- **Kill paths.** Pause and Lock down on the site; on GitHub, revoking Otto's credential (its token or collaborator access on path B, the App's install on path A), which cuts it off in one place and works when the site is down; turning off the site in Cloudflare; shutting down the machine. What each one does is in the [design](design.md#the-front-door). Setup lists where to revoke each credential by hand.
 - **No personal data in this repo.** Your Charter lives in your own private repo.
 
 ## What it never does
@@ -48,11 +48,12 @@ Every approval is Face ID (a passkey) on the site, and so is releasing Lock down
 - **Face ID signs a challenge, not the words you read.** The sheet's text comes from the site. If the site's code were changed, on the machine or on its way to you ([the front door](#the-front-door)), it could show one open decision and ask Face ID for another. It could reach only decisions the control plane has opened, and each approval lands as a receipt you can see. The site loads nothing from other origins and shows other people's text as plain text, which makes this harder; it does not rule it out.
 - **The control plane is both judge and guard.** Whoever controls its macOS user can skip every check, and a bug in its verifier is a hole. A test for every refusal ([tests first](design.md#tests-first)) lowers that risk.
 - **A tap shows less:** only that someone had your signed-in site session. That is why a tap can start, stop, answer or resume after Pause, and never approve or release Lock down. So someone with your session can resume a paused agent; it then works only within the policy.
+- **Accepting an edited ledger copy.** An "accept this copy as it is now" approval makes the copy's current state the new clean starting point and clears the notice that it was edited. It needs Face ID and is recorded as a receipt, so you can see it afterwards, but it is not prevented. The accepted risk: someone who holds your phone, can unlock it and has a live site session could accept a cut that took entries out of the copy.
 - **A default can apply while you are away.** An unanswered question's default applies at its deadline, but never while paused, locked down or down. It is an instruction, not an approval, so a step it leads to that the policy asks about still waits for you. The limit: a default is written by a session that may have read other people's text, so check what a question proposes before you leave it to run out.
 
-**GitHub as a second lock (optional).** Branch protection, set by you, still helps: pull requests, CI and the evidence check runs required, no force-push. Otto's account gets write access, never admin, so it cannot change it, and branch protection binds it like any person. You can also add a `CODEOWNERS` file that names you for the irreversible-set paths (migrations, CI and deploy config, auth settings), with code owner review required and stale approvals dismissed on a new push. GitHub itself then refuses those merges until you also approve in GitHub, even if Dulystaff's code is wrong. The cost: you approve twice. Branch protection on private repos needs a paid GitHub plan.
+**GitHub as a second lock (optional).** Branch protection, set by you, still helps: pull requests, CI and the evidence check runs required, no force-push. Otto gets write access, never admin, so it cannot change it, and branch protection binds it like any person. You can also add a `CODEOWNERS` file that names you for the irreversible-set paths (migrations, CI and deploy config, auth settings), with code owner review required and stale approvals dismissed on a new push. GitHub itself then refuses those merges until you also approve in GitHub, even if Dulystaff's code is wrong. The cost: you approve twice. Branch protection on private repos needs a paid GitHub plan.
 
-**The Charter does not need a paid plan.** The agent will get no write access to your Charter repo: the control plane will read it with a read-only deploy key, and Otto's account will not be added to it. In v0.1 you change the Charter by hand. At setup you pin your signing key, and code checks signatures on the machine itself (for an SSH key, with git's allowed signers file), not through GitHub. Every commit since the last trusted one must be signed by that key. Commits signed by GitHub's web-editor key do not count. An unsigned or wrongly signed commit stops the load: Otto keeps the last trusted Charter until you confirm a new trusted commit with Face ID. Changing the key needs Face ID and a commit signed by the old key. This check is in Dulystaff's code, not in GitHub's settings. Its limit: anyone who steals your signing key, or takes over the computer you sign on, can get past it. With GitHub Pro you can add branch protection and `CODEOWNERS` to the Charter repo as an extra layer; it is optional.
+**The Charter does not need a paid plan.** The agent will get no write access to your Charter repo: the control plane will read it with a read-only deploy key, and Otto will not be given access to it. In v0.1 you change the Charter by hand. At setup you pin your signing key, and code checks signatures on the machine itself (for an SSH key, with git's allowed signers file), not through GitHub. Every commit since the last trusted one must be signed by that key. Commits signed by GitHub's web-editor key do not count. An unsigned or wrongly signed commit stops the load: Otto keeps the last trusted Charter until you confirm a new trusted commit with Face ID. Changing the key needs Face ID and a commit signed by the old key. This check is in Dulystaff's code, not in GitHub's settings. Its limit: anyone who steals your signing key, or takes over the computer you sign on, can get past it. With GitHub Pro you can add branch protection and `CODEOWNERS` to the Charter repo as an extra layer; it is optional.
 
 ## The front door
 
@@ -62,27 +63,28 @@ The site is a new way in from the internet. How it works is in the [design](desi
 - **Access uses your GitHub login.** A stolen GitHub session gets past Access, but not the site's passkey sign-in. It can still start work with a label ([Boundaries](#boundaries)).
 - **`cloudflared` runs as the control-plane user, next to every token.** A flaw in it could reach them. It is pinned and updated with the rest of the app.
 - **The tunnel token.** Whoever holds it can run a connector for your site's name and receive some of its requests, your session cookie included. That gives them your taps, and the changed-code risk above, but not a passkey. It sits in the control plane's state folder; if in doubt, rotate it in Cloudflare.
-- **The site is down when the machine is,** and when the tunnel or Access is. Then you cannot approve or pause from the site. Revoking Otto's token on GitHub still stops it.
+- **The site is down when the machine is,** and when the tunnel or Access is. Then you cannot approve or pause from the site. Revoking Otto's credential on GitHub still stops it.
 
-## Otto's GitHub token
+## Otto's GitHub credential
 
-Otto's GitHub account works with a token that lives on the agent's machine for up to 90 days ([how](design.md#its-identity-on-github)). Whoever copies it can act as Otto on the repos it reaches until it expires or you revoke it: push branches, open and comment on PRs, and merge where branch protection allows.
+Otto works on GitHub with a credential that lives on the agent's machine ([how](design.md#its-identity-on-github)). On path B, a machine user account, it is a token that lasts up to 90 days. On path A, a GitHub App, it is the App's private key, which makes short-lived tokens. Whoever copies it can act as Otto on the repos it reaches until you revoke it, and on path B until the token expires: push branches, open and comment on PRs, and merge where branch protection allows.
 
 What lowers that risk:
 
-- It reaches only the repos you added Otto's account to, with write access and never admin, so branch protection binds it. Without the `workflow` permission it cannot change CI files.
-- Only the control-plane user holds it. That user never runs model-written code, and the token never reaches the runner or the sessions; spike S2 tests that with canaries.
+- It reaches only the repos you gave Otto, with write access and never admin, so branch protection binds it. Without the `workflow` permission it cannot change CI files.
+- Only the control-plane user holds it. That user never runs model-written code, and the credential never reaches the runner or the sessions; spike S2 tests that with canaries.
 - It is never logged and never shown on the site.
-- It expires after 90 days, with a notice before.
-- You can revoke it, or remove the account as a collaborator, in one place on GitHub.
-- Every write as Otto first passes the control plane's policy check and gets a receipt, so you can compare GitHub's record of the account with the ledger.
+- A path B token expires after 90 days, with a notice before. A path A token lasts a short time and is renewed by the control plane.
+- You can revoke it in one place on GitHub: the token or the account's access on path B, the App's install on path A.
+- Every write as Otto first passes the control plane's policy check and gets a receipt, so you can compare GitHub's record of Otto with the ledger.
 
 Its limits:
 
 - A token is a bearer secret: GitHub does not bind it to the machine, so a copy works from anywhere until it expires or is revoked.
-- In a personal account, GitHub does not let a collaborator use a fine-grained token, so the token there is a classic one, scoped by the repos the account was added to rather than by a repo list in the token.
-- Whoever controls the control-plane user has the token, as with every other token there ([the control plane is both judge and guard](#approvals-in-v01)).
-- Otto's account has a password, a two-factor login and recovery codes, which you keep. Whoever takes those over can make new tokens.
+- The App's private key does not expire on its own. A copy of it makes new tokens until you delete the key or uninstall the App.
+- In a personal account, GitHub does not let a collaborator use a fine-grained token, so on path B the token there is a classic one, scoped by the repos the account was added to rather than by a repo list in the token.
+- Whoever controls the control-plane user has the credential, as with every other token there ([the control plane is both judge and guard](#approvals-in-v01)).
+- On path B, Otto's account has a password, a two-factor login and recovery codes, which you keep. Whoever takes those over can make new tokens. On path A, the App belongs to your account or organization, and whoever takes that over can make new keys.
 
 ## Risks you accept by running it
 
