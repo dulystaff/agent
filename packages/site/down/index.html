@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>The agent's machine is not answering</title>
+<!-- The agent's machine serves the site, so this page comes from outside it. It is one file that loads nothing and knows nothing:
+     no times, no names, no counts. It has no Pause button, because there is nothing to reach. -->
+<style>
+/* A copy of the parts of src/app.css this page uses, because it cannot load that file. down.test.ts checks the tokens against it.
+   No font files: the brand faces show where they are installed, and the system's faces everywhere else. */
+:root{
+  color-scheme:light dark;
+  --paper:light-dark(#F3F5F8,#0D1220); --sheet:light-dark(#FFFFFF,#161D2E);
+  --ink:light-dark(#131A2B,#EAEDF5); --ink-3:light-dark(#5F697D,#929CB2);
+  --rule:light-dark(#D5DAE3,#2B3449); --edge:light-dark(#7F889C,#6C7896);
+  --blue:light-dark(#2340C2,#9DB0FF);
+  --red:light-dark(#B42A17,#FF9480); --red-wash:light-dark(#FBE7E3,#3B1A14);
+  --sans:"Archivo","Helvetica Neue",Arial,system-ui,sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  --pad:16px;
+}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body{margin:0;background:var(--paper);color:var(--ink);font:400 14px/1.5 var(--sans);-webkit-font-smoothing:antialiased;overflow-wrap:break-word}
+h1,h2,p,ol{margin:0}
+ol{padding:0;list-style:none}
+.hello p,.fine{text-wrap:pretty}
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px;border-radius:2px}
+svg{flex:none}
+h1{font:800 26px/1.1 var(--sans);letter-spacing:-.015em;text-wrap:balance}
+.fine{font:400 12px/1.5 var(--mono);color:var(--ink-3)}
+.lbl{font:500 11px/1.6 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3)}
+.btn{display:inline-flex;align-items:center;justify-self:start;min-height:44px;padding:8px 14px;border:1px solid var(--edge);border-radius:6px;
+  background:var(--sheet);color:var(--ink);font:600 14px/1.2 var(--sans);text-decoration:none;white-space:nowrap}
+.btn:hover{border-color:var(--ink)}
+
+/* the top bar: the mark where it always is, and the one spot of red. The cross carries the state, not the colour */
+.top{position:sticky;top:0;z-index:5;background:var(--sheet);border-bottom:1px solid var(--rule)}
+.top-in{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;max-width:1200px;margin-inline:auto;
+  padding:8px max(var(--pad),env(safe-area-inset-right,0px)) 8px max(var(--pad),env(safe-area-inset-left,0px))}
+.mark{width:24px;height:24px}
+.mk-stub{fill:var(--blue)} .mk-body{fill:var(--ink)}
+.mk-cut{color:var(--sheet)} /* the app cuts the holes and the tick out with a mask; here they are inked in the bar's colour, so nothing is referenced */
+.st{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border:1px solid var(--red);border-radius:4px;background:var(--red-wash);color:var(--red);
+  font:500 11.5px/1.5 var(--mono);white-space:nowrap}
+.st svg{width:12px;height:12px}
+
+/* the page: one narrow column of ruled sheets */
+.page{display:grid;grid-template-columns:minmax(0,1fr);gap:24px;max-width:calc(720px + 2*var(--pad));margin-inline:auto;
+  padding:18px max(var(--pad),env(safe-area-inset-right,0px)) calc(32px + env(safe-area-inset-bottom,0px)) max(var(--pad),env(safe-area-inset-left,0px))}
+.hello{display:grid;gap:4px}
+.sec{display:grid;gap:8px;min-width:0}
+.ruled{background:var(--sheet);border:1px solid var(--rule);border-radius:8px}
+.ruled>*{padding:12px 14px;border-top:1px dotted var(--edge)}
+.ruled>:first-child{border-top:0}
+.steps{counter-reset:n}
+.steps li{counter-increment:n;display:grid;grid-template-columns:20px minmax(0,1fr);padding:3px 0}
+.steps li::before{content:counter(n);font:500 12px/1.75 var(--mono);color:var(--ink-3)}
+@media (min-width:900px){
+  :root{--pad:32px}
+  h1{font-size:36px}
+  .btn{min-height:38px}
+  .top-in{padding-block:10px}
+  .page{gap:32px;padding-block:28px 64px}
+}
+</style>
+</head>
+<body>
+<header class="top"><div class="top-in">
+  <svg class="mark" viewBox="0 0 64 64" role="img" aria-label="Dulystaff">
+    <path class="mk-stub" d="M15 6H20.5A3.5 3.5 0 0 0 24 9.5V54.5A3.5 3.5 0 0 0 20.5 58H15A9 9 0 0 1 6 49V15A9 9 0 0 1 15 6Z"/>
+    <path class="mk-body" d="M24 9.5A3.5 3.5 0 0 0 27.5 6H49A9 9 0 0 1 58 15V49A9 9 0 0 1 49 58H27.5A3.5 3.5 0 0 0 24 54.5Z"/>
+    <g class="mk-cut" fill="currentColor">
+      <circle cx="24" cy="17" r="1.5"/>
+      <circle cx="24" cy="24.5" r="1.5"/>
+      <circle cx="24" cy="32" r="1.5"/>
+      <circle cx="24" cy="39.5" r="1.5"/>
+      <circle cx="24" cy="47" r="1.5"/>
+      <path d="M33.5 33.5 39.5 39.5 50 25.5" fill="none" stroke="currentColor" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+  </svg>
+  <span class="st"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>Not answering</span>
+</div></header>
+
+<main class="page">
+  <header class="hello">
+    <h1>The agent's machine is not answering.</h1>
+    <p>Nothing runs while it is down. Start with step 1.</p>
+  </header>
+
+  <section class="sec" aria-labelledby="h-do">
+    <h2 class="lbl" id="h-do">What to do</h2>
+    <!-- role="list": Safari drops the list from the accessibility tree once its markers are restyled -->
+    <div class="ruled"><ol class="steps" role="list">
+      <li><span><b>Check power and network.</b> If it is a VM, check that its host is up and has started it.</span></li>
+      <li><span><b>Unlock it after a restart.</b> With FileVault on, it waits at the unlock screen. Unlock it at the Mac, or for a VM, in the host's screen sharing.</span></li>
+      <li><span><b>Check the tunnel.</b> If the machine is up, see whether the tunnel is connected in your Cloudflare dashboard.</span></li>
+      <li><span><b>Open the site again.</b> Before any new work, the agent settles every unfinished receipt against GitHub.</span></li>
+    </ol></div>
+    <a class="btn" href="/">Try again</a>
+  </section>
+
+  <section class="sec" aria-labelledby="h-while">
+    <h2 class="lbl" id="h-while">While it is down</h2>
+    <div class="ruled">
+      <p><b>No sessions run.</b> Commits already made are kept.</p>
+      <p><b>Nothing merges, reverts or goes out.</b> The watch on main waits and goes on where it was.</p>
+      <p><b>You cannot approve or answer.</b> Cards stay where they are. No deadline passes while it is down.</p>
+      <p><b>To stop the agent from outside,</b> revoke its GitHub token, or remove its account as a collaborator, in GitHub. Every GitHub call it makes then fails.</p>
+    </div>
+    <p class="fine">The heartbeat in your ledger repo opens an issue for you when the last one is more than an hour old.</p>
+  </section>
+</main>
+</body>
+</html>
