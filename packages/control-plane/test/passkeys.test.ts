@@ -30,6 +30,10 @@ const lastBody = () => JSON.parse(w.ledger.page({ limit: 1 })[0]!.body) as { wha
 const is422 = (e: unknown) => e instanceof ProofError && e.status === 422;
 const is401 = (e: unknown) => e instanceof HttpError && e.status === 401 && e.code === 'session';
 const is409 = (e: unknown) => e instanceof StaleError && e.status === 409;
+const WAITING_TEXT = 'a passkey is already waiting for approval. Approve it only if you started it and its key code matches the one your device showed. '
+  + 'If you did not start it, sign out (that drops it) or use Lock down.';
+const ENDED_TEXT = 'the session that made this passkey has ended: start again from the Passkeys page';
+const waiting = (e: unknown) => is409(e) && (e as Error).message === WAITING_TEXT;
 const HEAD = 'a'.repeat(40);
 const mergeCard = (): OpenInput => ({ kind: 'merge_approval', taskId: null, head: HEAD, action: { merge: 39 }, shows: release().shows });
 const lastPasskey = (e: unknown) => e instanceof BadRequestError && e.status === 400 && /last passkey/.test(e.message);
@@ -134,7 +138,8 @@ test('a wrong setup token is refused, and without a token or a session nothing i
 });
 
 test(`a name that is empty, longer than ${PASSKEY_NAME_MAX} characters, or holds control or invisible characters is refused`, async () => {
-  const invisible = ['\u200b', '\u200c', '\u200d', '\ufeff', '\u2028', '\u2029'].map((c) => `Tab${c}let`);
+  // zero-width, byte order mark, line and paragraph separators, soft hyphen, word joiner, a tag character
+  const invisible = ['\u200b', '\u200c', '\u200d', '\ufeff', '\u2028', '\u2029', '\u00ad', '\u2060', '\u{e0041}'].map((c) => `Tab${c}let`);
   for (const name of ['  ', 'x'.repeat(PASSKEY_NAME_MAX + 1), 'Tab\nlet', 'Tab\u0000let', 'Tab\u007flet', 'enohp s\u202eAlex', ...invisible, 7])
     await assert.rejects(w.passkeys.register({ name: name as string, setupToken: 'x', response: {} }, null), BadRequestError, JSON.stringify(name));
   const token = tokenOf(w.passkeys.setupLink());
@@ -238,16 +243,15 @@ test('a waiting passkey cannot sign in or approve, not even its own card', async
   assert.deepEqual(ids(), [w.phone.id]);
 });
 
-test('approving one card activates its passkey and no other waiting one', async () => {
+test('approving the waiting card activates its passkey and no other', async () => {
   const laptopSession = (await w.signIn(w.auth)).sessionId;
   const tablet = soft();
   const laptop = soft();
   const t = await w.addLater(tablet, 'Tablet', w.sid);
-  const l = await w.addLater(laptop, 'Laptop', laptopSession);
+  await assert.rejects(w.addLater(laptop, 'Laptop', laptopSession), waiting);
   await w.faceId(t.decisionId);
   assert.deepEqual(w.passkeys.list().map((p) => p.name), ["Alex's phone", 'Tablet']);
   await assert.rejects(w.signIn(laptop), ProofError);
-  assert.equal(w.decisions.get(l.decisionId)!.state, 'open', "another session's waiting passkey is left alone");
 });
 
 test('approving another card does not activate a waiting passkey', async () => {
@@ -258,34 +262,50 @@ test('approving another card does not activate a waiting passkey', async () => {
   assert.equal(w.decisions.get(decisionId)!.state, 'open');
 });
 
-// The review's second attack: with the owner's own session cookie, swap the owner's waiting card for one with the same name.
-test('a second add from the same session while one waits is refused with 409, and the waiting card stays open and approvable', async () => {
+// With one waiting add across all sessions there is never a second card to mistake for the owner's: not one ground to the same key code
+// under a lookalike name (the review's third attack), and not a replacement from the owner's own session.
+test('while one add waits, no session can add another, and neither can the setup link; the waiting card stays open and approvable', async () => {
   const owner = soft();
-  const attacker = soft();
-  const { decisionId } = await w.addLater(owner, 'Tablet', w.sid);
+  const stolen = (await w.signIn(w.auth)).sessionId; // another session of the owner's, its cookie stolen
+  const { decisionId } = await w.addLater(owner, 'iPad', w.sid);
   const opts = await w.step.challenge(decisionId, w.sid); // the owner's sheet is open
-  const waiting = (e: unknown) => is409(e) && /already waiting for approval: approve it on Today, or wait until it expires \(10 minutes\)/.test((e as Error).message);
-  await assert.rejects(w.addLater(attacker, 'Laptop', w.sid), waiting);
-  await assert.rejects(w.addLater(attacker, 'Tablet', w.sid), waiting);
+  await assert.rejects(w.addLater(soft(), '\u0456Pad', stolen), waiting); // a Cyrillic i
+  await assert.rejects(w.addLater(soft(), 'Laptop', stolen), waiting);
+  await assert.rejects(w.addLater(soft(), 'Laptop', w.sid), waiting);
+  const token = tokenOf(w.passkeys.setupLink());
+  await assert.rejects(w.passkeys.register({ name: 'Laptop', setupToken: token, response: soft().register(await options({ setupToken: token })) }, null), waiting);
   assert.equal(w.count('decisions'), 1, 'no second card');
   assert.equal(w.decisions.get(decisionId)!.state, 'open');
   await w.step.approve(decisionId, { response: w.auth.sign(opts) }, w.sid);
+  assert.deepEqual(w.passkeys.list().map((p) => p.name), ["Alex's phone", 'iPad']);
   assert.ok((await w.signIn(owner)).sessionId > 0);
-  await assert.rejects(w.signIn(attacker), ProofError);
-  const next = await w.addLater(soft(), 'Laptop', w.sid); // with none waiting, the session can add again
+  const next = await w.addLater(soft(), 'Laptop', stolen); // with none waiting, any session can add again
   assert.equal(w.decisions.get(next.decisionId)!.state, 'open');
 });
 
-test('a name used by an active passkey or a waiting card is refused with 409', async () => {
+// If the attacker adds first, the owner's own add must not send the owner to approve the attacker's card.
+test("the owner who adds second is told to check the key code, not to approve, and the waiting card's code is not the owner's", async () => {
+  const stolen = (await w.signIn(w.auth)).sessionId;
+  const attacker = soft();
+  await w.addLater(attacker, 'Tablet', stolen);
+  const owner = soft();
+  const resp = owner.register(await options({}, w.sid));
+  const deviceCode = keyCode(Buffer.from(String(resp['rawId']), 'base64url'));
+  await assert.rejects(w.passkeys.register({ name: 'Tablet', response: resp }, w.sid), (e) => is409(e) && (e as Error).message === WAITING_TEXT);
+  const card = w.decisions.openCards()[0]!;
+  assert.notEqual(/key code ([0-9A-F]{3} [0-9A-F]{3})$/.exec(card.title)![1], deviceCode);
+  await assert.rejects(w.signIn(attacker), ProofError);
+});
+
+test('a name an active passkey has, or one that folds to it, is refused with 409', async () => {
   const other = (await w.signIn(w.auth)).sessionId;
   const taken = (e: unknown) => is409(e) && /name/.test((e as Error).message);
-  await assert.rejects(w.addLater(soft(), "Alex's phone", other), taken);
-  await assert.rejects(w.addLater(soft(), "ALEX'S PHONE", other), taken);
-  await w.addLater(soft(), 'Tablet', w.sid);
-  await assert.rejects(w.addLater(soft(), 'Tablet', other), taken);
+  // the same name in capitals, in fullwidth letters, and with a no-break space or a thin space
+  for (const name of ["Alex's phone", "ALEX'S PHONE", "\uff21lex's phone", "Alex's\u00a0phone", "Alex's\u2009phone"])
+    await assert.rejects(w.addLater(soft(), name, other), taken, JSON.stringify(name));
   const token = tokenOf(w.passkeys.setupLink());
-  await assert.rejects(w.passkeys.register({ name: 'tablet', setupToken: token, response: soft().register(await options({ setupToken: token })) }, null), taken);
-  assert.equal(w.count('decisions'), 1);
+  await assert.rejects(w.passkeys.register({ name: "alex's phone", setupToken: token, response: soft().register(await options({ setupToken: token })) }, null), taken);
+  assert.equal(w.count('decisions'), 0);
   assert.deepEqual(ids(), [w.phone.id]);
 });
 
@@ -307,15 +327,37 @@ test('a waiting card closes when the session that made it ends: at sign out, or 
   assert.deepEqual(ids(), [w.phone.id]);
 });
 
-test('a waiting card closes once its passkey was added another way', async () => {
+test('a card left by Lock down does not block recovery with the setup link, even for its name', async () => {
   const other = (await w.signIn(w.auth)).sessionId;
+  const left = await w.addLater(soft(), 'Laptop', other);
+  w.db.prepare('UPDATE sessions SET ended_at = ? WHERE ended_at IS NULL').run(new Date(w.clock.now()).toISOString()); // what Lock down does: no sweep
+  const token = tokenOf(w.passkeys.setupLink());
+  const view = (await w.passkeys.register({ name: 'Laptop', setupToken: token, response: soft().register(await options({ setupToken: token })) }, null)) as PasskeyView;
+  assert.equal(view.name, 'Laptop');
+  assert.equal(w.decisions.get(left.decisionId)!.state, 'closed');
+});
+
+test('a session that ends while the approval waits for the signature check is refused by the add handler: 409, nothing added', async () => {
+  const other = (await w.signIn(w.auth)).sessionId;
+  const { decisionId } = await w.addLater(soft(), 'Tablet', other);
+  const signed = w.auth.sign(await w.step.challenge(decisionId, w.sid));
+  const req = { get response() { // read after step-up's sweep, before the handler runs
+    w.db.prepare('UPDATE sessions SET ended_at = ? WHERE id = ?').run(new Date(w.clock.now()).toISOString(), other);
+    return signed;
+  } };
+  await assert.rejects(w.step.approve(decisionId, req, w.sid), (e) => is409(e) && (e as Error).message === ENDED_TEXT);
+  assert.deepEqual(ids(), [w.phone.id]);
+  assert.equal(approvalRows(decisionId), 0);
+});
+
+test('a waiting card closes once its passkey was added another way', async () => {
   const tablet = soft();
-  const a = await w.addLater(tablet, 'Tablet', w.sid);
-  const b = await w.addLater(tablet, 'Tablet 2', other, { again: true }); // the same new key, waiting on two cards
-  await w.faceId(a.decisionId);
-  assert.equal(w.decisions.get(b.decisionId)!.state, 'closed');
-  await assert.rejects(w.step.challenge(b.decisionId, w.sid), (e) => e instanceof StaleError && /added already/.test((e as Error).message));
-  assert.deepEqual(w.passkeys.list().map((p) => p.name), ["Alex's phone", 'Tablet']);
+  const { decisionId } = await w.addLater(tablet, 'Tablet', w.sid);
+  const action = JSON.parse(w.decisions.get(decisionId)!.action) as { credentialId: string; publicKey: string };
+  w.db.prepare("INSERT INTO passkeys (credential_id, public_key, counter, name, added_at, added_how) VALUES (?, ?, 0, 'Tablet', ?, 'setup_link')") // by a way that sweeps nothing
+    .run(action.credentialId, Buffer.from(action.publicKey, 'base64url'), new Date(w.clock.now()).toISOString());
+  await assert.rejects(w.step.challenge(decisionId, w.sid), (e) => is409(e) && /added already/.test((e as Error).message));
+  assert.equal(w.decisions.get(decisionId)!.state, 'closed');
 });
 
 test(`a waiting passkey expires after ${PENDING_PASSKEY_MS / 60_000} minutes: it cannot be activated, and its card closes`, async () => {
@@ -331,14 +373,17 @@ test(`a waiting passkey expires after ${PENDING_PASSKEY_MS / 60_000} minutes: it
   assert.deepEqual(ids(), [w.phone.id]);
 });
 
-test('the add handler itself refuses a waiting passkey past its time', async () => {
+test('the add handler itself refuses a waiting passkey past its time, with the status and reason step-up gives', async () => {
   const { decisionId } = await w.addLater(soft(), 'Tablet', w.sid);
   w.clock.advance(PENDING_PASSKEY_MS + 1);
   const { nonce } = w.decisions.newChallengeNonce(decisionId); // straight to decisions: no sweep on the way
-  assert.throws(() => w.decisions.acceptVerifiedApproval(decisionId, { passkeyId: w.phone.id, signedResponse: '{}', sessionId: w.sid, nonce }), is422);
+  const handler = (() => { try { w.decisions.acceptVerifiedApproval(decisionId, { passkeyId: w.phone.id, signedResponse: '{}', sessionId: w.sid, nonce }); } catch (e) { return e as Error; } })();
+  assert.ok(is409(handler), 'the handler answers 409');
   assert.deepEqual(ids(), [w.phone.id]);
   assert.equal(approvalRows(decisionId), 0);
-  w.passkeys.sweep(); // what the timers call
+  const stepUp = await w.step.challenge(decisionId, w.sid).then(() => assert.fail('accepted'), (e: unknown) => e as Error); // its sweep closes the card
+  assert.ok(is409(stepUp), 'step-up answers 409 too');
+  assert.equal(handler!.message, stepUp.message, 'with the same reason');
   assert.equal(w.decisions.get(decisionId)!.state, 'closed');
 });
 

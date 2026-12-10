@@ -42,7 +42,9 @@ const NOT_ACCEPTED = 'Face ID was not accepted for this passkey';
 const LAST = 'you cannot remove your last passkey: add another one first';
 const minutes = (ms: number) => `${ms / 60_000} minutes`;
 const WAITED = `this new passkey waited more than ${minutes(PENDING_PASSKEY_MS)}: start again from the Passkeys page`;
-const WAITING = `a passkey is already waiting for approval: approve it on Today, or wait until it expires (${minutes(PENDING_PASSKEY_MS)})`;
+// Never "approve it": an attacker may have added first, and the waiting card then holds the attacker's key under the owner's name.
+const WAITING = 'a passkey is already waiting for approval. Approve it only if you started it and its key code matches the one your device showed. '
+  + 'If you did not start it, sign out (that drops it) or use Lock down.';
 const ENDED = 'the session that made this passkey has ended: start again from the Passkeys page';
 // What to say about a credential that is stored already: added, or removed (a removed one never comes back).
 const known = (row: Record<string, unknown>) => (row['revoked_at'] === null ? 'this passkey is added already' : 'this passkey was removed: make a new one on that device');
@@ -58,8 +60,8 @@ type AddAction = { passkey: 'add'; name: string; keyCode: string; credentialId: 
 type Action = AddAction | { passkey: 'remove'; id: number };
 const card = (passkeyChange: Action['passkey'], title: string, why: string, undo: string): Shows =>
   ({ title, why, undo, options: [], evidence: [], risk: [], cost: null, links: [], githubReviewNeeded: false, repo: null, pr: null, passkeyChange });
-// Control characters, the ones that reorder text (which could make a card's title read as another name), and invisible ones.
-const BAD_CHARS = /[\p{Cc}\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/u;
+// Control and format characters (which reorder text, hide in it or join it) and line and paragraph separators: none belongs in a name.
+const BAD_CHARS = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 
 function checkName(v: unknown): string {
   const name = typeof v === 'string' ? v.trim() : '';
@@ -108,10 +110,16 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
   const rows = () => active.all() as unknown as PasskeyRow[];
   const cards = () => openCards.all().map((r) => ({ id: Number(r['id']), kind: 'passkey_change' as const, action: String(r['action']), act: JSON.parse(String(r['action'])) as Action }));
   const waitingAdds = () => cards().flatMap((c) => (c.act.passkey === 'add' ? [c.act] : []));
-  const sameName = (a: string, b: string) => a.normalize('NFC').toLowerCase() === b.normalize('NFC').toLowerCase();
-  // One name per passkey, among the active ones and the ones waiting on a card, so a card's name cannot pass for one you have.
+  const fold = (n: string) => n.normalize('NFKC').toLowerCase();
+  // One name per active passkey, compared as they read, so a card's name cannot pass for one you have. A waiting card blocks every add.
   function checkNameFree(name: string): void {
-    if (rows().some((r) => sameName(r.name, name)) || waitingAdds().some((a) => sameName(a.name, name))) throw new StaleError('another passkey has this name already: choose another name');
+    if (rows().some((r) => fold(r.name) === fold(name))) throw new StaleError('another passkey has this name already: choose another name');
+  }
+  // One waiting add across every session, so there is never a second card to take for the owner's (a lookalike name and a ground key code
+  // read the same). Call it in the transaction that opens a card or adds a passkey, after a sweep, so a dead card blocks nothing.
+  function checkNoneWaiting(): void {
+    sweep();
+    if (waitingAdds().length > 0) throw new StaleError(WAITING);
   }
 
   // The setup token's hash, while the link is the newest one and in time. Its use is in `register`, so a failed try leaves it working.
@@ -166,7 +174,7 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
     const act = JSON.parse(row.action) as Action;
     if (act.passkey === 'add') {
       const why = whyDead(row);
-      if (why) throw new ProofError(why);
+      if (why) throw new StaleError(why); // the status and reason step-up gives for a dead card
       add({ ...act, publicKey: Buffer.from(act.publicKey, 'base64url') }, 'face_id');
     } else {
       if (!activeById.get(act.id)) throw new StaleError('this passkey was removed already');
@@ -208,6 +216,7 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
       if (req.setupToken !== undefined) {
         return tx(db, () => {
           setupHash(req.setupToken); // again, inside the transaction that uses it up
+          checkNoneWaiting(); // a card left by Lock down is swept first, so it does not block recovery
           checkNameFree(name);
           setState(db, 'setup_token', null);
           return view(byId.get(add(c, 'setup_link')) as unknown as PasskeyRow);
@@ -219,9 +228,7 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
       const action: AddAction = { passkey: 'add', name, keyCode: code, credentialId: c.credentialId, publicKey: Buffer.from(c.publicKey).toString('base64url'),
         counter: c.counter, session: sessionId!, expiresAt: new Date(clock.now() + PENDING_PASSKEY_MS).toISOString() };
       return tx(db, () => {
-        sweep(); // an expired card, or one whose session ended, no longer waits
-        // Never replace a waiting card: a stolen cookie of this session could otherwise swap the owner's card for its own, unseen.
-        if (waitingAdds().some((a) => a.session === sessionId)) throw new StaleError(WAITING);
+        checkNoneWaiting(); // never a second card, and never a replaced one
         checkNameFree(name);
         return { decisionId: decisions.open({ kind: 'passkey_change', taskId: null, head: null, action, shows: card('add', `Add the passkey ${name}, key code ${code}`,
           `Approve only if you just added this passkey and this code matches the one your device showed. It will sign in and approve like your others. It waits ${minutes(PENDING_PASSKEY_MS)} for your Face ID, then it is dropped.`,
