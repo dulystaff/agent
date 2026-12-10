@@ -49,9 +49,11 @@ const remoteSeqs = async (r: Remote) => (await remoteLines(r)).map((l) => (JSON.
 const tip = async (r: Remote) => (await git(['rev-parse', 'main'], { cwd: r.dir })).trim();
 const commitCount = async (r: Remote) => Number((await git(['rev-list', '--count', 'main'], { cwd: r.dir })).trim());
 // Nothing was force-pushed: every update the remote got was a fast-forward, and the history has no merge.
-async function assertNoForce(r: Remote) {
+// `linear: false` is for a remote an attacker has put merges in: the pushes must still all have been fast-forwards.
+async function assertNoForce(r: Remote, o: { linear?: boolean } = {}) {
   assert.ok(updates(r).length > 0, 'the remote hook ran, so an empty log is not a pass');
   assert.deepEqual(updates(r).filter((l) => l.startsWith('NONFF')), []);
+  if (o.linear === false) return;
   const parents = (await git(['rev-list', '--parents', 'main'], { cwd: r.dir })).split('\n').filter(Boolean).map((l) => l.split(' ').length - 1);
   assert.ok(parents.every((n) => n <= 1), 'the history is linear');
 }
@@ -90,20 +92,20 @@ const cutLocal = (db: Db, seq: number) => {
 interface TestGuard { asked: GuardAction[]; inner: (a: GuardAction) => boolean; allows(a: GuardAction): boolean }
 const makeGuard = (): TestGuard => ({ asked: [], inner: () => true, allows(a) { this.asked.push(a); return this.inner(a); } });
 
-const makeRepo = (config: Config, guard: TestGuard, dir: string = join(tempDir('clone'), 'ledger-clone')) =>
+const makeRepo = (config: Config, guard: TestGuard, dir: string = join(tempDir('clone'), 'ledger')) =>
   createLedgerRepo({ config, guard, log: createLog(null, () => []), dir });
 
-async function setup(o: { remote?: Remote; url?: string; empty?: boolean } = {}) {
+async function setup(o: { remote?: Remote; url?: string; empty?: boolean; dir?: string } = {}) {
   const remote = o.remote ?? await newRemote({ empty: o.empty });
   const db = tempDb(); const bus = createBus(); const clock = fakeClock();
   const ledger = createLedger(db, bus, clock);
   const notices = createNotices(db, () => {}, clock);
   const guard = makeGuard();
   const config = withUrl(o.url ?? remote.url);
-  const dir = join(tempDir('clone'), 'ledger-clone');
+  const dir = o.dir ?? join(tempDir('clone'), 'ledger'); // the folder the module owns: the clone is `clone` inside it
   const repo = makeRepo(config, guard, dir);
   const copy = createLedgerCopy({ ledger, repo, notices, clock });
-  return { remote, db, bus, clock, ledger, notices, guard, config, dir, repo, copy };
+  return { remote, db, bus, clock, ledger, notices, guard, config, dir, clone: join(dir, 'clone'), repo, copy };
 }
 type Env = Awaited<ReturnType<typeof setup>>;
 // A new run of the control plane: the same database, a new clone and a new copy that remembers nothing.
@@ -173,11 +175,11 @@ test('a commit that never landed is finished by the next run, whether its clone 
     rejectPushes(e.remote);
     add(e.ledger, 2);
     await e.copy.push(); // the commit is made here, and the push is refused: the state a crash between the two leaves
-    assert.equal((await git(['for-each-ref'], { cwd: e.dir })).trim(), '', 'no ref in the clone counts that commit as done');
+    assert.equal((await git(['for-each-ref'], { cwd: e.clone })).trim(), '', 'no ref in the clone counts that commit as done');
     assert.equal(await commitCount(e.remote), first);
     allowPushes(e.remote);
     // A new run: same database, and the clone is either still there or gone.
-    const repo = makeRepo(e.config, e.guard, clone === 'kept' ? e.dir : join(tempDir('clone'), 'ledger-clone'));
+    const repo = makeRepo(e.config, e.guard, clone === 'kept' ? e.dir : join(tempDir('clone'), 'ledger'));
     const copy = createLedgerCopy({ ledger: e.ledger, repo, notices: e.notices });
     await copy.push();
     assert.deepEqual(await remoteSeqs(e.remote), [1, 2], clone);
@@ -342,23 +344,26 @@ test('a rewritten old line is never overwritten, and the check names it', async 
 // ---- the history of the copy: whoever holds the database and the deploy key can change both, so the remote's history is the mark
 
 // Each of the three is found by a new run that remembers nothing, whichever of push and check it starts with, the notice stays, and nothing is pushed over it.
-async function assertFound(e: Env, offender: string) {
+async function assertFound(e: Env, why: RegExp, o: { linear?: boolean } = {}) {
   const tipBefore = await tip(e.remote);
   add(e.ledger, 1, 'Opened PR'); // something is waiting to be pushed
-  await restart(e).push();
+  const first = restart(e);
+  await first.push();
+  await first.push(); // a refusal stays: the same run asks again, with no restart in between
   assert.equal(await tip(e.remote), tipBefore, 'push did not go on top of it');
   assert.deepEqual(noticeKinds(e), ['ledger_copy_differs']);
   const later = restart(e);
   for (let i = 0; i < 2; i++) {
     const r = await later.check();
     assert.equal(r.ok, false, `check ${i}`);
-    assert.match(r.ok ? '' : r.why, new RegExp(`commit ${offender} took lines out of the copy`));
+    assert.match(r.ok ? '' : r.why, why);
     assert.equal(e.notices.open().length, 1, 'the notice stays, once');
   }
   await later.push();
   assert.equal(await tip(e.remote), tipBefore);
-  await assertNoForce(e.remote);
+  await assertNoForce(e.remote, o);
 }
+const tookLines = async (r: Remote) => new RegExp(`commit ${(await tip(r)).slice(0, 7)} took lines out of the copy`);
 
 test('a copy cut back with an ordinary commit, and the local ledger cut to match, is found by the next run', async () => {
   const e = await setup();
@@ -367,7 +372,7 @@ test('a copy cut back with an ordinary commit, and the local ledger cut to match
   await ownerCommits(e.remote, { 'ledger.jsonl': lines.slice(0, 2).join('\n') + '\n' });
   cutLocal(e.db, 3);
   assert.deepEqual(e.ledger.verify(), { ok: true }, 'both sides now agree, and the chain verifies');
-  await assertFound(e, (await tip(e.remote)).slice(0, 7));
+  await assertFound(e, await tookLines(e.remote));
   assert.deepEqual(await remoteSeqs(e.remote), [1, 2]);
 });
 
@@ -375,7 +380,7 @@ test('a deleted copy is not written again from the local ledger', async () => {
   const e = await setup();
   add(e.ledger, 3); await e.copy.push();
   await ownerCommits(e.remote, { 'ledger.jsonl': null });
-  await assertFound(e, (await tip(e.remote)).slice(0, 7));
+  await assertFound(e, await tookLines(e.remote));
   await assert.rejects(show(e.remote, 'ledger.jsonl'), 'still deleted');
 });
 
@@ -387,10 +392,118 @@ test('lines rewritten in place to match a re-hashed local chain are found by the
   add(b.ledger, 1); add(b.ledger, 2, 'Rewritten PR');
   assert.deepEqual(b.ledger.verify(), { ok: true });
   await ownerCommits(remote, { 'ledger.jsonl': allRows(b.ledger).map((r) => b.ledger.lineOf(r) + '\n').join('') });
-  const offender = (await tip(remote)).slice(0, 7);
+  const why = await tookLines(remote);
   assert.deepEqual(await restart(b).check().then((r) => r.ok), false);
   b.notices.dismiss(b.notices.open()[0]!.id);
-  await assertFound(b, offender);
+  await assertFound(b, why);
+});
+
+// ---- a merge hides a cut from a first-parent log. Whoever holds the deploy key can build the history by hand, and push a tip that has the
+// old tip among its ancestors: an ordinary fast-forward, with no force. So any merge in main's history is a disagreement in itself,
+// and every edge from the old tip to the new one is read for lines taken out.
+
+// Two pushes, so that there is an older commit with a shorter copy in it: seed, A (two entries), B (three).
+async function twoPushes() {
+  const e = await setup();
+  add(e.ledger, 2); await e.copy.push();
+  add(e.ledger, 1, 'Opened PR'); await e.copy.push();
+  return e;
+}
+async function attacker(r: Remote) {
+  const work = await workClone(r.url);
+  const run = (...args: string[]) => git(args, { cwd: work, env: identity });
+  const [seed, older, newest] = (await git(['rev-list', '--reverse', 'main'], { cwd: r.dir })).trim().split('\n') as [string, string, string];
+  const commit = async (message = 'Looks harmless') => { await run('commit', '--allow-empty', '-m', message); };
+  const merge = async (other: string) => { await run('merge', '--no-ff', '-s', 'ours', '--allow-unrelated-histories', other, '-m', 'Merge'); };
+  const push = () => run('push', 'origin', 'HEAD:main'); // a fast-forward of main: the old tip is among the ancestors
+  return { work, run, commit, merge, push, seed, older, newest };
+}
+// What the history says: the merges, and the commits that took lines out (every edge of a merge is read, so a merge that shortens the file is one).
+async function assertEdges(e: Env, merges: string[], removed: string[]) {
+  assert.deepEqual(await e.repo.history('ledger.jsonl'), { removed, merges });
+}
+const isMerge = async (r: Remote) => new RegExp(`commit ${(await tip(r)).slice(0, 7)} is a merge`);
+
+test('a merge -s ours from an older commit hides the cut from a first-parent log, and is found', async () => {
+  const e = await twoPushes();
+  const a = await attacker(e.remote);
+  await a.run('checkout', '-b', 'old', a.older); // the file here has two entries
+  await a.commit();
+  await a.merge(a.newest);
+  await a.push();
+  assert.deepEqual(await remoteSeqs(e.remote), [1, 2]);
+  const firstParent = await git(['log', '--first-parent', '--no-renames', '--numstat', '--format=%H', 'main', '--', 'ledger.jsonl'], { cwd: e.remote.dir });
+  assert.deepEqual(firstParent.split('\n').filter((l) => /^(?:\d+|-)\t(?!0\t)/.test(l)), [], 'no first-parent commit removes a line: that is the hole');
+  cutLocal(e.db, 3);
+  await assertFound(e, await isMerge(e.remote), { linear: false });
+  await assertEdges(e, [await tip(e.remote)], [await tip(e.remote)]);
+});
+
+test('an orphan root merged in with -s ours is found', async () => {
+  const e = await twoPushes();
+  const a = await attacker(e.remote);
+  const lines = await remoteLines(e.remote);
+  await a.run('checkout', '--orphan', 'elsewhere');
+  await a.run('rm', '-rf', '--quiet', '.');
+  writeFileSync(join(a.work, 'ledger.jsonl'), lines.slice(0, 2).join('\n') + '\n');
+  await a.run('add', 'ledger.jsonl');
+  await a.commit('Ledger');
+  await a.merge(a.newest);
+  await a.push();
+  assert.deepEqual(await remoteSeqs(e.remote), [1, 2]);
+  cutLocal(e.db, 3);
+  await assertFound(e, await isMerge(e.remote), { linear: false });
+  await assertEdges(e, [await tip(e.remote)], [await tip(e.remote)]);
+});
+
+test('deleting the copy through a merge -s ours from the seed commit is found', async () => {
+  const e = await twoPushes();
+  const a = await attacker(e.remote);
+  await a.run('checkout', '-b', 'seed', a.seed); // the file does not exist here
+  await a.commit();
+  await a.merge(a.newest);
+  await a.push();
+  await assert.rejects(show(e.remote, 'ledger.jsonl'), 'the copy is gone from main');
+  await assertFound(e, await isMerge(e.remote), { linear: false });
+  await assertEdges(e, [await tip(e.remote)], [await tip(e.remote)]);
+});
+
+test('a rewrite built on an older base and merged with -s ours, with a re-hashed local chain, is found', async () => {
+  const remote = await newRemote();
+  const a1 = await setup({ remote });
+  add(a1.ledger, 2); await a1.copy.push();
+  add(a1.ledger, 1, 'Opened PR'); await a1.copy.push();
+  const b = await setup({ remote }); // the same first entry, then others: a chain that verifies
+  add(b.ledger, 1); add(b.ledger, 2, 'Rewritten PR');
+  assert.deepEqual(b.ledger.verify(), { ok: true });
+  const a = await attacker(remote);
+  await a.run('checkout', '-b', 'seed', a.seed); // before the copy existed, so the file is only ever added on this line
+  writeFileSync(join(a.work, 'ledger.jsonl'), allRows(b.ledger).map((r) => b.ledger.lineOf(r) + '\n').join(''));
+  await a.run('add', 'ledger.jsonl');
+  await a.commit('Ledger');
+  await a.merge(a.newest);
+  await a.push();
+  assert.deepEqual(await restart(b).check().then((r) => r.ok), false);
+  b.notices.dismiss(b.notices.open()[0]!.id);
+  await assertFound(b, await isMerge(remote), { linear: false });
+  await assertEdges(b, [await tip(remote)], [await tip(remote)]);
+});
+
+test('a cut on the second parent of a merge is found, though the file on main is whole', async () => {
+  const e = await twoPushes();
+  const a = await attacker(e.remote);
+  const lines = await remoteLines(e.remote);
+  await a.run('checkout', '-b', 'cut', a.newest);
+  writeFileSync(join(a.work, 'ledger.jsonl'), lines.slice(0, 2).join('\n') + '\n');
+  await a.run('add', 'ledger.jsonl');
+  await a.commit('Cut');
+  await a.run('checkout', '-b', 'line', a.newest);
+  await a.commit();
+  await a.merge('cut'); // the result keeps this line's tree, so the cut is only in the history
+  await a.push();
+  assert.deepEqual(await remoteSeqs(e.remote), [1, 2, 3]);
+  await assertFound(e, await isMerge(e.remote), { linear: false });
+  await assertEdges(e, [await tip(e.remote)], [(await a.run('rev-parse', 'cut')).trim()]); // the cut is on the side, and a first-parent log never reaches it
 });
 
 test('the history names every commit that took lines out, oldest first, and no commit that only added', async () => {
@@ -403,10 +516,18 @@ test('the history names every commit that took lines out, oldest first, and no c
   await ownerCommits(e.remote, { 'ledger.jsonl': lines.slice(0, 3).join('\n') + '\n' + lines[3] + '\n' }); // adds a line back: it took none out
   await ownerCommits(e.remote, { 'ledger.jsonl': null });
   const second = await tip(e.remote);
-  assert.deepEqual(await e.repo.removals('ledger.jsonl'), [first, second]);
+  assert.deepEqual((await e.repo.history('ledger.jsonl'))!.removed, [first, second]);
   const run = restart(e);
   const r = await run.check();
   assert.match(r.ok ? '' : r.why, new RegExp(`commit ${first.slice(0, 7)} took`), 'the notice names the first one');
+});
+
+test('a copy turned into a binary file counts as lines taken out', async () => {
+  const e = await setup();
+  add(e.ledger, 2); await e.copy.push();
+  await ownerCommits(e.remote, { 'ledger.jsonl': 'binary\0\0\0\n' });
+  assert.match(await git(['show', '--numstat', '--format=', 'main'], { cwd: e.remote.dir }), /^-\t-\tledger\.jsonl/m, 'git shows a binary file as - and -');
+  assert.deepEqual((await e.repo.history('ledger.jsonl'))!.removed, [await tip(e.remote)]);
 });
 
 test('a copy that was never made, and a remote with no history of one, is not an error', async () => {
@@ -452,7 +573,7 @@ test('when the guard refuses the ledger repo, nothing is pushed or read', async 
   add(e.ledger, 2);
   await e.copy.push();
   assert.equal(await tip(e.remote), before);
-  assert.equal(existsSync(e.dir), false, 'not even a clone was made');
+  assert.equal(existsSync(e.dir), false, 'not even a folder was made');
   await assert.rejects(e.copy.check(), /not allowed/);
   await assert.rejects(e.repo.read('ledger.jsonl'), /not allowed/);
   assert.equal(await e.repo.write(() => ({ 'x.txt': 'x' }), 'Try'), false);
@@ -580,7 +701,7 @@ test('a repo of the owner’s that holds commits we know nothing of is no proble
 test('an empty ledger repo: the first push makes main with one root commit, the second appends, and nothing is forced', async () => {
   const e = await setup({ empty: true });
   assert.equal(await e.repo.read('ledger.jsonl'), null);
-  assert.deepEqual(await e.repo.removals('ledger.jsonl'), []);
+  assert.deepEqual(await e.repo.history('ledger.jsonl'), { removed: [], merges: [] });
   assert.deepEqual(await e.copy.check(), { ok: true });
   add(e.ledger, 2);
   await e.copy.push();
@@ -600,7 +721,7 @@ test('an empty ledger repo: the first push makes main with one root commit, the 
 test('a remote that cannot be reached is not taken for a ledger repo with no main', async () => {
   const e = await setup({ url: 'file:///nonexistent/remote.git' });
   await assert.rejects(e.repo.read('ledger.jsonl'));
-  assert.equal(await e.repo.removals('ledger.jsonl'), null);
+  assert.equal(await e.repo.history('ledger.jsonl'), null);
   assert.equal(await e.repo.write(() => ({ 'f.txt': 'x' }), 'First'), false);
 });
 
@@ -621,6 +742,34 @@ test('if someone else makes main first, the push of a root commit is refused and
   assert.equal(await e.repo.write(() => ({ 'f.txt': 'ours' }), 'Ours'), true, 'the next write builds on the owner’s commit');
   assert.equal(await commitCount(e.remote), 2);
   await assertNoForce(e.remote);
+});
+
+test('a branch named x/main is not main: with no main, the first push makes it', async () => {
+  const e = await setup({ empty: true });
+  const work = await workClone(e.remote.url);
+  writeFileSync(join(work, 'README.md'), 'x\n');
+  await git(['add', 'README.md'], { cwd: work });
+  await git(['commit', '-m', 'Elsewhere'], { cwd: work, env: identity });
+  await git(['push', 'origin', 'HEAD:refs/heads/x/main'], { cwd: work });
+  assert.equal(await e.repo.read('ledger.jsonl'), null);
+  add(e.ledger, 2);
+  await e.copy.push();
+  assert.deepEqual(await remoteSeqs(e.remote), [1, 2]);
+  assert.equal(await commitCount(e.remote), 1, 'main is its own root commit');
+  assert.equal((await git(['rev-parse', 'x/main'], { cwd: e.remote.dir })).trim() !== (await tip(e.remote)), true, 'x/main is where it was');
+  await assertNoForce(e.remote);
+});
+
+test('a damaged clone never makes git write into a repo above it', async () => {
+  const outer = tempDir('outer');
+  await git(['init', '-b', 'main', '.'], { cwd: outer }); // a work tree that holds the module's folder, as a state folder in a repo would
+  const e = await setup({ dir: join(outer, 'state', 'ledger') });
+  assert.equal(await e.repo.write(() => ({ 'f.txt': '1' }), 'One'), true);
+  writeFileSync(join(e.clone, 'HEAD'), 'garbage\n'); // git no longer takes the clone for a repo, and looks in the folders above it
+  assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), false);
+  assert.equal(existsSync(join(outer, '.git', 'FETCH_HEAD')), false, 'nothing was fetched into the outer repo');
+  assert.equal((await git(['count-objects'], { cwd: outer })).startsWith('0 objects'), true, 'and no object was written to it');
+  assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), true);
 });
 
 // ---- a push that keeps failing is not silent
@@ -674,8 +823,9 @@ test('a push that finds a disagreement does not count as behind: the notice says
 // ---- the clone is disposable
 
 test('a clone that git cannot use is removed, and the next write starts a new one', async () => {
-  const breaks: [string, (dir: string) => void][] = [
+  const breaks: [string, (clone: string) => void][] = [
     ['HEAD is garbage', (dir) => writeFileSync(join(dir, 'HEAD'), 'garbage\n')],
+    ['its config is corrupt, which also breaks any git call made inside it', (dir) => writeFileSync(join(dir, 'config'), '[core\n\tbare = \n')],
     ['the objects folder is gone', (dir) => rmSync(join(dir, 'objects'), { recursive: true })],
     ['every object it holds is corrupt', (dir) => { // the fetch finds them there, skips them, and the first read of one fails: a step on the clone, not the fetch
       for (const d of readdirSync(join(dir, 'objects')).filter((n) => /^[0-9a-f]{2}$/.test(n))) {
@@ -686,9 +836,11 @@ test('a clone that git cannot use is removed, and the next write starts a new on
   for (const [name, breakIt] of breaks) {
     const e = await setup();
     assert.equal(await e.repo.write(() => ({ 'f.txt': '1' }), 'One'), true, name);
-    breakIt(e.dir);
+    writeFileSync(join(e.dir, 'keep.txt'), 'the module’s folder holds more than the clone');
+    breakIt(e.clone);
     assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), false, name);
-    assert.equal(existsSync(e.dir), false, `${name}: the clone is removed`);
+    assert.equal(existsSync(e.clone), false, `${name}: the clone is removed`);
+    assert.equal(readFileSync(join(e.dir, 'keep.txt'), 'utf8').startsWith('the module'), true, `${name}: and nothing else in the folder`);
     assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), true, name);
     assert.equal(await show(e.remote, 'f.txt'), '2', name);
     assert.equal(await e.repo.read('f.txt'), '2');
@@ -700,12 +852,12 @@ test('a file the clone cannot read back removes the clone, and the next write st
   const e = await setup();
   assert.equal(await e.repo.write(() => ({ 'f.txt': '1' }), 'One'), true);
   const sha = (await git(['rev-parse', 'main:f.txt'], { cwd: e.remote.dir })).trim();
-  const object = join(e.dir, 'objects', sha.slice(0, 2), sha.slice(2));
+  const object = join(e.clone, 'objects', sha.slice(0, 2), sha.slice(2));
   chmodSync(object, 0o644);
   writeFileSync(object, 'garbage'); // the fetch does not read blobs, so it gets through, and the first read of this one fails
   const append = (read: (p: string) => string | null) => ({ 'f.txt': `${read('f.txt') ?? ''}+` });
   assert.equal(await e.repo.write(append, 'Two'), false);
-  assert.equal(existsSync(e.dir), false, 'the clone is removed');
+  assert.equal(existsSync(e.clone), false, 'the clone is removed');
   assert.equal(await e.repo.write(append, 'Two'), true);
   assert.equal(await show(e.remote, 'f.txt'), '1+');
   await assertNoForce(e.remote);
@@ -715,9 +867,9 @@ test('a path is a name, never a pattern, when the history is read', async () => 
   const e = await setup();
   add(e.ledger, 2); await e.copy.push();
   await ownerCommits(e.remote, { 'ledger.jsonl': null });
-  assert.equal((await e.repo.removals('ledger.jsonl'))!.length, 1);
-  assert.deepEqual(await e.repo.removals('*.jsonl'), []);
-  assert.deepEqual(await e.repo.removals(':(top)ledger.jsonl'), []);
+  assert.equal((await e.repo.history('ledger.jsonl'))!.removed.length, 1);
+  assert.deepEqual((await e.repo.history('*.jsonl'))!.removed, []);
+  assert.deepEqual((await e.repo.history(':(top)ledger.jsonl'))!.removed, []);
 });
 
 test('a history that cannot be read stops the check, even when the copy itself could be', async () => {
@@ -735,7 +887,7 @@ test('a clone is kept when the remote is the problem: there is nothing to rebuil
   const gone = `${e.remote.dir}.away`;
   renameSync(e.remote.dir, gone);
   assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), false);
-  assert.equal(existsSync(join(e.dir, 'HEAD')), true, 'the clone is still there');
+  assert.equal(existsSync(join(e.clone, 'HEAD')), true, 'the clone is still there');
   renameSync(gone, e.remote.dir);
   assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), true);
   assert.equal(await show(e.remote, 'f.txt'), '2');

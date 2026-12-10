@@ -16,10 +16,14 @@ export interface LedgerRepo {
   // was refused (the remote moved, or someone made main first). The next write starts again from the remote. A repo with no main gets one:
   // the first write makes a root commit, and creating a branch is not a forced push.
   write(change: (read: (path: string) => string | null) => Record<string, string>, message: string): Promise<boolean>;
-  // The commits on main's first-parent line that took lines out of `path` (cut it back, rewrote a line, or deleted it), oldest first.
-  // Null when the remote cannot be read now. This history is the mark that tells a copy that was cut back from one that is behind.
-  // Limit: a forced push can still rewrite the remote's history and take the evidence with it. Only branch protection on the ledger repo's main stops that.
-  removals(path: string): Promise<string[] | null>;
+  // What main's history says about `path`, oldest first. This is the mark that tells a copy that was cut back from one that is behind.
+  // removed: the commits, on any line of the history and on every edge of a merge, that took lines out of it (cut it back, rewrote a line, or deleted it).
+  // merges: the merge commits. Our writer only ever adds a commit on top of the tip, so main is a straight line, and a merge was made by someone else:
+  // a merge -s ours puts a cut on a commit where the file was already shorter, and a first-parent log never sees it.
+  // Null when the remote cannot be read now.
+  // Limit: a forced push that rewrites the history takes this evidence with it. Only blocking force pushes on the ledger repo's main stops that,
+  // and GitHub Free does not offer that for a private personal repo.
+  history(path: string): Promise<{ removed: string[]; merges: string[] } | null>;
 }
 
 interface Item { mode: string; type: string; sha: string }
@@ -45,10 +49,15 @@ function put(root: Dir, path: string, item: Item): void {
   dir.set(name, item);
 }
 
+// `dir` is a folder this module owns. The clone is `<dir>/clone`, and only that is ever removed.
 export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log; dir: string }): LedgerRepo {
   const { config, guard, log, dir } = deps;
   const url = config.ledgerRepo.url;
-  const o = (): GitOptions => ({ cwd: dir, sshKey: config.ledgerRepo.deployKeyFile, knownHosts: config.knownHostsFile });
+  const clone = join(dir, 'clone');
+  // Every git call stops looking for a repo at `dir`: a damaged clone is then no repo, and git never goes on to the folders above it and
+  // writes into a repo it finds there.
+  const o = (extra: Partial<GitOptions> = {}, cwd: string = clone): GitOptions =>
+    ({ cwd, sshKey: config.ledgerRepo.deployKeyFile, knownHosts: config.knownHostsFile, ...extra, env: { GIT_CEILING_DIRECTORIES: dir, ...extra.env } });
   const asAgent = { GIT_AUTHOR_NAME: config.agentName, GIT_AUTHOR_EMAIL: `${config.github.account}@users.noreply.github.com`,
     GIT_COMMITTER_NAME: config.agentName, GIT_COMMITTER_EMAIL: `${config.github.account}@users.noreply.github.com` };
 
@@ -58,21 +67,23 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
 
   // The clone is only a cache, and the remote is the truth. A git step on the clone that fails means the clone is damaged (a crash, a full
   // disk, a stray edit): it is removed, and the next call makes a new one.
-  const wipe = () => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* it cannot be removed now: the next call tries again, and the error that led here goes up */ } };
+  const wipe = () => { try { rmSync(clone, { recursive: true, force: true }); } catch { /* it cannot be removed now: the next call tries again, and the error that led here goes up */ } };
   const local = (args: string[], extra: Partial<GitOptions> = {}): Promise<string> =>
-    git(args, { ...o(), ...extra }).catch((e: unknown) => { if (e instanceof GitError) wipe(); throw e; });
+    git(args, o(extra)).catch((e: unknown) => { if (e instanceof GitError) wipe(); throw e; });
 
   // Fetches main by URL: no remote-tracking ref is written, so a crash cannot leave a lock file behind that blocks the next fetch.
-  // base is null when the remote answers and has no main. A fetch that fails is told apart by ls-remote: no answer, and the remote is away
-  // (the clone is fine, the error goes up); an answer with a main, and the clone is what failed (it is removed, and the error goes up).
+  // base is null when the remote answers and has no main. A fetch that fails is told apart by ls-remote, run in `dir` and not in the clone,
+  // so that a damaged clone cannot make it fail too: no answer, and the remote is away (the clone is fine, the error goes up); an answer
+  // with a main, and the clone is what failed (it is removed, and the error goes up). The pattern is the whole ref: with a bare `main`, a branch x/main would match.
   async function fetchBase(): Promise<{ base: string | null; files: Map<string, Item> }> {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    if (!existsSync(join(dir, 'HEAD'))) await local(['init', '--bare', '-b', 'main', '.']);
+    mkdirSync(clone, { recursive: true, mode: 0o700 });
+    if (!existsSync(join(clone, 'HEAD'))) await local(['init', '--bare', '-b', 'main', '.']);
     try {
       await git(['fetch', '--no-tags', '--', url, 'main'], o());
     } catch (e) {
       if (!(e instanceof GitError)) throw e;
-      if ((await git(['ls-remote', '--heads', '--', url, 'main'], o())).trim() === '') return { base: null, files: new Map() };
+      const heads = await git(['ls-remote', '--heads', '--', url, 'refs/heads/main'], o({}, dir));
+      if (heads.trim() === '') return { base: null, files: new Map() };
       wipe();
       throw e;
     }
@@ -100,13 +111,15 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
       if (!guard.allows('ledger_repo')) throw new Error('ledger repo: not allowed now');
       return textOf((await fetchBase()).files, path);
     }),
-    removals: (path) => serial(async () => {
+    history: (path) => serial(async () => {
       if (!guard.allows('ledger_repo')) return null;
       try {
         const { base } = await fetchBase();
-        if (base === null) return [];
+        if (base === null) return { removed: [], merges: [] };
+        const merges = (await local(['rev-list', '--merges', '--topo-order', '--reverse', base])).split('\n').filter((l) => l !== '');
+        // --full-history --diff-merges=separate: a merge is diffed against each of its parents, so every edge into the tip is read, not only the first.
         // --numstat: the second number is the lines a commit took out. A rewritten line is one out and one in. A binary file shows '-'.
-        const out = await local(['log', '--first-parent', '--no-renames', '--numstat', '--format=%H', base, '--', path], { env: { GIT_LITERAL_PATHSPECS: '1' } });
+        const out = await local(['log', '--full-history', '--diff-merges=separate', '--topo-order', '--no-renames', '--numstat', '--format=%H', base, '--', path], { env: { GIT_LITERAL_PATHSPECS: '1' } });
         const found: string[] = [];
         let sha = '';
         for (const line of out.split('\n')) {
@@ -114,7 +127,7 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
           const taken = /^(?:\d+|-)\t(\d+|-)\t/.exec(line)?.[1];
           if (taken !== undefined && taken !== '0' && !found.includes(sha)) found.push(sha);
         }
-        return found.reverse();
+        return { removed: found.reverse(), merges };
       } catch (e) {
         if (!(e instanceof GitError)) throw e;
         log.warn('ledger repo: the history of a file could not be read', { error: e.message });

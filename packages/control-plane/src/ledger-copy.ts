@@ -3,10 +3,12 @@
 //
 // What shows that the copy was changed is the remote's history, not anything kept here. The database and the deploy key belong to one
 // user, so one actor can change both: cut the copy back and cut the ledger to match, delete the copy, or rewrite lines and re-hash the
-// local chain. Each of those is a commit that took lines out of `ledger.jsonl`, and the history keeps it. A run reads the history on its
-// first push and on every check, and a copy with such a commit in it is not pushed over.
-// Limit: a forced push can still rewrite the remote's history and take that commit with it. Only branch protection on the ledger repo's
-// main (no force pushes, no deletion) stops that.
+// local chain. Each of those is a commit that took lines out of `ledger.jsonl`, and the history keeps it. Our writer only ever adds a
+// commit on top of the tip, so main is a straight line: a merge in it is a disagreement in itself (a merge -s ours hides a cut from a
+// first-parent log, and is pushed as an ordinary fast-forward). A run reads the history on its first push and on every check, and a copy
+// with a merge or such a commit in it is not pushed over.
+// Limit: a forced push that rewrites the history takes this evidence with it. Only blocking force pushes on the ledger repo's main
+// stops that, and GitHub Free does not offer that for a private personal repo.
 import type { Ledger, ReceiptRow } from './ledger.ts';
 import type { LedgerRepo } from './ledger-repo.ts';
 import type { Notices } from './notices.ts';
@@ -45,11 +47,13 @@ export function createLedgerCopy(deps: { ledger: Ledger; repo: LedgerRepo; notic
     }
     return null;
   };
-  const cutBy = (commits: string[]): Bad | null => (commits.length === 0 ? null : { seq: 0, why: `commit ${commits[0]!.slice(0, 7)} took lines out of the copy` });
+  const cutBy = (h: { removed: string[]; merges: string[] }): Bad | null =>
+    h.merges[0] !== undefined ? { seq: 0, why: `commit ${h.merges[0].slice(0, 7)} is a merge, and the ledger repo's main only ever has a straight line of commits` }
+      : h.removed[0] !== undefined ? { seq: 0, why: `commit ${h.removed[0].slice(0, 7)} took lines out of the copy` } : null;
   const raise = (b: Bad): Bad => {
     notices.raise('ledger_copy_differs', 'copy', b.seq > 0
       ? `The ledger copy in your ledger repo and the ledger on this machine disagree at entry ${b.seq}: ${b.why}. Neither was changed.`
-      : `The ledger copy in your ledger repo was cut back, rewritten or deleted: ${b.why}. Nothing was pushed over it.`);
+      : `The ledger copy in your ledger repo was changed after it was written (cut back, rewritten, deleted, or merged over): ${b.why}. Nothing was pushed over it.`);
     return b;
   };
   const failed = () => { behind ??= new Date(clock.now()).toISOString(); };
@@ -57,9 +61,9 @@ export function createLedgerCopy(deps: { ledger: Ledger; repo: LedgerRepo; notic
   return {
     async push() {
       if (!historyRead) {
-        const commits = await repo.removals(FILE);
-        if (commits === null) return failed();
-        const cut = cutBy(commits);
+        const found = await repo.history(FILE);
+        if (found === null) return failed();
+        const cut = cutBy(found);
         if (cut) { raise(cut); return; } // each push reads the history again until it is clean, so the copy stays refused
         historyRead = true;
       }
@@ -81,9 +85,9 @@ export function createLedgerCopy(deps: { ledger: Ledger; repo: LedgerRepo; notic
     async check() {
       const bad = disagree((await repo.read(FILE)) ?? '', true);
       if (bad) return { ok: false, ...raise(bad) };
-      const commits = await repo.removals(FILE);
-      if (commits === null) throw new Error('ledger copy: the history of the copy cannot be read now');
-      const cut = cutBy(commits);
+      const found = await repo.history(FILE);
+      if (found === null) throw new Error('ledger copy: the history of the copy cannot be read now');
+      const cut = cutBy(found);
       if (cut) return { ok: false, ...raise(cut) };
       historyRead = true;
       notices.clear('ledger_copy_differs', 'copy');
