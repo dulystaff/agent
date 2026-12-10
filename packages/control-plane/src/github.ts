@@ -74,8 +74,9 @@ export interface GitHubDeps {
 }
 
 const API_VERSION = '2022-11-28';
+// Both are matched on the path as it resolves. A lookup path is plain segments only: no %, which a server could decode into a / or a dot.
 const CHECK_RUN_PATH = /^\/repos\/([^/]+\/[^/]+)\/check-runs$/;
-const APP_LOOKUP_PATH = /^\/(?:app|installation)(?:\/|$)/;
+const APP_LOOKUP_PATH = /^\/(?:app|installation)(?:\/[\w.-]+)*\/?$/;
 // Only a document that clearly starts as a query, and has no word "mutation" anywhere in it, is a read. Anything else is a write.
 const GRAPHQL_READ = /^[ \t\r\n]*(?:query\b|\{)/;
 
@@ -260,13 +261,13 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   let loading: Promise<Installation[]> | null = null;
   async function loadInstallations(): Promise<Installation[]> {
     const found = await walk<AppInstallation>(`/app/installations?per_page=${GITHUB_PAGE_SIZE}`, async (p) => {
-      const r = await callJwt('GET', p); return { data: r.data as AppInstallation[], next: nextOf(r.headers) };
+      const r = await callJwt('GET', appPage(p)); return { data: r.data as AppInstallation[], next: nextOf(r.headers) };
     });
     const out: Installation[] = [];
     for (const i of found) {
       setSuspended(i.id, i.suspended_at !== null); // a suspended installation gives no token, so no repos
       const repos = i.suspended_at !== null ? [] : await walk<{ full_name: string }>(`/installation/repositories?per_page=${GITHUB_PAGE_SIZE}`, async (p) => {
-        const r = okOrThrow('GET', p, await callInstallation(i.id, 'GET', p, 'github_read')); return { data: (r.data as { repositories: { full_name: string }[] }).repositories, next: nextOf(r.headers) };
+        const r = okOrThrow('GET', p, await callInstallation(i.id, 'GET', appPage(p), 'github_read')); return { data: (r.data as { repositories: { full_name: string }[] }).repositories, next: nextOf(r.headers) };
       });
       out.push({ id: i.id, account: i.account.login, repos: repos.map((r) => r.full_name) });
     }
@@ -280,18 +281,27 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   const refreshInstallations = () => (loading ??= loadInstallations().finally(() => { loading = null; }));
 
   // --- request ---
-  // The path as the HTTP call will take it: the URL resolves dot segments and %2e, so the owner is read from what really goes out.
-  function ownerInPath(path: string): string | null {
-    const resolved = new URL(base + path).pathname.slice(basePath.length);
-    const m = /^\/repos\/([^/]*)/.exec(resolved);
-    return m ? decodeURIComponent(m[1]!) : null;
+  // The path as the HTTP call will take it, below the API's base path: the URL resolves dot segments and %2e, so every check reads
+  // what really goes out. Null when it resolves outside the base path, or is not a URL at all.
+  function resolve(path: string): string | null {
+    let p: string;
+    try { p = new URL(base + path).pathname; } catch { return null; }
+    return p.startsWith(`${basePath}/`) ? p.slice(basePath.length) : null;
   }
+  // A page of a list the App walks itself (the Link header names it) stays inside the App's allowlist, like any path it is given.
+  const appPage = (path: string): string => {
+    const at = resolve(path);
+    if (at === null || !APP_LOOKUP_PATH.test(at)) throw new WrongCredential(`the check-run App may not call GET ${path.split('?')[0]}`);
+    return path;
+  };
 
   async function request<T>(method: string, path: string, o: RequestOptions = {}): Promise<GitHubResponse<T>> {
     const verb = method.toUpperCase(); const route = path.split('?')[0]!; const as = o.as ?? 'otto';
     if (!path.startsWith('/')) throw new WrongCredential(`GitHub ${verb} ${route}: a path starts with /`); // base + path must stay on GitHub's host
-    const checkRepo = verb === 'POST' ? CHECK_RUN_PATH.exec(route)?.[1] : undefined;
-    if (as === 'app' && !checkRepo && !(verb === 'GET' && APP_LOOKUP_PATH.test(route))) throw new WrongCredential(`the check-run App may not call ${verb} ${route}`);
+    const at = resolve(path);
+    if (at === null) throw new WrongCredential(`GitHub ${verb} ${route}: the path leaves the API`);
+    const checkRepo = verb === 'POST' ? CHECK_RUN_PATH.exec(at)?.[1] : undefined;
+    if (as === 'app' && !checkRepo && !(verb === 'GET' && APP_LOOKUP_PATH.test(at))) throw new WrongCredential(`the check-run App may not call ${verb} ${route}`);
     const write = o.write ?? (verb !== 'GET' && verb !== 'HEAD');
     const action: GuardAction = write ? 'github_write' : 'github_read';
     ask(action);
@@ -301,7 +311,8 @@ export function createGitHub(deps: GitHubDeps): GitHub {
       const owner = o.owner ?? o.repo?.split('/')[0] ?? null;
       if (owner !== null) { // the token of one owner never goes to the path of another
         let seen: string | null;
-        try { seen = ownerInPath(path); } catch { throw new WrongCredential(`GitHub ${verb} ${route}: not a path the token of ${owner} may call`); }
+        try { const m = /^\/repos\/([^/]*)/.exec(at); seen = m ? decodeURIComponent(m[1]!) : null; }
+        catch { throw new WrongCredential(`GitHub ${verb} ${route}: not a path the token of ${owner} may call`); }
         if (seen !== null && seen.toLowerCase() !== owner.toLowerCase()) throw new WrongCredential(`the token for ${owner} may not call ${verb} ${route}`);
       }
       send = (ifNoneMatch) => callOtto(verb, path, owner, action, { body: o.body, ifNoneMatch }); key = `otto:${owner?.toLowerCase()} ${path}`;
@@ -310,7 +321,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
       const id = installed?.byRepo.get(checkRepo.toLowerCase());
       if (id === undefined) throw new AppNotInstalled(checkRepo);
       send = () => callInstallation(id, verb, path, action, o.body); key = `app:${id} ${path}`;
-    } else if (route.startsWith('/app')) {
+    } else if (at.startsWith('/app/') || at === '/app') {
       send = async () => http(verb, path, makeJwt(), action); key = `jwt ${path}`;
     } else { // /installation/...: the installation of the repo, or of the owner's account
       if (!installed) await refreshInstallations();

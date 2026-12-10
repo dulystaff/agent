@@ -708,3 +708,41 @@ test('R7: request returns the path of the next page from the Link header, and a 
   assert.equal((await get(1)).next, first.next); // from the copy on a 304
   const last = await get(2); assert.equal(last.next, null);
 });
+
+const appCalls = () => fake.calls.filter((c) => c.credential === 'jwt' || c.credential === 'installation');
+
+test('R8: the App allowlist is matched on the path as it resolves, so a dot segment never takes the App to another route', async () => {
+  const bad: [string, string, { repo?: string }][] = [
+    ['GET', '/app/../user/repos', {}], ['GET', '/app/%2e%2e/user/repos', {}], ['GET', '/app/installations/../../user/repos', {}],
+    ['GET', '/installation/../repos/alex/site', { repo: 'alex/site' }], ['GET', '/installation/%2E%2E/repos/alex/site', { repo: 'alex/site' }],
+    ['GET', '/installation/%2e%2e%2frepos/alex/site', { repo: 'alex/site' }], // not a dot segment to the URL, but a server may decode it
+    ['POST', '/repos/alex/%2e%2e/check-runs', { repo: 'alex/site' }], // resolves to /repos/check-runs
+  ];
+  for (const [method, path, o] of bad) {
+    const body = method === 'GET' ? undefined : { name: 'x', head_sha: HEAD };
+    await assert.rejects(gh.request(method, path, { ...o, as: 'app', write: method !== 'GET', body }), WrongCredential, path);
+  }
+  assert.equal(fake.calls.length, 0); // no call at all, so none with the App's JWT or an installation token
+  await gh.request('GET', '/app/installations', { as: 'app' }); await checkRun();
+  assert.ok(appCalls().length > 0);
+});
+
+test('R8: a next page the App follows stays inside its allowlist, for its JWT and for an installation token', async () => {
+  fake.route('GET', '/installation/repositories', () => ({
+    status: 200, body: { total_count: 0, repositories: [] }, headers: { link: `<${fake.url}/installation/../repos/alex/site?page=2>; rel="next"` },
+  }));
+  await assert.rejects(gh.installations(), WrongCredential);
+  assert.equal(fake.calls.filter((c) => c.path.startsWith('/repos/')).length, 0);
+  fake.route('GET', '/app/installations', () => ({ status: 200, body: [], headers: { link: `<${fake.url}/app/../user/repos?page=2>; rel="next"` } }));
+  await assert.rejects(gh.installations(), WrongCredential);
+  assert.equal(fake.calls.filter((c) => c.path.startsWith('/user/')).length, 0);
+  assert.ok(appCalls().length > 0 && appCalls().every((c) => /^\/(?:app|installation)\//.test(c.path)));
+});
+
+test('R8: with a path prefix in apiUrl, a path that resolves outside it is refused, for Otto and for the App', async () => {
+  setup((raw) => { raw.github['apiUrl'] = `${fake.url}/api/v3`; });
+  await assert.rejects(gh.request('GET', '/../../repos/larch-org/shop', { owner: 'alex' }), WrongCredential);
+  await assert.rejects(gh.request('GET', '/../v3x/user/repos', { owner: 'alex' }), WrongCredential); // shares the prefix, but is not under it
+  await assert.rejects(gh.request('GET', '/app/../../../app/installations', { as: 'app' }), WrongCredential);
+  assert.equal(fake.calls.length, 0);
+});
