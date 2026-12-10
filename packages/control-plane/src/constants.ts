@@ -60,5 +60,9 @@ export const RUNNER_TEXT_MAX = 500; // a check's detail, a progress target or a 
 // Task 11: the event stream
 export const SSE_BACKLOG_MAX_BYTES = 1024 * 1024; // the most bytes one stream may hold unsent; past it the stream ends with a reload (a full replay of EVENT_BUFFER events fits)
 
+// Task 10: passkeys
+export const PENDING_PASSKEY_MS = 10 * 60_000; // proposed: how long a passkey added while signed in waits, inactive, for its Face ID card
+export const PASSKEY_NAME_MAX = 64; // the longest name a passkey may have (the site uses the same limit)
+
 // Task 17: the task queue, review round 1
 export const TOOL_NAME_MAX = 100; // the longest tool name an unknown-action card takes from the runner

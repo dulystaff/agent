@@ -26,7 +26,7 @@ const answers: Answers = {
   signOut: () => undefined,
   passkeys: () => fixtures.passkeys,
   passkeyOptions: () => fixtures.creationOptions,
-  addPasskey: () => fixtures.passkeys[1]!,
+  addPasskey: (body) => (body.setupToken === undefined ? { decisionId: fixtures.passkeyAddDecision.id } : fixtures.passkeys[1]!), // signed in: a card to approve; a setup link: the passkey
   removePasskey: () => ({ decisionId: fixtures.passkeyDecision.id }),
   dismissNotice: () => undefined,
 };
