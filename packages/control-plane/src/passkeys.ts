@@ -43,8 +43,8 @@ const minutes = (ms: number) => `${ms / 60_000} minutes`;
 // A new passkey waits in its card's action: the approval's challenge covers the action's hash, so Face ID approves exactly this key.
 type AddAction = { passkey: 'add'; name: string; credentialId: string; publicKey: string; counter: number; session: number; expiresAt: string };
 type Action = AddAction | { passkey: 'remove'; id: number };
-const card = (title: string, why: string, undo: string): Shows =>
-  ({ title, why, undo, options: [], evidence: [], risk: [], cost: null, links: [], githubReviewNeeded: false });
+const card = (passkeyChange: Action['passkey'], title: string, why: string, undo: string): Shows =>
+  ({ title, why, undo, options: [], evidence: [], risk: [], cost: null, links: [], githubReviewNeeded: false, repo: null, pr: null, passkeyChange });
 // Control characters, and the ones that reorder text, which could make a card's title read as another name.
 const BAD_CHARS = /[\p{Cc}؜‎‏‪-‮⁦-⁩]/u;
 
@@ -183,7 +183,7 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
         counter: c.counter, session: sessionId!, expiresAt: new Date(clock.now() + PENDING_PASSKEY_MS).toISOString() };
       return tx(db, () => {
         for (const { id, act } of cards()) if (act.passkey === 'add' && act.session === sessionId) decisions.close(id, 'a newer passkey from the same session');
-        return { decisionId: decisions.open({ kind: 'passkey_change', taskId: null, head: null, action, shows: card(`Add the passkey ${name}`,
+        return { decisionId: decisions.open({ kind: 'passkey_change', taskId: null, head: null, action, shows: card('add', `Add the passkey ${name}`,
           `Approve only if you made this passkey yourself, just now, on the Passkeys page. It will sign in and approve like your others. It waits ${minutes(PENDING_PASSKEY_MS)} for your Face ID, then it is dropped.`,
           'Remove it on the Passkeys page, with Face ID') }) };
       });
@@ -194,7 +194,7 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
       if (!key) throw new NotFoundError('no such passkey');
       if (activeCount() <= 1) throw new BadRequestError(LAST);
       return { decisionId: decisions.open({ kind: 'passkey_change', taskId: null, head: null, action: { passkey: 'remove', id } satisfies Action,
-        shows: card(`Remove the passkey ${key.name}`, 'It will no longer sign in or approve, and its sessions end. Removing one needs Face ID.',
+        shows: card('remove', `Remove the passkey ${key.name}`, 'It will no longer sign in or approve, and its sessions end. Removing one needs Face ID.',
           'Add a new passkey on that device, with Face ID') }) };
     },
     byCredential: (id) => (byCredential.get(id) as unknown as PasskeyRow | undefined) ?? null,

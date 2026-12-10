@@ -174,7 +174,7 @@ test('a passkey made while signed in waits, inactive, on a Face ID card that nam
   const row = w.decisions.get(decisionId)!;
   const card = w.decisions.card(row);
   assert.equal(row.kind, 'passkey_change');
-  assert.equal(card.title, 'Add the passkey Tablet');
+  assert.deepEqual({ title: card.title, passkeyChange: card.passkeyChange, repo: card.repo, pr: card.pr }, { title: 'Add the passkey Tablet', passkeyChange: 'add', repo: null, pr: null });
   assert.ok(card.why.includes(`${PENDING_PASSKEY_MS / 60_000} minutes`));
   assert.deepEqual(ids(), [w.phone.id], 'nothing is active before Face ID');
   await w.faceId(decisionId);
@@ -283,6 +283,8 @@ test('removing a passkey needs Face ID, then it is revoked: it cannot sign in, a
   const second = await w.addWithLink(tablet, 'Tablet');
   const tabletSession = await w.signIn(tablet);
   const { decisionId } = w.passkeys.openRemoval(second.id);
+  const card = w.decisions.card(w.decisions.get(decisionId)!);
+  assert.deepEqual({ title: card.title, passkeyChange: card.passkeyChange }, { title: 'Remove the passkey Tablet', passkeyChange: 'remove' });
   assert.deepEqual(ids(), [w.phone.id, second.id], 'nothing changes before Face ID');
   await w.faceId(decisionId);
   assert.ok(w.passkeys.list().every((p) => p.id !== second.id));
