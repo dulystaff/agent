@@ -78,9 +78,22 @@ it('reloads Today and publishes reset when the stream comes back', async () => {
   grabApp().subscribe((e) => seen.push(e.type));
   act(() => grabApp().setStream('down'));
   expect(grabApp().stream).toBe('down');
+  await waitFor(() => expect(todayCalls(api)).toBe(2)); // the load as it went down
   act(() => grabApp().setStream('open'));
-  await waitFor(() => expect(todayCalls(api)).toBe(2));
+  await waitFor(() => expect(todayCalls(api)).toBe(3)); // and the load as it came back
   expect(seen).toContain('reset');
+});
+it('reloads Today once when the stream goes down, so an ended session or Access login shows, and not again while it stays down', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const { api } = renderWithApp(<Probe />);
+  await screen.findByText(/paused=false/);
+  act(() => grabApp().setStream('down'));
+  act(() => grabApp().setStream('down')); // the browser reports each failed retry
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(todayCalls(api)).toBe(2);
+  act(() => grabApp().setStream('down'));
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(todayCalls(api)).toBe(2);
 });
 it('keeps the error kind when Today fails', async () => {
   renderWithApp(<Probe />, { api: fakeApi({ today: () => Promise.reject(new ApiError('signed-out', 401)) }) });
@@ -107,6 +120,8 @@ it('reloads Today once when the stream comes back, and not again after the delay
   await screen.findByText(/paused=false/);
   act(() => grabApp().setStream('down'));
   act(() => grabApp().setStream('open'));
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(todayCalls(api)).toBe(2); // the load on mount, and one for the drop and the return together
   await act(() => vi.advanceTimersByTimeAsync(300));
   expect(todayCalls(api)).toBe(2);
 });

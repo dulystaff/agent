@@ -37,10 +37,12 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
   }, [today]);
   const locked = readOnly || today?.state.lockedDown; // locked down: the same data, nothing to press
   if (locked && stopping) setStopping(undefined); // a sheet open at lock down closes before anything is drawn, and stays closed on release
+  const Heading = locked ? 'h2' : 'h1';
 
   if (!today) {
     return (
       <main className="page">
+        <Heading>Today</Heading>
         {error
           ? <p className="note" role="alert">Could not load Today. <button type="button" className="btn" onClick={() => void reloadToday()}>Try again</button></p>
           : <p className="calm" role="status">Loading Today.</p>}
@@ -60,7 +62,6 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
   }
   const halted = haltedWord(state);
   const reversed = doneToday.filter((r) => r.reverted).length;
-  const Heading = locked ? 'h2' : 'h1';
 
   return (
     <main className="page has-rail">
