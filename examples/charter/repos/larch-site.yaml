@@ -1,0 +1,9 @@
+# repos/larch-site.yaml
+#
+# HARD FILE. Policy for one repo: what Otto may do there. Fictional example; field names are provisional.
+# How to test and build the repo is not here. That is the repo's own .dulystaff/repo.yaml,
+# which holds commands and paths only, never policy.
+
+repo: larch-studio/larch-site           # owner/name on GitHub
+merge: do                               # on passing evidence; set to "ask" to approve every merge yourself, with Face ID.
+                                        # The merge mode is set here and nowhere else.

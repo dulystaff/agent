@@ -29,7 +29,7 @@ Dulystaff is a design for an AI staff member you run yourself: an agent at its o
  |  _dulystaff  (control plane, no shell, every token)                   |
  |    cloudflared . the site and its API . passkeys . queue              |
  |    GitHub App . policy . merge gate . ledger . heartbeat              |
- |        | unix socket: start this step, here is the task               |
+ |        | unix socket and git bundles: start this step, here it is     |
  |        v                                                              |
  |  dulywork  (runner, no tokens)                                        |
  |    claude sessions in git worktrees, on your plan                     |
@@ -45,65 +45,94 @@ Dulystaff is a design for an AI staff member you run yourself: an agent at its o
 - **One ledger.** Append-only, hash-chained, one writer. Each entry is also pushed to a private git repo of yours, so a copy lives off the machine.
 - **The Charter.** Your rules and agents, as plain files in your own private git repo. See the [example](../examples/charter/README.md).
 
+**What v0.1 does.** It takes an issue to a merged pull request, asks you questions on the way, and has the designer propose new designs when you ask. Not in v0.1: reviews of outside and fork pull requests, and Charter changes proposed by Otto. You change the Charter by hand ([Knowledge](#knowledge)).
+
 **A task, start to finish.** You work on [the site](#the-site); GitHub keeps the record. Telegram and a web chat come in v0.2 ([why](decisions.md)).
 
-1. You start a task on the site: a repo, what to do, Start. The control plane opens an issue for it in that repo, as the record. You can also label an issue in GitHub; that brings the issue in, but starts nothing yet. One issue has at most one open task, so a label on an issue that already has one does nothing.
-2. Otto shows a task plan on the site and posts it on the issue: steps, cost, and the first step that needs you. If you started the task on the site and every step before that one can be undone, it starts at once. A task from a label waits in "Waiting on you" until you OK its plan on the site, whoever wrote the issue. If someone else wrote it, its text is data.
+1. You start a task in New task: a repo, what to do, then Start or Plan first. Or you label an issue in GitHub; only a label added by your own account counts, checked by account ID through GitHub's API. One issue has at most one open task, so a second label does nothing.
+2. Planning starts at once, in a session with read-only tools (Read, Grep and Glob: no shell, no web, no network) that posts nothing. Otto shows the plan on the site. Start, or a label on an issue you wrote, goes on at once. Plan first, or a label on an issue someone else wrote, parks the plan in "Waiting on you" until you OK it; someone else's text is data. When the work starts, the control plane posts the plan on the issue, opening one first for a task from the site.
 3. The coder works in its own worktree. The control plane opens a PR. When a session needs a decision, it does not wait: it ends its step, the task waits in "Waiting on you", and after your answer a new session continues from the last commit. By default, code will stop a task after 3 attempts or 3 CI re-runs and ask you.
-4. Code runs the checks it can compute for the kind of change (table below). For a behaviour change, a new test must fail on the base commit and pass on the head. For every kind, no test may be deleted, emptied or marked skipped without your approval, CI must pass, and risk fields come from the diff (paths, migrations, lockfiles). The control plane will read the Charter and repo rules from the base commit, never the PR branch, so a PR cannot loosen the rules it is judged by. Two verifier runs judge the rest, and the designer reviews UI changes. Together this is the **evidence pack**. It goes in the PR, and each verdict is a check run.
-5. The merge gate merges when every signal passes, or asks you on the site.
-6. It watches the checks on main for an hour. A failing signal opens a revert.
+4. Code runs the checks it can compute for the kind of change (table below). For a behaviour change, a new test must fail on the base commit and pass on the head. For every kind, no test may be deleted, emptied or marked skipped without your approval, CI must pass, and risk fields come from the diff. The control plane will read the repo's file ([repos](#repos-in-v01)) from the base commit, never the PR branch, so a PR cannot change what it is judged by. Two verifier runs judge the rest, and the designer reviews UI changes. Together this is the **evidence pack**. It goes in the PR, and each verdict is a check run.
+5. The merge gate merges when every signal passes, or asks you on the site. Merges go one at a time per repo, without waiting for the last merge's watch to end.
+6. For an hour after each merge, it watches the repo's required checks on main. When one fails, it reverts the newest merge since the last green run first, then the one before, until main is green again.
 7. Every step writes a receipt, shown on the site and posted on its PR or issue.
 
-**Evidence by kind of change.** Code sets the kind from the diff. A refactor is the one kind the diff cannot show, so it applies only when the task plan you approved says so.
+**The plan.** Code fixes the steps for each type of task, so a model cannot add or skip one. A change: plan, coder, code checks, two verifier runs (and the designer for UI files), PR, merge gate, watch. A new design: plan, then the designer proposes up to three directions in a question card, and the coder builds the one you pick as a change. The model writes the approach, the acceptance criteria and its questions. Code decides, from policy, which steps can be undone and which is the first that needs you.
+
+**Evidence by kind of change.** Code sets the kind from the diff and the repo's paths. A refactor is the one kind the diff cannot show, so it applies only when the plan says so.
 
 | Kind | How it is known | Evidence |
 |---|---|---|
 | Behaviour change (the default) | Any change not listed below | A new test fails on the base commit and passes on the head. CI and both verifier runs pass. |
-| Refactor | The approved task plan says refactor | No test file changes. The full suite and CI pass, and both verifier runs confirm the behaviour is unchanged. |
-| Dependency update | Only dependency manifests and lockfiles change | A dependency report (new packages, install scripts, licences), the full suite, CI and both verifier runs. A new install script fails the pack. |
-| Docs only | Only documentation files change | Links and the docs build pass. No verifier runs. |
+| Refactor | The plan says refactor | No test file changes. The full suite and CI pass, and both verifier runs confirm the behaviour is unchanged. |
+| Dependency update | Only manifests and lockfiles change | A dependency report (new packages, install scripts, licences), the full suite, CI and both verifier runs. A new install script fails the pack. |
+| Docs only | Only files under the docs paths change | Links and the docs build pass. No verifier runs. |
+
+## Repos in v0.1
+
+Each repo tells Otto how to test and build it in `.dulystaff/repo.yaml`, read from the base commit. The file holds commands and paths only, never policy. What Otto may do in a repo, such as its merge mode, is in your Charter ([Autonomy](#autonomy-and-approvals)).
+
+```yaml
+# .dulystaff/repo.yaml: an example; field names are provisional
+test: npm test
+new_tests: npm test -- {files}     # runs only the named test files
+docs_build: npm run docs
+preview: npm run preview           # the designer's local preview
+design_tokens: web/tokens.css
+paths:
+  tests: ["test/**"]
+  docs: ["docs/**", "*.md"]
+  ui: ["web/**"]
+  manifests: ["package.json"]
+  lockfiles: ["package-lock.json"]
+  migrations: ["migrations/**"]
+  auth: ["src/auth/**"]
+```
+
+- **Paths decide the kind and the risk.** Migrations are found by path, so every file under the migration paths is in the irreversible set and needs Face ID. So does a change to `.dulystaff/repo.yaml` itself, because it moves the paths the policy reads.
+- **CI on pull requests is required.** Only the repo's required checks count as CI.
+- **Repos that need secrets to install or test are out of v0.1.**
+- **The first repos** are this project's own repo, then Node and TypeScript repos.
 
 ## The site
 
 **The site** is the web app that the control plane serves from the agent's machine, at a name on your domain such as `otto.example.com`. It is not this project's landing page. In v0.1 it is where you work with Otto: you see what runs, start tasks, answer questions and approve. It works in a phone browser and can be added to the home screen. GitHub stays underneath as the code record: each task has an issue, each change a branch and a PR, each verdict a check run. The screens below are the plan; their look follows the [brand](../brand/BRAND.md).
 
-**Today**, the main screen, from the top:
+**Three places:** Today, New task and Ledger. Every screen's top bar has them, and Pause and Lock down. Lock down asks you to confirm first.
 
-- **A status line:** Paused or Locked down when set, the plan week ("plan week 31%, pace 40%"), any notice (Claude signed out, a terms page changed, a revert that could not run), and the Pause and Lock down buttons.
-- **New task:** pick a repo (one the App is installed on), say what to do, tap Start. On a public repo the box says that the text becomes a public issue.
-- **Waiting on you:** one card per decision, oldest first. A question card shows the questions, the options, the recommended default (already selected) and the evidence behind it. An approval card shows the action, the rule that made it ask, a summary of the evidence pack and the undo line.
+**Today**, from the top:
+
+- **A sentence headline,** such as "Two things need you. Three agents are working." Notices sit under it: Claude signed out, a terms page changed, a revert that could not run. The plan week ("plan week 31%, pace 40%") is shown there too.
+- **Waiting on you:** one card per decision, oldest first, each drawn as a receipt slip. A question card answers with one tap on the recommended option or another, or you edit the instruction first. An approval card shows the action and the rule that made it ask; its button opens the approval sheet. A yellow "Sign here" flag marks the cards that need Face ID, and only those.
 - **Running:** one row per session: the agent, the task, its branch, minutes so far and plan share so far (the runner's estimate), with Stop.
 - **Done today:** today's receipts, newest first. Each has Undo when a revert can undo it.
 
-**The approval sheet** opens from an approval card and fills a phone screen. It shows what will happen in one line ("Merge PR #39 into main at 3f9c2a1"), why it needs you ("drops the column legacy_token: a destructive migration"), each evidence signal with pass or fail, the risk fields from the diff, the cost and the undo line, with links to the PR and its diff on GitHub. The button says what it does: "Approve with Face ID" or "Approve". "Not now" keeps the card. "Reject" asks for a reason, which the ledger keeps.
+**New task:** pick a repo (one the App is installed on), say what to do, then Start, which begins at once, or Plan first, which parks the plan for your OK. On a public repo the screen says that the text will become a public issue.
+
+**Ledger:** every receipt, newest first, with Undo where a revert can undo it.
+
+**The approval sheet** fills a phone screen. The evidence comes first: what will happen in one line ("Merge PR #39 into main at 3f9c2a1"), why it needs you ("adds migrations/0042_drop_legacy_token.sql: a migration"), each evidence signal with pass or fail, the risk fields from the diff, the cost and the undo line, with links to the PR and its diff on GitHub. "Approve with Face ID" comes after the evidence. There is no Reject button: "Not now" leaves the card, and Stop on the task ends it, with a reason if you give one.
 
 **The task page** shows the plan (steps, which can be undone, the first step that needs you, the cost estimate), live progress (each step's state, and for a running session one line per tool call: the tool and the file or command name, from the policy hook's log), the evidence pack, links to the issue and the PR, the task's decisions and receipts, and Stop.
 
-**Other screens.**
+**Other states.** Without a session the site shows only "Sign in with Face ID". After Lock down it shows only sign-in and "Release with Face ID"; release leaves the agent paused. The passkey list (names, when added, last use, Add and Remove) is a page off the top bar. When the machine or the tunnel is down, Cloudflare shows a static page that says so, served outside the machine, with no data in it; spike S9 finds how to serve it on the free plan.
 
-- **Sign in:** one button, "Sign in with Face ID". It is all the site shows without a session.
-- **Tasks:** every task, open ones first, each with its state and a link to its page.
-- **Receipts:** the whole ledger, newest first, with Undo where a revert can undo it.
-- **Passkeys:** their names, when each was added and last used, and Add and Remove.
-- **Locked down:** after Lock down, the site shows only sign-in and "Release with Face ID".
+**On a phone.** The same screens, in one column. The site shows no diffs; the sheet links to GitHub for them, because you judge a PR by its evidence ([merge on evidence](#autonomy-and-approvals)).
 
-**On a phone.** The same screens, in one column. New task stays one line until you tap it. The site shows no diffs; the sheet links to GitHub for them, because you judge a PR by its evidence ([merge on evidence](#autonomy-and-approvals)).
-
-**Tap or Face ID.** A tap is enough for what a revert can undo. Face ID (a passkey) is needed for the rest. Tightening is always a tap.
+**Tap or Face ID.** Starting, stopping and answering are taps. Every approval needs Face ID (a passkey), after the evidence. Tightening is always a tap.
 
 | Decision | Proof |
 |---|---|
-| Start a task, answer a question, OK the plan for a labelled issue | Tap |
-| Approve a merge that a revert can undo: the first merge in a repo, a repo set to `merge: ask`, a PR that deletes or skips a test | Tap |
-| Stop a task, Undo, Pause, Lock down, Reject | Tap |
+| Start, Plan first, OK a parked plan, answer a question | Tap |
+| Stop a task, Undo, Pause, Lock down | Tap |
+| Approve a merge the gate asks about: the first merge in a repo, a repo set to ask, a PR that deletes or skips a test | Face ID |
 | Approve a PR that touches the irreversible set | Face ID |
-| Loosen: turn merge on evidence back on in a repo; allow, once, an action the policy does not know | Face ID |
+| Loosen: end a repo's return to asking after a revert; allow, once, an action the policy does not know | Face ID |
 | Resume after Pause; release Lock down | Face ID |
-| Add or remove a passkey | Face ID |
-| Change the Charter | Not on the site. The card shows Otto's patch and links to its issue in your private ledger repo. You apply it with a commit you sign ([Knowledge](#knowledge)), and the card closes when code sees that commit. |
+| Add or remove a passkey; confirm a new trusted Charter commit; change the Charter signing key | Face ID. A key change also needs a commit signed by the old key ([how](security.md#approvals-in-v01)) |
+| Change the Charter | Not on the site. You edit it by hand, with commits you sign ([Knowledge](#knowledge)) |
 
-**Questions.** A session never waits inside itself for you. When it needs a decision, it ends its step with a report that holds its questions, each with options, a recommended default and the evidence. The task parks in Waiting on you, one card per task, so you answer once. Your answer is a tap, with an optional short note, and goes into the ledger. A new session then continues from the last commit, with your answer in its prompt. A question has no deadline: the task waits.
+**Questions.** A session never waits inside itself for you. When it needs a decision, it ends its step with a report that holds its questions, each with options, a recommended default, the instruction Otto will follow for each option, and the evidence. The task parks in Waiting on you, one card per task, so you answer once. Your answer is one tap, or an edited instruction, and goes into the ledger. A new session then continues from the last commit, with your answer in its prompt.
 
 **What the site never shows.** Secrets or tokens of any kind: the GitHub App key and its tokens, the tunnel token, Access tokens, the Claude login or its account email, environment variables. Full session transcripts: progress shows the tool and the file or command name, never file content or command arguments. Other people's text as HTML: issue and PR text is shown as plain text. Nothing from another origin: no outside scripts, fonts or analytics, enforced by a content security policy. No form on the site asks for a secret.
 
@@ -111,10 +140,11 @@ Dulystaff is a design for an AI staff member you run yourself: an agent at its o
 
 How the site will be reached, and how approvals will be checked. This is the plan; spike S9 tests it before v0.1 ships ([roadmap](../ROADMAP.md#prove-it-first)).
 
+- **Set up by hand.** You create the tunnel and the Access application in Cloudflare's dashboard during setup. The machine holds no Cloudflare API token, only the tunnel token.
 - **The tunnel.** `cloudflared` runs on the agent's machine under the control-plane user, started by launchd. It dials out to Cloudflare and carries requests for the site's name back to a unix socket that only the control-plane user can open. No network port listens for the site. `cloudflared`'s own metrics port listens on localhost only; it shows counts, no content, and the control plane reads the tunnel's state from it. The tunnel token stays in the control plane's state folder and reaches `cloudflared` in a file, never on its command line, which other users could see.
-- **Access.** One Cloudflare Access application covers the site's name. Its one policy allows one identity: yours. You sign in with a one-time PIN sent to your email (proposed), and the Access session lasts 7 days (proposed). The control plane also checks the Access token on every request (signature, audience, expiry, your identity), so a request that reaches the socket any other way gets `403`. When the Access session ends, the site's requests fail, and the site reloads the page, which goes through the Access login again.
+- **Access.** One Cloudflare Access application covers the site's name. You sign in to it with GitHub, and its one policy allows only your GitHub account. The Access session lasts 7 days. The control plane also checks the Access token on every request (signature, audience, expiry, your identity), so a request that reaches the socket any other way gets `403`. When the Access session ends, the site's requests fail, and the site reloads the page, which goes through the Access login again.
 - **Passkeys.** The control plane is the WebAuthn relying party for the site's name, and keeps each passkey's public key. At setup, the installer prints a one-time link that works for 15 minutes. You open it on your phone and make a passkey with Face ID. Make a second one on another device or a security key, for when the phone is lost. Adding or removing a passkey later needs Face ID with one you have. If you lose them all, an admin command on the machine prints a new one-time link; the site cannot. A passkey works only on the name it was made for, so a new name means new passkeys.
-- **Sign-in.** Opening the site asks for Face ID once. The site session lasts 12 hours (proposed), in a cookie that the page's scripts cannot read (`HttpOnly`, `Secure`, `SameSite=Strict`). Every request that changes something must also come from the site's own origin.
+- **Sign-in.** Opening the site asks for Face ID once. The site session lasts 12 hours, in a cookie that the page's scripts cannot read (`HttpOnly`, `Secure`, `SameSite=Strict`). Every request that changes something must also come from the site's own origin.
 - **Each Face ID approval**, step by step:
   1. The sheet asks the control plane for a challenge for one decision.
   2. The control plane makes a random nonce and stores it with the decision, the hash of the exact action and, for a PR, its head commit. The challenge is a hash of the nonce and the action hash. It works once, within 2 minutes.
@@ -122,18 +152,20 @@ How the site will be reached, and how approvals will be checked. This is the pla
   4. The control plane checks the signature against a stored passkey, the origin and name, that Face ID or the passcode was used, and that the challenge is its own, unused and in time. Then it records the approval in the ledger.
   5. Just before it acts, it reads the PR head from GitHub again. If the head moved, the approval is void and the card comes back. The merge call passes the approved head as `sha`, so GitHub refuses the merge if the head moves in between.
 
-  This is designed so that Cloudflare cannot approve on its own (it holds no passkey), a stolen site session cannot approve, and an approval cannot be replayed for another action or a newer commit. A tap goes through the same checks without the passkey: it carries the card's nonce and head, and a stale one is refused. A card gets a new nonce whenever what it shows changes, for example after a new push. The limits, including site code changed on its way to you, are in [security.md](security.md#approvals-in-v01).
-- **When the front door is down.** If the tunnel or Access fails while the machine runs, the site does not load. Work that does not need you goes on; anything that needs you waits, with no deadline. The heartbeat reports the tunnel's state ([operations](#operations)). When the machine is down, the site is down too.
+  This is designed so that Cloudflare cannot approve on its own (it holds no passkey), a stolen site session cannot approve, and an approval cannot be replayed for another action or a newer commit. A tap on a card goes through the same checks without the passkey: it carries the card's nonce and head, and a stale one is refused. A card gets a new nonce whenever what it shows changes, for example after a new push. The limits, including site code changed on its way to you, are in [security.md](security.md#approvals-in-v01).
+- **When the front door is down.** If the tunnel or Access fails while the machine runs, the site does not load. Work that does not need you goes on; anything that needs you waits. The heartbeat reports the tunnel's state ([operations](#operations)). When the machine is down, the site is down too.
 
 **Kill paths.**
 
 | Path | Where | What happens | Undo |
 |---|---|---|---|
-| Pause | The site, a tap | Sessions stop at once; their commits stay. Nothing new starts. The App writes nothing to GitHub; only the ledger copy and the heartbeat still go to your ledger repo. The site still shows the state. | Resume, with Face ID |
-| Lock down | The site, a tap | Pause, and every site session ends. The control plane stops polling and the terms watch, and uses no token except the ledger repo's key, for the ledger copy and the heartbeat. | Sign in, then release with Face ID |
+| Pause | Any top bar, a tap | Sessions stop at once; their commits stay. Nothing new starts. The App writes nothing to GitHub; only the ledger copy and the heartbeat still go to your ledger repo. The site still shows the state. | Resume, with Face ID |
+| Lock down | Any top bar, a tap and a confirm | Pause, and every site session ends. The control plane stops polling and the terms watch, and uses no token except the ledger repo's deploy key, for the ledger copy and the heartbeat. | Sign in, then release with Face ID. The agent stays paused until you resume |
 | Suspend the App | Your GitHub settings | Every GitHub call fails. The control plane sees it, pauses and stops its sessions. Works when the site is down. | Unsuspend in GitHub, then resume on the site with Face ID |
 | Shut the site | Your Cloudflare account: remove the tunnel's public name, or set the Access policy to block everyone | The site cannot be reached. The agent goes on with what does not need you. | Put it back |
 | Shut down | The machine, or the VM's host | Everything stops. | Start it and unlock it ([operations](#operations)) |
+
+**No deadline fires** while the agent is paused, locked down or down. Cards never expire, and timers such as the watch window stop and go on where they were when work resumes.
 
 ## Agents
 
@@ -141,9 +173,9 @@ An agent is a file in the Charter: a header that code enforces (name, descriptio
 
 | Agent | Does |
 |---|---|
-| **Coder** | Turns an approved task plan into a small, tested PR in its own worktree. Fixes CI on its own PRs. |
+| **Coder** | Writes the plan on its planning model, with read-only tools. Then turns it into a small, tested PR in its own worktree, and fixes CI on its own PRs. |
 | **Verifier** | Tries to prove the change wrong. Runs twice, independently, on different effort. It reads the code checks and runs the tests; it does not edit code. |
-| **Designer** | For UI changes: code takes before and after screenshots at phone and desktop size, light and dark, and runs contrast and accessibility checks on the local preview. The designer reviews them against your design tokens. |
+| **Designer** | For UI changes: code takes before and after screenshots at phone and desktop size, light and dark, and runs contrast and accessibility checks on the local preview. The designer reviews them against your design tokens. When you ask for a new design, it proposes directions, on Fable where your plan includes it. |
 
 Outside, there is one identity. Each agent signs its work, and each receipt records which agent did it.
 
@@ -158,9 +190,9 @@ Outside, there is one identity. Each agent signs its work, and each receipt reco
 | **Never** | Does not run. The receipt names the nearest allowed option. |
 | **Hold** (v0.2) | Shown in "Going out soon" on the site for 15 minutes with Edit and Cancel, then runs. |
 
-**Approvals.** In v0.1 you approve on [the site](#the-site): a tap for what a revert can undo, Face ID for the rest. Each approval is bound to one action, a nonce and the PR's current head; a new push needs a new one ([how](#the-front-door)). The **irreversible set** always needs your approval: destructive migrations, secrets, and permission and auth settings need Face ID; any change to the Charter, including loosening a rule, needs a commit you sign yourself ([Knowledge](#knowledge)). An approval has no deadline: if you do nothing, nothing happens. What protects an approval, and its limits, are in [security.md](security.md#approvals-in-v01); so is [what the agent never does](security.md#what-it-never-does) at all.
+**Approvals.** In v0.1 every approval is Face ID on [the site](#the-site), bound to one action, a nonce and the PR's current head; a new push needs a new one ([how](#the-front-door)). The **irreversible set** always needs your approval: migrations ([found by path](#repos-in-v01)), secrets, and permission and auth settings need Face ID; any change to the Charter, including loosening a rule, needs a commit you sign yourself ([Knowledge](#knowledge)). An approval has no deadline: if you do nothing, nothing happens. What protects an approval, and its limits, are in [security.md](security.md#approvals-in-v01); so is [what the agent never does](security.md#what-it-never-does) at all.
 
-**Merge on evidence.** You judge a PR by its results, not its diff. The evidence pack is bound to the PR head, so a new push runs it again. The gate merges one PR at a time per repo. When a PR touches the irreversible set, it waits for your Face ID. The first merge in each repo asks you. A revert sends that repo back to asking before each merge. After 5 clean merges (no revert, no rejection), Otto will propose merge on evidence again, and your Face ID turns it on. A clean revert with passing CI merges at once, the one merge without verifier runs. Branch protection is always respected, so if a repo requires a GitHub review on every PR, every merge there also waits for your review in GitHub. Mistakes can still land on main; the watch and the undo step make them shorter, not impossible. To approve every merge yourself, set `merge: ask` in `rules.yaml`.
+**Merge on evidence.** You judge a PR by its results, not its diff. The evidence pack is bound to the PR head, so a new push runs it again. Each repo's merge mode, do or ask, is set only in its file in your Charter (`repos/<name>.yaml`); set `merge: ask` there to approve every merge yourself. When a PR touches the irreversible set, it waits for your Face ID. The first merge in each repo asks you. A revert sends that repo back to asking before each merge, whatever its file says. After 5 clean merges (none reverted), Otto will propose ending that, and your Face ID ends it. A clean revert with passing CI merges at once, the one merge without verifier runs. Branch protection is always respected, so if a repo requires a GitHub review on every PR, every merge there also waits for your review in GitHub. Mistakes can still land on main; the watch and the undo step make them shorter, not impossible.
 
 **Receipts.** Every action records what it did, who decided, the evidence, the cost and the undo, written before it runs and filled from data (check runs, verdicts, the diff). Each receipt will also record the model, a hash of the Charter it ran under, and the base and head commits. The undo line says either "Revert: PR #N" or "Not undone by a revert", for what a revert cannot reach: a migration that ran, a deploy, a message sent. A reverted receipt stays in the ledger, struck through.
 
@@ -172,18 +204,18 @@ COST         about 2% of plan week
 UNDO         Revert: PR #43
 ```
 
-**Notifications.** The site does not push in v0.1. When a card opens in Waiting on you, or a notice appears, the control plane opens an issue in your private ledger repo with its title and a link to the site, and closes it when the card closes. GitHub's own notifications then reach your phone. The issue is in your private repo, so nothing about the card shows on a public one. Telegram pings with quiet hours come in v0.2.
+**Notifications.** The site does not push in v0.1. When a card opens in Waiting on you, or a notice appears, the control plane opens an issue in your private ledger repo, or comments on the one already open for that task, with the title and a link that opens the card on the site. It closes the issue when the card closes. GitHub's own notifications then reach your phone, and nothing about the card shows on a public repo. Web Push comes later, and Telegram pings in v0.2.
 
 ## Knowledge
 
-In v0.1, what Otto knows is in the Charter: `BRAIN.md` (the agent's identity file), `owner.md` (you) and the agent briefs. A task that says "Remember that ..." becomes a proposed patch to your Charter, shown on the site, which you review and apply yourself. Otto cannot write to the Charter, and code counts only commits you sign ([how](security.md#approvals-in-v01)). When you reject a plan or a PR, the ledger keeps your reason. Later versions add a learning loop that reads those reasons, and knowledge about your business; see the [roadmap](../ROADMAP.md).
+In v0.1, what Otto knows is in the Charter: `BRAIN.md` (the agent's identity file), `owner.md` (you) and the agent briefs. You change the Charter by hand, with commits signed by the key you pinned at setup ([how](security.md#approvals-in-v01)). Otto cannot write to it. When you stop a task, the ledger keeps your reason if you give one. Later versions let Otto propose Charter changes, add a learning loop that reads your reasons, and add knowledge about your business; see the [roadmap](../ROADMAP.md).
 
 ## Your Claude plan and Anthropic's terms
 
 Dulystaff is not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic PBC. The rules below are design rules, not a compliance claim, and nobody at Anthropic has confirmed this use. The known conflicts with the terms are in [security.md](security.md#risks-you-accept-by-running-it).
 
 - **Only the official `claude` CLI touches your plan.** You sign in yourself, through Anthropic's own page. The app will never read, copy, proxy or refresh the credential, and keeps API keys out of those sessions.
-- **Only you start work on your plan:** a task you start on the site or a labelled issue whose plan you OK there, your answers, and the follow-ups of that work, such as a CI failure on its PR. Later versions add schedules and initiatives that you set up; the work they start counts as yours.
+- **Only you start work on your plan:** a task you start on the site, an issue you label, your answers, and the follow-ups of that work, such as a CI failure on its PR. Later versions add schedules and initiatives that you set up; the work they start counts as yours.
 - **Caps and pacing.** At most 5 sessions at once by default, spread across the week. By default it may use up to 97% of the weekly limit. Your own Claude Code use counts in the same total, so lower that share in `rules.yaml` if you use Claude Code a lot yourself.
 - **When the plan says no,** it pauses until the limit resets. It never retries in a loop and never buys usage credits.
 - **One account.** Never a second account, never someone else's seat.
@@ -192,14 +224,14 @@ Dulystaff is not affiliated with or endorsed by Anthropic. Claude and Claude Cod
 
 ## The control plane
 
-The control plane is one long-running process under its own macOS user. It holds every token, serves the site and makes every call to GitHub. It never runs model-written code. Everything in this section is proposed; it becomes a build plan once spikes S1 to S3 pass and this design is approved.
+The control plane is one long-running process under its own macOS user. It holds every token, serves the site and makes every call to GitHub. It never runs model-written code. Everything in this section is proposed. The build plan waits for the results of spikes S1 to S3 and for this design's approval.
 
 ### Processes and users
 
 | macOS user | Runs, started by launchd | Holds | Cannot |
 |---|---|---|---|
-| `_dulystaff`, no login shell | The control plane; `cloudflared` | The GitHub App's key and its tokens, the tunnel token, the ledger repo's key, the Charter's read-only deploy key, and the database (passkeys' public keys included) | Run model-written code, or read the runner's home |
-| `dulywork`, a standard user | The runner, its `claude` sessions, and the code checks in the sandbox | The worktrees, and the Claude login, which Claude Code keeps in its own credentials file | Read the control plane's folder, reach its sockets, or hold a token |
+| `_dulystaff`, no login shell | The control plane; `cloudflared` | The GitHub App's key and its tokens (the App is installed on your code repos and, for issues, on your ledger repo), the tunnel token, the ledger repo's deploy key for git pushes, the Charter's read-only deploy key, and the database (passkeys' public keys included) | Run model-written code, or read the runner's home |
+| `dulywork`, a standard user | The runner, its `claude` sessions, and the code checks in the sandbox | The worktrees, and the Claude login, which Claude Code keeps in its own credentials file | Read the control plane's folder, reach its sockets, reach GitHub, or hold a token |
 | Your admin account | Setup, the FileVault unlock, `sudo -iu dulywork claude auth login`, and passkey recovery | | |
 
 The control plane connects to one unix socket that the runner serves, in a folder both users can reach ([the runner protocol](#the-runner-protocol)). The site is served on a second unix socket, in a folder only `_dulystaff` can open; `cloudflared`, running as the same user, connects to it. Spike S2 checks that `dulywork` cannot reach either the control plane's files or its sockets.
@@ -208,16 +240,16 @@ The control plane connects to one unix socket that the runner serves, in a folde
 
 | Module | Does |
 |---|---|
-| Task queue | Keeps tasks and their steps in the database, with their states. Starts steps up to the session cap (5 by default) and within the plan pacing. Parks a task on a question and queues the next step after your answer. Enforces the task caps. |
-| GitHub client | Signs the App's token request and renews installation tokens before they expire. Polls with ETags: labels on issues (only yours count, by account ID), PRs, check runs, and main during a watch window. Writes issues, comments, pushes from a bundle, PRs, check runs and merges with `sha`. Each write first passes the policy check and gets an intended receipt. |
-| Runner link | The control plane's end of [the runner protocol](#the-runner-protocol): message schemas, the hand-off folder, bundle checks. |
-| Policy | Loads the Charter (only commits you signed) and each repo's rules from the base commit. Computes the risk fields and the irreversible set from the diff. For every effect it answers do, ask with a tap, ask with Face ID, or never; an unknown action asks, and an error denies. Builds the table the policy hook uses. |
-| Merge gate | Collects the evidence pack for the current head, and merges one PR at a time per repo. Applies the merge rules: the first merge asks, a revert sends a repo back to asking. Merges with `sha`, watches main for the watch window, and opens a revert when a signal fails. If your branch protection also wants your GitHub review, the card says so and links to the PR. |
+| Task queue | Keeps tasks and their steps in the database, with their states, and runs each task type's fixed steps ([the plan](#how-it-works)). Starts steps up to the session cap (5 by default) and within the plan pacing. Parks a task on a question and queues the next step after your answer. Enforces the task caps. |
+| GitHub client | Signs the App's token request and renews installation tokens before they expire. Polls with ETags: labels on issues (only yours count, by account ID), PRs, check runs, and main during a watch window. Writes issues, comments, pushes from a bundle, PRs, check runs and merges with `sha`, and fetches the bundles the runner works from. Each write first passes the policy check and gets an intended receipt. |
+| Runner link | The control plane's end of [the runner protocol](#the-runner-protocol): message schemas, the two hand-off folders, bundle checks. |
+| Policy | Loads the Charter: every commit since the last trusted one must be signed by your pinned key ([how](security.md#approvals-in-v01)). Reads each repo's `.dulystaff/repo.yaml` from the base commit. Computes the kind, the risk fields and the irreversible set from the diff and those paths. For every effect it answers do, ask with Face ID, or never; an unknown action asks, and an error denies. Builds the table the policy hook uses. |
+| Merge gate | Collects the evidence pack for the current head, and merges one PR at a time per repo, without waiting out the watch. Applies the merge rules from the Charter and the repo's state. Merges with `sha`. Watches the repo's required checks on main, and reverts the newest merge since the last green run first when one fails. If your branch protection also wants your GitHub review, the card says so and links to the PR. |
 | Ledger and receipts | The only writer of `receipts`: the hash chain, the off-machine copy, and settling unfinished receipts against GitHub on start. |
-| Approvals and passkeys | Opens decisions and their cards, makes nonces and challenges, checks taps and passkey signatures, and keeps passkeys and site sessions. Opens and closes the notification issues ([notifications](#autonomy-and-approvals)). |
-| Pause and Lock down | Holds both states. The GitHub client, the runner link and the terms watch ask it before every call, and it refuses what the [kill paths](#the-front-door) table rules out. A suspended App sets Pause. Leaving either state is a Face ID decision. |
+| Approvals and passkeys | Opens decisions and their cards, makes nonces and challenges, checks taps and passkey signatures, and keeps passkeys and site sessions. Opens, comments on and closes the notification issues ([notifications](#autonomy-and-approvals)). |
+| Pause and Lock down | Holds both states. The GitHub client, the runner link, the terms watch and every timer ask it before they act, and it refuses what the [kill paths](#the-front-door) table rules out. A suspended App sets Pause. Leaving either state is a Face ID decision; releasing Lock down leaves Pause on. |
 | Site API | HTTP on the site's socket. Checks the Access token and the site session, serves the built site, [the routes](#the-sites-api) and the event stream. |
-| Heartbeat | Writes a heartbeat to your private ledger repo ([how often](#operations)): the time, whether the tunnel is connected, paused or locked down, and whether Claude is signed in. |
+| Heartbeat | Pushes a heartbeat to your private ledger repo ([how often](#operations)): the time, whether the tunnel is connected, paused or locked down, and whether Claude is signed in. |
 | Terms watch | Once a day, fetches the watched Anthropic pages, compares each with its last copy, and shows a notice with the change. |
 
 ### Data
@@ -226,15 +258,15 @@ One SQLite file in the control plane's state folder, written only by the control
 
 | Table | One row per | Fields |
 |---|---|---|
-| `tasks` | task | repo, issue, source (site or label), your text and the site's request ID, who started it and how, the plan and its hash (fixed once the task starts, so a later edit to the issue changes nothing), kind of change, state, base commit, branch, PR, head commit, attempts, CI re-runs |
-| `steps` | run of a step | task, agent (the coder planning on its planning model, the coder, verifier 1 or 2, the designer, or the code checks), state and outcome, session ID, the commit it started from and its last commit, minutes, plan share, the report |
-| `decisions` | card in Waiting on you | task, kind (question, plan OK, approval, unknown action, resume, release, merge mode, passkey change, Charter patch), what it shows, the proof it needs (tap or Face ID), the action's hash, head commit, current nonce, state |
-| `approvals` | answer you gave | decision, tap or Face ID, your choice and note, action hash, head commit, nonce, the passkey and its signed response (kept as evidence), site session, when it was checked and when it was used |
+| `tasks` | task | repo, issue, type (change or new design), source (site or label), mode (start or plan first), your text and the site's request ID, the issue's author, the plan and its hash (fixed once the task starts, so a later edit to the issue changes nothing), kind of change, state, base commit, branch, PR, head commit, attempts, CI re-runs |
+| `steps` | run of a step | task, agent (the coder planning, the coder, verifier 1 or 2, the designer, or the code checks), state and outcome, session ID, the commit it started from and its last commit, minutes, plan share, the report |
+| `decisions` | card in Waiting on you | task, kind (question, plan OK, merge approval, unknown action, resume, release, end a repo's return to asking, passkey change, trusted Charter commit, signing key change), what it shows, the proof it needs (tap or Face ID), the action's hash, head commit, current nonce, state |
+| `approvals` | answer you gave | decision, tap or Face ID, your choice and any edited instruction, action hash, head commit, nonce, the passkey and its signed response (kept as evidence), site session, when it was checked and when it was used |
 | `passkeys` | passkey | credential ID, public key, signature counter, a name ("Alex's phone"), when and how it was added, last use, revoked or not |
 | `receipts` | ledger entry | sequence number, time, task, entry kind, the receipt it settles, the body (what, who decided, evidence, cost, undo, model, Charter hash, base and head commits), previous hash, hash |
 | `sessions` | site session | a hash of the cookie value, the passkey that signed in, created, expires, ended |
-| `repos` | repo | installation, merge mode (evidence or ask), clean merges since the last revert, polling cursors |
-| `state` | setting | your identity (the Access email and your GitHub account ID, set at setup), paused, locked down, and similar |
+| `repos` | repo | installation, the merge mode cached from the Charter, whether a revert sent it back to asking, clean merges since, the last green commit on main, polling cursors |
+| `state` | setting | your identity (your GitHub account ID and the email Access reports for it, set at setup), the pinned Charter signing key, the last trusted Charter commit, paused, locked down, and similar |
 
 **The hash chain.** `receipts` is the ledger. Each entry's hash is SHA-256 over the previous entry's hash and the entry's own fields in a fixed JSON form; the first entry starts from zeros. Database triggers refuse any update or delete on the table, so a receipt changes state by a new entry that points to it: intended, then done, failed or unknown, and later perhaps reverted. Every approval and answer also writes an entry, so the chain covers your decisions. Each entry is pushed as one line to a file in your private ledger repo. On start and once a day, the control plane checks its chain against that copy. The triggers catch bugs; the copy off the machine is what shows a changed entry. An approval works once: it is marked used in the same database transaction that writes the intended receipt for its action. If the control plane stops before the action, that receipt is settled on start like any other: if GitHub shows the action did not happen, the card comes back for a new approval.
 
@@ -249,13 +281,14 @@ JSON over HTTP, on the site's socket. Every request that changes something must 
 | `GET /` and the site's files | Access | The built site |
 | `POST /api/session/options`, `POST /api/session` | Access | Passkey sign-in: a challenge, then the signed response; sets the session cookie |
 | `DELETE /api/session` | Session | Sign out |
-| `GET /api/today` | Session | Waiting on you, Running, Done today, the status line |
+| `GET /api/today` | Session | The headline, notices, Waiting on you, Running, Done today |
 | `GET /api/events` | Session | Server-sent events: `task`, `step`, `progress`, `decision`, `receipt`, `state`. Resumes from `Last-Event-ID`; a keep-alive line every 30 seconds |
 | `GET /api/repos` | Session | The repos the App is installed on, public or private |
-| `POST /api/tasks` | Session | Starts a task from `repo` and `text`. A request ID makes a retry return the same task |
+| `POST /api/tasks` | Session | Starts a task from `repo`, `text` and `mode` (start or plan first). A request ID makes a retry return the same task |
 | `GET /api/tasks/{id}` | Session | The plan, steps, progress, evidence pack, links and receipts |
-| `POST /api/tasks/{id}/stop` | Session | Stops a task |
-| `POST /api/decisions/{id}/answer` | Card | Answers a tap decision with `nonce`, `head`, a `choice` and an optional `note`. Also takes Reject, with a reason, for any decision. "Not now" makes no call |
+| `POST /api/tasks/{id}/stop` | Session | Stops a task, with an optional reason |
+| `GET /api/ledger` | Session | Receipts, newest first, a page at a time |
+| `POST /api/decisions/{id}/answer` | Card | Answers a question or OKs a plan, with `nonce`, `head`, a `choice` and an optional edited instruction |
 | `POST /api/decisions/{id}/challenge` | Session | For a Face ID decision: WebAuthn options with the bound challenge |
 | `POST /api/decisions/{id}/approve` | Face ID | Takes the signed response |
 | `POST /api/receipts/{seq}/undo` | Session | Opens a revert |
@@ -268,24 +301,24 @@ A stale nonce or a moved head gets `409`, and the site reloads the card. No resp
 
 ### The runner protocol
 
-The runner is a small process under `dulywork`. It starts sessions, serves the policy hook's socket, runs the code checks, reads plan usage and hands results back. It holds no token. The control plane treats everything it sends as data, because a session that escaped its sandbox would run as this user.
+The runner is a small process under `dulywork`. It starts sessions, serves the policy hook's socket, runs the code checks, reads plan usage and hands results back. It holds no token and never talks to GitHub. The control plane treats everything it sends as data, because a session that escaped its sandbox would run as this user. This part of the design stays open until spike S2 reports what a session can reach.
 
 - **Transport.** One unix socket that the runner serves, in a folder shared by the two users; the control plane connects. One JSON message per line, at most 1 MB each (proposed). Every message has a protocol version, a type and an ID, and both ends check it against its schema; anything else is dropped and logged. After a reconnect the control plane asks for the status first.
-- **Hand-off folder.** The runner writes bundles and screenshots to a folder the control plane can read but not write. The control plane copies each file to its own folder and checks its hash, size and type before it uses it. A bundle is checked as in [spike S5](../spikes/S5.md) before any push: one `agent/*` ref, descending from the task's base commit, no rewrite of commits already pushed. It is pushed from a bare clone with no hooks.
-- **Sessions.** One headless `claude` session per step, in the task's worktree, with a clean environment and the prompt the control plane sent. Before each start the runner checks the login (`claude auth status`). Signed out, it starts nothing and sends one notice. Every repo it uses has git's flush on commit turned on (`core.fsync=committed`, `core.fsyncMethod=fsync`, the setting spike S1 tested). It stops a step that reaches its time or plan-share budget.
+- **Repo contents move as git bundles, both ways.** The control plane fetches from GitHub and writes a bundle (the base commit, and the task's branch so far) to an inbound folder that the runner can read but not write. The runner writes its results (a bundle of the task's new commits, and screenshots) to an outbound folder that the control plane can read but not write. The control plane copies each file to its own folder and checks its hash, size and type before it uses it. An outbound bundle is checked as in [spike S5](../spikes/S5.md) before any push: one `agent/*` ref, descending from the task's base commit, no rewrite of commits already pushed. It is pushed from a bare clone with no hooks.
+- **Sessions.** One headless `claude` session per step, in the task's worktree, with a clean environment and the prompt the control plane sent. The planning step gets Read, Grep and Glob only. Before each start the runner checks the login (`claude auth status`). Signed out, it starts nothing and sends one notice. Every repo it uses has git's flush on commit turned on (`core.fsync=committed`, `core.fsyncMethod=fsync`, the setting spike S1 tested). It stops a step that reaches its time or plan-share budget.
 
 | From | Message | Carries |
 |---|---|---|
-| Control plane | `start_step` | Step and task IDs, agent, model and effort, repo, base commit, the commit to continue from, the prompt, the budget, and the policy table for the hook with its hash |
+| Control plane | `start_step` | Step and task IDs, agent, model and effort, tools, the inbound bundle and the commit to continue from, the prompt, the budget, and the policy table for the hook with its hash |
 | Control plane | `stop_step`, `stop_all` | The step, or all of them, and why: Stop, Pause, Lock down, App suspended |
-| Control plane | `run_checks` | Task, base and head commits, whether the plan says refactor, and which checks: the code checks, the designer's screenshots |
+| Control plane | `run_checks` | Task, base and head commits, the inbound bundle, whether the plan says refactor, and which checks: the code checks (with the repo file's commands and paths), the designer's screenshots |
 | Control plane | `status` | Nothing. The runner answers with its running steps and its login state |
-| Control plane | `cleanup` | A task: remove its worktree and hand-off files |
+| Control plane | `cleanup` | A task: remove its worktree and its files in both folders |
 | Runner | `step_started` | Step ID, session ID |
 | Runner | `progress` | Step ID, time, the tool, and the file or command name, with no file content and no command arguments |
 | Runner | `usage` | The weekly share used and its reset time ([spike S4](../spikes/S4.md) decides the source) |
 | Runner | `unknown_action` | Step ID, and the tool the hook denied as unknown |
-| Runner | `step_ended` | Step ID; outcome (done, question, failed, stopped, over budget); the session's report in a fixed JSON shape; last commit; bundle path and hash; plan share used |
+| Runner | `step_ended` | Step ID; outcome (done, question, failed, stopped, over budget); the session's report in a fixed JSON shape; last commit; outbound bundle path and hash; plan share used |
 | Runner | `checks_ended` | Task, head, each check's computed result, screenshot paths |
 | Runner | `login` | Signed in or not, and until when. Sent at start and on every change |
 
@@ -312,26 +345,26 @@ Every module starts with tests that fail, written before its code. These are the
 
 | Module | First failing tests |
 |---|---|
-| Task queue | A sixth session does not start while 5 run. A task at 3 attempts or 3 CI re-runs stops and opens one question card. A step that ends with a question parks its task, and an answer queues a new step from the last commit. After a restart, a step marked running that the runner does not know starts again from its last commit. |
-| GitHub client | A label from any account but yours brings in nothing (the S6 cases, against the fake GitHub). Your label opens a plan card and starts nothing before your tap. A second label on an issue with an open task does nothing. An installation token is renewed before it expires and never logged. A suspended installation sets Pause and stops every session. Polling sends ETags and stays inside the rate limit. |
-| Runner link | A message that fails its schema, is too large or has an unknown type is dropped and logged. A bundle with `main`, two refs, a rewrite or a commit not from the base is refused before any push (the S5 cases). A second `start_step` for a running step starts nothing. |
-| Policy | A PR that loosens `rules.yaml` is judged by the base commit's rules. A Charter commit not signed by your key stops the load. An unknown action asks; an error in the policy denies. Each irreversible-set kind is found in a fixture diff. |
-| Merge gate | A check run for another head is not counted. The merge passes the head as `sha`, and a moved head voids the approval. Two ready PRs in one repo merge one at a time. The first merge in a repo asks. A failing check on main in the watch window opens a revert; a revert that conflicts stops merges in that repo. |
+| Task queue | A sixth session does not start while 5 run. Each task type runs exactly its fixed steps, whatever the plan text says. A task at 3 attempts or 3 CI re-runs stops and opens one question card. A step that ends with a question parks its task, and an answer queues a new step from the last commit. Plan first, and a label on someone else's issue, park the plan. After a restart, a step marked running that the runner does not know starts again from its last commit. |
+| GitHub client | A label from any account but yours starts nothing (the S6 cases, against the fake GitHub); yours starts planning. A second label on an issue with an open task does nothing. Nothing is posted before the work starts. An installation token is renewed before it expires and never logged. A suspended installation sets Pause and stops every session. Polling sends ETags and stays inside the rate limit. |
+| Runner link | A message that fails its schema, is too large or has an unknown type is dropped and logged. An outbound bundle with `main`, two refs, a rewrite or a commit not from the base is refused before any push (the S5 cases). A second `start_step` for a running step starts nothing. |
+| Policy | A PR that changes `.dulystaff/repo.yaml` is judged by the base commit's file and needs Face ID. Every file under the migration paths is in the irreversible set. A Charter commit that is unsigned, signed by another key, or signed by GitHub's web-editor key stops the load until a Face ID confirms a new trusted commit. An unknown action asks; an error in the policy denies. |
+| Merge gate | A check run for another head is not counted, and only required checks count as CI. The merge passes the head as `sha`, and a moved head voids the approval. Two ready PRs in one repo merge one at a time, without waiting out the watch. The first merge in a repo asks. A failing required check on main reverts the newest merge since the last green run first, then the one before. A revert that conflicts stops merges in that repo. |
 | Ledger and receipts | An update or delete on `receipts` fails. Changing one byte of an old entry breaks the chain check against the copy. Every effect has an intended receipt before it runs. After a crash, unfinished receipts are settled against GitHub before new work starts. |
-| Approvals and passkeys | A Face ID decision refuses: a tap; a response for another decision; a reused or expired challenge; another origin or name; no Face ID or passcode flag; a revoked passkey; a head that moved after the challenge. A tap with a stale nonce is refused. A stolen session cookie alone cannot approve a Face ID decision. |
+| Approvals and passkeys | A Face ID decision refuses: a tap; a response for another decision; a reused or expired challenge; another origin or name; no Face ID or passcode flag; a revoked passkey; a head that moved after the challenge. A card answer with a stale nonce is refused. A stolen session cookie alone cannot approve. |
 | Site API | A request without a valid Access token gets `403`, even straight on the socket. A change without a session, or from another origin, is refused. No response, event or log line holds a token or the Claude account's email (a canary search, as in S2). The event stream resumes from `Last-Event-ID` with nothing lost, and asks for a reload when the ID is too old. |
-| Heartbeat | It is written on schedule with the tunnel's state. Against a fixture of the ledger repo, the outside check opens one issue when the last heartbeat is over an hour old. |
+| Pause and Lock down | While paused: no `start_step`, no timer fires, and no GitHub write except the ledger copy and the heartbeat. While locked down: no token use except the ledger repo's deploy key. A suspended App sets Pause, and unsuspending it does not resume. Releasing Lock down leaves Pause on. Resume and release refuse anything but a Face ID approval. |
+| Heartbeat | It is pushed on schedule with the tunnel's state. Against a fixture of the ledger repo, the outside check opens one issue when the last heartbeat is over an hour old. |
 | Terms watch | A changed page gives one notice with the change; an unchanged page gives none; a failed fetch gives a notice, not silence. |
-| Runner | Signed out, it starts nothing and sends one notice, also after its own restart. Sessions get no token variables in their environment. Every repo it uses has both git flush settings. Its log never holds the account's email. |
-| Pause and Lock down | While paused: no `start_step`, and no GitHub write except the ledger copy and the heartbeat. While locked down: no token use except the ledger repo's key. A suspended App sets Pause, and unsuspending it does not resume. Resume and release refuse anything but a Face ID approval. |
-| The site | In Playwright at phone and desktop size: start a task, answer a question, approve with Face ID through the virtual authenticator, see a card come back when the head moves, and load nothing from another origin. |
+| Runner | Signed out, it starts nothing and sends one notice, also after its own restart. Sessions get no token variables in their environment. A planning session has only Read, Grep and Glob. Every repo it uses has both git flush settings. Its log never holds the account's email. |
+| The site | In Playwright at phone and desktop size: start a task, answer a question with one tap, approve with Face ID through the virtual authenticator after the evidence, see a card come back when the head moves, confirm before Lock down, and load nothing from another origin. |
 
 ## Operations
 
-- **An outside heartbeat.** The control plane writes a heartbeat to your private ledger repo every 5 minutes (proposed). A scheduled GitHub Actions job there opens an issue for you when the last one is more than an hour old, or says the tunnel has been down for 30 minutes (proposed), so silence does not pass for "all is well".
+- **An outside heartbeat.** The control plane pushes a heartbeat to your private ledger repo every 5 minutes (proposed). A scheduled GitHub Actions job there opens an issue for you when the last one is more than an hour old, or says the tunnel has been down for 30 minutes (proposed), so silence does not pass for "all is well".
 - **Restart after a power cut.** With FileVault on, the machine waits at its unlock screen after a restart, and the agent stays down until a person unlocks it there: at the Mac, or for a VM, in the host's screen sharing. Unlocking over SSH did not work in the first run of spike S1, in a VM. After the unlock, launchd starts the control plane, the runner and the tunnel. In that run the control plane and the runner were back within seconds, with no login of the runner user: the runner reads the Claude login from Claude Code's credentials file, not the Keychain. A VM also waits for its host to start it. The heartbeat tells you.
 - **A hard power-off.** In the same run, a commit made seconds before a forced stop was lost, because git had not yet flushed it to disk. So the runner turns on git's flush on commit in every repo it uses ([the runner protocol](#the-runner-protocol)). Each interrupted step starts again in a new session from its last commit.
 - **The Claude login expires.** The app never refreshes it. The runner checks the login before each session. When it is signed out, it starts nothing, and you get one notice on the site and one notification. It warns 7 days (proposed) before the login's end date. You sign in again on the machine, as the runner user (`sudo -iu dulywork claude auth login`). The runner logs only whether it is signed in and until when, never the account's email.
 - **The plan limit is reached mid-task.** The session stops; its commits stay. After the reset the task continues from the last commit, and the evidence pack is built again.
-- **A failing signal after a merge.** A clean revert runs at once, and its receipt shows in Done today. You get a notification at once only when a revert cannot run (it conflicts with a later merge) or cannot help (the receipt says "Not undone by a revert"). Either way, merges in that repo stop until you look.
+- **A failing check after a merge.** The revert ([step 6](#how-it-works)) runs at once when it is clean, and its receipt shows in Done today. You get a notification at once only when a revert cannot run (it conflicts with a later merge) or cannot help (the receipt says "Not undone by a revert"). Either way, merges in that repo stop until you look.
 - **After a crash.** Each receipt is intended, done, failed or unknown. On start, the control plane checks every unfinished receipt against GitHub and settles it before new work starts. Then every step that was running starts again from its last commit. If it was locked down, it stays locked down, and settles after you release it.

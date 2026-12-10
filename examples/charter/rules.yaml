@@ -2,7 +2,7 @@
 #
 # HARD FILE. Plain code will read and enforce it; a model does not decide whether it applies.
 # Fictional example for the owner Alex and the agent Otto. Field names are provisional.
-# Any change to this file is a Charter change, so it needs your approval.
+# Any change to this file is a Charter change: a commit you sign with the key you pinned at setup.
 # The built-in never-list is fixed in code (docs/security.md in the Dulystaff repo).
 #
 # Levels used below:
@@ -13,20 +13,21 @@
 
 version: 1
 timezone: America/Toronto               # every time in this file uses this zone
-issue_label: otto                       # an issue you label with this waits on Otto's site for your OK (checked through GitHub's API)
-approval: passkey                       # on Otto's site: Face ID for the irreversible set and anything that loosens, a tap for the rest
+issue_label: otto                       # your own label starts planning at once; someone else's issue waits for your OK (actor checked through GitHub's API)
+approval: passkey                       # Face ID on Otto's site for every approval; starting, stopping and answering are taps
 
 # What Otto may do, and at which level. An action that is not listed asks.
+# The merge mode (do or ask) is set per repo in repos/<name>.yaml, and nowhere else.
 autonomy:
   commit_in_own_worktree: do            # the control plane pushes to agent/* branches and opens the PR
   comment_on_own_prs: do
-  comment_on_issues_you_labelled: do    # the task plan and its updates; other people may see them
-  merge: do                             # on passing evidence; set to "ask" to approve every merge yourself
+  comment_on_issues_you_labelled: do    # the task plan once the work starts, and its updates; other people may see them
   first_merge_in_a_repo: ask
 
 # Always your approval, whatever the rows above say. You can add kinds; you cannot remove these.
 irreversible_set:
-  - destructive_migration               # dropping a column or a table, deleting rows
+  - migration                           # any file under the repo's migration paths (.dulystaff/repo.yaml)
+  - repo_file                           # a change to .dulystaff/repo.yaml, which sets those paths
   - secrets                             # creating, rotating or deleting a secret
   - permissions_and_auth_settings       # repo permissions, branch protection, OAuth apps
   - charter_change                      # any change to this repo, including loosening a rule; only a commit you sign counts
@@ -38,9 +39,9 @@ merge:
     - verifier_run_1
     - verifier_run_2
     - designer_review                   # only when the PR changes UI files
-  watch_minutes: 60                     # checks on main after the merge; a failing one opens a revert
-  after_revert: ask                     # per repo: that repo's merges ask again
-  clean_merges_to_resume: 5             # then Otto proposes merge on evidence again, for your Face ID
+  watch_minutes: 60                     # the repo's required checks on main after each merge; when one fails, the newest merge since the last green run is reverted first
+  after_revert: ask                     # per repo: that repo's merges ask again, whatever its repos/ file says
+  clean_merges_to_resume: 5             # then Otto proposes ending that, for your Face ID
   no_merge_after:                       # Alex's own rule; these merges wait for the next working day
     friday: "12:00"
 
@@ -52,7 +53,7 @@ claude_plan:                            # only the official claude CLI touches i
   max_parallel_sessions: 5
   weekly_share: 0.97                    # paced across the week; your own Claude Code use counts in the same total
 
-# v0.1 notifies you through GitHub, with a link to the card on Otto's site. The settings below
+# v0.1 alerts you with an issue in your private ledger repo, linking to the card on Otto's site. The settings below
 # come with Telegram and the hold in v0.2; v0.1 does not read them.
 # hold_minutes: 15                      # "Going out soon", with Edit and Cancel
 # notify:

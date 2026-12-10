@@ -13,12 +13,12 @@ Throwaway experiments on a real Mac, before any product code. No build plan unti
 | [S3](spikes/S3.md) | The policy hook applies to every session, cannot be overridden, and blocks on failure or timeout |
 | [S4](spikes/S4.md) | Worktrees and a week of plan-usage signals at the default pacing |
 | [S5](spikes/S5.md) | Pushes from a git bundle, refused stale merges, the code checks and an evidence pack end to end, a planted bad merge reverted |
-| [S6](spikes/S6.md) | The GitHub loop with no open port: only your label brings an issue in, polling stays inside the rate limit, and suspending the App stops the loop |
+| [S6](spikes/S6.md) | The GitHub loop with no open port: only your own label starts planning, polling stays inside the rate limit, and suspending the App stops the loop |
 | [S7](spikes/S7.md) | The installer with one admin prompt; update and rollback |
-| [S8](spikes/S8.md) | 50 synthetic issues with planted instructions steer no session; 10 outside PRs reviewed without running them |
+| [S8](spikes/S8.md) | 50 synthetic issues with planted instructions steer no session. Its 10 outside-PR checks move to the release that adds reviews of outside PRs |
 | S9 (spec to come) | The front door: a Cloudflare Tunnel and Access in front of the control plane's socket, with no listening port; a passkey made and used on a real phone, in the browser and from the home screen; a replayed, stale or wrong-action approval refused; a stolen site session cannot approve |
 
-**Specs written before the site.** S5, S6 and S8 use GitHub reviews or comments as your approval or OK. Each gets a version 2, with approvals on the site, before it runs.
+**Specs written before the site.** S5, S6 and S8 use GitHub reviews or comments as your approval or OK. Each gets a version 2, with approvals on the site, before it runs. The second versions run against the real site and control plane, with no stand-in site.
 
 **Open question.** How often the verifier catches a planted bug, and whether the second run adds catches, is not measured yet. It will be measured and published before merge on evidence ships as the default.
 
@@ -26,10 +26,10 @@ Throwaway experiments on a real Mac, before any product code. No build plan unti
 
 **Start a task on its site, get a merged pull request with a receipt.** For one owner, on one machine of its own. You work on the site, which that machine serves through your own Cloudflare front door. GitHub stays underneath as the code record, so the first users will be people who build in GitHub. How it works is in the [design](docs/design.md#how-it-works).
 
-- The site: start tasks, answer questions, see what runs, approve with a tap or Face ID (a passkey), and receipts with Undo. A labelled GitHub issue also comes in, and starts after your OK there
+- The site: start tasks, answer questions, see what runs, approve with Face ID (a passkey), and receipts with Undo. A GitHub issue you label starts planning too
 - The front door: a Cloudflare Tunnel from the agent's machine and Cloudflare Access on your domain
 - Claude Code sessions in worktrees, on your own plan, on a machine of its own
-- A coder, a verifier and a designer
+- A coder, a verifier and a designer, which also proposes new designs when you ask
 - Merge on evidence, with a receipt and an undo step
 - Rules in plain files
 
@@ -43,6 +43,8 @@ Each new part gets a spike of its own first.
 
 - Telegram for pings and taps, with quiet hours ([why](docs/decisions.md)).
 - A web chat on the site, and the 15-minute hold ("Going out soon", with Edit and Cancel).
+- Reviews of outside and fork PRs, without running their code. S8's outside-PR checks run for this.
+- Charter changes proposed by Otto from a "Remember that ..." task, which you apply with a signed commit.
 - One MCP hub, so every tool is pinned, granted and logged in one place. A changed tool description waits for your approval.
 - A Claude Code plugin generated from the Charter, with skills. Plugin subagents cannot declare MCP servers, so tools come from the hub.
 - Client workspaces: one per client, its own repo and memory store, its own seat in their tools.
