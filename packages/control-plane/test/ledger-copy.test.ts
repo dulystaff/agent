@@ -43,18 +43,18 @@ exit 0
 const rejectPushes = (r: Remote) => writeFileSync(join(r.dir, 'reject'), '');
 const allowPushes = (r: Remote) => rmSync(join(r.dir, 'reject'), { force: true });
 const updates = (r: Remote): string[] => (existsSync(join(r.dir, 'updates.log')) ? readFileSync(join(r.dir, 'updates.log'), 'utf8').split('\n').filter(Boolean) : []);
-const show = (r: Remote, path: string) => git(['show', `main:${path}`], { cwd: r.dir });
+const show = (r: Remote, path: string) => git(['show', `refs/heads/main:${path}`], { cwd: r.dir });
 const remoteLines = async (r: Remote) => (await show(r, 'ledger.jsonl')).split('\n').filter((l) => l !== '');
 const remoteSeqs = async (r: Remote) => (await remoteLines(r)).map((l) => (JSON.parse(l) as { seq: number }).seq);
-const tip = async (r: Remote) => (await git(['rev-parse', 'main'], { cwd: r.dir })).trim();
-const commitCount = async (r: Remote) => Number((await git(['rev-list', '--count', 'main'], { cwd: r.dir })).trim());
+const tip = async (r: Remote) => (await git(['rev-parse', 'refs/heads/main'], { cwd: r.dir })).trim();
+const commitCount = async (r: Remote) => Number((await git(['rev-list', '--count', 'refs/heads/main'], { cwd: r.dir })).trim());
 // Nothing was force-pushed: every update the remote got was a fast-forward, and the history has no merge.
 // `linear: false` is for a remote an attacker has put merges in: the pushes must still all have been fast-forwards.
 async function assertNoForce(r: Remote, o: { linear?: boolean } = {}) {
   assert.ok(updates(r).length > 0, 'the remote hook ran, so an empty log is not a pass');
   assert.deepEqual(updates(r).filter((l) => l.startsWith('NONFF')), []);
   if (o.linear === false) return;
-  const parents = (await git(['rev-list', '--parents', 'main'], { cwd: r.dir })).split('\n').filter(Boolean).map((l) => l.split(' ').length - 1);
+  const parents = (await git(['rev-list', '--parents', 'refs/heads/main'], { cwd: r.dir })).split('\n').filter(Boolean).map((l) => l.split(' ').length - 1);
   assert.ok(parents.every((n) => n <= 1), 'the history is linear');
 }
 // The owner changes the repo by hand, as a normal commit on main.
@@ -64,7 +64,7 @@ async function ownerCommits(r: Remote, files: Record<string, string | null>) {
   for (const [p, text] of Object.entries(files)) { if (text === null) rmSync(join(work, p)); else writeFileSync(join(work, p), text); }
   await git(['add', '-A'], { cwd: work });
   await git(['commit', '-m', 'Owner edit'], { cwd: work, env: identity });
-  await git(['push', 'origin', 'HEAD:main'], { cwd: work });
+  await git(['push', 'origin', 'HEAD:refs/heads/main'], { cwd: work });
 }
 
 // ---- the local side
@@ -412,10 +412,10 @@ async function twoPushes() {
 async function attacker(r: Remote) {
   const work = await workClone(r.url);
   const run = (...args: string[]) => git(args, { cwd: work, env: identity });
-  const [seed, older, newest] = (await git(['rev-list', '--reverse', 'main'], { cwd: r.dir })).trim().split('\n') as [string, string, string];
+  const [seed, older, newest] = (await git(['rev-list', '--reverse', 'refs/heads/main'], { cwd: r.dir })).trim().split('\n') as [string, string, string];
   const commit = async (message = 'Looks harmless') => { await run('commit', '--allow-empty', '-m', message); };
   const merge = async (other: string) => { await run('merge', '--no-ff', '-s', 'ours', '--allow-unrelated-histories', other, '-m', 'Merge'); };
-  const push = () => run('push', 'origin', 'HEAD:main'); // a fast-forward of main: the old tip is among the ancestors
+  const push = () => run('push', 'origin', 'HEAD:refs/heads/main'); // a fast-forward of main: the old tip is among the ancestors
   return { work, run, commit, merge, push, seed, older, newest };
 }
 // What the history says: the merges, and the commits that took lines out (every edge of a merge is read, so a merge that shortens the file is one).
@@ -432,7 +432,7 @@ test('a merge -s ours from an older commit hides the cut from a first-parent log
   await a.merge(a.newest);
   await a.push();
   assert.deepEqual(await remoteSeqs(e.remote), [1, 2]);
-  const firstParent = await git(['log', '--first-parent', '--no-renames', '--numstat', '--format=%H', 'main', '--', 'ledger.jsonl'], { cwd: e.remote.dir });
+  const firstParent = await git(['log', '--first-parent', '--no-renames', '--numstat', '--format=%H', 'refs/heads/main', '--', 'ledger.jsonl'], { cwd: e.remote.dir });
   assert.deepEqual(firstParent.split('\n').filter((l) => /^(?:\d+|-)\t(?!0\t)/.test(l)), [], 'no first-parent commit removes a line: that is the hole');
   cutLocal(e.db, 3);
   await assertFound(e, await isMerge(e.remote), { linear: false });
@@ -506,6 +506,65 @@ test('a cut on the second parent of a merge is found, though the file on main is
   await assertEdges(e, [await tip(e.remote)], [(await a.run('rev-parse', 'cut')).trim()]); // the cut is on the side, and a first-parent log never reaches it
 });
 
+// ---- the name `main` is a branch: a tag, or a ref of that name, must not stand in for it. Fetching `main` bare lets git's ref rules pick
+// refs/main, then refs/tags/main, before refs/heads/main, and whoever holds the deploy key can push a tag: not a force push.
+
+// A commit with no parent that holds `text` as ledger.jsonl: a history with nothing in it that takes a line out.
+async function decoyCommit(r: Remote, text: string) {
+  const a = await attacker(r);
+  await a.run('checkout', '--orphan', 'decoy');
+  await a.run('rm', '-rf', '--quiet', '.');
+  writeFileSync(join(a.work, 'ledger.jsonl'), text);
+  await a.run('add', 'ledger.jsonl');
+  await a.commit('Decoy');
+  return { a, sha: (await a.run('rev-parse', 'HEAD')).trim() };
+}
+
+// GitHub refuses to create refs/main ("funny ref"), but the rules that pick a ref from a bare name look for it first, so the fake remote gets it by hand.
+async function plant(r: Remote, a: { run: (...args: string[]) => Promise<string> }, sha: string, ref: string) {
+  if (ref !== 'refs/main') { await a.run('push', 'origin', `${sha}:${ref}`); return; }
+  await a.run('push', 'origin', `${sha}:refs/heads/decoy-source`);
+  await git(['update-ref', ref, sha], { cwd: r.dir });
+  await git(['update-ref', '-d', 'refs/heads/decoy-source'], { cwd: r.dir });
+}
+
+for (const ref of ['refs/tags/main', 'refs/main']) {
+  test(`a ${ref} decoy with a clean history does not stand in for main: the cut on main is still found`, async () => {
+    const e = await twoPushes();
+    const kept = (await remoteLines(e.remote)).slice(0, 2).join('\n') + '\n';
+    await ownerCommits(e.remote, { 'ledger.jsonl': kept }); // the cut, as a commit on main
+    cutLocal(e.db, 3);
+    const { a, sha } = await decoyCommit(e.remote, kept); // agrees with the local ledger, and has nothing cut in it
+    await plant(e.remote, a, sha, ref);
+    await assertFound(e, await tookLines(e.remote));
+    assert.equal((await git(['rev-parse', ref], { cwd: e.remote.dir })).trim(), sha, 'the decoy was left alone');
+  });
+
+  test(`a ${ref} decoy is ignored when main has no cut: the copy works as it does without it`, async () => {
+    const e = await twoPushes();
+    const { a, sha } = await decoyCommit(e.remote, 'not a ledger\n');
+    await plant(e.remote, a, sha, ref);
+    assert.deepEqual(await restart(e).check(), { ok: true });
+    add(e.ledger, 1, 'Reopened PR');
+    await restart(e).push();
+    assert.deepEqual(await remoteSeqs(e.remote), [1, 2, 3, 4]);
+    assert.equal((await git(['rev-parse', ref], { cwd: e.remote.dir })).trim(), sha, 'the decoy was left alone');
+    assert.deepEqual(noticeKinds(e), []);
+    await assertNoForce(e.remote);
+  });
+}
+
+test('an octopus merge is found like any other', async () => {
+  const e = await twoPushes();
+  const a = await attacker(e.remote);
+  const seedTree = (await a.run('rev-parse', `${a.seed}^{tree}`)).trim(); // no copy in it
+  const octopus = (await a.run('commit-tree', seedTree, '-p', a.seed, '-p', a.newest, '-p', a.older, '-m', 'Octopus')).trim();
+  await a.run('push', 'origin', `${octopus}:refs/heads/main`);
+  await assert.rejects(show(e.remote, 'ledger.jsonl'), 'the copy is gone from main');
+  await assertFound(e, await isMerge(e.remote), { linear: false });
+  await assertEdges(e, [octopus], [octopus]);
+});
+
 test('the history names every commit that took lines out, oldest first, and no commit that only added', async () => {
   const e = await setup();
   add(e.ledger, 4); await e.copy.push();
@@ -526,7 +585,7 @@ test('a copy turned into a binary file counts as lines taken out', async () => {
   const e = await setup();
   add(e.ledger, 2); await e.copy.push();
   await ownerCommits(e.remote, { 'ledger.jsonl': 'binary\0\0\0\n' });
-  assert.match(await git(['show', '--numstat', '--format=', 'main'], { cwd: e.remote.dir }), /^-\t-\tledger\.jsonl/m, 'git shows a binary file as - and -');
+  assert.match(await git(['show', '--numstat', '--format=', 'refs/heads/main'], { cwd: e.remote.dir }), /^-\t-\tledger\.jsonl/m, 'git shows a binary file as - and -');
   assert.deepEqual((await e.repo.history('ledger.jsonl'))!.removed, [await tip(e.remote)]);
 });
 
@@ -706,7 +765,7 @@ test('an empty ledger repo: the first push makes main with one root commit, the 
   add(e.ledger, 2);
   await e.copy.push();
   assert.equal(await commitCount(e.remote), 1);
-  assert.equal((await git(['rev-list', '--max-parents=0', 'main'], { cwd: e.remote.dir })).trim().split('\n').length, 1, 'one root commit');
+  assert.equal((await git(['rev-list', '--max-parents=0', 'refs/heads/main'], { cwd: e.remote.dir })).trim().split('\n').length, 1, 'one root commit');
   assert.deepEqual(await remoteSeqs(e.remote), [1, 2]);
   assert.deepEqual(await e.copy.check(), { ok: true });
   add(e.ledger, 1, 'Opened PR');
@@ -758,6 +817,50 @@ test('a branch named x/main is not main: with no main, the first push makes it',
   assert.equal(await commitCount(e.remote), 1, 'main is its own root commit');
   assert.equal((await git(['rev-parse', 'x/main'], { cwd: e.remote.dir })).trim() !== (await tip(e.remote)), true, 'x/main is where it was');
   await assertNoForce(e.remote);
+});
+
+test('a branch whose name ends in refs/heads/main is not main', async () => {
+  const e = await setup({ empty: true });
+  const work = await workClone(e.remote.url);
+  writeFileSync(join(work, 'README.md'), 'x\n');
+  await git(['add', 'README.md'], { cwd: work });
+  await git(['commit', '-m', 'Elsewhere'], { cwd: work, env: identity });
+  await git(['push', 'origin', 'HEAD:refs/heads/foo/refs/heads/main'], { cwd: work });
+  assert.equal(await e.repo.read('ledger.jsonl'), null);
+  add(e.ledger, 2);
+  await e.copy.push();
+  assert.deepEqual(await remoteSeqs(e.remote), [1, 2]);
+  assert.equal(await commitCount(e.remote), 1, 'main is its own root commit');
+  await assertNoForce(e.remote);
+});
+
+test('an enclosing repo cannot redirect ls-remote with its url.insteadOf', async () => {
+  const outer = tempDir('outer');
+  await git(['init', '-b', 'main', '.'], { cwd: outer }); // the module's folder is inside this work tree
+  const remote = await newRemote({ empty: true });
+  await git(['config', 'url.file:///nowhere/ledger.git.insteadOf', remote.url], { cwd: outer });
+  const e = await setup({ remote, dir: join(outer, 'state', 'ledger') });
+  add(e.ledger, 2);
+  await e.copy.push(); // no main yet: the fetch fails, and ls-remote has to say that the remote answers and has no main
+  assert.deepEqual(await remoteSeqs(remote), [1, 2]);
+  await assertNoForce(remote);
+});
+
+test('a folder that is not absolute, or has a colon in its name, is refused', () => {
+  for (const dir of ['', 'relative/folder', './here', '/tmp/has:colon', '/tmp/a:b/c']) {
+    assert.throws(() => makeRepo(withUrl('file:///x'), makeGuard(), dir), /ledger repo: dir/, JSON.stringify(dir));
+  }
+});
+
+test('a replace ref in the clone does not change what is read', async () => {
+  const e = await setup();
+  assert.equal(await e.repo.write(() => ({ 'f.txt': 'real' }), 'One'), true);
+  const real = (await git(['rev-parse', 'refs/heads/main'], { cwd: e.remote.dir })).trim();
+  const blob = (await git(['hash-object', '-w', '--stdin'], { cwd: e.clone, input: 'decoy' })).trim();
+  const tree = (await git(['mktree'], { cwd: e.clone, input: `100644 blob ${blob}\tf.txt\n` })).trim();
+  const decoy = (await git(['commit-tree', tree, '-m', 'Decoy'], { cwd: e.clone, env: identity })).trim();
+  await git(['replace', '-f', real, decoy], { cwd: e.clone }); // git now shows the decoy wherever it is asked for the real commit
+  assert.equal(await e.repo.read('f.txt'), 'real');
 });
 
 test('a damaged clone never makes git write into a repo above it', async () => {

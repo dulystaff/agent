@@ -2,7 +2,7 @@
 // filter or hook, ever runs. A commit is built from objects and pushed by its hash, and no local branch is moved, so only the remote's
 // main says what is done. A crash at any point leaves a loose object that nothing points to, and the next write starts again from the remote.
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import type { Config } from './config.ts';
 import { git, GitError, type GitOptions } from './git.ts';
 import type { Log } from './log.ts';
@@ -49,15 +49,19 @@ function put(root: Dir, path: string, item: Item): void {
   dir.set(name, item);
 }
 
-// `dir` is a folder this module owns. The clone is `<dir>/clone`, and only that is ever removed.
+// `dir` is a folder this module owns, with an absolute path and no `:` in it (the path goes in GIT_CEILING_DIRECTORIES, which splits on `:`).
+// The clone is `<dir>/clone`, and only that is ever removed.
 export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log; dir: string }): LedgerRepo {
   const { config, guard, log, dir } = deps;
+  if (!isAbsolute(dir) || dir.includes(':')) throw new Error('ledger repo: dir must be an absolute path with no ":" in it');
   const url = config.ledgerRepo.url;
   const clone = join(dir, 'clone');
-  // Every git call stops looking for a repo at `dir`: a damaged clone is then no repo, and git never goes on to the folders above it and
-  // writes into a repo it finds there.
+  // Every git call is told not to look for a repo above the folder it runs in, because git stops at a ceiling only when it would climb
+  // into it: a call in the clone has `dir` as its ceiling, so it looks in the clone and nowhere else (a damaged clone is no repo, and git
+  // does not go on to a repo that holds `dir` and write into it), and the ls-remote call runs in `dir`, whose ceiling is its parent, so it
+  // looks in `dir` alone, which holds no .git. And no replace ref is read: a replacement of a commit would show other files in its place.
   const o = (extra: Partial<GitOptions> = {}, cwd: string = clone): GitOptions =>
-    ({ cwd, sshKey: config.ledgerRepo.deployKeyFile, knownHosts: config.knownHostsFile, ...extra, env: { GIT_CEILING_DIRECTORIES: dir, ...extra.env } });
+    ({ cwd, sshKey: config.ledgerRepo.deployKeyFile, knownHosts: config.knownHostsFile, ...extra, env: { GIT_CEILING_DIRECTORIES: dirname(cwd), GIT_NO_REPLACE_OBJECTS: '1', ...extra.env } });
   const asAgent = { GIT_AUTHOR_NAME: config.agentName, GIT_AUTHOR_EMAIL: `${config.github.account}@users.noreply.github.com`,
     GIT_COMMITTER_NAME: config.agentName, GIT_COMMITTER_EMAIL: `${config.github.account}@users.noreply.github.com` };
 
@@ -72,18 +76,21 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
     git(args, o(extra)).catch((e: unknown) => { if (e instanceof GitError) wipe(); throw e; });
 
   // Fetches main by URL: no remote-tracking ref is written, so a crash cannot leave a lock file behind that blocks the next fetch.
-  // base is null when the remote answers and has no main. A fetch that fails is told apart by ls-remote, run in `dir` and not in the clone,
-  // so that a damaged clone cannot make it fail too: no answer, and the remote is away (the clone is fine, the error goes up); an answer
-  // with a main, and the clone is what failed (it is removed, and the error goes up). The pattern is the whole ref: with a bare `main`, a branch x/main would match.
+  // base is null when the remote answers and has no main. The branch is always named in full, refs/heads/main: a bare `main` is picked by
+  // git's ref rules, where refs/main and then refs/tags/main come before refs/heads/main, and a tag is not a forced push.
+  // A fetch that fails is told apart by ls-remote, run in `dir` and not in the clone, so that a damaged clone cannot make it fail too:
+  // no answer, and the remote is away (the clone is fine, the error goes up); an answer with a main, and the clone is what failed (it is
+  // removed, and the error goes up). ls-remote matches a pattern by its tail, so the lines are read, and only a ref that is exactly
+  // refs/heads/main counts.
   async function fetchBase(): Promise<{ base: string | null; files: Map<string, Item> }> {
     mkdirSync(clone, { recursive: true, mode: 0o700 });
     if (!existsSync(join(clone, 'HEAD'))) await local(['init', '--bare', '-b', 'main', '.']);
     try {
-      await git(['fetch', '--no-tags', '--', url, 'main'], o());
+      await git(['fetch', '--no-tags', '--', url, 'refs/heads/main'], o());
     } catch (e) {
       if (!(e instanceof GitError)) throw e;
       const heads = await git(['ls-remote', '--heads', '--', url, 'refs/heads/main'], o({}, dir));
-      if (heads.trim() === '') return { base: null, files: new Map() };
+      if (!heads.split('\n').some((l) => l.split('\t')[1] === 'refs/heads/main')) return { base: null, files: new Map() };
       wipe();
       throw e;
     }
