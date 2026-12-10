@@ -72,11 +72,13 @@ interface StepRow {
 // `tries`: the run's number among the plan's (or the directions') runs; the coder's runs are tasks.attempts. `posted`, on the code checks
 // of a head: what is on GitHub for that head so far ('push', 'pr', then each signal's check run), so a publish held by a Pause posts nothing twice.
 // The merge gate reads a step's state for its signal: done is a pass; failed is a fail (a fail verdict, failing checks).
+// `fix`: a coder run queued to fix findings on a head already judged (a verifier, code-check or CI send-back, and the re-runs that follow
+// it). Such a run must push a new commit; a continuation (after a question, a Pause or the plan limit) need only differ from the base.
 export interface StepResult { findings: string[]; failures?: string[]; report?: Report; checks?: CheckResult[]; testsWeakened?: boolean; files?: string[]; ui?: boolean;
-  uiPaths?: string[]; tries?: number; posted?: string[] }
+  uiPaths?: string[]; tries?: number; posted?: string[]; fix?: boolean }
 // What a question card's action holds, so its answer (or its default) knows what to queue.
 type CardAction = { kind: 'question' | 'directions'; task: number; step: number }
-  | { kind: 'cap'; cap: 'attempts' | 'ci'; task: number; step: StepName; from: Sha | null; findings: string[] };
+  | { kind: 'cap'; cap: 'attempts' | 'ci'; task: number; step: StepName; from: Sha | null; findings: string[]; fix: boolean };
 
 const FINAL = new Set<TaskState>(['done', 'stopped', 'failed']);
 const REVIEWS: StepName[] = ['verifier_1', 'verifier_2', 'designer_review'];
@@ -152,9 +154,9 @@ export function createQueue(deps: QueueDeps): Queue {
     } });
   }
 
-  function queueStep(t: TaskRow, step: StepName, from: Sha | null, findings: string[], head: Sha | null = null, tries?: number): number {
+  function queueStep(t: TaskRow, step: StepName, from: Sha | null, findings: string[], head: Sha | null = null, o: { tries?: number; fix?: boolean } = {}): number {
     if (!STEPS[t.type].includes(step)) throw new Error(`a ${t.type} task has no ${step} step`); // nothing adds a step the type does not have
-    const id = Number(insertStep.run(t.id, step, from, head, JSON.stringify({ findings, ...(tries ? { tries } : {}) } satisfies StepResult)).lastInsertRowid);
+    const id = Number(insertStep.run(t.id, step, from, head, JSON.stringify({ findings, ...(o.tries ? { tries: o.tries } : {}), ...(o.fix ? { fix: true } : {}) } satisfies StepResult)).lastInsertRowid);
     publishStep(id);
     return id;
   }
@@ -208,10 +210,10 @@ export function createQueue(deps: QueueDeps): Queue {
     setTask(t.id, { state: 'waiting' });
   }
 
-  function capCard(t: TaskRow, cap: 'attempts' | 'ci', step: StepName, from: Sha | null, findings: string[]): void {
+  function capCard(t: TaskRow, cap: 'attempts' | 'ci', step: StepName, from: Sha | null, findings: string[], fix: boolean): void {
     const n = cap === 'attempts' ? deps.settings().attempts : deps.settings().ciReruns;
     const title = cap === 'attempts' ? `Stopped after ${n} attempts` : `Stopped after ${n} CI re-runs`;
-    decisions.open({ kind: 'question', taskId: t.id, head: null, action: { kind: 'cap', cap, task: t.id, step, from, findings } satisfies CardAction,
+    decisions.open({ kind: 'question', taskId: t.id, head: null, action: { kind: 'cap', cap, task: t.id, step, from, findings, fix } satisfies CardAction,
       shows: shows(t, { title, why: cap === 'attempts' ? `${LABEL[step]} did not get through in ${n} attempts.` : `CI failed on the PR ${n} times after a fix.`,
         options: [{ id: 'more', label: `Try ${n} more`, instruction: `Try ${n} more times from the last commit.`, recommended: false },
           { id: 'stop', label: 'Stop', instruction: STOP_INSTRUCTION, recommended: true }] }),
@@ -223,11 +225,12 @@ export function createQueue(deps: QueueDeps): Queue {
 
   // A step runs again after a failure, as a new attempt; at the cap, one question card instead. `attempts` counts the coder's runs only
   // (the first is 1). The plan and the directions count their own runs on the step (`tries`, the failed run's number), with the same cap.
-  function again(t: TaskRow, step: StepName, from: Sha | null, findings: string[], tries = 1): void {
-    const coder = step === 'coder';
-    if ((coder ? t.attempts : tries) >= deps.settings().attempts) return capCard(t, 'attempts', step, from, findings);
+  // `fix`: the coder runs again to fix findings on a judged head (see StepResult).
+  function again(t: TaskRow, step: StepName, from: Sha | null, findings: string[], o: { tries?: number; fix?: boolean } = {}): void {
+    const coder = step === 'coder', tries = o.tries ?? 1, fix = coder && o.fix === true;
+    if ((coder ? t.attempts : tries) >= deps.settings().attempts) return capCard(t, 'attempts', step, from, findings, fix);
     setTask(t.id, coder ? { attempts: t.attempts + 1, state: 'working' } : { state: step === 'plan' ? 'planning' : 'working' });
-    queueStep(t, step, from, findings, null, coder ? undefined : tries + 1);
+    queueStep(t, step, from, findings, null, coder ? { fix } : { tries: tries + 1 });
   }
 
   // The work starts: the first work step is queued now, and the posts (an issue for a site task, then the plan) happen in tick, before it runs.
@@ -255,7 +258,7 @@ export function createQueue(deps: QueueDeps): Queue {
     const round = latestReviews(stepsOf(t.id), head);
     if (round.some((r) => r.state === 'queued' || r.state === 'running')) return;
     const failed = round.filter((r) => r.state !== 'done');
-    if (failed.length > 0) again(t, 'coder', head, failed.flatMap((r) => resultOf(r).failures ?? []));
+    if (failed.length > 0) again(t, 'coder', head, failed.flatMap((r) => resultOf(r).failures ?? []), { fix: true });
   }
   const latestReviews = (steps: StepRow[], head: Sha) =>
     REVIEWS.map((n) => steps.filter((s) => s.step === n && s.head === head).at(-1)).filter((s): s is StepRow => s !== undefined);
@@ -276,7 +279,7 @@ export function createQueue(deps: QueueDeps): Queue {
     const failed = (state: StepState, failures: string[], more: Partial<StepResult> = {}) => {
       close(state, { ...more, failures });
       if (REVIEWS.includes(s.step)) return reviewEnded(t, s.head!);
-      again(t, s.step, continueFrom(s), failures, given.tries); // the plan, the directions or the coder runs again
+      again(t, s.step, continueFrom(s), failures, { tries: given.tries, fix: given.fix }); // the plan, the directions or the coder runs again
     };
 
     // Stopped by Pause or Lock down, or by the plan limit: the same step again from its last pushed commit, not an attempt, and it waits for
@@ -284,7 +287,7 @@ export function createQueue(deps: QueueDeps): Queue {
     if (outcome === 'stopped') {
       if (control.allows('start_step') && canStart(getState(db, 'plan_usage'), deps.settings().weeklyShare, clock.now()))
         return failed('stopped', [`The last ${s.step} session was stopped before it finished.`]);
-      close('stopped'); queueStep(t, s.step, continueFrom(s), given.findings, s.head, given.tries); return;
+      close('stopped'); queueStep(t, s.step, continueFrom(s), given.findings, s.head, { tries: given.tries }); return;
     }
     if (outcome === 'failed') return failed('failed', [`The last ${s.step} session failed before it finished.`]);
     if (outcome === 'over_budget') return failed('over_budget', [`The last ${s.step} session reached its time or plan budget. Do less in one session.`]);
@@ -308,8 +311,8 @@ export function createQueue(deps: QueueDeps): Queue {
   function coderDone(t: TaskRow, s: StepRow, r: ChangeReport, close: (st: StepState, m?: Partial<StepResult>) => void,
     failed: (st: StepState, f: string[], m?: Partial<StepResult>) => void): void {
     const head = continueFrom(s);
-    // A run that pushed nothing has no new head to judge, so it is a failed attempt, a re-run included.
-    if (head === null || head === s.from_commit) return failed('failed', ['The coder ended with no new commit. Commit the change before you end the step.'], { report: r });
+    // A fix run that pushed nothing leaves the judged head as it was: a failed attempt. Any other run needs only a head that is not the base.
+    if (head === null || head === (resultOf(s).fix ? s.from_commit : t.base)) return failed('failed', ['The coder ended with no new commit. Commit the change before you end the step.'], { report: r });
     close('done', { report: r });
     setTask(t.id, { head });
     queueStep(t, 'code_checks', head, [], head);
@@ -330,7 +333,7 @@ export function createQueue(deps: QueueDeps): Queue {
     setStep(s.id, { state: pass ? 'done' : 'failed', ended_at: iso(), minutes: (clock.now() - Date.parse(s.started_at!)) / 60_000,
       result: JSON.stringify({ ...given, checks, testsWeakened: valid && e.testsWeakened, files: valid ? e.files : [], ui, ...(pass ? {} : { failures }) } satisfies StepResult) });
     entry(t.id, `${LABEL.code_checks} ended: ${pass ? 'pass' : 'fail'}`, { agent: 'code_checks' });
-    if (!pass) return again(t, 'coder', s.head, failures);
+    if (!pass) return again(t, 'coder', s.head, failures, { fix: true });
     for (const name of ['verifier_1', 'verifier_2', ...(ui ? ['designer_review'] : [])] as StepName[]) queueStep(t, name, s.head, [], s.head);
   }
 
@@ -348,13 +351,13 @@ export function createQueue(deps: QueueDeps): Queue {
       }
       const coder = act.step === 'coder';
       setTask(t.id, act.cap === 'ci' ? { ci_reruns: 1, state: 'working' } : coder ? { attempts: 1, state: 'working' } : { state: act.step === 'plan' ? 'planning' : 'working' });
-      queueStep(t, act.step, act.from, act.findings, null, coder ? undefined : 1);
+      queueStep(t, act.step, act.from, act.findings, null, coder ? { fix: act.fix } : { tries: 1 });
       return;
     }
     const s = stepRow(act.step)!;
     if (act.kind === 'directions') { setTask(t.id, { state: 'working', attempts: 1 }); queueStep(t, 'coder', continueFrom(s), []); return; }
     setTask(t.id, { state: s.step === 'plan' ? 'planning' : 'working' });
-    queueStep(t, s.step, continueFrom(s), resultOf(s).findings, s.head, resultOf(s).tries);
+    queueStep(t, s.step, continueFrom(s), resultOf(s).findings, s.head, { tries: resultOf(s).tries }); // a continuation: not a fix run
   });
   decisions.on('plan_ok', (d) => {
     const t = taskRow((JSON.parse(d.action) as { task: number }).task);
@@ -505,7 +508,7 @@ export function createQueue(deps: QueueDeps): Queue {
         if (known.has(s.id) || (only !== undefined && s.step !== only)) continue;
         setStep(s.id, { state: 'interrupted', ended_at: iso() });
         entry(s.task, `${LABEL[s.step]} was interrupted and starts again`, { agent: AGENT[s.step] });
-        queueStep(taskRow(s.task)!, s.step, continueFrom(s), resultOf(s).findings, s.head, resultOf(s).tries);
+        queueStep(taskRow(s.task)!, s.step, continueFrom(s), resultOf(s).findings, s.head, { tries: resultOf(s).tries });
       }
     });
   }
@@ -647,10 +650,10 @@ export function createQueue(deps: QueueDeps): Queue {
         const t = taskRow(taskId);
         if (!t || t.state !== 'merging' || t.head !== head) return; // CI for another head is not this PR's
         const findings = [`CI failed on ${head.slice(0, 7)}: ${(Array.isArray(failing) ? failing : []).map((f) => cut(String(f))).join(', ')}`];
-        if (t.ci_reruns >= deps.settings().ciReruns) return capCard(t, 'ci', 'coder', head, findings);
+        if (t.ci_reruns >= deps.settings().ciReruns) return capCard(t, 'ci', 'coder', head, findings, true);
         setTask(taskId, { state: 'working', ci_reruns: t.ci_reruns + 1 });
         entry(taskId, `CI failed on ${head.slice(0, 7)}: the coder fixes it`);
-        queueStep(t, 'coder', head, findings);
+        queueStep(t, 'coder', head, findings, null, { fix: true });
       });
     },
     headMoved(taskId, head) {

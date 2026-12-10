@@ -940,6 +940,18 @@ test('a coder re-run that pushes nothing is a failed attempt', async () => {
   assert.equal(runner.checks.length, 1, 'no checks for a head already judged');
   assert.deepEqual([lastStarted().step, taskRow(t.id).attempts], ['coder', 3]);
   assert.match(lastStarted().prompt, /no new commit/);
+  runner.end(lastStarted().stepId, 'done', changeReport()); await q.tick(); // the re-run of a fix run is still a fix run
+  assert.equal(runner.checks.length, 1);
+  assert.equal(card(t.id).title, 'Stopped after 3 attempts');
+});
+
+test('a continuation after a question that pushes nothing more passes to the checks', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder();
+  runner.end(coder, 'question', changeReport({ questions: [q1()] }), C1);
+  answer(t.id, 'b'); await q.tick();
+  runner.end(lastStarted().stepId, 'done', changeReport()); await q.tick(); // nothing more to change after the answer
+  assert.deepEqual(runner.checks.map((c) => c.head), [C1]);
+  assert.equal(taskRow(t.id).attempts, 1);
 });
 
 test('a stop while work is allowed and the plan is not at its limit counts as an attempt', async () => {
