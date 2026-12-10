@@ -753,7 +753,7 @@ describe('Add', () => {
       await screen.findByRole('dialog');
       fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-      expect(document.activeElement).toBe(screen.getByRole('button', { name: REVIEW }));
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('button', { name: REVIEW }))); // the sheet's cleanup puts it back: an effect
     });
     it('after a card that closed unapproved, on the line that says so', async () => {
       vi.mocked(approveWithPasskey).mockImplementation(async () => { openCard = undefined; return 'stale'; });

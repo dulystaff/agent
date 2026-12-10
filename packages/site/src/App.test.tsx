@@ -167,7 +167,7 @@ it('opens the stream only once signed in, so a sign-in leads to a shell with no 
   expect(vi.mocked(connectEvents)).not.toHaveBeenCalled();
   fireEvent.click(signIn);
   expect(await screen.findByRole('heading', { level: 1, name: fixtures.today.headline })).toBeTruthy();
-  expect(vi.mocked(connectEvents)).toHaveBeenCalledTimes(1);
+  await waitFor(() => expect(vi.mocked(connectEvents)).toHaveBeenCalledTimes(1)); // opened in an effect, which can run just after the screen changes
   expect(banner().textContent).toBe('');
 });
 it('closes the stream when the session ends, and opens it again once Today loads after sign-in', async () => {
@@ -176,13 +176,13 @@ it('closes the stream when the session ends, and opens it again once Today loads
   const session = { on: true };
   renderWithApp(<App />, { api: withSession(session) });
   await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
-  expect(vi.mocked(connectEvents)).toHaveBeenCalledTimes(1);
+  await waitFor(() => expect(vi.mocked(connectEvents)).toHaveBeenCalledTimes(1));
   session.on = false;
   await act(() => grabApp().reloadToday());
   expect(close).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole('button', { name: /^Sign in with/ }));
   await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
-  expect(vi.mocked(connectEvents)).toHaveBeenCalledTimes(2);
+  await waitFor(() => expect(vi.mocked(connectEvents)).toHaveBeenCalledTimes(2));
   expect(close).toHaveBeenCalledTimes(1);
 });
 it('a stream that dropped before the session ended leaves no banner after the next sign-in', async () => {
@@ -246,7 +246,7 @@ it('connects the event stream once, to the store, and closes it on unmount', asy
   vi.mocked(connectEvents).mockReturnValueOnce(close);
   const { unmount } = renderWithApp(<App />);
   await screen.findByRole('heading', { level: 1 });
-  expect(vi.mocked(connectEvents)).toHaveBeenCalledTimes(1);
+  await waitFor(() => expect(vi.mocked(connectEvents)).toHaveBeenCalledTimes(1));
   expect(vi.mocked(connectEvents).mock.calls[0]![0]).toMatchObject({ onEvent: grabApp().publish, onStatus: grabApp().setStream });
   unmount();
   expect(close).toHaveBeenCalledTimes(1);
@@ -265,7 +265,7 @@ it.each([
   expect(await find()).toBeTruthy();
   expect(document.querySelector('header.top')).toBeNull();
   expect(reload).not.toHaveBeenCalled();
-  expect(close).toHaveBeenCalledTimes(1); // no session or no Access: the stream would only collect refusals
+  await waitFor(() => expect(close).toHaveBeenCalledTimes(1)); // no session or no Access: the stream would only collect refusals. The shell closes it in an effect, which can run just after the screen changes
 });
 it('a sign-in whose session does not hold says the passkey was not accepted, and can be tried again', async () => {
   vi.mocked(signInWithPasskey).mockResolvedValue('done');
