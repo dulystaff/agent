@@ -31,22 +31,22 @@
 - Work that runs for weeks, like a launch campaign (planned)
 - Small teams: a copy for each person (planned)
 
-v0.1 starts with the GitHub loop, so its first users will build in GitHub.
+v0.1 keeps GitHub as the code record, so its first users will build in GitHub.
 
-**v0.1: label an issue, get a merged pull request with a receipt.**
+**v0.1: start a task on its site, get a merged pull request with a receipt.**
 
 ## v0.1
 
-- Tasks from a labelled GitHub issue, with the plan as a reply
+- Its own site: start tasks, answer questions, see what runs, approve with a tap or Face ID, receipts with Undo
+- A Cloudflare front door on your domain, with no open port
 - Claude Code sessions in worktrees, on your own plan, on a machine of its own
 - A coder, a verifier and a designer
 - Merge on evidence, with a receipt and an undo step
-- Approvals as GitHub reviews, from your phone too
 - Rules in plain files
 
-It will work at its own desk: a macOS VM or a spare Mac, never your daily Mac, and its own GitHub App. Your personal accounts are not given to it. Only you give it work, and in v0.1 all of it happens in GitHub. Code, not the model, will run the checks and the merge. What a revert cannot undo waits for your approving review. It can only propose changes to its own rules; you apply them yourself.
+It will work at its own desk: a macOS VM or a spare Mac, never your daily Mac, and its own GitHub App. Your personal accounts are not given to it. Only you give it work, on its site or with a label in GitHub. Code, not the model, will run the checks and the merge. What a revert cannot undo waits for your Face ID. It can only propose changes to its own rules; you apply them yourself.
 
-Next, in v0.2: a web chat, Telegram and Face ID approvals. Later: client workspaces, its own mailbox and browser, Slack, a researcher and agents of your own, a learning loop, and work that runs for weeks. The order, and the experiments that come first, are in [ROADMAP.md](ROADMAP.md).
+Next, in v0.2: Telegram, a web chat and the 15-minute hold. Later: client workspaces, its own mailbox and browser, Slack, a researcher and agents of your own, a learning loop, and work that runs for weeks. The order, and the experiments that come first, are in [ROADMAP.md](ROADMAP.md).
 
 ## Read more
 

@@ -32,7 +32,7 @@ Leave the rest at its defaults until you have seen a week of receipts. Never put
 
 ## How to change behaviour
 
-- **In an issue:** label an issue that says "From now on, keep PRs under 300 changed lines." Otto posts the change as a patch, in an issue in your private ledger repo. You review it and apply it yourself.
+- **As a task:** start a task on Otto's site that says "From now on, keep PRs under 300 changed lines." Otto posts the change as a patch, in an issue in your private ledger repo, and shows it on the site. You review it and apply it yourself.
 - **By hand:** edit a file in your Charter repo yourself.
 
 Either way, the change is a commit you sign with your own SSH or GPG key. Otto cannot push to the Charter repo, and code uses only commits you signed ([how, and its limit](../../docs/security.md#approvals-in-v01)).

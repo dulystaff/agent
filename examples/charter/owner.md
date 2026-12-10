@@ -9,12 +9,12 @@
 
 ## How to reach Alex
 
-Alex reads GitHub notifications, on the phone too.
+Alex works on Otto's site, on the phone too. GitHub notifications link to it.
 
 | What | Where |
 |---|---|
-| A merge or change that needs Alex | A review request on the PR |
-| Questions about a task | One reply on its issue, with every question in it |
+| A merge or change that needs Alex | A card in Waiting on you |
+| Questions about a task | One card, with every question in it |
 | Everything else | The receipts |
 
 ## Priorities
