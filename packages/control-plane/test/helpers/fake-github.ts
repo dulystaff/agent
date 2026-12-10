@@ -91,6 +91,9 @@ export interface AddRepoOptions {
 export interface FakeGitHub {
   url: string; appId: number; appKeyFile: string;
   ottoToken(owner: string): string; issueOttoToken(owner: string): string; setTokenEnd(owner: string, iso: string | null): void;
+  // Accepts `token` as the GITHUB_TOKEN that GitHub Actions gives a workflow run: an installation token of the Actions app. No stock
+  // route takes it (they are Otto's or the check-run App's): a test adds the routes the workflow calls with fake.route.
+  actionsToken(token: string): void;
   calls: FakeCall[]; state: FakeState;
   addRepo(fullName: string, o?: AddRepoOptions): FakeRepo;
   addIssue(repo: string, o: { number: number; authorId: number; title: string; body: string }): void;
@@ -525,6 +528,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     ottoToken: (owner) => currentOtto.get(lower(owner)) ?? issueOtto(owner),
     issueOttoToken: issueOtto,
     setTokenEnd: (owner, at) => { if (at === null) ends.delete(lower(owner)); else ends.set(lower(owner), at); },
+    actionsToken: (token) => { tokens.set(token, { credential: 'installation', owner: null, installation: null, valid: true, expiresAt: Infinity }); },
     calls, state, addRepo, addIssue, setHead,
     label: labelEvent('labeled'), unlabel: labelEvent('unlabeled'),
     editIssue(repo, n, editor) { const i = issueFor(needRepo(repo), n); i.edits = [...(i.edits ?? []), editor]; },

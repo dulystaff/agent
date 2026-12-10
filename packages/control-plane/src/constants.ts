@@ -74,3 +74,7 @@ export const TOOL_NAME_MAX = 100; // the longest tool name an unknown-action car
 export const ISSUE_TEXT_MAX_BYTES = 64 * 1024; // the most bytes of a labelled issue's title and body a task keeps
 export const POLL_FAIL_NOTICE_MS = 5 * 60_000; // proposed: a repo, or the repo list, that has failed to poll for this long raises a notice
 export const ISSUE_READ_LIST_MAX = 100; // the body edits or title renames one read of an issue lists (GitHub's most); more means plan first
+
+// Task 13: the heartbeat (ledger-repo/heartbeat-check.mjs keeps its own copies of HEARTBEAT_STALE_MS and TUNNEL_DOWN_ALERT_MS; a test holds them equal)
+export const METRICS_FETCH_TIMEOUT_MS = 5_000; // one read of cloudflared's metrics gives up after this, and the tunnel is unknown
+export const METRICS_MAX_BYTES = 1024 * 1024; // the most bytes of cloudflared's metrics page read; a longer page gives unknown
