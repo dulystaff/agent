@@ -218,7 +218,13 @@ export function createQueue(deps: QueueDeps): Queue {
     setTask(t.id, { state: 'waiting' });
   }
 
+  // A task has at most one open question card (decisions refuses a second). While one is open the task waits on you.
+  const openQuestion = (taskId: number) => decisions.forTask(taskId).some((c) => c.kind === 'question');
+
   function capCard(t: TaskRow, cap: 'attempts' | 'ci', step: StepName, from: Sha | null, findings: string[], fixHead: Sha | null): void {
+    // One cap card per round: a second review that reaches its cap while the first one's card is open has ended with no verdict, and waits
+    // on that card, whose Try again re-runs it too. Only reviews run side by side, so no other step can find a card open here.
+    if (openQuestion(t.id)) return;
     const n = cap === 'attempts' ? deps.settings().attempts : deps.settings().ciReruns;
     const title = cap === 'attempts' ? `Stopped after ${n} attempts` : `Stopped after ${n} CI re-runs`;
     decisions.open({ kind: 'question', taskId: t.id, head: null, action: { kind: 'cap', cap, task: t.id, step, from, findings, fixHead } satisfies CardAction,
@@ -237,7 +243,8 @@ export function createQueue(deps: QueueDeps): Queue {
   function again(t: TaskRow, step: StepName, from: Sha | null, findings: string[], o: Carry = {}): void {
     const coder = step === 'coder', tries = o.tries ?? 1, fixHead = coder ? o.fixHead : undefined;
     if ((coder ? t.attempts : tries) >= deps.settings().attempts) return capCard(t, 'attempts', step, from, findings, fixHead ?? null);
-    setTask(t.id, coder ? { attempts: t.attempts + 1, state: 'working' } : { state: step === 'plan' ? 'planning' : 'working' });
+    const state: Partial<TaskRow> = openQuestion(t.id) ? {} : { state: step === 'plan' ? 'planning' : 'working' }; // a cap card open: still waiting on you
+    if (coder) setTask(t.id, { attempts: t.attempts + 1, ...state }); else if (state.state) setTask(t.id, state);
     queueStep(t, step, from, findings, REVIEWS.includes(step) ? from : null, coder ? { fixHead } : { tries: tries + 1 });
   }
 
@@ -313,7 +320,8 @@ export function createQueue(deps: QueueDeps): Queue {
     const r = p.report;
     const question = r.kind === 'plan' || r.kind === 'change' ? r.questions[0] : undefined;
     if (question) { close('question', { report: r }); return askQuestion(t, s, question); }
-    if (outcome === 'question') return failed('failed', ['The step ended with a question, but its report holds none.'], { report: r });
+    // A review's report is kept only with a done outcome: a review that ends with a question has no verdict, and runs again as a review.
+    if (outcome === 'question') return failed('failed', ['The step ended with a question, but its report holds none.'], REVIEWS.includes(s.step) ? {} : { report: r });
     switch (r.kind) {
       case 'plan': close('done', { report: r }); return planDone(t, r);
       case 'directions': close('done', { report: r }); return askDirections(t, s, r);
@@ -367,7 +375,13 @@ export function createQueue(deps: QueueDeps): Queue {
       }
       const coder = act.step === 'coder';
       setTask(t.id, act.cap === 'ci' ? { ci_reruns: 1, state: 'working' } : coder ? { attempts: 1, state: 'working' } : { state: act.step === 'plan' ? 'planning' : 'working' });
-      queueStep(t, act.step, act.from, act.findings, REVIEWS.includes(act.step) ? act.from : null, coder ? { fixHead: act.fixHead ?? undefined } : { tries: 1 });
+      if (REVIEWS.includes(act.step)) { // every review of that head that ended with no verdict runs again, each with fresh tries
+        for (const r of latestReviews(stepsOf(t.id), act.from!))
+          if (r.state !== 'queued' && r.state !== 'running' && resultOf(r).report?.kind !== 'verdict') // a done review always holds its verdict
+            queueStep(t, r.step, act.from, resultOf(r).failures ?? [], act.from, { tries: 1 });
+        return;
+      }
+      queueStep(t, act.step, act.from, act.findings, null, coder ? { fixHead: act.fixHead ?? undefined } : { tries: 1 });
       return;
     }
     const s = stepRow(act.step)!;

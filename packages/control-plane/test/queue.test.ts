@@ -1055,6 +1055,67 @@ test('a review waiting on its cap card holds the round: the other review\'s fail
   assert.equal(card(t.id).title, 'Stopped after 3 attempts');
   runner.end(v2, 'done', verdict('fail')); await q.tick();
   assert.deepEqual([coderRuns(t.id), decisions.forTask(t.id).length, q.summary(t.id).state], [1, 1, 'waiting']);
+  answer(t.id, 'more'); await q.tick();
+  assert.deepEqual(live(t.id).map((s) => s.step), ['verifier_1'], 'only the review with no verdict runs again: the fail verdict stands');
+  runner.end(live(t.id)[0]!.id, 'done', verdict()); await q.tick();
+  assert.deepEqual([lastStarted().step, coderRuns(t.id)], ['coder', 2]);
+  assert.match(lastStarted().prompt, /The link still points to \/home\./);
+});
+
+test('both verifiers over budget three times: one card, and Try 3 more re-runs both', async () => {
+  const t = q.create(siteTask())!; await reviewsRunning(t);
+  for (let i = 0; i < 3; i++) {
+    for (const s of q.steps(t.id).filter((x) => x.state === 'running')) runner.end(s.id, 'over_budget', ''); // the second cap in the round must not throw
+    await q.tick();
+  }
+  const runs = (n: string) => q.steps(t.id).filter((s) => s.step === n).length;
+  assert.deepEqual([runs('verifier_1'), runs('verifier_2'), live(t.id).length], [3, 3, 0], 'both ended: nothing holds a session');
+  assert.deepEqual(decisions.forTask(t.id).map((c) => c.title), ['Stopped after 3 attempts']);
+  assert.equal(q.summary(t.id).state, 'waiting');
+  answer(t.id, 'more'); await q.tick();
+  assert.deepEqual(live(t.id).map((s) => [s.step, s.fromCommit, s.state]).sort(), [['verifier_1', H1, 'running'], ['verifier_2', H1, 'running']]);
+  for (const s of live(t.id)) runner.end(s.id, 'done', verdict());
+  await q.tick();
+  assert.deepEqual([q.summary(t.id).state, coderRuns(t.id)], ['merging', 1], 'the round resolves once both give verdicts');
+});
+
+test('after Try 3 more re-runs both reviews, a fail verdict and a pass send the coder back once', async () => {
+  const t = q.create(siteTask())!; await reviewsRunning(t);
+  for (let i = 0; i < 3; i++) { for (const s of q.steps(t.id).filter((x) => x.state === 'running')) runner.end(s.id, 'failed', ''); await q.tick(); }
+  answer(t.id, 'more'); await q.tick();
+  const [a, b] = live(t.id);
+  runner.end(a!.id, 'done', verdict('fail')); runner.end(b!.id, 'done', verdict()); await q.tick();
+  assert.deepEqual([lastStarted().step, coderRuns(t.id), q.summary(t.id).state], ['coder', 2, 'working']);
+});
+
+test('a task with a cap card open shows waiting, even while the other review runs again', async () => {
+  const t = q.create(siteTask())!; const [v1, v2] = await reviewsRunning(t);
+  runner.end(v1, 'over_budget', ''); await q.tick();
+  for (let i = 0; i < 2; i++) { runner.end(lastStarted().stepId, 'over_budget', ''); await q.tick(); }
+  assert.deepEqual([card(t.id).title, q.summary(t.id).state], ['Stopped after 3 attempts', 'waiting']);
+  runner.end(v2, 'over_budget', ''); await q.tick();
+  assert.deepEqual([lastStarted().step, q.summary(t.id).state], ['verifier_2', 'waiting']);
+  answer(t.id, 'more'); await q.tick();
+  assert.deepEqual(live(t.id).map((s) => s.step).sort(), ['verifier_1', 'verifier_2'], 'the review still running is not queued twice');
+  assert.equal(q.summary(t.id).state, 'working');
+});
+
+test('a review that ends with a question outcome runs again as a review, whatever verdict its report holds', async () => {
+  const t = q.create(siteTask())!; const [v1, v2] = await reviewsRunning(t);
+  runner.end(v1, 'question', verdict()); runner.end(v2, 'done', verdict()); await q.tick();
+  assert.deepEqual([lastStarted().step, lastStarted().fromCommit, coderRuns(t.id)], ['verifier_1', H1, 1]);
+});
+
+test('the fix head survives the cap card: after Try 3 more, a run that pushes nothing is still a failed attempt', async () => {
+  const t = q.create(siteTask())!; const fix = await fixRunAtH1(t);
+  runner.end(fix, 'failed', ''); await q.tick();
+  runner.end(lastStarted().stepId, 'failed', ''); await q.tick();
+  assert.equal(card(t.id).title, 'Stopped after 3 attempts');
+  answer(t.id, 'more'); await q.tick();
+  assert.deepEqual([lastStarted().step, lastStarted().fromCommit, taskRow(t.id).attempts], ['coder', H1, 1]);
+  runner.end(lastStarted().stepId, 'done', changeReport()); await q.tick();
+  assert.equal(runner.checks.length, 1, 'H1 is not judged again');
+  assert.deepEqual([lastStarted().step, taskRow(t.id).attempts], ['coder', 2]);
 });
 
 test('a fail verdict still sends the coder back once the other review has a verdict', async () => {
