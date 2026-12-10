@@ -15,6 +15,7 @@ export interface AppValue {
   publish(event: SiteEvent): void;
   subscribe(listener: (event: SiteEvent) => void): () => void;
   setStream(status: StreamStatus): void;
+  streamClosed(): void; // the shell closed the stream: a 'down' from before must not outlive it, and nothing reloads
 }
 
 const RELOAD_AFTER_MS = 250;
@@ -89,14 +90,19 @@ export function AppProvider({ api, children }: { api: Api; children: ReactNode }
     }
   }, [reloadSoon, publish]);
 
+  const streamClosed = useCallback(() => {
+    streamNow.current = 'open';
+    setStreamState('open');
+  }, []);
+
   useEffect(() => {
     void reloadToday();
   }, [reloadToday]);
   useEffect(() => () => clearTimeout(reloadTimer.current), []);
 
   const value = useMemo<AppValue>(
-    () => ({ api, today, error, stream, reloadToday, reloadSoon, publish, subscribe, setStream }),
-    [api, today, error, stream, reloadToday, reloadSoon, publish, subscribe, setStream],
+    () => ({ api, today, error, stream, reloadToday, reloadSoon, publish, subscribe, setStream, streamClosed }),
+    [api, today, error, stream, reloadToday, reloadSoon, publish, subscribe, setStream, streamClosed],
   );
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }

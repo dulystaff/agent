@@ -80,9 +80,12 @@ it.each(['getItem', 'setItem'] as const)('storage that refuses %s shows the Acce
   expect(await screen.findByText(ACCESS_LINE)).toBeTruthy();
   expect(reload).not.toHaveBeenCalled();
 });
-it('a signed-in owner with a setup link gets no setup page: that page is for the first passkey', async () => {
+it('a signed-in owner with a setup link goes to Passkeys, and the used token leaves the address and the history', async () => {
+  const before = history.length;
   renderWithApp(<App />, { route: '/setup#token=tok1' });
-  expect(await screen.findByRole('heading', { level: 1, name: 'No such page.' })).toBeTruthy();
+  expect(await screen.findByRole('heading', { level: 1, name: 'Passkeys' })).toBeTruthy();
+  expect(location.pathname + location.hash).toBe('/passkeys');
+  expect(history.length).toBe(before); // replaced, not added
   expect(screen.queryByRole('heading', { name: 'Make a passkey for this site' })).toBeNull();
 });
 it('locked down: the locked screen, with Today read-only and only Release to press', async () => {
@@ -181,6 +184,52 @@ it('closes the stream when the session ends, and opens it again once Today loads
   await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
   expect(vi.mocked(connectEvents)).toHaveBeenCalledTimes(2);
   expect(close).toHaveBeenCalledTimes(1);
+});
+it('a stream that dropped before the session ended leaves no banner after the next sign-in', async () => {
+  const session = { on: true };
+  const { api } = renderWithApp(<App />, { api: withSession(session) });
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
+  session.on = false;
+  act(() => grabApp().setStream('down')); // the stream drops, and the reload it asks for answers 401
+  const signIn = await screen.findByRole('button', { name: /^Sign in with/ });
+  await act(() => new Promise((done) => setTimeout(done, 300))); // past the 250 ms a reload would wait
+  expect(todayCalls(api)).toBe(2); // the first load and the one as the stream dropped: closing the stream reloads nothing
+  fireEvent.click(signIn);
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
+  expect(banner().textContent).toBe(''); // the new stream has not reported yet, and nothing is down
+  expect(grabApp().stream).toBe('open');
+  expect(todayCalls(api)).toBe(3);
+});
+it('with Otto down at the first load, Today is tried again after 2, 4, 8 and 16 s, then every 30 s, and no more once it loads', async () => {
+  vi.useFakeTimers();
+  let up = false;
+  const { api } = renderWithApp(<App />, { api: withToday(() => (up ? Promise.resolve(structuredClone(fixtures.today)) : Promise.reject(new ApiError('down', 503)))) });
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  expect(banner().textContent).toMatch(/^The agent is not answering since \d\d:\d\d\. Trying again\.$/);
+  expect(todayCalls(api)).toBe(1);
+  for (const [wait, calls] of [[1_999, 1], [1, 2], [3_999, 2], [1, 3], [7_999, 3], [1, 4], [16_000, 5], [30_000, 6], [30_000, 7]] as const) {
+    await act(() => vi.advanceTimersByTimeAsync(wait));
+    expect(todayCalls(api), `${wait} ms later`).toBe(calls);
+  }
+  up = true;
+  await act(() => vi.advanceTimersByTimeAsync(30_000));
+  expect(todayCalls(api)).toBe(8);
+  expect(screen.getByRole('heading', { level: 1, name: fixtures.today.headline })).toBeTruthy();
+  expect(banner().textContent).toBe('');
+  await act(() => vi.advanceTimersByTimeAsync(120_000));
+  expect(todayCalls(api)).toBe(8);
+});
+it('the retries stop when the failure is no longer down', async () => {
+  vi.useFakeTimers();
+  let kind: 'down' | 'signed-out' = 'down';
+  const { api } = renderWithApp(<App />, { api: withToday(() => Promise.reject(new ApiError(kind, kind === 'down' ? 503 : 401))) });
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  kind = 'signed-out';
+  await act(() => vi.advanceTimersByTimeAsync(2_000));
+  expect(todayCalls(api)).toBe(2);
+  expect(screen.getByRole('button', { name: /^Sign in with/ })).toBeTruthy();
+  await act(() => vi.advanceTimersByTimeAsync(120_000));
+  expect(todayCalls(api)).toBe(2);
 });
 it('a tab return and a reconnect together load Today once', async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });

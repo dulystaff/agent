@@ -1,13 +1,13 @@
 // The shell: which screen the owner sees. The gates come first, in order: no session (sign-in, or the setup link for the
 // first passkey), an Access login that ended, nothing loaded yet, lock down. Past them: the top bar, a banner while the
 // machine does not answer, and the page.
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Mark } from './components/Icons';
 import { Link } from './components/Link';
 import { TopBar } from './components/TopBar';
 import { connectEvents } from './events';
 import { clock } from './format';
-import { href, useRoute, type Route } from './routes';
+import { href, navigate, useRoute, type Route } from './routes';
 import { Ledger } from './screens/Ledger';
 import { Locked } from './screens/Locked';
 import { NewTask } from './screens/NewTask';
@@ -21,9 +21,10 @@ import { useApp } from './store';
 
 const ACCESS_RELOAD = 'dulystaff.accessReload'; // the site's one sessionStorage key: when this tab last reloaded for Access
 const ACCESS_RELOAD_MS = 30_000;
+const RETRY_MS = [2_000, 4_000, 8_000, 16_000, 30_000]; // Today again while nothing has loaded and Otto is down; the last repeats
 // What the tab says before the agent's name. Today is the agent's name alone.
 const PLACE: Record<Route['name'], string> = {
-  today: '', new: 'New task', ledger: 'Ledger', task: 'Task', decision: 'Decision', passkeys: 'Passkeys', setup: 'No such page', missing: 'No such page',
+  today: '', new: 'New task', ledger: 'Ledger', task: 'Task', decision: 'Decision', passkeys: 'Passkeys', setup: 'Passkeys', missing: 'No such page',
 };
 const reloadPage = () => location.reload();
 
@@ -48,7 +49,7 @@ export function screenFor(route: Route): ReactNode {
     case 'task': return <TaskPage id={route.id} />;
     case 'decision': return <QuestionPage id={route.id} />;
     case 'passkeys': return <Passkeys />;
-    case 'setup': // signed in: the setup link is for the first passkey, so it is no page here
+    case 'setup': return null; // signed in, the shell moves on to Passkeys
     case 'missing': return (
       <main className="page narrow">
         <h1>No such page.</h1>
@@ -59,7 +60,7 @@ export function screenFor(route: Route): ReactNode {
 }
 
 export function App({ reload = reloadPage }: { reload?: () => void }) {
-  const { today, error, stream, publish, setStream, reloadSoon } = useApp();
+  const { today, error, stream, publish, setStream, streamClosed, reloadToday, reloadSoon } = useApp();
   const route = useRoute();
   const signedOut = error?.kind === 'signed-out';
   const accessFailed = error?.kind === 'access';
@@ -73,8 +74,33 @@ export function App({ reload = reloadPage }: { reload?: () => void }) {
   const live = today !== undefined && !signedOut && !accessFailed;
 
   useEffect(() => {
-    if (live) return connectEvents({ onEvent: publish, onStatus: setStream });
-  }, [live, publish, setStream]);
+    if (!live) return;
+    const close = connectEvents({ onEvent: publish, onStatus: setStream });
+    return () => {
+      close();
+      streamClosed(); // no stream, so nothing is down: a 'down' from before must not show after the next sign-in
+    };
+  }, [live, publish, setStream, streamClosed]);
+
+  // Otto down at the first load: no stream yet, so the shell itself tries again, more slowly each time.
+  const retrying = !today && error?.kind === 'down';
+  const tries = useRef(0);
+  useEffect(() => {
+    if (!retrying) {
+      tries.current = 0;
+      return;
+    }
+    const timer = setTimeout(() => {
+      tries.current++;
+      void reloadToday(); // a failure is a new error, which runs this again with the next wait
+    }, RETRY_MS[Math.min(tries.current, RETRY_MS.length - 1)]);
+    return () => clearTimeout(timer);
+  }, [retrying, error, reloadToday]);
+
+  // Signed in, a setup link is spent: Passkeys is where another passkey is added, and the token leaves the address and history.
+  useEffect(() => {
+    if (live && route.name === 'setup') navigate(href.passkeys, { replace: true });
+  }, [live, route.name]);
 
   useEffect(() => {
     // The watch for a stream that died without a word: a page that comes back into view asks again.
