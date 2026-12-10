@@ -207,7 +207,7 @@ describe('Add', () => {
     expect(vi.mocked(approveWithPasskey)).toHaveBeenCalledWith(api, card.id);
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.getByText(`Approved. Make the passkey on this device before ${deadline}.`).getAttribute('role')).toBe('status');
-    expect(document.activeElement).toBe(make); // the next tap is the one that matters
+    await waitFor(() => expect(document.activeElement).toBe(make)); // the next tap is the one that matters. An effect moves focus, just after the button is drawn
     fireEvent.click(make);
     await waitFor(() => expect(vi.mocked(registerPasskey)).toHaveBeenCalledTimes(2));
     expect(registerCall(1)).toEqual([api, { name: 'Security key', decisionId: card.id }]);
@@ -306,7 +306,9 @@ describe('Add', () => {
       const timers = vi.spyOn(globalThis, 'setTimeout');
       await approvedCard();
       await makeButton();
-      const run = timers.mock.calls.find(([, ms]) => ms === 120_000); // set when the card was approved, for what was left
+      const windowTimer = () => timers.mock.calls.find(([, ms]) => ms === 120_000); // set when the card was approved, for what was left
+      await waitFor(() => expect(windowTimer()).toBeTruthy()); // an effect sets it, just after the button is drawn
+      const run = windowTimer();
       expect(run).toBeTruthy();
       vi.setSystemTime(new Date('2026-12-10T12:02:00Z'));
       act(() => (run![0] as () => void)());
