@@ -4,7 +4,7 @@ import { writeFileSync } from 'node:fs';
 import type { Sha, TaskSummary } from '@dulystaff/contract';
 import { createBus } from '../src/bus.ts';
 import { loadConfig } from '../src/config.ts';
-import { DAY_MS, ISSUE_TEXT_MAX_BYTES, OTTO_TOKEN_WARN_MS, POLL_FAIL_NOTICE_MS, POLL_MS } from '../src/constants.ts';
+import { DAY_MS, GITHUB_MAX_PAGES, ISSUE_TEXT_MAX_BYTES, OTTO_TOKEN_WARN_MS, POLL_FAIL_NOTICE_MS, POLL_MS } from '../src/constants.ts';
 import { createControl, type Control } from '../src/control.ts';
 import { getState, type Db } from '../src/db.ts';
 import { createDecisions, type Decisions } from '../src/decisions.ts';
@@ -17,7 +17,7 @@ import type { GuardAction } from '../src/ports.ts';
 import { createQueue, paceNow, type NewTask, type Queue } from '../src/queue.ts';
 import { fakeClock, runActive, type FakeClock } from './helpers/clock.ts';
 import { configFixture } from './helpers/config.ts';
-import { approveFaceId, tempDb } from './helpers/db.ts';
+import { approveFaceId, question, tempDb } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakeEffects, fakePublisher, fakeRunner } from './helpers/fake-runner.ts';
 
@@ -70,7 +70,13 @@ afterEach(async () => { await fake.close(); });
 
 const repoRow = (name: string) => db.prepare('SELECT * FROM repos WHERE full_name = ?').get(name) as Record<string, unknown> | undefined;
 const openOf = (kind: string) => notices.open().filter((n) => n.kind === kind);
-const writes = () => fake.calls.filter((c) => c.method !== 'GET');
+const isQuery = (body: unknown) => /^\s*query\b/.test(String((body as { query?: unknown } | null)?.query ?? ''));
+const writes = () => fake.calls.filter((c) => c.method !== 'GET' && !(c.path === '/graphql' && isQuery(c.body))); // a GraphQL query is a read
+// An issue event as GitHub lists it: labeled `otto` by Alex, now, unless told otherwise.
+const ev = (id: number, issue: number, o: Record<string, unknown> = {}) => ({
+  id, event: 'labeled', actor: { id: ALEX }, label: { name: 'otto' }, issue: { number: issue }, created_at: new Date(clock.now()).toISOString(), ...o,
+});
+const openIssue = (n: number, o: Record<string, unknown> = {}) => ({ number: n, title: 't', body: 'b', state: 'open', user: { id: ALEX }, labels: [{ name: 'otto' }], ...o });
 // A task whose PR is open at H1 and waits for the merge gate.
 function mergingTask(pr = 9): number {
   const t = q.create({ repo: R, source: 'site', mode: 'start', text: 'Fix the footer.', requestId: `req-${pr}` })!;
@@ -78,9 +84,13 @@ function mergingTask(pr = 9): number {
   fake.addPull(R, { number: pr, head: H1, branch: `agent/task-${t.id}` });
   return t.id;
 }
-const mergeCard = (taskId: number) => decisions.open({ kind: 'merge_approval', taskId, head: H1, action: { kind: 'merge', task: taskId },
+const mergeCard = (taskId: number, head: Sha = H1) => decisions.open({ kind: 'merge_approval', taskId, head, action: { kind: 'merge', task: taskId },
   shows: { title: 'Merge the footer fix', why: 'The first merge in a repo asks.', options: [], evidence: [], risk: [], cost: null, undo: 'Revert the PR',
     links: [], githubReviewNeeded: false, repo: R, pr: 9, passkeyChange: null } });
+// Polls over POLL_FAIL_NOTICE_MS of active time, as the timer would.
+async function pollFor(p: Poller, ms: number, before: () => void = () => {}) {
+  for (let t = 0; t <= ms; t += POLL_MS) { before(); await p.pollOnce(); runActive(clock, control, POLL_MS); }
+}
 
 // ---- labels
 
@@ -90,6 +100,7 @@ test('your label on your own issue starts planning in start mode', async () => {
   const row = db.prepare('SELECT text, issue_author, state FROM tasks WHERE id = ?').get(created[0]!.id)!;
   assert.deepEqual([row['text'], row['issue_author'], row['state']], ['t\n\nb', ALEX, 'planning']);
   assert.deepEqual(writes(), []); // nothing is posted before the work starts
+  assert.ok(fake.calls.some((c) => c.path === '/graphql' && c.credential === 'otto' && isQuery(c.body))); // the edits were read, as Otto
 });
 
 test('your label on someone else\'s issue starts planning in plan-first mode', async () => {
@@ -98,12 +109,64 @@ test('your label on someone else\'s issue starts planning in plan-first mode', a
   assert.equal(db.prepare('SELECT issue_author FROM tasks').get()!['issue_author'], OUTSIDER);
 });
 
+test('your label starts in start mode only when you wrote the issue and made every body edit and title rename', async () => {
+  await poller.pollOnce();
+  for (const n of [1, 2, 3, 4, 5, 6]) fake.addIssue(R, { number: n, authorId: ALEX, title: `Issue ${n}`, body: 'b' });
+  fake.editIssue(R, 1, ALEX); fake.renameIssue(R, 1, ALEX, 'Still yours'); // every edit is yours: start
+  fake.editIssue(R, 2, ALEX); fake.editIssue(R, 2, OUTSIDER); // someone else edited the body
+  fake.renameIssue(R, 3, OUTSIDER, 'Renamed'); // someone else renamed the title
+  for (let i = 0; i < 101; i++) fake.editIssue(R, 4, ALEX); // more edits than one read shows
+  fake.editIssue(R, 5, 'bot'); // an editor that is not a User
+  fake.renameIssue(R, 6, 'bot', 'By a bot');
+  for (const n of [1, 2, 3, 4, 5, 6]) fake.label(R, n, ALEX, 'otto');
+  await poller.pollOnce();
+  assert.deepEqual(created.map((t) => [t.issue, t.mode]), [[1, 'start'], [2, 'plan_first'], [3, 'plan_first'], [4, 'plan_first'], [5, 'plan_first'], [6, 'plan_first']]);
+});
+
+test('a failed read of the issue\'s edits starts nothing, and the label is tried again', async () => {
+  await poller.pollOnce(); fake.label(R, 1, ALEX, 'otto');
+  fake.failNext('POST', '/graphql', 502); await poller.pollOnce(); assert.equal(created.length, 0);
+  fake.route('POST', '/graphql', () => ({ status: 200, body: { data: { repository: { issue: null } } } })); // an answer with no issue is no answer
+  await poller.pollOnce(); assert.equal(created.length, 0);
+  fake.route('POST', '/graphql', () => ({ status: 200, body: { data: { repository: { issue: { author: { databaseId: ALEX },
+    userContentEdits: { totalCount: 0, nodes: [] }, timelineItems: { totalCount: 0, nodes: [] } } } } } }));
+  await poller.pollOnce(); assert.deepEqual(created.map((t) => [t.issue, t.mode]), [[1, 'start']]);
+});
+
+test('a label added by an App acting for you starts nothing', async () => {
+  await poller.pollOnce();
+  for (const n of [1, 2]) { fake.addIssue(R, { number: n, authorId: ALEX, title: 't', body: 'b' }); fake.state.repos[R]!.issues[n]!.labels = ['otto']; }
+  fake.route('GET', '/repos/:o/:r/issues/events', () => ({ status: 200, body: [ev(901, 2), ev(900, 1, { performed_via_github_app: { id: 99, slug: 'helper' } })] }));
+  await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [2]); // 2 is the control case
+  assert.equal(repoRow(R)!['events_cursor'], 901);
+});
+
+test('an issue an App opened for you counts as someone else\'s', async () => {
+  await poller.pollOnce(); fake.label(R, 1, ALEX, 'otto');
+  fake.route('GET', '/repos/:o/:r/issues/1', () => ({ status: 200, body: openIssue(1, { performed_via_github_app: { id: 99 } }) }));
+  await poller.pollOnce(); assert.deepEqual(created.map((t) => [t.issue, t.mode]), [[1, 'plan_first']]);
+});
+
 test('labels from anyone else start nothing', async () => {
   await poller.pollOnce(); // the first poll sets the cursor
   fake.label(R, 2, OUTSIDER, 'otto'); fake.label(R, 3, OTTO_ID, 'otto'); fake.label(R, 4, OUTSIDER, 'otto'); fake.label(R, 5, ALEX, '0tto');
   fake.label(R, 11, ALEX, 'Otto'); fake.unlabel(R, 12, ALEX, 'otto');
   fake.label(R, 6, ALEX, 'otto'); // the control case must start
   await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [6]);
+});
+
+test('a label taken off again before the poll starts nothing', async () => {
+  await poller.pollOnce();
+  fake.label(R, 1, ALEX, 'otto'); fake.unlabel(R, 1, ALEX, 'otto');
+  fake.label(R, 3, ALEX, 'otto'); // the control case
+  await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [3]);
+});
+
+test('a label on a closed issue starts nothing', async () => {
+  await poller.pollOnce();
+  fake.label(R, 2, ALEX, 'otto'); fake.state.repos[R]!.issues[2]!.state = 'closed';
+  fake.label(R, 3, ALEX, 'otto'); // the control case
+  await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [3]);
 });
 
 test('a label on a repo the owner did not allow starts nothing, and that repo is not polled', async () => {
@@ -133,6 +196,20 @@ test('the first poll after setup starts nothing for labels from before', async (
   fake.label(R, 9, ALEX, 'otto'); await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [9]);
 });
 
+test('an event from before the repo\'s first poll never starts a task, even after a first poll that saw no events', async () => {
+  await poller.pollOnce(); // no events yet: the cursor is 0
+  fake.label(R, 1, ALEX, 'otto'); fake.state.repos[R]!.events.at(-1)!.at = new Date(clock.now() - DAY_MS).toISOString(); // an old label GitHub shows late
+  fake.label(R, 2, ALEX, 'otto'); // the control case
+  await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [2]);
+});
+
+test('an events answer that is not a list sets no cursor and starts nothing', async () => {
+  fake.label(R, 1, ALEX, 'otto'); // from before setup
+  fake.failNext('GET', '/repos/alex/site/issues/events', 200, { message: 'not a list' });
+  await poller.pollOnce(); assert.equal(repoRow(R)!['events_cursor'], null);
+  await poller.pollOnce(); assert.equal(created.length, 0); assert.notEqual(repoRow(R)!['events_cursor'], null);
+});
+
 test('the cursor moves past a label only once its task is written: an issue that cannot be read is tried again', async () => {
   await poller.pollOnce(); fake.label(R, 7, ALEX, 'otto');
   fake.failNext('GET', '/repos/alex/site/issues/7', 502);
@@ -146,30 +223,61 @@ test('a label on a pull request starts nothing and does not hold up the labels a
   fake.addPull(R, { number: 10, head: H1, branch: 'feature' }); fake.label(R, 10, ALEX, 'otto'); // GitHub answers 404 for it as an issue here
   fake.label(R, 11, ALEX, 'otto');
   await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [11]);
-  fake.route('GET', '/repos/:o/:r/issues/12', () => ({ status: 200, body: { number: 12, title: 'A PR', body: '', user: { id: ALEX }, pull_request: { url: 'x' } } }));
-  fake.label(R, 12, ALEX, 'otto'); // GitHub's issues API also answers for a PR, marked pull_request
+  fake.route('GET', '/repos/:o/:r/issues/12', () => ({ status: 200, body: openIssue(12, { pull_request: { url: 'x' } }) })); // GitHub's issues API also answers for a PR
+  fake.label(R, 12, ALEX, 'otto');
   await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [11]);
+});
+
+test('an issue read that answers for another number starts nothing', async () => {
+  await poller.pollOnce(); fake.label(R, 2, ALEX, 'otto'); fake.label(R, 3, ALEX, 'otto');
+  fake.route('GET', '/repos/:o/:r/issues/2', () => ({ status: 200, body: openIssue(5) }));
+  await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [3]);
+});
+
+test('a next page outside the repo\'s own events is refused', async () => {
+  await poller.pollOnce();
+  fake.route('GET', '/repos/:o/:r/issues/events', () => ({ status: 200, body: [ev(950, 1)], headers: { link: `<${fake.url}/repos/alex/blog/issues/events?page=2>; rel="next"` } }));
+  fake.addIssue(R, { number: 1, authorId: ALEX, title: 't', body: 'b' }); fake.state.repos[R]!.issues[1]!.labels = ['otto'];
+  fake.calls.length = 0; await poller.pollOnce();
+  assert.deepEqual(fake.calls.map((c) => c.path.split('?')[0]), ['/repos/alex/site/issues/events']);
+  assert.equal(created.length, 0); assert.equal(repoRow(R)!['events_cursor'], 0);
+});
+
+test('a poll that reaches GITHUB_MAX_PAGES raises a notice and still acts on what it read', async () => {
+  await poller.pollOnce(); fake.calls.length = 0;
+  fake.addIssue(R, { number: 1, authorId: ALEX, title: 't', body: 'b' }); fake.state.repos[R]!.issues[1]!.labels = ['otto'];
+  fake.route('GET', '/repos/:o/:r/issues/events', (req) => { // a Link that never ends; only the newest event is Alex's label
+    const p = Number(req.query['page'] ?? 1);
+    return { status: 200, body: [ev(100_000 - p, 1, p === 1 ? {} : { actor: { id: OUTSIDER } })], headers: { link: `<${fake.url}/repos/alex/site/issues/events?per_page=100&page=${p + 1}>; rel="next"` } };
+  });
+  await poller.pollOnce();
+  assert.equal(fake.calls.filter((c) => c.path.startsWith('/repos/alex/site/issues/events')).length, GITHUB_MAX_PAGES);
+  assert.equal(openOf('poll_events_cut').length, 1); assert.deepEqual(created.map((t) => t.issue), [1]);
 });
 
 test('events in a shape GitHub should not send start nothing and stop nothing', async () => {
   await poller.pollOnce();
-  const junk = [null, 7, 'x', { id: 'nine', event: 'labeled' }, { id: -1, event: 'labeled', actor: { id: ALEX }, label: { name: 'otto' }, issue: { number: 3 } },
-    { id: 1e6, event: 'labeled', actor: { id: String(ALEX) }, label: { name: 'otto' }, issue: { number: 3 } },
-    { id: 1e6 + 1, event: 'labeled', actor: { id: ALEX }, label: null, issue: { number: 3 } },
-    { id: 1e6 + 2, event: 'labeled', actor: { id: ALEX }, label: { name: 'otto' }, issue: { number: '3' } },
-    { id: 1e6 + 3, event: 'labeled', actor: { id: ALEX }, label: { name: 'otto' }, issue: { number: 1.5 } },
-    { id: 1e6 + 4, event: 'labeled', actor: { id: ALEX }, label: { name: 'otto' }, issue: { number: 4 } }]; // the control case
+  const junk = [null, 7, 'x', { id: 'nine', event: 'labeled' }, ev(-1, 3), ev(1e6, 3, { actor: { id: String(ALEX) } }), ev(1e6 + 1, 3, { label: null }),
+    ev(1e6 + 2, 3, { issue: { number: '3' } }), ev(1e6 + 3, 3, { issue: { number: 1.5 } }), ev(1e6 + 5, 3, { created_at: 'yesterday' }), ev(1e6 + 6, 3, { created_at: undefined }),
+    ev(1e6 + 4, 4)]; // the control case
   fake.route('GET', '/repos/:o/:r/issues/events', () => ({ status: 200, body: junk }));
-  fake.addIssue(R, { number: 4, authorId: ALEX, title: 'Four', body: '' });
+  for (const n of [3, 4]) { fake.addIssue(R, { number: n, authorId: ALEX, title: `Issue ${n}`, body: '' }); fake.state.repos[R]!.issues[n]!.labels = ['otto']; }
   await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [4]);
-  assert.equal(repoRow(R)!['events_cursor'], 1e6 + 4);
+  assert.equal(repoRow(R)!['events_cursor'], 1e6 + 6);
 });
 
 test('an issue\'s text is cut before it is stored', async () => {
-  await poller.pollOnce(); fake.addIssue(R, { number: 1, authorId: OUTSIDER, title: 'Long', body: 'é'.repeat(ISSUE_TEXT_MAX_BYTES) }); fake.label(R, 1, ALEX, 'otto');
+  // 'Odd' and the blank line are 5 bytes, so the cap falls inside a 2-byte character: a plain byte slice would leave half of one.
+  await poller.pollOnce(); fake.addIssue(R, { number: 1, authorId: OUTSIDER, title: 'Odd', body: 'é'.repeat(ISSUE_TEXT_MAX_BYTES) }); fake.label(R, 1, ALEX, 'otto');
   await poller.pollOnce();
   const text = String(db.prepare('SELECT text FROM tasks').get()!['text']);
-  assert.ok(Buffer.byteLength(text) <= ISSUE_TEXT_MAX_BYTES && text.startsWith('Long\n\né') && !text.includes('�'));
+  assert.ok(Buffer.byteLength(text) <= ISSUE_TEXT_MAX_BYTES && Buffer.byteLength(text) > ISSUE_TEXT_MAX_BYTES - 2 && text.startsWith('Odd\n\né') && !text.includes('�'));
+});
+
+test('a poll does nothing when the owner\'s account ID is not a positive whole number', async () => {
+  await poller.pollOnce(); fake.label(R, 1, ALEX, 'otto'); fake.calls.length = 0; mergingTask();
+  for (const id of [0, -1, 1.5, Number.NaN]) await createPoller({ ...sameDeps, ownerId: () => id }).pollOnce();
+  assert.deepEqual([fake.calls.length, created.length, gateTicks.length], [0, 0, 0]);
 });
 
 // ---- the rate limit, ETags and the guard
@@ -195,7 +303,7 @@ test('nothing is polled while locked down', async () => {
   // The poller asks the guard itself, before it asks the client for anything (the client would refuse each request too).
   let asked = 0;
   const counted = createPoller({ ...sameDeps, gh: { request: (...a) => { asked += 1; return gh.request(...a); }, repos: () => { asked += 1; return gh.repos(); },
-    pollAllowed: () => gh.pollAllowed(), tokenEnds: () => gh.tokenEnds() } });
+    graphql: (...a) => { asked += 1; return gh.graphql(...a); }, pollAllowed: () => gh.pollAllowed(), tokenEnds: () => gh.tokenEnds() } });
   await counted.pollOnce(); await counted.refreshRepos(); assert.equal(asked, 0);
 });
 
@@ -206,41 +314,80 @@ test('while paused, polling still reads and a label still makes its task, which 
   assert.ok(fake.calls.length > 0); assert.deepEqual(writes(), []);
 });
 
-test('a lock down half way through a poll stops it quietly', async () => {
-  fake.addRepo('alex/blog'); await poller.refreshRepos(); await poller.pollOnce(); fake.calls.length = 0;
-  fake.route('GET', '/repos/alex/blog/issues/events', () => { guard.locked = true; return { status: 200, body: [] }; }); // alex/blog is polled first
+test('a lock down half way through a poll acts on nothing more, and does not count as a GitHub failure', async () => {
+  fake.addRepo('alex/blog'); await poller.refreshRepos(); await poller.pollOnce(); // alex/blog is polled first
+  fake.addIssue('alex/blog', { number: 1, authorId: OUTSIDER, title: 't', body: 'b' }); fake.label('alex/blog', 1, ALEX, 'otto'); fake.label(R, 2, ALEX, 'otto');
+  const cursor = repoRow('alex/blog')!['events_cursor'];
+  let lockOnce = true; // the owner locks down while this issue is read, once
+  fake.route('GET', '/repos/alex/blog/issues/1', () => { if (lockOnce) guard.locked = true; lockOnce = false; return { status: 200, body: openIssue(1, { user: { id: OUTSIDER } }) }; });
+  fake.calls.length = 0; await poller.pollOnce();
+  assert.equal(created.length, 0); // the issue was read, but the lock down came before its task
+  assert.deepEqual(fake.calls.map((c) => c.path.split('?')[0]), ['/repos/alex/blog/issues/events', '/repos/alex/blog/issues/1']);
+  assert.equal(repoRow('alex/blog')!['events_cursor'], cursor);
+  runActive(clock, control, POLL_FAIL_NOTICE_MS); guard.locked = false;
+  fake.failNext('GET', '/repos/alex/blog/issues/events', 502); await poller.pollOnce();
+  assert.deepEqual(openOf('poll_failed'), []); // the lock down did not start the failure clock, so one failure now is not a lasting one
+  await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue).sort(), [1, 2]); // nothing was lost
+});
+
+test('a lock down while a PR head is read moves no head and wakes no gate', async () => {
+  const taskId = mergingTask(); await poller.pollOnce(); gateTicks.length = 0;
+  let serve: Sha = H1;
+  fake.route('GET', '/repos/:o/:r/pulls/9', () => { guard.locked = true; return { status: 200, body: { number: 9, head: { sha: serve } } }; });
+  await poller.pollOnce(); assert.deepEqual(gateTicks, []); // the same head: nothing to move, and the gate is not woken
+  guard.locked = false; serve = H2;
   await poller.pollOnce();
-  assert.deepEqual(fake.calls.map((c) => c.path.split('?')[0]), ['/repos/alex/blog/issues/events']);
-  assert.deepEqual(openOf('github_poll_failed'), []);
+  assert.deepEqual([headMoved, gateTicks], [[], []]);
+  assert.equal(db.prepare('SELECT head FROM tasks WHERE id = ?').get(taskId)!['head'], H1);
 });
 
 test('a repo GitHub keeps failing on raises one notice, polling never throws, and an answer clears it', async () => {
   await poller.pollOnce();
   const failingPoll = async () => { fake.failNext('GET', '/repos/alex/site/issues/events', 502); await poller.pollOnce(); };
-  await failingPoll(); assert.deepEqual(openOf('github_poll_failed'), []); // one failure is not a lasting one
+  await failingPoll(); assert.deepEqual(openOf('poll_failed'), []); // one failure is not a lasting one
   for (let ms = 0; ms < POLL_FAIL_NOTICE_MS; ms += POLL_MS) { runActive(clock, control, POLL_MS); await failingPoll(); }
-  assert.equal(openOf('github_poll_failed').length, 1);
-  await poller.pollOnce(); assert.deepEqual(openOf('github_poll_failed'), []);
+  assert.equal(openOf('poll_failed').length, 1); assert.match(openOf('poll_failed')[0]!.text, /from GitHub/);
+  await poller.pollOnce(); assert.deepEqual(openOf('poll_failed'), []);
+});
+
+test('a failure in the merge gate gets its own words, not GitHub\'s', async () => {
+  mergingTask();
+  await pollFor(createPoller({ ...sameDeps, gate: { tick: async () => { throw new Error('a bug in the gate'); } } }), POLL_FAIL_NOTICE_MS);
+  const n = openOf('poll_failed'); assert.equal(n.length, 1);
+  assert.match(n[0]!.text, /merge gate/); assert.doesNotMatch(n[0]!.text, /GitHub|bug/);
+});
+
+test('a failure in the queue gets its own words, not GitHub\'s', async () => {
+  const broken = createPoller({ ...sameDeps, queue: { ...sameDeps.queue, create: () => { throw new Error('a bug in the queue'); } } });
+  await broken.pollOnce(); fake.label(R, 1, ALEX, 'otto');
+  await pollFor(broken, POLL_FAIL_NOTICE_MS);
+  const n = openOf('poll_failed'); assert.equal(n.length, 1);
+  assert.match(n[0]!.text, /task/); assert.doesNotMatch(n[0]!.text, /GitHub|bug/);
 });
 
 // ---- PR heads and the gate
 
-test('a new push on a task\'s PR moves its head and refreshes its cards', async () => {
+test('a new push on a task\'s PR moves its head, closes its head-bound cards, and gives its other cards a new nonce', async () => {
   const taskId = mergingTask(); const card = mergeCard(taskId); approveFaceId(decisions, card);
+  const ask = decisions.open(question({ taskId })); const askNonce = decisions.get(ask)!.nonce;
   const oldNonce = decisions.get(card)!.nonce;
-  await poller.pollOnce(); assert.deepEqual(headMoved, []); assert.equal(decisions.get(card)!.nonce, oldNonce); // the same head changes nothing
+  await poller.pollOnce(); assert.deepEqual(headMoved, []); // the same head changes nothing
+  assert.deepEqual([decisions.get(card)!.nonce, decisions.get(card)!.state, decisions.get(ask)!.nonce], [oldNonce, 'approved', askNonce]);
   fake.setHead(R, 9, H2); await poller.pollOnce();
-  assert.deepEqual(headMoved, [[taskId, H2]]); assert.notEqual(decisions.get(card)!.nonce, oldNonce);
-  assert.deepEqual([decisions.get(card)!.state, decisions.get(card)!.head], ['open', H2]); // the approval for H1 is void
-  assert.equal(decisions.unusedApproval(card), null);
+  assert.deepEqual(headMoved, [[taskId, H2]]);
+  assert.equal(decisions.get(card)!.state, 'closed'); assert.equal(decisions.unusedApproval(card), null); // its approval of H1 can never be used
+  assert.deepEqual([decisions.get(ask)!.state, decisions.get(ask)!.nonce === askNonce], ['open', false]);
+  assert.deepEqual(decisions.forTask(taskId).map((c) => c.id), [ask]); // no merge card until the gate opens one
+  const reopened = mergeCard(taskId, H2); // the gate's new card, with the new head's evidence
+  assert.notEqual(reopened, card); assert.equal(decisions.get(reopened)!.state, 'open');
   const t = db.prepare('SELECT head, state FROM tasks WHERE id = ?').get(taskId)!;
   assert.deepEqual([t['head'], t['state']], [H2, 'working']);
 });
 
-test('a PR head the queue does not take refreshes no card', async () => {
+test('a PR head the queue does not take changes no card', async () => {
   const taskId = mergingTask(); const card = mergeCard(taskId); const oldNonce = decisions.get(card)!.nonce;
   fake.setHead(R, 9, 'not a sha'); await poller.pollOnce();
-  assert.equal(decisions.get(card)!.nonce, oldNonce);
+  assert.deepEqual([decisions.get(card)!.nonce, decisions.get(card)!.state], [oldNonce, 'open']);
   assert.equal(db.prepare('SELECT head FROM tasks WHERE id = ?').get(taskId)!['head'], H1);
 });
 
@@ -257,12 +404,16 @@ test('refreshRepos stores the repos Otto can push to, with the check-run App\'s 
   await poller.refreshRepos();
   const rows = db.prepare('SELECT full_name, installation, private FROM repos ORDER BY full_name').all().map((r) => [r['full_name'], r['installation'], r['private']]);
   assert.deepEqual(rows, [['alex/no-app', null, 1], ['alex/site', 7, 0], ['larch-org/shop', 8, 0]]);
+  const id = (await gh.repos()).find((r) => r.fullName === R)!.id;
+  assert.equal(repoRow(R)!['gh_id'], id); // GitHub's numeric ID, which outlives a rename
+  db.prepare('UPDATE repos SET gh_id = NULL WHERE full_name = ?').run(R); await poller.refreshRepos();
+  assert.equal(repoRow(R)!['gh_id'], id); // a row with no ID is found by its name
   fake.state.repos[R]!.installation = null; // the App's list has not caught up: null is "not known yet", never final
   await poller.refreshRepos(); assert.equal(repoRow(R)!['installation'], 7);
 });
 
 test('refreshRepos stores no repo whose name GitHub sent in a shape a repo name cannot have', async () => {
-  const repo = (full_name: string) => ({ full_name, private: false, owner: { login: 'alex' }, permissions: { push: true } });
+  const repo = (full_name: string) => ({ id: full_name.length, full_name, private: false, owner: { login: 'alex' }, permissions: { push: true } });
   fake.route('GET', '/user/repos', (req) => ({ status: 200, body: req.owner === 'alex' ? [repo('alex/site'), repo('alex/..'), repo('alex/a/b'), repo('alex/x?y'), repo('alex/ok.repo')] : [] }));
   await poller.refreshRepos();
   assert.deepEqual(db.prepare('SELECT full_name FROM repos ORDER BY full_name').all().map((r) => r['full_name']), ['alex/ok.repo', 'alex/site']);
@@ -271,10 +422,30 @@ test('refreshRepos stores no repo whose name GitHub sent in a shape a repo name 
 test('a repo that was listed and is gone pauses with token_revoked and raises one notice', async () => {
   await poller.refreshRepos(); fake.removeCollaborator('alex/site'); await poller.refreshRepos(); await poller.refreshRepos();
   assert.deepEqual(revokedOwners, ['alex']); assert.equal(notices.open().filter((n) => n.kind === 'repo_access_lost').length, 1);
+  assert.match(openOf('repo_access_lost')[0]!.text, /removed.*deleted.*moved/);
   assert.ok(repoRow(R)!['lost_at']); // the row and its merge state stay, for when the account is added back
   fake.calls.length = 0; await poller.pollOnce(); assert.equal(fake.calls.length, 0); // a repo Otto cannot reach is not polled
   fake.state.repos[R]!.accessible = true; await poller.refreshRepos();
   assert.equal(repoRow(R)!['lost_at'], null); assert.deepEqual(openOf('repo_access_lost'), []); assert.deepEqual(revokedOwners, ['alex']);
+});
+
+test('a renamed repo keeps its row and its state, and nothing pauses', async () => {
+  db.prepare('UPDATE repos SET merges_total = 3, asking_after_revert = 1 WHERE full_name = ?').run(R);
+  await poller.pollOnce(); const taskId = mergingTask();
+  fake.renameRepo(R, 'alex/web'); await poller.refreshRepos();
+  assert.deepEqual(revokedOwners, []); assert.deepEqual(openOf('repo_access_lost'), []);
+  assert.equal(repoRow(R), undefined);
+  const row = repoRow('alex/web')!;
+  assert.deepEqual([row['merges_total'], row['asking_after_revert'], row['lost_at'], row['events_cursor'] !== null], [3, 1, null, true]);
+  assert.equal(db.prepare('SELECT repo FROM tasks WHERE id = ?').get(taskId)!['repo'], 'alex/web');
+  await poller.pollOnce(); assert.deepEqual(gateTicks.at(-1), 'alex/web');
+});
+
+test('marking a repo lost clears its polling notice', async () => {
+  await poller.pollOnce(); fake.removeCollaborator(R);
+  await pollFor(poller, POLL_FAIL_NOTICE_MS); assert.equal(openOf('poll_failed').length, 1); // GitHub answers 404 for it now
+  await poller.refreshRepos();
+  assert.deepEqual(openOf('poll_failed'), []); assert.equal(openOf('repo_access_lost').length, 1);
 });
 
 test('a repo list GitHub cannot give keeps every repo, and refreshRepos never throws', async () => {

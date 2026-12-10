@@ -215,10 +215,19 @@ test('installations lists where the App is installed, with the repos in each', a
 });
 
 test('repos lists what Otto can push to, with the App\'s installation or null', async () => {
-  assert.deepEqual(await gh.repos(), [
+  assert.deepEqual((await gh.repos()).map(({ id: _, ...r }) => r), [
     { fullName: 'alex/site', private: false, installation: 7 }, { fullName: 'alex/no-app', private: true, installation: null },
     { fullName: 'larch-org/shop', private: true, installation: 8 },
   ]);
+});
+
+test('repos carries GitHub\'s numeric repo ID, which stays the same when the repo is renamed', async () => {
+  const before = (await gh.repos()).find((r) => r.fullName === 'alex/site')!;
+  assert.ok(Number.isSafeInteger(before.id) && before.id > 0);
+  fake.renameRepo('alex/site', 'alex/web');
+  const after = await gh.repos();
+  assert.equal(after.find((r) => r.fullName === 'alex/web')?.id, before.id);
+  assert.equal(after.some((r) => r.fullName === 'alex/site'), false);
 });
 
 test('repos lists every page, and not a repo Otto can only read', async () => {

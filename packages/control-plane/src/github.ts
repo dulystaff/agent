@@ -56,7 +56,8 @@ export interface GitHubResponse<T> { status: number; data: T; notModified: boole
 export interface Installation { id: number; account: string; repos: string[] }
 // installation: the check-run App's installation on the repo, or null. Null also means "not known yet": the App's list has not been read
 // (or could not be read) or has not caught up with a repo added a moment ago, and a later repos() may fill it in.
-export interface RepoListing { fullName: string; private: boolean; installation: number | null }
+// id: GitHub's numeric repo ID, which stays the same when the repo is renamed or moved to another owner. As GitHub sent it: check it before use.
+export interface RepoListing { id: number; fullName: string; private: boolean; installation: number | null }
 
 export interface GitHub {
   request<T>(method: string, path: string, o?: RequestOptions): Promise<GitHubResponse<T>>;
@@ -353,12 +354,12 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     }
     const out: RepoListing[] = []; const seen = new Set<string>();
     for (const t of ottos.values()) {
-      const list = await walk<{ full_name: string; private: boolean; owner: { login: string }; permissions?: { push?: boolean } }>(
+      const list = await walk<{ id: number; full_name: string; private: boolean; owner: { login: string }; permissions?: { push?: boolean } }>(
         `/user/repos?per_page=${GITHUB_PAGE_SIZE}`, (p) => request('GET', p, { owner: t.owner }));
       for (const r of list) { // a classic token also sees repos of other owners: each repo is listed through its own owner's token
         if (r.permissions?.push !== true || r.owner.login.toLowerCase() !== t.owner.toLowerCase() || seen.has(r.full_name.toLowerCase())) continue;
         seen.add(r.full_name.toLowerCase());
-        out.push({ fullName: r.full_name, private: r.private, installation: installed?.byRepo.get(r.full_name.toLowerCase()) ?? null });
+        out.push({ id: r.id, fullName: r.full_name, private: r.private, installation: installed?.byRepo.get(r.full_name.toLowerCase()) ?? null });
       }
     }
     return out;

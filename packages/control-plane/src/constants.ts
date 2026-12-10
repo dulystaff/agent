@@ -65,4 +65,5 @@ export const TOOL_NAME_MAX = 100; // the longest tool name an unknown-action car
 
 // Task 18: polling GitHub
 export const ISSUE_TEXT_MAX_BYTES = 64 * 1024; // the most bytes of a labelled issue's title and body a task keeps
-export const POLL_FAIL_NOTICE_MS = 5 * 60_000; // proposed: a repo, or the repo list, that GitHub has not given for this long raises a notice
+export const POLL_FAIL_NOTICE_MS = 5 * 60_000; // proposed: a repo, or the repo list, that has failed to poll for this long raises a notice
+export const ISSUE_EDITS_READ_MAX = 100; // the body edits and title renames one read of an issue shows (GitHub's most); more means plan first

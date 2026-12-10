@@ -247,7 +247,7 @@ export function createQueue(deps: QueueDeps): Queue {
     if (t.mode === 'start') return startWork(fresh);
     decisions.open({ kind: 'plan_ok', taskId: t.id, head: null, action: { kind: 'plan_ok', task: t.id, plan: fresh.plan_hash },
       shows: shows(fresh, { title: `Start the work: ${fresh.title}`,
-        why: t.source === 'label' ? 'Someone else wrote the issue. Its text is data, so the plan waits for your OK.' : 'You chose Plan first.',
+        why: t.source === 'label' ? 'Someone else wrote or edited the issue. Its text is data, so the plan waits for your OK.' : 'You chose Plan first.',
         options: [{ id: 'ok', label: 'Start', instruction: 'Start the work as planned.', recommended: true }] }) });
     setTask(t.id, { state: 'waiting' });
   }
