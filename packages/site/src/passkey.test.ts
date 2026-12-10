@@ -1,7 +1,8 @@
 import { browserSupportsWebAuthn, startAuthentication, startRegistration } from '@simplewebauthn/browser';
-import { beforeEach, expect, it, vi } from 'vitest';
+import type { Opened } from '@dulystaff/contract';
+import { beforeEach, expect, expectTypeOf, it, vi } from 'vitest';
 import { ApiError } from './api';
-import { approveWithPasskey, registerPasskey, signInWithPasskey } from './passkey';
+import { approveWithPasskey, registerPasskey, signInWithPasskey, type PasskeyOutcome } from './passkey';
 import { fakeApi } from './test/fakeApi';
 import { fixtures } from './test/fixtures';
 
@@ -15,6 +16,14 @@ beforeEach(() => {
   vi.mocked(startAuthentication).mockReset();
   vi.mocked(startRegistration).mockReset();
   vi.mocked(browserSupportsWebAuthn).mockReset().mockReturnValue(true);
+});
+
+// A type test: it is checked by `npm run typecheck`, since expectTypeOf does nothing at run time. A caller that switches on
+// the outcome must see the four names, so a typo such as 'canceled' is a compile error, not a branch that never runs.
+it('the helpers promise the outcome names, not a plain string', () => {
+  expectTypeOf(approveWithPasskey).returns.resolves.toEqualTypeOf<PasskeyOutcome>();
+  expectTypeOf(signInWithPasskey).returns.resolves.toEqualTypeOf<PasskeyOutcome>();
+  expectTypeOf(registerPasskey).returns.resolves.toEqualTypeOf<PasskeyOutcome | Opened>();
 });
 
 it('approve: asks for the challenge, signs it, sends the response', async () => {

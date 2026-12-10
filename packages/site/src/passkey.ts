@@ -15,7 +15,8 @@ function outcome(error: unknown): PasskeyOutcome {
   throw error;
 }
 
-async function attempt<T>(work: () => Promise<T>): Promise<T | PasskeyOutcome> {
+// The bound keeps the literals: without it, `return 'done'` widens T to string and callers lose the union.
+async function attempt<T extends PasskeyOutcome | Opened>(work: () => Promise<T>): Promise<T | PasskeyOutcome> {
   if (!browserSupportsWebAuthn()) return 'unsupported';
   try {
     return await work();
