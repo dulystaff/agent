@@ -408,7 +408,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   // --- GraphQL: revertPullRequest only. The PR is found by the node id in any variable. ---
   add('POST', '/graphql', 'otto', (req) => {
     const query = req.body['query']; const variables = (req.body['variables'] ?? {}) as Record<string, unknown>;
-    if (typeof query === 'string' && query.includes('userContentEdits')) { // the issue, its author, body edits and title renames: the first 100 of each list
+    if (typeof query === 'string' && query.includes('userContentEdits')) { // the issue, its repo, author, body edits and title renames: the first 100 of each list
       const r = findRepo(`${String(variables['owner'])}/${String(variables['name'])}`);
       if (!r || !r.accessible || lower(ownerOf(r.fullName)) !== lower(req.owner ?? '')) return { status: 200, body: { data: { repository: null }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a Repository' }] } };
       const i = r.issues[Number(variables['number'])];
@@ -416,7 +416,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
       const who = (w: FakeWho) => (w === 'bot' ? {} : { databaseId: w }); // `... on User { databaseId }` gives nothing for a bot
       const conn = (list: FakeWho[], key: string) => ({ totalCount: list.length, nodes: list.slice(0, 100).map((w) => ({ [key]: who(w) })) });
       return { status: 200, body: { data: { repository: { databaseId: r.id ?? repoId(r.fullName), issue: { number: i.number, title: i.title, body: i.body, state: i.state.toUpperCase(),
-        labels: { nodes: i.labels.slice(0, 100).map((name) => ({ name })) }, author: who(i.authorId),
+        repository: { databaseId: r.id ?? repoId(r.fullName) }, labels: { nodes: i.labels.slice(0, 100).map((name) => ({ name })) }, author: who(i.authorId),
         userContentEdits: conn(i.edits ?? [], 'editor'), timelineItems: conn(i.renames ?? [], 'actor') } } } } };
     }
     if (typeof query !== 'string' || !query.includes('revertPullRequest')) return { status: 200, body: { errors: [{ message: 'the fake GitHub answers revertPullRequest only: add a route for POST /graphql' }] } };

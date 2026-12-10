@@ -167,10 +167,9 @@ test('closeForTask closes the task\'s open and approved cards, voids their appro
   assert.equal(decisionEvents().length, 2, 'a second call closes nothing more');
 });
 
-test('close takes the card only: a card keeps no reason, so none is passed', () => {
-  const arity: 1 = d.close.length as Parameters<Decisions['close']>['length']; // the type check fails while close takes a reason
-  assert.equal(arity, 1);
-});
+// close takes the card only: a card keeps no reason, so none is passed. `npm run typecheck` (test/ is in its tsconfig) fails on this
+// line while close takes a second parameter, optional or not.
+const closeTakesTheCardOnly: 1 = 0 as unknown as Parameters<Decisions['close']>['length'];
 
 test('close takes a card out of Waiting on you once, and it cannot be answered or refreshed after', () => {
   const id = d.open(question()); const nonce = d.get(id)!.nonce; events.length = 0;
