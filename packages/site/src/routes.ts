@@ -8,8 +8,8 @@ export type Route =
 const MISSING: Route = { name: 'missing' };
 const num = (s: string | undefined) => (s !== undefined && /^\d+$/.test(s) && Number.isSafeInteger(Number(s)) ? Number(s) : undefined);
 
-// `path` is location.pathname. `hash` is location.hash and matters only on /setup, whose one-time token
-// lives in the fragment (/setup#<token>), so it never reaches the server, the tunnel or their logs.
+// `path` is location.pathname. `hash` is location.hash and matters only on /setup, whose one-time token lives in the
+// fragment as the contract writes the link (/setup#token=<token>), so it never reaches the server, the tunnel or their logs.
 export function parseRoute(path: string, hash = ''): Route {
   const [a, b, ...rest] = path.split('/').filter(Boolean);
   if (rest.length) return MISSING;
@@ -19,8 +19,9 @@ export function parseRoute(path: string, hash = ''): Route {
   if (a === 'ledger') return b === undefined ? { name: 'ledger' } : num(b) === undefined ? MISSING : { name: 'ledger', seq: num(b) };
   if (a === 'tasks') return num(b) === undefined ? MISSING : { name: 'task', id: num(b)! };
   if (a === 'decisions') return num(b) === undefined ? MISSING : { name: 'decision', id: num(b)! };
-  if (a === 'setup' && b === undefined && hash.length > 1) {
-    try { return { name: 'setup', token: decodeURIComponent(hash.slice(1)) }; } catch { return MISSING; } // a broken %-escape
+  const token = a === 'setup' && b === undefined ? /^#token=(.+)$/.exec(hash)?.[1] : undefined; // no token= is no setup link
+  if (token !== undefined) {
+    try { return { name: 'setup', token: decodeURIComponent(token) }; } catch { return MISSING; } // a broken %-escape
   }
   return MISSING;
 }
@@ -44,7 +45,7 @@ function subscribe(cb: () => void) {
 }
 
 // In-app navigation: pushState fires no event, so announce the change the way the back button does.
-// `replace` swaps the current history entry instead of adding one: Setup uses it to scrub /setup#<token> after the token is used.
+// `replace` swaps the current history entry instead of adding one: Setup uses it to scrub /setup#token=<token> after the token is used.
 export function navigate(to: string, opts: { replace?: boolean } = {}) {
   if (opts.replace) history.replaceState(null, '', to); else history.pushState(null, '', to);
   window.dispatchEvent(new PopStateEvent('popstate'));
