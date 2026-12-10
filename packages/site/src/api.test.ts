@@ -44,6 +44,7 @@ const table: [string, unknown[], string, string, unknown?][] = [
   ['passkeyOptions', [{ decisionId: 21 }], 'POST', '/api/passkeys/options', { decisionId: 21 }],
   ['addPasskey', [{ name: 'Phone', response: fixtures.regResponse }], 'POST', '/api/passkeys', { name: 'Phone', response: fixtures.regResponse }],
   ['removePasskey', [1], 'DELETE', '/api/passkeys/1'],
+  ['dismissNotice', [8], 'POST', '/api/notices/8/dismiss'],
 ];
 it.each(table)('%s sends %s %s on the same origin, with redirects not followed', async (name, args, method, url, body) => {
   const { fetch, calls } = fakeFetch(() => json(200, {}));
@@ -102,6 +103,7 @@ it.each([
   [{ repo: 'larch-site', before: 2317 }, '/api/ledger?repo=larch-site&before=2317'],
   [{ repo: 'alex/larch-site', limit: 20 }, '/api/ledger?repo=alex%2Flarch-site&limit=20'],
   [{ agent: 'verifier', decidedBy: 'rule' }, '/api/ledger?agent=verifier&decidedBy=rule'],
+  [{ agent: 'none' }, '/api/ledger?agent=none'],
   [{ repo: undefined, before: 5 }, '/api/ledger?before=5'],
   [{}, '/api/ledger'],
 ] as const)('ledger %j asks for %s', async (query, url) => {

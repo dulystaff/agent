@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { EVENT_NAMES, ROUTES, STATUS, paths } from '@dulystaff/contract';
+import type { Agent, AgentState, DecisionCard, Iso, LedgerQuery, ReceiptView, RunningRow, Signal, TaskDetail } from '@dulystaff/contract';
 
 // The binding spec: the route table and the event list in docs/design.md, "The site's API".
 const designDoc = readFileSync(join(import.meta.dirname, '../../../docs/design.md'), 'utf8');
@@ -31,6 +32,28 @@ test('the event names are the ones docs/design.md lists, plus reload', () => {
   const row = tableRows.find((cells) => (cells[1] ?? '').includes('GET /api/events'));
   const listed = /Server-sent events: ((?:`\w+`(?:, )?)+)/.exec(row?.[3] ?? '')?.[1] ?? '';
   assert.deepEqual([...EVENT_NAMES], [...spans(listed), 'reload']);
+});
+// The fields the contract patch added, each pinned to its exact type: a change to one fails `npm run typecheck`.
+type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
+const pinned: Record<string, true> = {
+  'DecisionCard.repo': true satisfies Same<DecisionCard['repo'], string | null>,
+  'DecisionCard.pr': true satisfies Same<DecisionCard['pr'], number | null>,
+  'DecisionCard.passkeyChange': true satisfies Same<DecisionCard['passkeyChange'], 'add' | 'remove' | null>,
+  'RunningRow.repo': true satisfies Same<RunningRow['repo'], string>,
+  'ReceiptView.revertedBy': true satisfies Same<ReceiptView['revertedBy'], number | null>,
+  'ReceiptView.reverted': true satisfies Same<ReceiptView['reverted'], boolean>,
+  'LedgerQuery.agent': true satisfies Same<LedgerQuery['agent'], Agent | 'none' | undefined>,
+  'AgentState.sessionCap': true satisfies Same<AgentState['sessionCap'], number>,
+  'TaskDetail.text': true satisfies Same<TaskDetail['text'], string>,
+  'TaskDetail.startedAt': true satisfies Same<TaskDetail['startedAt'], Iso>,
+  'TaskDetail.ci': true satisfies Same<TaskDetail['ci'], Signal | null>,
+  'TaskDetail.watchUntil': true satisfies Same<TaskDetail['watchUntil'], Iso | null>,
+};
+test('the fields the screens needed are in the contract, with their types', () => {
+  assert.deepEqual(Object.keys(pinned), [
+    'DecisionCard.repo', 'DecisionCard.pr', 'DecisionCard.passkeyChange', 'RunningRow.repo', 'ReceiptView.revertedBy', 'ReceiptView.reverted',
+    'LedgerQuery.agent', 'AgentState.sessionCap', 'TaskDetail.text', 'TaskDetail.startedAt', 'TaskDetail.ci', 'TaskDetail.watchUntil',
+  ]);
 });
 test('statuses and paths the site acts on', () => {
   assert.deepEqual(STATUS, { badRequest: 400, session: 401, access: 403, notFound: 404, stale: 409, tooLarge: 413, proof: 422, lockedDown: 423 });

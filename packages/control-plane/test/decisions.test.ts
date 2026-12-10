@@ -13,8 +13,8 @@ import { approveFaceId, insertSession, insertTask, planOk, question, release, te
 
 const H1 = 'a'.repeat(40);
 const H2 = 'b'.repeat(40);
-const merge = (pr: number): OpenInput => ({ kind: 'merge_approval', taskId: null, head: H1, action: { merge: pr }, shows: { ...release().shows, title: `Merge PR #${pr} into main` } });
-const passkeyChange = (): OpenInput => ({ kind: 'passkey_change', taskId: null, head: null, action: { add: 'passkey' }, shows: { ...release().shows, title: 'Add a passkey' } });
+const merge = (pr: number): OpenInput => ({ kind: 'merge_approval', taskId: null, head: H1, action: { merge: pr }, shows: { ...release().shows, title: `Merge PR #${pr} into main`, repo: 'alex/site', pr } });
+const passkeyChange = (): OpenInput => ({ kind: 'passkey_change', taskId: null, head: null, action: { add: 'passkey' }, shows: { ...release().shows, title: 'Add a passkey', passkeyChange: 'add' } });
 
 let db: Db, clock: FakeClock, ledger: Ledger, d: Decisions;
 let active: number, handlerCalls: number, events: BusEvent[], sid: number, pk: number;
@@ -65,6 +65,32 @@ test('a card shows what was opened, with its proof, nonce and head', () => {
   assert.deepEqual(d.card(d.get(id)!), {
     id, taskId: null, kind: 'release', proof: 'face_id', ...release().shows, deadline: null, nonce: d.get(id)!.nonce, head: H1, openedAt: '2026-12-10T14:00:00.000Z',
   });
+});
+
+test('a card carries the repo, the PR and the passkey change it was opened with', () => {
+  const card = (i: OpenInput) => { const c = d.card(d.get(d.open(i))!); return [c.repo, c.pr, c.passkeyChange]; };
+  assert.deepEqual(card(merge(9)), ['alex/site', 9, null]);
+  assert.deepEqual(card(question()), ['alex/site', null, null]);
+  assert.deepEqual(card(release()), [null, null, null]);
+  assert.deepEqual(card(passkeyChange()), [null, null, 'add']);
+  const remove = passkeyChange();
+  assert.deepEqual(card({ ...remove, action: { remove: 2 }, shows: { ...remove.shows, title: 'Remove a passkey', passkeyChange: 'remove' } }), [null, null, 'remove']);
+});
+
+test('only a passkey change card says add or remove, and a passkey change card always does', () => {
+  const mismatch = [
+    { ...release(), shows: { ...release().shows, passkeyChange: 'remove' } },
+    { ...merge(9), shows: { ...merge(9).shows, passkeyChange: 'add' } },
+    { ...question(), shows: { ...question().shows, passkeyChange: 'remove' } },
+    { ...passkeyChange(), shows: { ...passkeyChange().shows, passkeyChange: null } },
+  ] as OpenInput[];
+  for (const [n, i] of mismatch.entries()) assert.throws(() => d.open(i), BadRequestError, `case ${n}`);
+  assert.equal(count('decisions'), 0);
+  assert.deepEqual(events, []);
+  const id = d.open(merge(9)); const nonce = d.get(id)!.nonce;
+  assert.throws(() => d.refresh(id, { shows: { ...merge(9).shows, passkeyChange: 'remove' } }), BadRequestError);
+  assert.equal(d.get(id)!.nonce, nonce);
+  assert.equal(d.card(d.get(id)!).passkeyChange, null);
 });
 
 test('open publishes the card, and only once its transaction commits', () => {
@@ -253,6 +279,13 @@ test('a card whose text is not text is refused, never a crash', () => {
     { ...q, shows: { ...q.shows, links: [{ url: 'https://github.com/alex/site/pull/9' }] } },
     { ...q, shows: { ...q.shows, links: 'https://github.com/alex/site/pull/9' } },
     { ...q, shows: { ...q.shows, githubReviewNeeded: 'no' } },
+    { ...q, shows: { ...q.shows, repo: 3 } },
+    { ...q, shows: { ...q.shows, repo: undefined } },
+    { ...q, shows: { ...q.shows, pr: '9' } },
+    { ...q, shows: { ...q.shows, pr: 9.5 } },
+    { ...q, shows: { ...q.shows, pr: undefined } },
+    { ...q, shows: { ...q.shows, passkeyChange: 'swap' } },
+    { ...q, shows: { ...q.shows, passkeyChange: undefined } },
   ] as unknown as OpenInput[];
   for (const [n, i] of bad.entries()) assert.throws(() => d.open(i), BadRequestError, `case ${n}`);
   assert.equal(count('decisions'), 0);
