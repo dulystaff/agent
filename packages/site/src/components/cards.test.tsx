@@ -197,6 +197,17 @@ it.each([
   expect(stub.textContent).toContain(ref);
   expect(stub.textContent).toContain(when);
 });
+it('the stub names the repo after the number, as the prototype does', () => {
+  const stubOf = (d: typeof fixtures.question14) => [...renderWithApp(<DecisionCard decision={d} />).container.querySelectorAll('.stub > *')].map((e) => e.textContent);
+  expect(stubOf(fixtures.question14)).toEqual(['#14', 'alex/larch-site', 'asked 02:31']);
+  expect(stubOf(fixtures.approval12)).toEqual(['#12', 'alex/larch-shop', 'waiting since 02:14']);
+  expect(stubOf(fixtures.releaseDecision)).toEqual(['Decision', 'waiting since 09:20']); // no repo: nothing in its place
+});
+it('a repo name that looks like HTML is text in the stub', () => {
+  const { container } = renderWithApp(<DecisionCard decision={{ ...fixtures.question14, repo: '<img src=x onerror=alert(1)>' }} />);
+  expect(container.querySelector('.stub img')).toBeNull();
+  expect(container.querySelector('.stub')!.textContent).toContain('<img src=x onerror=alert(1)>');
+});
 it('a decision with no task still has a stub', () => {
   const { container } = renderWithApp(<DecisionCard decision={fixtures.releaseDecision} />);
   expect(container.querySelector('.stub')!.textContent).toContain('Decision');
@@ -302,17 +313,19 @@ it('a receipt that was reversed has no Undo, even if a revert could undo it', ()
   renderWithApp(<ReceiptRow receipt={{ ...receipt(2321), reverted: true }} />);
   expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
 });
-it('each reversed receipt links to its own reversal', async () => {
-  const revert = (seq: number, settles: number) => ({ ...receipt(2319), seq, settles });
-  const doneToday = [revert(2330, 2321), revert(2319, 2316), { ...receipt(2321), reverted: true }, receipt(2316)];
-  renderWithApp(<ReceiptRow receipt={{ ...receipt(2316), reverted: true }} />, { api: fakeApi({ today: async () => ({ ...fixtures.today, doneToday }) }) });
-  expect((await screen.findByRole('link', { name: /^Reversed by/ })).textContent).toBe('Reversed by No. 2319');
-  renderWithApp(<ReceiptRow receipt={{ ...receipt(2321), reverted: true }} />, { api: fakeApi({ today: async () => ({ ...fixtures.today, doneToday }) }) });
-  await waitFor(() => expect(screen.getAllByRole('link').map((a) => a.textContent)).toEqual(['Reversed by No. 2319', 'Reversed by No. 2330']));
+it('each reversed receipt links to its own reversal', () => {
+  renderWithApp(<ReceiptRow receipt={receipt(2316)} />);
+  renderWithApp(<ReceiptRow receipt={{ ...receipt(2321), reverted: true, revertedBy: 2330 }} />);
+  expect(screen.getAllByRole('link').map((a) => [a.textContent, a.getAttribute('href')])).toEqual([['Reversed by No. 2319', '/ledger/2319'], ['Reversed by No. 2330', '/ledger/2330']]);
 });
-it('a reversed receipt whose revert is not on Today has a stamp with no number and no link', async () => {
-  const { container } = renderWithApp(<ReceiptRow receipt={receipt(2316)} />, { api: fakeApi({ today: async () => ({ ...fixtures.today, doneToday: [receipt(2316)] }) }) });
+it('the stamp comes from the receipt itself, even when Today does not hold the revert', async () => {
+  renderWithApp(<ReceiptRow receipt={receipt(2316)} />, { api: fakeApi({ today: async () => ({ ...fixtures.today, doneToday: [receipt(2316)] }) }) });
   await waitFor(() => expect(grabApp().today).toBeTruthy()); // let Today arrive
+  expect(screen.getByRole('link', { name: 'Reversed by No. 2319' }).getAttribute('href')).toBe('/ledger/2319');
+});
+it('a reversed receipt with no number for its revert has a stamp with no number and no link', async () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={{ ...receipt(2316), revertedBy: null }} />);
+  await waitFor(() => expect(grabApp().today).toBeTruthy()); // Today holds the revert, and it is not searched
   expect(container.querySelector('.stamp')!.textContent).toBe('Reversed');
   expect(screen.queryByRole('link')).toBeNull();
 });

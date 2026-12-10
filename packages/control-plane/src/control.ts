@@ -1,6 +1,6 @@
 import type { AgentState } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
-import { ACTIVE_GAP_MAX_MS } from './constants.ts';
+import { ACTIVE_GAP_MAX_MS, SESSION_CAP_DEFAULT } from './constants.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
 import type { Decisions } from './decisions.ts';
 import { BadRequestError, LockedError } from './errors.ts';
@@ -13,6 +13,7 @@ export interface ControlDeps {
   runner: Pick<RunnerPort, 'stopAll'>;
   pace: () => number | null; // Task 17's paceNow, bound to the weekly share and the clock
   sessionsRunning: () => number; // from the queue
+  sessionCap?: () => number; // the Charter's cap; SESSION_CAP_DEFAULT until it is wired
 }
 
 export interface Control extends Guard {
@@ -118,6 +119,7 @@ export function createControl(deps: ControlDeps): Control {
           title: 'Release Lock down',
           why: `Lock down ended every site session and stopped ${deps.agentName}'s work. Releasing it needs Face ID. ${deps.agentName} stays paused until you tap Resume.`,
           options: [], evidence: [], risk: [], cost: null, undo: 'Lock down again with a tap', links: [], githubReviewNeeded: false,
+          repo: null, pr: null, passkeyChange: null,
         },
       });
     },
@@ -127,7 +129,7 @@ export function createControl(deps: ControlDeps): Control {
       const pace = deps.pace();
       return {
         agentName: deps.agentName, paused: lv > 0, lockedDown: lv === 2, pauseReason: lv > 0 ? getState<'owner' | 'token_revoked'>(db, 'pause_reason') : null,
-        sessionsRunning: deps.sessionsRunning(), claudeSignedIn: getState<boolean>(db, 'claude_signed_in'), tunnelConnected: getState<boolean>(db, 'tunnel_connected'),
+        sessionsRunning: deps.sessionsRunning(), sessionCap: deps.sessionCap?.() ?? SESSION_CAP_DEFAULT, claudeSignedIn: getState<boolean>(db, 'claude_signed_in'), tunnelConnected: getState<boolean>(db, 'tunnel_connected'),
         heartbeatAt: getState<string>(db, 'heartbeat_at'), planWeek: usage && pace !== null ? { used: usage.used, pace, resetsAt: usage.resetsAt } : null,
         notices: notices.open(),
       };

@@ -44,7 +44,7 @@ const laneTexts = () => [...document.querySelectorAll('.lane')].map((l) => l.que
 it('shows the title, where the task came from, its state, and Stop', async () => {
   show(13);
   expect(await screen.findByRole('heading', { level: 1, name: 'Low-stock badge on product cards' })).toBeTruthy();
-  expect(screen.getByText('#13, alex/larch-shop, started by you')).toBeTruthy();
+  expect(screen.getByText('#13, alex/larch-shop, started by you at 08:20')).toBeTruthy();
   expect(screen.getByText('Running, step 4 of 10').getAttribute('role')).toBe('status'); // a change of state is announced
   expect(screen.getByRole('link', { name: 'Back to Today' }).getAttribute('href')).toBe('/');
   fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
@@ -52,9 +52,9 @@ it('shows the title, where the task came from, its state, and Stop', async () =>
   expect(screen.getByRole('heading', { name: 'Stop Low-stock badge on product cards?' })).toBeTruthy();
 });
 it.each([
-  { source: 'label', said: '#13, alex/larch-shop, from your label' },
-  { source: 'undo', said: '#13, alex/larch-shop, opened by your Undo' },
-  { source: 'watch', said: '#13, alex/larch-shop, opened by a watch' },
+  { source: 'label', said: '#13, alex/larch-shop, from your label at 08:20' },
+  { source: 'undo', said: '#13, alex/larch-shop, opened by your Undo at 08:20' },
+  { source: 'watch', said: '#13, alex/larch-shop, opened by a watch at 08:20' },
 ] as const)('a task with source $source says "$said"', async ({ source, said }) => {
   const task = t13();
   task.task.source = source;
@@ -65,16 +65,43 @@ it('leaves out the issue number when there is none yet', async () => {
   const task = t13();
   task.task.issue = null;
   show(13, withTask(task));
-  expect(await screen.findByText('alex/larch-shop, started by you')).toBeTruthy();
+  expect(await screen.findByText('alex/larch-shop, started by you at 08:20')).toBeTruthy();
 });
-it('never states a start time: the contract has none, and a task may have queued or sat paused first', async () => {
+it("states the start time from the task's own startedAt, never from its first run or receipt", async () => {
   const task = t13();
   task.receipts.push({ ...task.receipts[2]!, seq: 2300, at: '2026-12-09T17:00:00Z' }); // a receipt from long before the first run
   task.steps[0]!.startedAt = '2026-12-10T07:30:00Z';
+  const { container, unmount } = show(13, withTask(task));
+  expect(await screen.findByText('#13, alex/larch-shop, started by you at 08:20')).toBeTruthy();
+  expect(container.querySelector('.t-head .fine')!.textContent).toBe('#13, alex/larch-shop, started by you at 08:20');
+  unmount();
+  task.startedAt = '2026-12-09T23:50:00Z'; // yesterday: the weekday as well
+  show(13, withTask(task));
+  expect(await screen.findByText('#13, alex/larch-shop, started by you at Wed 23:50')).toBeTruthy();
+});
+it('shows your words that started the task, as you wrote them, under the header', async () => {
+  const { container } = show(13);
+  await heading();
+  const msg = container.querySelector('div.msg.you')!;
+  expect(msg.querySelector('.who')!.textContent).toBe('You, 08:20');
+  expect(msg.querySelector('p')!.textContent).toBe('Show a "Low stock" badge on product cards when fewer than 5 are left.');
+  expect(msg.previousElementSibling!.className).toBe('t-head');
+});
+it('your words are text, never markup', async () => {
+  const task = t13();
+  task.text = '<img src=x onerror=alert(1)> Add a badge.';
   const { container } = show(13, withTask(task));
-  expect(await screen.findByText('#13, alex/larch-shop, started by you')).toBeTruthy();
-  expect(container.textContent).not.toContain('started by you at');
-  expect(container.querySelector('.t-head .fine')!.textContent).toBe('#13, alex/larch-shop, started by you');
+  await heading();
+  const p = container.querySelector('div.msg.you p')!;
+  expect(p.textContent).toBe('<img src=x onerror=alert(1)> Add a badge.');
+  expect(container.querySelector('.msg img')).toBeNull();
+});
+it.each(['label', 'undo', 'watch'] as const)('a task from %s has no "You" message: those words are not yours', async (source) => {
+  const task = t13();
+  task.task.source = source;
+  const { container } = show(13, withTask(task));
+  await heading();
+  expect(container.querySelector('.msg')).toBeNull();
 });
 it('Stop stops this task and fetches it again, so the page shows what became of it', async () => {
   const { api } = show(13);
@@ -116,7 +143,7 @@ const finishLate = (t: TaskDetail) => { // the verifiers and the designer, done
 const WAIT = 'Not started. Can be undone.';
 const NONE = 'Not reported. Can be undone.';
 const stepOfEvidence = (t: TaskDetail, name: string) => t.evidence.find((e) => e.name === name)!;
-// CI and the watch have no run and no signal in the contract yet: the page does not claim them started, or done.
+// CI and the watch have no run. Until the task says how they went (ci and watchUntil null), the page does not claim them started, or done.
 it('the verifiers are done and the designer is next: the PR and the merge have not started, CI and the watch are not reported', async () => {
   const task = t13();
   finish(task, 'verifier_1', '2026-12-10T09:20:00Z');
@@ -234,6 +261,48 @@ it('a revert has only CI and the merge: CI is not reported, the merge has not st
   expect(screen.getByText('Running, 0 of 2 steps done')).toBeTruthy(); // not "step 2 of 2": the merge has not started, and CI is not reported
   expect(screen.queryByText(/Running, step/)).toBeNull();
 });
+const CI: { ci: Signal | null; text: string; mark: string }[] = [
+  { ci: 'pending', text: 'Running. Can be undone.', mark: 'm-run' },
+  { ci: 'pass', text: 'Done. Can be undone.', mark: 'm-ok' },
+  { ci: 'fail', text: 'Failed. Can be undone.', mark: 'm-stop' },
+  { ci: 'skipped', text: 'Skipped. Can be undone.', mark: '' },
+  { ci: null, text: NONE, mark: '' },
+];
+it.each(CI)('CI that is $ci reads "$text"', async ({ ci, text, mark }) => {
+  const task = t13();
+  task.ci = ci;
+  show(13, withTask(task));
+  await screen.findAllByRole('listitem', { name: /^Step / });
+  expect(texts()[7]).toBe(text);
+  expect(marks()[7]).toBe(mark);
+});
+const WATCH: { name: string; watchUntil: string | null; text: string; mark: string }[] = [
+  { name: 'until it ends', watchUntil: '2026-12-10T10:00:00Z', text: 'Running. Can be undone.', mark: 'm-run' },
+  { name: 'after it ended', watchUntil: '2026-12-10T09:00:00Z', text: 'Done. Can be undone.', mark: 'm-ok' },
+  { name: 'when none runs', watchUntil: null, text: NONE, mark: '' },
+];
+it.each(WATCH)('the watch $name reads "$text"', async ({ watchUntil, text, mark }) => {
+  const task = t13();
+  finishLate(task);
+  task.task.state = 'done';
+  task.ci = 'pass';
+  task.watchUntil = watchUntil;
+  show(13, withTask(task));
+  await screen.findAllByRole('listitem', { name: /^Step / });
+  expect(texts()[9]).toBe(text);
+  expect(marks()[9]).toBe(mark);
+});
+it('CI that passed counts as a done step in the pill, and CI that runs is the current step', async () => {
+  const task = t13();
+  finishLate(task);
+  task.ci = 'pass';
+  const { unmount } = show(13, withTask(task));
+  expect(await screen.findByText('Running, 8 of 10 steps done')).toBeTruthy();
+  unmount();
+  task.ci = 'pending';
+  show(13, withTask(task));
+  expect(await screen.findByText('Running, step 8 of 10')).toBeTruthy();
+});
 it('marks the first step that needs you, and says each step that does', async () => {
   const task = t13();
   task.plan!.steps[2]!.needsYou = true;
@@ -301,7 +370,7 @@ it('a task early in its plan: the run is on step 1, the rest has not started', a
   expect(screen.getByText('So far: 13 min, 2%')).toBeTruthy();
   expect(screen.getByText('9 steps. About 25 min, about 3% of plan week.')).toBeTruthy();
   expect(screen.getByText('First step that needs you: none.')).toBeTruthy();
-  expect(screen.getByText('#15, alex/larch-site, started by you')).toBeTruthy();
+  expect(screen.getByText('#15, alex/larch-site, started by you at 09:00')).toBeTruthy();
 });
 
 // ---- the agents ----
@@ -560,6 +629,38 @@ it('a stopped task is not red', async () => {
   task.task.state = 'stopped';
   show(13, withTask(task));
   expect((await screen.findByText(/^Stopped/)).className).toBe('st line m-stop');
+});
+it('the PR is open and nothing runs, then a pause: no row stopped, so the pill counts the done steps', async () => {
+  const task = t13();
+  finishLate(task);
+  show(13, withTask(task, { today: async () => ({ ...fixtures.today, state: fixtures.statePaused }) }));
+  expect(await screen.findByText('Paused, 7 of 10 steps done')).toBeTruthy();
+  expect(screen.queryByText(/at step/)).toBeNull();
+});
+it('stopped before any step ran: no row stopped, so the pill counts the done steps', async () => {
+  const task = t15();
+  task.task.state = 'stopped';
+  task.steps = [];
+  task.progress = [];
+  show(15, withTask(task));
+  expect(await screen.findByText('Stopped, 0 of 9 steps done')).toBeTruthy();
+  expect(screen.queryByText(/at step/)).toBeNull();
+});
+it('failed with no failed row: the pill counts the done steps, not the next one', async () => {
+  const task = t13();
+  task.task.state = 'failed';
+  finish(task, 'verifier_1', '2026-12-10T09:20:00Z');
+  show(13, withTask(task));
+  expect(await screen.findByText('Failed, 5 of 10 steps done')).toBeTruthy();
+  expect(screen.queryByText(/at step/)).toBeNull();
+});
+it('the pill names the first row that stopped, not a later one', async () => {
+  const task = t13();
+  task.task.state = 'stopped';
+  stepOf(task, 'code_checks').state = 'interrupted';
+  stepOf(task, 'verifier_1').state = 'stopped';
+  show(13, withTask(task));
+  expect(await screen.findByText('Stopped at step 3 of 10')).toBeTruthy();
 });
 it('paused: says so at the step it stopped, its lane and step say stopped, and Stop is still there', async () => {
   show(13, withToday({ state: fixtures.statePaused }));

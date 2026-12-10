@@ -15,7 +15,7 @@ const sha = (short: string) => `${short}${'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c
 
 // ---- state ----
 const state: AgentState = {
-  agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 2,
+  agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 2, sessionCap: 5,
   claudeSignedIn: true, tunnelConnected: true, heartbeatAt: at('09:10'),
   planWeek: { used: 0.31, pace: 0.34, resetsAt: at('00:00', '2026-12-14') },
   notices: [
@@ -29,11 +29,11 @@ const stateLocked: AgentState = { ...state, paused: true, lockedDown: true, paus
 // ---- cards ----
 const card = (c: Pick<DecisionCard, 'id' | 'kind' | 'proof' | 'title' | 'nonce' | 'openedAt'> & Partial<DecisionCard>): DecisionCard => ({
   taskId: null, why: '', options: [], evidence: [], risk: [], cost: null, undo: null, links: [], githubReviewNeeded: false,
-  deadline: null, head: null, ...c,
+  deadline: null, head: null, repo: null, pr: null, passkeyChange: null, ...c,
 });
 
 const approval12 = card({
-  id: 12, taskId: 12, kind: 'merge_approval', proof: 'face_id', nonce: 'n12', head: sha('4e1c9a2'), openedAt: at('02:14'),
+  id: 12, taskId: 12, kind: 'merge_approval', proof: 'face_id', nonce: 'n12', head: sha('4e1c9a2'), openedAt: at('02:14'), repo: 'alex/larch-shop', pr: 12,
   title: 'Merge PR #12 in larch-shop into main at 4e1c9a2',
   why: 'adds db/migrate/20261209_drop_legacy_phone.rb: a migration that deletes data, so a revert brings back the code and not the data',
   evidence: [
@@ -57,7 +57,7 @@ const approval12 = card({
 });
 
 const question14 = card({
-  id: 14, taskId: 14, kind: 'question', proof: 'tap', nonce: 'n14', openedAt: at('02:31'),
+  id: 14, taskId: 14, kind: 'question', proof: 'tap', nonce: 'n14', openedAt: at('02:31'), repo: 'alex/larch-site',
   title: '<img src=x onerror=alert(1)> Contact form spam: honeypot or captcha?',
   why: '38 of the last 40 posts from the contact form were spam, and B adds a dependency and costs three times as much',
   options: [
@@ -70,7 +70,7 @@ const question14 = card({
 });
 
 const planOk16 = card({
-  id: 16, taskId: 16, kind: 'plan_ok', proof: 'tap', nonce: 'n16', openedAt: at('09:14'),
+  id: 16, taskId: 16, kind: 'plan_ok', proof: 'tap', nonce: 'n16', openedAt: at('09:14'), repo: 'alex/larch-shop',
   title: "Plan: show booking times in the shop's time zone",
   why: '5 steps, about 30 min, about 3% of plan week. Every step can be undone.',
   options: [{ id: 'start', label: 'Start', recommended: true, instruction: 'Start the plan as written.' }],
@@ -85,7 +85,7 @@ const releaseDecision = card({
 });
 
 const passkeyDecision = card({
-  id: 21, kind: 'passkey_change', proof: 'face_id', nonce: 'n21', openedAt: at('09:21'),
+  id: 21, kind: 'passkey_change', proof: 'face_id', nonce: 'n21', openedAt: at('09:21'), passkeyChange: 'remove',
   title: "Remove the passkey \"Alex's MacBook\"",
   why: 'Passkeys are how you sign in and approve. The other one stays.',
   undo: 'Add the passkey again with Face ID',
@@ -95,7 +95,7 @@ const passkeyDecision = card({
 const receipt = (seq: number, time: string, r: Partial<ReceiptView> & Pick<ReceiptView, 'what'>, date = day): ReceiptView => ({
   seq, at: at(time, date), taskId: null, repo: 'alex/larch-shop', agent: null, status: 'done', settles: null,
   whoDecided: 'Rule: merge on evidence', decidedBy: 'rule', evidence: [], cost: null, undo: 'Not undone by a revert',
-  model: null, charter: null, base: null, head: null, undoable: false, reverted: false, ...r,
+  model: null, charter: null, base: null, head: null, undoable: false, reverted: false, revertedBy: null, ...r,
 });
 const you = { whoDecided: 'Alex, on the site', decidedBy: 'owner' } as const;
 const SONNET = 'claude-sonnet-5-5';
@@ -113,7 +113,7 @@ const r2319 = receipt(2319, '07:58', {
   evidence: ['The checkout probe failed at 07:56, 19 min after the merge.', 'The revert, PR #10, passed CI.'], cost: 'under 1% of plan week', base: sha('c3f1a90'), head: sha('81d0c3e'), charter: sha('c4e7a19'),
 });
 const r2316 = receipt(2316, '07:37', {
-  taskId: 9, what: 'Merged PR #9 into main', undo: 'Revert: PR #10', reverted: true,
+  taskId: 9, what: 'Merged PR #9 into main', undo: 'Revert: PR #10', reverted: true, revertedBy: 2319,
   evidence: ['New test fails on base, passes on head.', 'CI and both verifier runs passed.'], cost: 'about 2% of plan week', base: sha('6a02e4b'), head: sha('c3f1a90'), charter: sha('c4e7a19'),
 });
 
@@ -145,8 +145,8 @@ const today: Today = {
   state,
   waiting: [approval12, question14, planOk16],
   running: [
-    { stepId: 41, taskId: 15, step: 'coder', taskTitle: 'Fix crash on empty config', branch: 'agent/15-empty-config', minutes: 12, planShare: 0.02 },
-    { stepId: 34, taskId: 13, step: 'verifier_1', taskTitle: 'Low-stock badge on product cards', branch: 'agent/13-stock-badge', minutes: 6, planShare: 0.01 },
+    { stepId: 41, taskId: 15, step: 'coder', taskTitle: 'Fix crash on empty config', repo: 'alex/larch-site', branch: 'agent/15-empty-config', minutes: 12, planShare: 0.02 },
+    { stepId: 34, taskId: 13, step: 'verifier_1', taskTitle: 'Low-stock badge on product cards', repo: 'alex/larch-shop', branch: 'agent/13-stock-badge', minutes: 6, planShare: 0.01 },
   ],
   doneToday: [r2321, r2320, r2319, r2316],
 };
@@ -164,6 +164,8 @@ const task13Summary: TaskSummary = {
 };
 const task13: TaskDetail = {
   task: task13Summary,
+  text: 'Show a "Low stock" badge on product cards when fewer than 5 are left.', startedAt: at('08:20'),
+  ci: null, watchUntil: null, // not reported yet: a test sets them
   plan: {
     approach: 'Show a "Low stock" badge on product cards when fewer than 5 are left.',
     acceptance: ['A product with 4 or fewer in stock shows the badge.', 'A product with 5 or more shows none.', 'A product with no stock record shows none.'],
@@ -208,6 +210,8 @@ const task15: TaskDetail = {
     id: 15, repo: 'alex/larch-site', issue: 15, title: 'Fix crash on empty config', type: 'change', source: 'site', mode: 'start',
     state: 'working', kind: 'behaviour', branch: `agent/15-${'x'.repeat(200)}`, pr: null, head: null, updatedAt: at('09:12'),
   },
+  text: 'The site build crashes when config.yaml is empty. Fix it and add a test.', startedAt: at('09:00'),
+  ci: null, watchUntil: null,
   plan: {
     approach: 'Reproduce the crash with a failing test, then fix the parser.',
     acceptance: ['An empty config.yaml builds the site with the defaults.'],

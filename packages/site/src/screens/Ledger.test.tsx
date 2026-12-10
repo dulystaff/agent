@@ -83,6 +83,15 @@ it('filters by repo, agent and who decided', async () => {
   expect(['code_checks', 'coder', 'designer', 'verifier'].every((v) => screen.getByLabelText('Agent').querySelector(`option[value="${v}"]`))).toBe(true);
   expect([...screen.getByLabelText('Who decided').querySelectorAll('option')].map((o) => [o.value, o.textContent])).toEqual([['', 'Anyone'], ['rule', 'A rule'], ['owner', 'You']]);
 });
+it("the Agent filter has the agent's own acts, by its name, which asks for the entries with no agent", async () => {
+  const { api } = renderWithApp(<Ledger />);
+  await screen.findAllByRole('group');
+  const agent = screen.getByLabelText('Agent');
+  await waitFor(() => expect(agent.querySelector('option[value="none"]')!.textContent).toBe('Otto'));
+  expect([...agent.querySelectorAll('option')].map((o) => o.value)).toEqual(['', 'none', 'coder', 'verifier', 'designer', 'code_checks']);
+  fireEvent.change(agent, { target: { value: 'none' } });
+  await waitFor(() => expect(lastQuery(api)).toEqual({ agent: 'none' }));
+});
 it('a filter alone sends only itself', async () => {
   const { api } = renderWithApp(<Ledger />);
   await screen.findAllByRole('group');
@@ -137,8 +146,14 @@ it('a reversed receipt is struck through and stamped', async () => {
   expect(rowOf(2319).classList.contains('rev')).toBe(false); // the revert itself stands
   expect(document.querySelectorAll('.stamp')).toHaveLength(1);
 });
-it('a reversed receipt whose revert is not on the page is stamped without a link', async () => {
+it('a reversed receipt whose revert is not on the page still links to it', async () => {
   renderWithApp(<Ledger />, { api: fakeApi({ ledger: async () => page([seqOf(2316), seqOf(2315)]) }) });
+  const stamp = await screen.findByText('Reversed by No. 2319');
+  expect(stamp.closest('details')!.id).toBe('r2316');
+  expect(stamp.getAttribute('href')).toBe('/ledger/2319');
+});
+it('a reversed receipt with no number for its revert is stamped without a link, even when the revert is on the page', async () => {
+  renderWithApp(<Ledger />, { api: fakeApi({ ledger: async () => page([seqOf(2319), { ...seqOf(2316), revertedBy: null }]) }) });
   const stamp = await screen.findByText('Reversed');
   expect(stamp.closest('details')!.id).toBe('r2316');
   expect(stamp.getAttribute('href')).toBeNull();

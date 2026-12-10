@@ -44,6 +44,31 @@ it('a notice links out only over https', async () => {
   expect(screen.getAllByRole('link', { name: 'Read it' })).toHaveLength(1); // not for no link, a javascript: link or a relative one
   expect(container.querySelectorAll('p.note')).toHaveLength(4);
 });
+it('a notice has Dismiss, which hides it for good: the server is told, and Today loads again', async () => {
+  const { api } = renderWithApp(<Today />);
+  const note = (await screen.findByText(fixtures.today.state.notices[1]!.text, { exact: false })).closest('p') as HTMLElement;
+  fireEvent.click(within(note).getByRole('button', { name: 'Dismiss' }));
+  await waitFor(() => expect(api.calls.filter((c) => c.name === 'dismissNotice').map((c) => c.args)).toEqual([[8]]));
+  await waitFor(() => expect(api.calls.filter((c) => c.name === 'today')).toHaveLength(2));
+  expect(screen.getAllByRole('button', { name: 'Dismiss' })).toHaveLength(2); // one per notice
+});
+it('each Dismiss is told apart by its notice, and is a plain button, 44 px on a phone', async () => {
+  renderWithApp(<Today />);
+  const buttons = await screen.findAllByRole('button', { name: 'Dismiss' });
+  expect(buttons.map((b) => document.getElementById(b.getAttribute('aria-describedby')!)?.textContent)).toEqual(fixtures.today.state.notices.map((n) => n.text));
+  expect(buttons.map((b) => b.className)).toEqual(['btn', 'btn']);
+});
+it('a Dismiss that fails says so, and the notice stays', async () => {
+  renderWithApp(<Today />, { api: fakeApi({ dismissNotice: () => Promise.reject(new ApiError('refused', 423)) }) });
+  fireEvent.click((await screen.findAllByRole('button', { name: 'Dismiss' }))[0]!);
+  expect((await screen.findByRole('alert')).textContent).toBe('The site is locked down. The notice was not dismissed.');
+  expect(screen.getByText(fixtures.today.state.notices[0]!.text, { exact: false })).toBeTruthy();
+});
+it('locked down, a notice has no Dismiss', async () => {
+  renderWithApp(<Today />, { api: lockedApi() });
+  await screen.findByText(fixtures.today.state.notices[1]!.text, { exact: false });
+  expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
+});
 const waitingTitles = () => [...document.querySelectorAll('.waiting .slip h2')].map((h) => h.textContent);
 it('keeps Waiting on you in the order the server gives', async () => {
   renderWithApp(<Today />);
@@ -69,6 +94,17 @@ it('a running row shows the agent, task, branch, minutes and plan share, and has
   expect(screen.getByRole('link', { name: s.taskTitle }).getAttribute('href')).toBe('/tasks/15');
   fireEvent.click(within(row).getByRole('button', { name: 'Stop' }));
   expect(screen.getByRole('button', { name: 'Stop the task' })).toBeTruthy();
+});
+it('a running row names the repo, then the branch, as the prototype does', async () => {
+  renderWithApp(<Today />);
+  const metaOf = async (title: string) => [...((await screen.findByText(title)).closest('.rrow') as HTMLElement).querySelectorAll('.r-meta > span')].map((e) => e.textContent);
+  expect(await metaOf('Fix crash on empty config')).toEqual(['alex/larch-site', 'agent/15-empty-config']);
+  expect(await metaOf('Low-stock badge on product cards')).toEqual(['alex/larch-shop', 'agent/13-stock-badge']);
+});
+it('a running row with no branch yet still names the repo', async () => {
+  renderWithApp(<Today />, { api: withToday({ running: [{ ...fixtures.today.running[0]!, branch: null }] }) });
+  const row = (await screen.findByText(fixtures.today.running[0]!.taskTitle)).closest('.rrow') as HTMLElement;
+  expect([...row.querySelectorAll('.r-meta > span')].map((e) => e.textContent)).toEqual(['alex/larch-site']);
 });
 it('a running row leaves out what Today does not know', async () => {
   const running = [{ ...fixtures.today.running[0]!, branch: null, planShare: null, minutes: 0 }];

@@ -28,6 +28,7 @@ export interface AgentState {
   agentName: string; // "Otto"
   paused: boolean; lockedDown: boolean; pauseReason: 'owner' | 'token_revoked' | null; // Resume is a tap in both cases; release of Lock down is Face ID
   sessionsRunning: number;
+  sessionCap: number; // the most sessions that may run at once: the Charter's, 5 by default
   claudeSignedIn: boolean | null; tunnelConnected: boolean | null; // null: not known yet
   heartbeatAt: Iso | null; // the last heartbeat pushed to the ledger repo
   planWeek: PlanWeek | null; // null until the runner reports usage
@@ -48,14 +49,18 @@ export interface DecisionCard {
   githubReviewNeeded: boolean; // branch protection also wants your review in GitHub
   deadline: QuestionDeadline | null; // null on every kind but `question`
   nonce: string; head: Sha | null; openedAt: Iso;
+  repo: string | null; // the repo's full name when the card is about a repo
+  pr: number | null; // the PR the action targets
+  passkeyChange: 'add' | 'remove' | null; // non-null only for kind `passkey_change`
 }
-export interface RunningRow { stepId: number; taskId: number; step: StepName; taskTitle: string; branch: string | null; minutes: number; planShare: number | null }
+export interface RunningRow { stepId: number; taskId: number; step: StepName; taskTitle: string; repo: string; branch: string | null; minutes: number; planShare: number | null }
 export interface ReceiptView {
   seq: number; at: Iso; taskId: number | null; repo: string | null; agent: Agent | null; status: ReceiptStatus; settles: number | null;
   what: string; whoDecided: string; decidedBy: DecidedBy; evidence: string[]; cost: string | null; undo: string;
   model: string | null; charter: Sha | null; base: Sha | null; head: Sha | null;
   undoable: boolean; // Undo can open a revert for it
   reverted: boolean; // a later entry reverted it: show it struck through
+  revertedBy: number | null; // the seq of the entry that reverted it; null unless `reverted`
 }
 export interface Today { headline: string; state: AgentState; waiting: DecisionCard[]; running: RunningRow[]; doneToday: ReceiptView[] }
 export interface TaskSummary {
@@ -66,10 +71,16 @@ export interface PlanStepView { name: PlanStepName; undoable: boolean; needsYou:
 export interface PlanView { approach: string; acceptance: string[]; refactor: boolean; steps: PlanStepView[]; firstNeedsYou: PlanStepName | null; costEstimate: string | null }
 export interface StepView { id: number; taskId: number; step: StepName; state: StepState; startedAt: Iso | null; endedAt: Iso | null; minutes: number | null; planShare: number | null; fromCommit: Sha | null; lastCommit: Sha | null }
 export interface ProgressLine { stepId: number; taskId: number; at: Iso; tool: string; target: string } // a file or command name, never content or arguments
-export interface TaskDetail { task: TaskSummary; plan: PlanView | null; steps: StepView[]; progress: ProgressLine[]; evidence: EvidenceItem[]; links: Link[]; decisions: DecisionCard[]; receipts: ReceiptView[] }
+export interface TaskDetail {
+  task: TaskSummary; plan: PlanView | null; steps: StepView[]; progress: ProgressLine[]; evidence: EvidenceItem[]; links: Link[]; decisions: DecisionCard[]; receipts: ReceiptView[];
+  text: string; startedAt: Iso; // the owner's words that started the task, as written, and when
+  ci: Signal | null; // CI on the task's head; null: not reported yet
+  watchUntil: Iso | null; // when the watch after the merge ends; null: no watch running
+}
 export interface RepoView { fullName: string; private: boolean }
-// GET /api/ledger?before=<seq>&limit=<1 to 200, default 50>&repo=<owner/name>&agent=<Agent>&decidedBy=<DecidedBy>
-export interface LedgerQuery { before?: number; limit?: number; repo?: string; agent?: Agent; decidedBy?: DecidedBy }
+// GET /api/ledger?before=<seq>&limit=<1 to 200, default 50>&repo=<owner/name>&agent=<Agent or none>&decidedBy=<DecidedBy>
+// agent=none selects the entries with no agent: the agent's own acts (merges, starts, stops, answers, reverts).
+export interface LedgerQuery { before?: number; limit?: number; repo?: string; agent?: Agent | 'none'; decidedBy?: DecidedBy }
 export interface LedgerPage { receipts: ReceiptView[]; nextBefore: number | null } // pass nextBefore as `before` for the next page
 export interface PasskeyView { id: number; name: string; addedAt: Iso; addedHow: 'setup_link' | 'face_id'; lastUsedAt: Iso | null }
 
@@ -109,7 +120,7 @@ export interface Api {
   'POST /api/passkeys/options': { req: PasskeyOptionsRequest; res: WebAuthnJSON | Opened }; // {} opens a Face ID decision first
   'POST /api/passkeys': { req: AddPasskeyRequest; res: PasskeyView };
   'DELETE /api/passkeys/{id}': { req: null; res: Opened };
-  'POST /api/notices/{id}/dismiss': { req: null; res: Ok }; // not in the design's table: open point 6
+  'POST /api/notices/{id}/dismiss': { req: null; res: Ok }; // not in the design's table: open point 6, decided allowed. A dismissed notice is hidden for good
 }
 export type Route = keyof Api;
 export const ROUTES = [
