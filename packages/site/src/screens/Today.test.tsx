@@ -69,10 +69,11 @@ it('locked down, a notice has no Dismiss', async () => {
   await screen.findByText(fixtures.today.state.notices[1]!.text, { exact: false });
   expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull();
 });
+// Name the h1 when waiting for a loaded Today: the loading screen has an h1 too, and an unnamed query finds that one.
 const waitingTitles = () => [...document.querySelectorAll('.waiting .slip h2')].map((h) => h.textContent);
 it('keeps Waiting on you in the order the server gives', async () => {
   renderWithApp(<Today />);
-  await screen.findByRole('heading', { level: 1 });
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
   expect(waitingTitles()).toEqual(fixtures.today.waiting.map((d) => d.title));
 });
 it('does not sort Waiting on you itself', async () => {
@@ -198,7 +199,7 @@ it('a decided last card leaves its line and Nothing needs you.', async () => {
     today: async () => ({ ...fixtures.today, waiting: answered ? [] : [fixtures.planOk16] }),
   });
   renderWithApp(<Today />, { api });
-  await screen.findByRole('heading', { level: 1 });
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
   fireEvent.click(within(document.querySelector('.waiting') as HTMLElement).getByRole('button', { name: 'Start' })); // the New task form has a Start too
   await waitFor(() => expect(document.querySelector('.waiting .folded')?.textContent).toMatch(/^#16 answered: Start\./));
   expect(await screen.findByText('Nothing needs you.', { selector: 'p.calm' })).toBeTruthy();
@@ -221,7 +222,7 @@ it('says a card that arrives later aloud, once, and not the ones that were there
   let calls = 0;
   const api = fakeApi({ today: async () => ({ ...fixtures.today, waiting: ++calls > 1 ? [...fixtures.today.waiting, later] : fixtures.today.waiting }) });
   renderWithApp(<Today />, { api });
-  await screen.findByRole('heading', { level: 1 });
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
   const status = document.querySelector('.waiting [role="status"]')!;
   expect(status.textContent).toBe(''); // the first load says nothing
   expect(status.className).toBe('vh'); // out of sight, and not a box in the list
@@ -236,7 +237,7 @@ it('says each later card in turn, not the old ones again', async () => {
   let extra = 0;
   const api = fakeApi({ today: async () => ({ ...fixtures.today, waiting: [...fixtures.today.waiting, ...Array.from({ length: extra }, (_, i) => card(30 + i))] }) });
   renderWithApp(<Today />, { api });
-  await screen.findByRole('heading', { level: 1 });
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
   const status = document.querySelector('.waiting [role="status"]')!;
   extra = 1;
   await act(() => grabApp().reloadToday());
@@ -253,7 +254,7 @@ it('an approval card opens its sheet from Today', async () => {
 
 it('shows Done today as a tape of receipts, with a count and a link to the Ledger', async () => {
   const { container } = renderWithApp(<Today />);
-  await screen.findByRole('heading', { level: 1 });
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
   expect([...container.querySelectorAll('.tape .t-no')].map((n) => n.textContent)).toEqual(['No. 2321 08:41', 'No. 2320 08:20', 'No. 2319 07:58', 'No. 2316 07:37']);
   expect(container.querySelector('.tape')!.textContent).toContain('4 receipts since midnight. 1 reversed.');
   expect(screen.getByRole('link', { name: 'All receipts' }).getAttribute('href')).toBe('/ledger');
@@ -294,7 +295,7 @@ it('is read-only whenever the state is locked down, whoever asked', async () => 
 });
 it('is not read-only when it is not locked down', async () => {
   const { container } = renderWithApp(<Today />);
-  await screen.findByRole('heading', { level: 1 });
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
   expect(screen.queryByText(/Read-only/)).toBeNull();
   expect(await screen.findByLabelText('What should Otto do?')).toBeTruthy();
   expect(container.querySelector('form')).toBeTruthy();

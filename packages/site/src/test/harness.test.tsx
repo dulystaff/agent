@@ -35,7 +35,10 @@ describe('fakeApi', () => {
     expect(await api.stopTask(99, {})).toEqual({ ...fixtures.task13.task, state: 'stopped' });
     expect(await api.undo(2321)).toEqual(fixtures.revertTask);
     expect(fixtures.revertTask).toMatchObject({ type: 'revert', source: 'undo' });
-    expect(await api.addPasskey({ name: 'Alex\'s iPad', decisionId: 21, response: { ...fixtures.regResponse } })).toEqual(fixtures.passkeys[1]);
+    const response = { ...fixtures.regResponse };
+    expect(await api.addPasskey({ name: 'Alex\'s iPad', setupToken: 't1', response })).toEqual(fixtures.passkeys[1]); // a setup link: the passkey
+    expect(await api.addPasskey({ name: 'Alex\'s iPad', response })).toEqual({ decisionId: fixtures.passkeyAddDecision.id }); // signed in: a card to approve
+    expect(fixtures.passkeyAddDecision).toMatchObject({ kind: 'passkey_change', passkeyChange: 'add', proof: 'face_id' });
   });
   it('lets a test replace one method, and still records it', async () => {
     const api = fakeApi({ repos: () => Promise.resolve([]) });

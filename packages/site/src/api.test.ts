@@ -41,8 +41,10 @@ const table: [string, unknown[], string, string, unknown?][] = [
   ['signIn', [fixtures.authResponse], 'POST', '/api/session', { response: fixtures.authResponse }],
   ['signOut', [], 'DELETE', '/api/session'],
   ['passkeys', [], 'GET', '/api/passkeys'],
-  ['passkeyOptions', [{ decisionId: 21 }], 'POST', '/api/passkeys/options', { decisionId: 21 }],
+  ['passkeyOptions', [{}], 'POST', '/api/passkeys/options', {}],
+  ['passkeyOptions', [{ setupToken: 't1' }], 'POST', '/api/passkeys/options', { setupToken: 't1' }],
   ['addPasskey', [{ name: 'Phone', response: fixtures.regResponse }], 'POST', '/api/passkeys', { name: 'Phone', response: fixtures.regResponse }],
+  ['addPasskey', [{ name: 'Phone', setupToken: 't1', response: fixtures.regResponse }], 'POST', '/api/passkeys', { name: 'Phone', setupToken: 't1', response: fixtures.regResponse }],
   ['removePasskey', [1], 'DELETE', '/api/passkeys/1'],
   ['dismissNotice', [8], 'POST', '/api/notices/8/dismiss'],
 ];
@@ -87,12 +89,18 @@ it('undo returns the revert task as the server sent it', async () => {
   const { fetch } = fakeFetch(() => json(200, fixtures.revertTask));
   await expect(httpApi(fetch).undo(2321)).resolves.toEqual(fixtures.revertTask);
 });
-it('passkeyOptions: a decision to approve first, or the creation options, as the server sends them', async () => {
-  let n = 0;
-  const { fetch } = fakeFetch(() => (n++ === 0 ? json(202, { decisionId: 21 }) : json(200, fixtures.creationOptions)));
+it('passkeyOptions gives the creation options, signed in or with a setup link', async () => {
+  const { fetch } = fakeFetch(() => json(200, fixtures.creationOptions));
   const api = httpApi(fetch);
-  expect(await api.passkeyOptions({})).toEqual({ decisionId: 21 });
-  expect(await api.passkeyOptions({ decisionId: 21 })).toEqual(fixtures.creationOptions);
+  expect(await api.passkeyOptions({})).toEqual(fixtures.creationOptions);
+  expect(await api.passkeyOptions({ setupToken: 't1' })).toEqual(fixtures.creationOptions);
+});
+it('addPasskey gives the card to approve when signed in, and the passkey with a setup link, as the server sends them', async () => {
+  let n = 0;
+  const { fetch } = fakeFetch(() => (n++ === 0 ? json(202, { decisionId: 22 }) : json(200, fixtures.passkeys[0])));
+  const api = httpApi(fetch);
+  expect(await api.addPasskey({ name: 'Phone', response: { ...fixtures.regResponse } })).toEqual({ decisionId: 22 });
+  expect(await api.addPasskey({ name: 'Phone', setupToken: 't1', response: { ...fixtures.regResponse } })).toEqual(fixtures.passkeys[0]);
 });
 it('an id is encoded as one path part', async () => {
   const { fetch, calls } = fakeFetch(() => json(200, {}));

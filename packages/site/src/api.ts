@@ -46,8 +46,8 @@ export interface Api {
   signIn(response: AuthenticationResponseJSON): Promise<void>;
   signOut(): Promise<void>;
   passkeys(): Promise<PasskeyView[]>;
-  passkeyOptions(body: PasskeyOptionsRequest): Promise<PublicKeyCredentialCreationOptionsJSON | Opened>;
-  addPasskey(body: AddPasskeyRequest): Promise<PasskeyView>;
+  passkeyOptions(body: PasskeyOptionsRequest): Promise<PublicKeyCredentialCreationOptionsJSON>;
+  addPasskey(body: AddPasskeyRequest): Promise<PasskeyView | Opened>; // PasskeyView with a setup token; Opened when signed in: the card that activates it
   removePasskey(id: number): Promise<Opened>;
   dismissNotice(id: number): Promise<void>; // hides the notice for good
 }
@@ -114,7 +114,7 @@ export function httpApi(fetchImpl: typeof fetch = fetch): Api {
     signIn: (response) => done('POST', '/api/session', { response: { ...response } } satisfies SignInRequest),
     signOut: () => done('DELETE', '/api/session'),
     passkeys: () => call('GET', '/api/passkeys'),
-    passkeyOptions: (body) => call('POST', '/api/passkeys/options', body), // the creation options, or Opened: the caller tells them apart
+    passkeyOptions: (body) => call('POST', '/api/passkeys/options', body),
     addPasskey: (body) => call('POST', '/api/passkeys', body),
     removePasskey: (id) => call('DELETE', `/api/passkeys/${enc(id)}`),
     dismissNotice: (id) => done('POST', `/api/notices/${enc(id)}/dismiss`),

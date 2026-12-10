@@ -53,7 +53,7 @@ export interface Decisions {
   on(kind: DecisionKind, handler: Handler): void;
   unusedApproval(id: number): ApprovalRow | null;
   markUsed(approvalId: number): void;
-  newChallengeNonce(id: number): { nonce: string; actionHash: string };
+  newChallengeNonce(id: number, nonce?: string): { nonce: string; actionHash: string }; // step-up passes the nonce one session's challenge was made from
 }
 
 const newNonce = () => randomBytes(32).toString('base64url');
@@ -245,11 +245,10 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
         usedUp.run(iso(), approvalId);
       });
     },
-    newChallengeNonce(id) {
+    newChallengeNonce(id, nonce = newNonce()) {
       return tx(db, () => {
         const row = openRow(id);
         if (PROOF[row.kind] !== 'face_id') throw new ProofError('this card is answered with a tap');
-        const nonce = newNonce();
         challenge.run(nonce, clock.now(), id);
         return { nonce, actionHash: row.action_hash };
       });
