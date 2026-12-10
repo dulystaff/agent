@@ -28,7 +28,8 @@ export function git(args: string[], o: GitOptions): Promise<string> {
   return gitWithStderr(args, o).then((r) => r.stdout);
 }
 
-// As git, and resolves with stderr too, unchanged: for a command that reports on stderr when it succeeds, such as verify-commit.
+// As git, and resolves with stderr too: for a command that reports on stderr when it succeeds, such as verify-commit. On success that
+// stderr is NOT redacted (only a GitError's is), so it is for code to read and must never be logged.
 export function gitWithStderr(args: string[], o: GitOptions): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const sub = args[0];

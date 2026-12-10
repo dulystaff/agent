@@ -1,8 +1,8 @@
 import { beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Sha } from '@dulystaff/contract';
 import { createBus } from '../src/bus.ts';
@@ -99,7 +99,7 @@ let remote: { dir: string; url: string; work: string; head: string };
 let work: string, trusted: Sha;
 
 const log: Log = { info: (m, f) => logged.push(JSON.stringify([m, f])), warn: (m, f) => logged.push(JSON.stringify([m, f])), error: (m, f) => logged.push(JSON.stringify([m, f])) };
-const make = () => createCharterLoader({ db, config, decisions, notices, ledger, guard, log });
+const make = (o: { sshKeygen?: string } = {}) => createCharterLoader({ db, config, decisions, notices, ledger, guard, log, ...o });
 
 beforeEach(async () => {
   remote = await charterRemote(alex.file);
@@ -123,14 +123,25 @@ const cards = () => decisions.openCards().map((c) => [c.kind, c.proof, c.head]);
 const head = async () => (await git(['rev-parse', 'HEAD'], { cwd: work })).trim();
 const refusals = () => ledger.page({ limit: 200 }).filter((r) => (JSON.parse(r.body) as { what: string }).what.startsWith('Refused')).length;
 
+// A program called `name`, alone in a fresh folder. Returns its path.
+function fakeProgram(name: string, script: string): string {
+  const file = join(tempDir('bin'), name);
+  writeFileSync(file, script, { mode: 0o755 });
+  return file;
+}
+
 // Puts a program called `name` first on PATH for the rest of the test.
 function onPath(t: TestContext, name: string, script: string) {
-  const bin = tempDir('bin');
-  writeFileSync(join(bin, name), script, { mode: 0o755 });
   const path = process.env['PATH']!;
-  process.env['PATH'] = `${bin}:${path}`;
+  process.env['PATH'] = `${dirname(fakeProgram(name, script))}:${path}`;
   t.after(() => { process.env['PATH'] = path; });
 }
+
+// git's own defaults for an SSH signature, with any allowed signers file and, if given, that ssh-keygen: what an unpinned check would do.
+const gitDefaults = (sshKeygen?: string): Record<string, string> => ({
+  GIT_CONFIG_COUNT: sshKeygen ? '2' : '1', GIT_CONFIG_KEY_0: 'gpg.ssh.allowedSignersFile', GIT_CONFIG_VALUE_0: '/dev/null',
+  ...(sshKeygen ? { GIT_CONFIG_KEY_1: 'gpg.ssh.program', GIT_CONFIG_VALUE_1: sshKeygen } : {}),
+});
 
 // Runs `fn` once, during the next refresh, after it has read the trust anchor: config's URL is read just before git fetches.
 function duringNextFetch(fn: () => void) {
@@ -184,12 +195,23 @@ test('a GPG signature, such as the web editor key, never counts', async (t) => {
   await assertRefused(gpgSigned, /not signed by your pinned key/);
 });
 
-test('a checker that calls a signature good without naming the pinned signer never counts', async (t) => {
+test('a checker that calls a signature good without naming the pinned signer never counts', async () => {
   const wrong = await commitFiles(work, { 'rules.yaml': looser }, { signWith: other.file });
   // An ssh-keygen that calls every signature good without a signer, as it does for a valid signature by a key it cannot match.
-  onPath(t, 'ssh-keygen', `#!/bin/sh\ncat > /dev/null\necho 'Good "git" signature with ED25519 key SHA256:fake'\n`);
-  const anyFile = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'gpg.ssh.allowedSignersFile', GIT_CONFIG_VALUE_0: '/dev/null' };
-  await git(['verify-commit', wrong], { cwd: work, env: anyFile }); // git's own defaults call it good
+  const ran = join(tempDir('marker'), 'ran');
+  const fake = fakeProgram('ssh-keygen', `#!/bin/sh\ntouch '${ran}'\ncat > /dev/null\necho 'Good "git" signature with ED25519 key SHA256:fake'\n`);
+  await git(['verify-commit', wrong], { cwd: work, env: gitDefaults(fake) }); // git's own defaults call it good
+  rmSync(ran);
+  loader = make({ sshKeygen: fake });
+  await assertRefused(wrong, /not signed by your pinned key/);
+  assert.ok(existsSync(ran), 'the loader verified with the ssh-keygen it was given');
+});
+
+test('a program put first on PATH after start cannot stand in for ssh-keygen', async (t) => {
+  const wrong = await commitFiles(work, { 'rules.yaml': looser }, { signWith: other.file });
+  // A stand-in that reports every signature as the pinned signer's, in the very words git and the loader look for.
+  onPath(t, 'ssh-keygen', `#!/bin/sh\ncat > /dev/null\necho 'Good "git" signature for owner with ED25519 key SHA256:fake'\n`);
+  await git(['verify-commit', wrong], { cwd: work, env: gitDefaults() }); // it fools git when git looks it up on PATH
   await assertRefused(wrong, /not signed by your pinned key/);
 });
 
@@ -369,6 +391,35 @@ test('a Face ID-trusted head that names another key does not pin it', async () =
   assert.equal(loader.current()!.commit, unsigned);
   assert.equal(getState(db, 'signing_key'), alex.public);
   assert.deepEqual(decisions.openCards(), []);
+  assert.deepEqual(notices.open().map((n) => n.kind), ['charter_key_unpinned']);
+  assert.match(notices.open()[0]!.text, /Only after that commit has loaded, push another that adds it back/);
+});
+
+test('a key from an unsigned commit whose allowed_signers did not parse never becomes a key change', async () => {
+  await commitFiles(work, { allowed_signers: `alex namespaces="git" ${other.public}\nnot a key line\n` }, {});
+  assert.equal(await loader.refresh(), 'stopped');
+  approveFaceId(decisions, decisions.openCards()[0]!.id);
+  assert.equal(await loader.refresh(), 'stopped'); // the trusted commit's allowed_signers has a line with no key
+  assert.deepEqual(notices.open().map((n) => n.kind), ['charter_invalid']);
+  const fix = await commitFiles(work, { allowed_signers: `alex namespaces="git" ${other.public}\n` }, { signWith: alex.file }); // drops the junk line
+  assert.equal(await loader.refresh(), 'loaded');
+  assert.equal(trustedNow(), fix);
+  assert.deepEqual(decisions.openCards(), []);
+  assert.equal(getState(db, 'signing_key'), alex.public);
+  assert.deepEqual(notices.open().map((n) => n.kind), ['charter_key_unpinned']);
+});
+
+test('a key from an unsigned commit never becomes a key change when the trusted commit cannot be read', async (t) => {
+  const unsigned = await trustUnsignedKeyChange();
+  const signed = await commitFiles(work, { 'owner.md': 'x\n' }, { signWith: alex.file });
+  // A git that fails to list the trusted commit's tree, as it would over GIT_OUTPUT_LIMIT, and runs every other command as usual.
+  const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  onPath(t, 'git', `#!/bin/sh\ncase " $* " in *" ls-tree "*" ${unsigned} "*) echo 'fatal: cannot read the tree' >&2; exit 128;; esac\nexec ${realGit} "$@"\n`);
+  await assert.rejects(git(['ls-tree', '-r', '-z', unsigned], { cwd: work }), /cannot read the tree/);
+  assert.equal(await loader.refresh(), 'loaded');
+  assert.equal(trustedNow(), signed);
+  assert.deepEqual(decisions.openCards(), []);
+  assert.equal(getState(db, 'signing_key'), alex.public);
   assert.deepEqual(notices.open().map((n) => n.kind), ['charter_key_unpinned']);
 });
 

@@ -1,8 +1,8 @@
 // The Charter: the owner's rules, as plain files in their private git repo. Only commits signed by the key pinned at setup count
 // (docs/security.md, "Approvals in v0.1"). The repo is fetched with its read-only deploy key and never written to.
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
 import { parse } from 'yaml';
 import { PUBLIC_KEY } from './admin.ts';
@@ -171,16 +171,33 @@ const NO_PROGRAM = '/nonexistent/dulystaff-no-gpg';
 
 // The settings `git verify-commit` runs with, in the environment because git.ts takes no -c. Only an SSH signature by the pinned key
 // passes: the allowed signers file is the control plane's own and holds that key alone, a signature must reach "fully" trust (a known
-// principal), and the OpenPGP and X.509 programs cannot run, so a GPG signature (GitHub's web-editor key, for one) never verifies.
-function verifyEnv(signers: string): Record<string, string> {
-  const settings = [['gpg.format', 'ssh'], ['gpg.ssh.allowedSignersFile', signers], ['gpg.minTrustLevel', 'fully'], ['gpg.program', NO_PROGRAM], ['gpg.x509.program', NO_PROGRAM]];
+// principal), ssh-keygen is the one found when the loader was made, and the OpenPGP and X.509 programs cannot run, so a GPG signature
+// (GitHub's web-editor key, for one) never verifies.
+function verifyEnv(signers: string, sshKeygen: string): Record<string, string> {
+  const settings = [['gpg.format', 'ssh'], ['gpg.ssh.allowedSignersFile', signers], ['gpg.ssh.program', sshKeygen], ['gpg.minTrustLevel', 'fully'],
+    ['gpg.program', NO_PROGRAM], ['gpg.x509.program', NO_PROGRAM]];
   return Object.fromEntries([['GIT_CONFIG_COUNT', String(settings.length)], ...settings.flatMap(([k, v], i) => [[`GIT_CONFIG_KEY_${i}`, k!], [`GIT_CONFIG_VALUE_${i}`, v!]])]);
+}
+
+// The absolute path of `name` in PATH's absolute folders, looked up once, so a later change to PATH cannot swap the program.
+function findOnPath(name: string): string {
+  for (const dir of (process.env['PATH'] ?? '').split(':').filter((d) => isAbsolute(d))) {
+    const file = join(dir, name);
+    try {
+      accessSync(file, fsConstants.X_OK);
+      if (statSync(file).isFile()) return file;
+    } catch { /* not in this folder */ }
+  }
+  throw new Error(`${name} is not on PATH: the Charter's signatures cannot be checked without it`);
 }
 
 // skipped: locked down, or a Face ID approval moved the trust anchor during the run (the reload it queued does the work).
 export type RefreshOutcome = 'loaded' | 'unchanged' | 'stopped' | 'key_change' | 'skipped';
 export interface CharterLoader { refresh(): Promise<RefreshOutcome>; current(): Charter | null }
-export interface CharterDeps { db: Db; config: Config; decisions: Decisions; notices: Notices; ledger: Ledger; guard: Guard; log: Log }
+export interface CharterDeps {
+  db: Db; config: Config; decisions: Decisions; notices: Notices; ledger: Ledger; guard: Guard; log: Log;
+  sshKeygen?: string; // the absolute path of the ssh-keygen that verifies signatures; looked up on PATH when the loader is made, if not given
+}
 
 // Fetches the Charter branch into `<stateDir>/charter.git` and trusts its head only when every commit since the trusted one is signed by
 // the pinned key. Anything else keeps the last trusted Charter and asks the owner (a Face ID card). Never logs a key.
@@ -188,6 +205,8 @@ export function createCharterLoader(deps: CharterDeps): CharterLoader {
   const { db, config, decisions, notices, ledger, guard, log } = deps;
   const bare = join(config.stateDir, 'charter.git');
   const signers = join(config.stateDir, 'allowed_signers');
+  const sshKeygen = deps.sshKeygen ?? findOnPath('ssh-keygen');
+  if (!isAbsolute(sshKeygen)) throw new Error('sshKeygen must be an absolute path');
   const inBare = { cwd: bare };
   let charter: Charter | null = null;
   let loadedHead: Sha | null = null; // the head the last full check loaded; useTrusted reads a Charter without the key and notice checks
@@ -213,9 +232,9 @@ export function createCharterLoader(deps: CharterDeps): CharterLoader {
     for (const sha of (await git(['rev-list', '--reverse', `${trusted}..${head}`], inBare)).split('\n').filter(Boolean)) {
       const notSigned = `commit ${short(sha)} is not signed by your pinned key`; // never git's own text: it names keys
       try {
-        // Exit 0 and ssh-keygen's report that the signer is the one principal in the pinned file.
-        const { stderr } = await gitWithStderr(['verify-commit', sha], { ...inBare, env: verifyEnv(signers) });
-        if (!/^Good "git" signature for owner with /m.test(stderr)) return notSigned;
+        // Exit 0, and ssh-keygen's report names the one principal in the pinned file. Its first line only: the line git itself reads.
+        const { stderr } = await gitWithStderr(['verify-commit', sha], { ...inBare, env: verifyEnv(signers, sshKeygen) });
+        if (!/^Good "git" signature for owner with /.test(stderr)) return notSigned;
       } catch (e) {
         if (e instanceof GitError) return notSigned;
         throw e;
@@ -260,7 +279,9 @@ export function createCharterLoader(deps: CharterDeps): CharterLoader {
     const trusted = getState<string>(db, 'trusted_charter');
     if (!key || PUBLIC_KEY.exec(key)?.[1] !== key || !trusted || !SHA.test(trusted)) throw new Error('no Charter signing key or trusted commit is set: run dulystaff-admin init');
     // A Face ID approval can move this anchor while the run awaits git. Then the run writes nothing and returns 'skipped': the reload the
-    // approval queued does the work again from the new anchor. Every write below goes through here.
+    // approval queued does the work again from the new anchor. Every database write below goes through here but one: the 'unchanged'
+    // path clears a charter_invalid notice outside it, which is safe whatever the anchor, as a later run raises the notice again if it applies.
+    // (The local clone and the allowed signers file are the control plane's own files, rewritten on each run.)
     const write = (fn: () => void): boolean => tx(db, () => {
       if (getState(db, 'signing_key') !== key || getState(db, 'trusted_charter') !== trusted) return false;
       fn();
@@ -297,7 +318,8 @@ export function createCharterLoader(deps: CharterDeps): CharterLoader {
       if (named !== null && named !== key) {
         // A key change counts only when a commit signed with the pinned key made it: the trusted commit names another key, or none. A key
         // the trusted commit names already came in another way (an unsigned commit trusted with Face ID), so it only raises a notice.
-        const before = head === trusted ? named : await filesAt(trusted).then((f) => signerKey(f.get('allowed_signers'))).catch(() => null);
+        // A trusted file that cannot be read or parsed counts as naming this key: an error never opens a key change.
+        const before = head === trusted ? named : await filesAt(trusted).then((f) => signerKey(f.get('allowed_signers'))).catch(() => named);
         if (before === named) unpinned = named;
         else {
           if (!write(() => card('signing_key_change', head, { head, key: named }, shows(`Pin a new Charter signing key: ${fingerprint(named)}`,
@@ -320,7 +342,8 @@ export function createCharterLoader(deps: CharterDeps): CharterLoader {
       notices.clear('charter_invalid', 'charter');
       if (unpinned === null) notices.clear('charter_key_unpinned', 'charter');
       else notice('charter_key_unpinned', `allowed_signers names the key ${fingerprint(unpinned)}, which is not pinned: no commit signed with your pinned key added it. `
-        + `${config.agentName} counts only commits signed with your pinned key. To pin it, remove it in a commit signed with your pinned key, then add it back in another.`);
+        + `${config.agentName} counts only commits signed with your pinned key. To pin it, push a commit signed with your pinned key that removes it from allowed_signers. `
+        + 'Only after that commit has loaded, push another that adds it back: if both arrive together, nothing changes.');
       if (head !== trusted) receipt(`Loaded the Charter at ${short(head)}`, 'Not undone by a revert', head, head);
     })) return 'skipped';
     charter = next;
