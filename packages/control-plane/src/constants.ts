@@ -60,6 +60,7 @@ export const REPO_GLOB_MAX_BRACES = 4; // `{` groups in one glob, so `{src,lib}/
 // with the built-ins, classified 299 hostile renamed paths in about 0.2 s; the budget is 1 s.
 export const REPO_GLOB_MAX_EXPANSIONS = 16;
 export const REPO_GLOB_MAX_STARS = 2; // `*` in one path segment, so a `**` segment still fits
+export const REPO_FILE_MAX_PATTERNS = 64; // patterns summed over every glob of every key: matching cost grows with each one
 
 // Task 17: the task queue
 export const REPORT_MAX_BYTES = 64 * 1024; // the most bytes a session's report may hold; a longer one fails its step, and only this much of it is kept

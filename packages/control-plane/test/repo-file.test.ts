@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.ts';
-import { DIFF_PATH_MAX_CHARS, GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, REPO_GLOB_MAX_BRACES, REPO_GLOB_MAX_CHARS } from '../src/constants.ts';
+import { DIFF_PATH_MAX_CHARS, GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, REPO_FILE_MAX_PATTERNS, REPO_GLOB_MAX_BRACES, REPO_GLOB_MAX_CHARS } from '../src/constants.ts';
 import { createGitHub, GitHubError, WrongCredential, type GitHub } from '../src/github.ts';
 import { createLog } from '../src/log.ts';
 import {
@@ -120,6 +120,15 @@ test('a glob that could take too long to match is refused: too long, too many br
   for (const g of kept) assert.deepEqual(parseRepoFile(withMigrations(g)).paths.migrations, [g], g);
 });
 
+test('the repo file as a whole expands to at most REPO_FILE_MAX_PATTERNS patterns: 64 is kept, 65 is refused', () => {
+  const others = KEYS.filter((k) => k !== 'migrations').reduce((n, k) => n + rf.paths[k].length, 0); // the fixture's other globs, one pattern each
+  const migrations = (n: number) => [...Array.from({ length: n - 16 }, (_, i) => `m${i}/**`), `{${'abcdefghijklmnop'.split('').join(',')}}/**`]; // the brace counts 16
+  const at = (total: number) => fixture.replace('["migrations/**"]', JSON.stringify(migrations(total - others)));
+  assert.equal(REPO_FILE_MAX_PATTERNS, 64);
+  assert.equal(parseRepoFile(at(64)).paths.migrations.length, 64 - others - 15);
+  assert.throws(() => parseRepoFile(at(65)), (e: unknown) => e instanceof RepoFileError && e.problems.length === 1 && /\b65 patterns/.test(e.message) && /\b64\b/.test(e.message));
+});
+
 test('the worst globs accepted, with the built-ins, classify 299 hostile renamed paths quickly (measured about 0.2 s; 1 s is the budget)', () => {
   const worst = ['**/*{A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P}*/**/*.A*/**/.B*/**/*.SQL', '**/*{A,B}*/**/*{E,F}*/**/*{I,J}*/**/*{K,L}*/**/*.SQL'];
   for (const g of worst) parseRepoFile(withMigrations(g)); // both are accepted
@@ -233,7 +242,7 @@ test('a path that is a protected folder itself counts, so a submodule or a symli
 
 test('a path that only looks like a protected one in its basename is not in the irreversible set', () => {
   for (const path of ['test/fixtures/.dulystaff/repo.yaml', 'docs/repo.yaml', 'src/migrations/0042.sql', 'db/0042_migrations.sql', 'src/auth.ts', 'docs/src/auth/login.md',
-    'docs/github/ci.md', 'src/keyboard.ts', 'src/env.ts']) {
+    'docs/github/ci.md', 'src/keyboard.ts', 'src/env.ts', 'src/components/charts/Bar.tsx', 'web/charts/line.ts', 'src/helm/icon.svg']) { // a UI charts folder is not Helm
     const c = classify([f(path)], rf, false);
     assert.deepEqual(c.irreversible, [], path); assert.deepEqual(c.why, [], path);
   }
@@ -256,10 +265,11 @@ test('built-in irreversible paths apply whatever the repo file says, and each gl
     '.github/**': '.github/workflows/ci.yml', '**/Dockerfile': 'services/api/Dockerfile', '**/Dockerfile.*': 'Dockerfile.prod',
     '**/docker-compose*': 'docker-compose.override.yml', '**/compose.yaml': 'compose.yaml', '**/compose.yml': 'deploy/compose.yml', '**/*.tf': 'infra/main.tf',
     '**/*.tfvars': 'infra/prod.tfvars', '**/fly.toml': 'fly.toml', '**/vercel.json': 'web/vercel.json', '**/netlify.toml': 'netlify.toml',
-    '**/k8s/**': 'deploy/k8s/app.yaml', '**/helm/**': 'helm/chart/values.yaml',
+    '**/k8s/**': 'deploy/k8s/app.yaml', '**/Chart.yaml': 'deploy/app/Chart.yaml', '**/Chart.lock': 'deploy/app/Chart.lock', '**/values.yaml': 'deploy/app/values.yaml',
+    '**/values-*.yaml': 'deploy/app/values-prod.yaml', 'helm/**': 'helm/templates/deployment.tpl', 'charts/**': 'charts/app/templates/service.tpl',
     'CODEOWNERS': 'CODEOWNERS', 'docs/CODEOWNERS': 'docs/CODEOWNERS', '.gitlab-ci.yml': '.gitlab-ci.yml', '.circleci/**': '.circleci/config.yml',
     '.buildkite/**': '.buildkite/pipeline.yml', '**/Jenkinsfile': 'ci/Jenkinsfile', 'azure-pipelines.yml': 'azure-pipelines.yml', '**/cloudbuild.yaml': 'deploy/cloudbuild.yaml',
-    '**/Containerfile': 'Containerfile', '**/kubernetes/**': 'kubernetes/deploy.yaml', '**/charts/**': 'charts/app/values.yaml', '**/wrangler.toml': 'wrangler.toml',
+    '**/Containerfile': 'Containerfile', '**/kubernetes/**': 'kubernetes/deploy.yaml', '**/wrangler.toml': 'wrangler.toml',
     '**/serverless.yml': 'serverless.yml',
     '**/*.env': 'config/production.env', '**/*.tfstate': 'terraform.tfstate', '**/*.tfstate.*': 'infra/terraform.tfstate.backup', '**/.npmrc': '.npmrc',
     '**/.netrc': 'home/.netrc', '**/.pypirc': '.pypirc', '**/id_ecdsa*': 'keys/id_ecdsa', '**/id_dsa*': 'keys/id_dsa.pub', '**/*.p8': 'ios/AuthKey_ABC123.p8',

@@ -7,7 +7,7 @@ import { posix } from 'node:path';
 import { parse } from 'yaml';
 import type { ChangeKind, Sha } from '@dulystaff/contract';
 import {
-  DIFF_PATH_MAX_CHARS, GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, REPO_GLOB_MAX_BRACES, REPO_GLOB_MAX_CHARS, REPO_GLOB_MAX_EXPANSIONS, REPO_GLOB_MAX_STARS,
+  DIFF_PATH_MAX_CHARS, GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, REPO_FILE_MAX_PATTERNS, GITHUB_PAGE_SIZE, REPO_GLOB_MAX_BRACES, REPO_GLOB_MAX_CHARS, REPO_GLOB_MAX_EXPANSIONS, REPO_GLOB_MAX_STARS,
 } from './constants.ts';
 import { GitHubError, type GitHub } from './github.ts';
 import type { PathKey, RepoFile } from './ports.ts';
@@ -24,7 +24,9 @@ export const BUILT_IN_IRREVERSIBLE: Record<'repo_file' | 'ci_and_deploy' | 'secr
     '**/Dockerfile', '**/Dockerfile.*', '**/Containerfile', '**/docker-compose*', '**/compose.yaml', '**/compose.yml', // containers
     '**/*.tf', '**/*.tfvars', // Terraform
     '**/fly.toml', '**/vercel.json', '**/netlify.toml', '**/wrangler.toml', '**/serverless.yml', // hosting
-    '**/k8s/**', '**/kubernetes/**', '**/helm/**', '**/charts/**', // Kubernetes
+    '**/k8s/**', '**/kubernetes/**', // Kubernetes
+    // Helm by its own files, and its folders at the root only: a UI folder named charts is common and is not Helm
+    '**/Chart.yaml', '**/Chart.lock', '**/values.yaml', '**/values-*.yaml', 'helm/**', 'charts/**',
   ],
   secrets: [
     '**/.env*', '**/*.env', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/*.p8', '**/*.jks', '**/*.keystore', // keys and env files
@@ -106,6 +108,8 @@ export function parseRepoFile(text: string): RepoFile {
       for (const g of v as string[]) { const why = globProblem(g); if (why !== null) problems.push(`paths.${k}: ${JSON.stringify(g)} ${why}`); }
       paths[k] = v as string[];
     }
+    const total = Object.values(paths).flat().reduce((n, g) => n + expansions(g), 0);
+    if (total > REPO_FILE_MAX_PATTERNS) problems.push(`the paths expand to ${total} patterns in all, more than ${REPO_FILE_MAX_PATTERNS}: list fewer globs or fewer brace alternatives`);
   }
   if (problems.length > 0) throw new RepoFileError(problems);
   return { test: test!, newTests, docsBuild, preview, designTokens, paths };
