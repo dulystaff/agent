@@ -1,8 +1,9 @@
 import type { AgentState } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
+import { ACTIVE_GAP_MAX_MS } from './constants.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
 import type { Decisions } from './decisions.ts';
-import { LockedError } from './errors.ts';
+import { BadRequestError, LockedError } from './errors.ts';
 import type { EntryKind, Ledger } from './ledger.ts';
 import type { Notices } from './notices.ts';
 import type { Clock, Guard, GuardAction, RunnerPort } from './ports.ts';
@@ -42,10 +43,10 @@ export function createControl(deps: ControlDeps): Control {
   const level = (): Level => (getState<boolean>(db, 'locked_down') ? 2 : getState<boolean>(db, 'paused') ? 1 : 0);
 
   // Time is counted from the last tick, only while running. A new control starts from now, so the time the process was down is never counted.
-  // shortcut: a gap between ticks counts in full (a sleeping machine looks like a slow tick); upgrade if the host can sleep.
+  // One gap adds at most ACTIVE_GAP_MAX_MS (two ticks): a longer one is a sleep, a suspend or a clock jump, and counts as down. A clock that moves back adds nothing.
   const activeNow = () => {
     const since = Date.parse(getState<string>(db, 'active_tick_at')!);
-    return (getState<number>(db, 'active_ms') ?? 0) + (level() === 0 ? Math.max(0, clock.now() - since) : 0); // a clock that moves back adds nothing
+    return (getState<number>(db, 'active_ms') ?? 0) + (level() === 0 ? Math.min(Math.max(0, clock.now() - since), ACTIVE_GAP_MAX_MS) : 0);
   };
   const tick = () => tx(db, () => { setState(db, 'active_ms', activeNow()); setState(db, 'active_tick_at', iso()); });
   setState(db, 'active_tick_at', iso());
@@ -59,9 +60,12 @@ export function createControl(deps: ControlDeps): Control {
   } });
 
   // Runs inside the transaction of the Face ID approval. Releasing acts at once, so it uses the approval up here: left approved, the card
-  // would be the one openRelease finds at the next Lock down, and a second Release could never be approved. The agent stays paused.
+  // would be the one openRelease finds at the next Lock down, and a second Release could never be approved. Not locked down: it throws, which
+  // rolls the approval back. The agent stays paused, whatever the saved flag said.
   decisions.on('release', (_card, approval) => {
+    if (level() < 2) throw new BadRequestError('the agent is not locked down: there is nothing to release');
     setState(db, 'locked_down', false);
+    setState(db, 'paused', true);
     decisions.markUsed(approval.id);
     publishState();
     decisions.republishQuestions(); // the clock waits for Resume, so the site gets each question's deadline again from the active clock
@@ -70,16 +74,18 @@ export function createControl(deps: ControlDeps): Control {
   const control: Control = {
     allows: (action) => OPEN_UNTIL[action] >= level(),
     // A repeat is not an error and changes nothing, but it asks the runner again: a stop that failed the first time is then tried again.
+    // A revocation of the token while paused or locked down is not a repeat: it is a new fact, so it sets the reason and writes its receipt.
     async pause(by) {
       tx(db, () => {
-        if (level() > 0) return;
-        tick(); // counts the time up to now, before the clock stops
-        setState(db, 'paused', true); setState(db, 'pause_reason', by);
+        if (level() > 0 && (by === 'owner' || getState<string>(db, 'pause_reason') === 'token_revoked')) return;
+        if (level() === 0) { tick(); setState(db, 'paused', true); } // tick counts the time up to now, before the clock stops
+        setState(db, 'pause_reason', by);
         if (by === 'owner') receipt('owner', `Paused: ${deps.agentName} starts no new work`, 'Resume with a tap');
         else receipt('system', `Paused: ${deps.agentName}'s GitHub access was revoked`, 'Resume with a tap, once access is back');
         publishState();
       });
-      await runner.stopAll(by === 'owner' ? 'pause' : 'token_revoked'); // after the state is saved: if the runner cannot be reached, the agent is paused anyway
+      // After the state is saved: if the runner cannot be reached, the agent is paused anyway. Locked down, the lock down is the reason it stops.
+      await runner.stopAll(level() === 2 ? 'lockdown' : by === 'owner' ? 'pause' : 'token_revoked');
     },
     async lockDown() {
       tx(db, () => {
@@ -104,14 +110,17 @@ export function createControl(deps: ControlDeps): Control {
         decisions.republishQuestions();
       });
     },
-    openRelease: () => decisions.open({
-      kind: 'release', taskId: null, head: null, action: { release: 'lock down' },
-      shows: {
-        title: 'Release Lock down',
-        why: `Lock down ended every site session and stopped ${deps.agentName}'s work. Releasing it needs Face ID. ${deps.agentName} stays paused until you tap Resume.`,
-        options: [], evidence: [], risk: [], cost: null, undo: 'Lock down again with a tap', links: [], githubReviewNeeded: false,
-      },
-    }),
+    openRelease() {
+      if (level() < 2) throw new BadRequestError('the agent is not locked down: there is nothing to release'); // no card that does nothing
+      return decisions.open({
+        kind: 'release', taskId: null, head: null, action: { release: 'lock down' },
+        shows: {
+          title: 'Release Lock down',
+          why: `Lock down ended every site session and stopped ${deps.agentName}'s work. Releasing it needs Face ID. ${deps.agentName} stays paused until you tap Resume.`,
+          options: [], evidence: [], risk: [], cost: null, undo: 'Lock down again with a tap', links: [], githubReviewNeeded: false,
+        },
+      });
+    },
     state() {
       const lv = level();
       const usage = getState<{ used: number; resetsAt: string }>(db, 'plan_usage');
