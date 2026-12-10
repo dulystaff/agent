@@ -696,7 +696,8 @@ test('R7: a Link to another host is not followed, and a Link that never ends sto
   assert.deepEqual(await gh.repos(), []); // a request to that host would fail, and so would this call
   fake.calls.length = 0;
   let served = 0; // the list does end, a few pages after the cap, so a client with no cap fails this test and does not run for ever
-  fake.route('GET', '/user/repos', () => ({ status: 200, body: [], headers: ++served > GITHUB_MAX_PAGES + 5 ? {} as Record<string, string> : { link: `<${fake.url}/user/repos?page=2>; rel="next"` } }));
+  // each link names a new page (one naming the same page again is refused at once: R10)
+  fake.route('GET', '/user/repos', () => ({ status: 200, body: [], headers: ++served > GITHUB_MAX_PAGES + 5 ? {} as Record<string, string> : { link: `<${fake.url}/user/repos?page=${served + 1}>; rel="next"` } }));
   await assert.rejects(gh.repos(), (e: unknown) => e instanceof GitHubError && /pages/.test(e.message));
   assert.equal(fake.calls.filter((c) => c.path.startsWith('/user/repos') && c.auth.endsWith(fake.ottoToken('alex'))).length, GITHUB_MAX_PAGES);
 });
@@ -807,6 +808,17 @@ test('R10: a next link that is neither the same path nor /repositories/{id} with
   }
 });
 
+test('R10: a next link that names the same page again is refused, so a since-only link cannot read one page GITHUB_MAX_PAGES times', async () => {
+  const id = fake.state.repos['alex/site']!.id;
+  for (const [asked, link] of [['/repos/alex/site/issues', `/repositories/${id}/issues?since=2026-01-01`], ['/repos/alex/site/issues?page=2', `/repositories/${id}/issues?page=2`],
+    ['/repos/alex/site/issues?state=all&page=3', '/repos/alex/site/issues?page=3&state=closed']] as const) {
+    fake.calls.length = 0;
+    fake.route('GET', '/repos/alex/site/issues', () => ({ status: 200, body: [], headers: { link: `<${fake.url}${link}>; rel="next"` } }));
+    await assert.rejects(gh.request('GET', asked, { repo: 'alex/site' }), (e: unknown) => e instanceof WrongCredential && /same page/.test(e.message), link);
+    assert.equal(fake.calls.length, 1, link);
+  }
+});
+
 test('R10: a redirect is never followed: a renamed or moved repo is an error that says so, and the token goes nowhere else', async () => {
   const to = { location: `${fake.url}/repositories/42/pulls/1` };
   fake.failNext('GET', '/repos/alex/site', 301, { message: 'Moved Permanently', url: to.location }, to);
@@ -814,6 +826,8 @@ test('R10: a redirect is never followed: a renamed or moved repo is an error tha
     (e: unknown) => e instanceof GitHubError && e.status === 301 && e.message.includes('alex/site') && /renamed or moved/.test(e.message) && /settings/.test(e.message));
   fake.failNext('POST', '/repos/alex/site', 307, { message: 'Temporary Redirect' }, to);
   await assert.rejects(gh.request('POST', '/repos/alex/site/issues', { repo: 'alex/site', body: { title: 'x' } }), (e: unknown) => e instanceof GitHubError && e.status === 307);
-  assert.equal(fake.calls.length, 2); assert.ok(!fake.calls.some((c) => c.path.startsWith('/repositories')));
+  fake.failNext('PATCH', '/repos/alex/site', 308, { message: 'Permanent Redirect' }, to);
+  await assert.rejects(gh.request('PATCH', '/repos/alex/site/issues/1', { repo: 'alex/site', body: { title: 'x' } }), (e: unknown) => e instanceof GitHubError && e.status === 308);
+  assert.equal(fake.calls.length, 3); assert.ok(!fake.calls.some((c) => c.path.startsWith('/repositories')));
   assert.equal((await read()).status, 200); // nothing else changed
 });

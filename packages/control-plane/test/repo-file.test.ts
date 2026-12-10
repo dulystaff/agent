@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.ts';
-import { DIFF_PATH_MAX_CHARS, GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, REPO_FILE_MAX_PATTERNS, REPO_GLOB_MAX_BRACES, REPO_GLOB_MAX_CHARS } from '../src/constants.ts';
+import {
+  CLASSIFY_BUDGET_MS, DIFF_PATH_MAX_CHARS, DIFF_SEGMENT_MAX_CHARS, GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, REPO_FILE_MAX_PATTERNS, REPO_GLOB_MAX_BRACES, REPO_GLOB_MAX_CHARS,
+} from '../src/constants.ts';
 import { createGitHub, GitHubError, WrongCredential, type GitHub } from '../src/github.ts';
 import { createLog } from '../src/log.ts';
 import {
@@ -29,8 +31,8 @@ const rf = parseRepoFile(fixture);
 const EMPTY: Record<PathKey, string[]> = { tests: [], docs: [], ui: [], manifests: [], lockfiles: [], migrations: [], auth: [] };
 const bare: RepoFile = { ...rf, paths: EMPTY }; // a repo file that protects nothing of its own
 const only = (key: PathKey, glob: string): RepoFile => ({ ...rf, paths: { ...EMPTY, [key]: [glob] } });
-const f = (path: string, status: DiffFile['status'] = 'modified', link = false): DiffFile => ({ path, status, previousPath: null, link });
-const moved = (from: string, to: string): DiffFile => ({ path: to, status: 'renamed', previousPath: from, link: false });
+const f = (path: string, status: DiffFile['status'] = 'modified', link = false, chart = false): DiffFile => ({ path, status, previousPath: null, link, chart });
+const moved = (from: string, to: string): DiffFile => ({ path: to, status: 'renamed', previousPath: from, link: false, chart: false });
 
 let fake: FakeGitHub, gh: GitHub;
 beforeEach(async () => {
@@ -108,7 +110,9 @@ test('a glob that could take too long to match is refused: too long, too many br
     'a'.repeat(REPO_GLOB_MAX_CHARS + 1), '{a,b}'.repeat(16), // 16 brace pairs took 17.5 s to match
     `{a,b}${'{c}'.repeat(REPO_GLOB_MAX_BRACES)}`, // one group too many, though it expands to 2 patterns
     `{${'abcdefghijklmnopqrstuvwxyz'.slice(0, 9).split('').join(',')}}`.repeat(3), // 3 groups, but 729 patterns
-    '{a,b,c,d,e,f,g,h,i}/{j,k}', '{a,b}{c,d}{e,f}{g,{h,i}}', // 18 and (counted) 24 patterns, one over the cap and more
+    '{a,b,c,d,e,f,g,h,i}/{j,k}', // 18 patterns, two over the cap
+    '{a,b}{c,d}{e,f}{g,{h,i}}', // 5 groups, and 24 patterns (counted as 32: a nested group counts twice)
+    `{x,{${'abcdefghijklmnopq'.split('').join(',')}}}`, // 2 groups and 39 characters: only the pattern count refuses it (18, counted as 34)
     'x{1..100000}', '{1..1000}{1..1000}', '{a..z}', 'src/{a,{1..3}}', // a range took 25.7 s for one file
     'src/@(a|b)', 'src/?(a)', 'src/*(a)', 'src/+(a|aa)b', 'src/!(a)', '@(a|a)'.repeat(4), // @(a|a) 21 times: about 29 s for 299 files
     '*a*b*', 'x/*a*a*/y',
@@ -134,7 +138,7 @@ test('the worst globs accepted, with the built-ins, classify 299 hostile renamed
   for (const g of worst) parseRepoFile(withMigrations(g)); // both are accepted
   const seg = (i: number) => `.A${'a'.repeat(40)}\\.${'E'.repeat(8)}a${i}`;
   const path = (i: number) => { let p = seg(i); for (let k = 1; `${p}/${seg(i + k)}/.Ix.K.sQl`.length <= DIFF_PATH_MAX_CHARS; k++) p += `/${seg(i + k)}`; return `${p}/.Ix.K.sQl`; };
-  const hostile = Array.from({ length: 299 }, (_, i): DiffFile => ({ path: path(i), status: 'renamed', previousPath: path(i + 1_000).toUpperCase(), link: false }));
+  const hostile = Array.from({ length: 299 }, (_, i): DiffFile => ({ path: path(i), status: 'renamed', previousPath: path(i + 1_000).toUpperCase(), link: false, chart: false }));
   const t = Date.now();
   classify(hostile, { ...rf, paths: Object.fromEntries(KEYS.map((k) => [k, worst])) as Record<PathKey, string[]> }, false);
   assert.ok(Date.now() - t < 3_000, `${Date.now() - t} ms`); // generous for a slow CI machine; a range alone took 25.7 s for one file
@@ -242,10 +246,63 @@ test('a path that is a protected folder itself counts, so a submodule or a symli
 
 test('a path that only looks like a protected one in its basename is not in the irreversible set', () => {
   for (const path of ['test/fixtures/.dulystaff/repo.yaml', 'docs/repo.yaml', 'src/migrations/0042.sql', 'db/0042_migrations.sql', 'src/auth.ts', 'docs/src/auth/login.md',
-    'docs/github/ci.md', 'src/keyboard.ts', 'src/env.ts', 'src/components/charts/Bar.tsx', 'web/charts/line.ts', 'src/helm/icon.svg']) { // a UI charts folder is not Helm
+    'docs/github/ci.md', 'src/keyboard.ts', 'src/env.ts', 'src/components/charts/Bar.tsx', 'web/charts/line.ts']) { // a UI charts folder is not Helm
     const c = classify([f(path)], rf, false);
     assert.deepEqual(c.irreversible, [], path); assert.deepEqual(c.why, [], path);
   }
+});
+
+test('Helm charts count wherever they sit: every path of the review\'s probe', () => {
+  const want: [string, Irreversible[]][] = [
+    ['deploy/helm/api/templates/deployment.yaml', ['ci_and_deploy']], ['deploy/helm/api/templates/_helpers.tpl', ['ci_and_deploy']],
+    ['infra/charts/api/templates/rbac.yaml', ['ci_and_deploy']], ['ops/charts/web/templates/secret.yaml', ['ci_and_deploy', 'secrets']],
+    ['deploy/helm/api/values.yaml', ['ci_and_deploy']], ['deploy/helm/api/values.prod.yaml', ['ci_and_deploy']], ['deploy/helm/api/values/prod.yaml', ['ci_and_deploy']],
+    ['deploy/helm/api/crds/x.yaml', ['ci_and_deploy']], ['deploy/helm/api/charts/redis-1.2.3.tgz', ['ci_and_deploy']], ['.helm/templates/deployment.yaml', ['ci_and_deploy']],
+    ['helm/api/templates/deployment.yaml', ['ci_and_deploy']], ['charts/api/templates/deployment.yaml', ['ci_and_deploy']], ['Charts/api/templates/x.yaml', ['ci_and_deploy']],
+    ['deploy/k8s/x.yaml', ['ci_and_deploy']], ['deploy/kustomize/overlays/prod/kustomization.yaml', ['ci_and_deploy']],
+    ['src/helm/icon.svg', ['ci_and_deploy']], // a folder named helm counts: UI folders by that name are rare
+    // nothing in these paths says Helm or deploy; a Chart.yaml in their tree would still make them count (see diffFiles)
+    ['manifests/deployment.yaml', []], ['deploy/kustomize/base/deployment.yaml', []], ['helmfile.yaml', []], ['deploy/helmfile.d/10-api.yaml', []],
+    ['src/components/charts/Bar.tsx', []],
+  ];
+  for (const [path, which] of want) assert.deepEqual(classify([f(path)], bare, false).irreversible, which, path);
+});
+
+test('a file under a folder whose tree holds a Chart.yaml counts as CI or deploy settings', () => {
+  const c = classify([f('ops/web/templates/x.yaml', 'modified', false, true), f('src/a.ts')], bare, false);
+  assert.deepEqual(c.irreversible, ['ci_and_deploy']); assert.deepEqual(c.why, ['changes ops/web/templates/x.yaml: CI or deploy settings']);
+});
+
+test('a path too long to check counts as irreversible, its kind is behaviour, and it is matched only cut at the caps', () => {
+  const longSeg = `docs/${'a'.repeat(DIFF_SEGMENT_MAX_CHARS - 2)}.md`; // a segment of 256 characters
+  const longPath = Array.from({ length: 6 }, () => 'b'.repeat(100)).join('/'); // 605 characters, each segment fine
+  const c = classify([f(longSeg, 'added'), f(longPath)], bare, false);
+  assert.deepEqual(c.irreversible, ['path_unreadable']);
+  assert.deepEqual(c.why, [`adds ${longSeg}: a file path too long to check`, `changes ${longPath}: a file path too long to check`]);
+  assert.equal(classify([f(longSeg)], rf, false).kind, 'behaviour'); // never docs, though docs/** would take it
+  assert.deepEqual(classify([moved(`migrations/${'m'.repeat(300)}.sql`, 'a.sql')], rf, false).irreversible, ['migration', 'path_unreadable']); // still matched, cut
+  const fits = [`docs/${'a'.repeat(DIFF_SEGMENT_MAX_CHARS - 3)}.md`, `${'c'.repeat(255)}/${'d'.repeat(DIFF_PATH_MAX_CHARS - 258)}/e`]; // a 255 segment; 512 in all
+  assert.deepEqual(fits.map((p) => [p.length, Math.max(...p.split('/').map((s) => s.length))]), [[260, 255], [512, 255]]);
+  for (const p of fits) assert.deepEqual(classify([f(p)], rf, false).irreversible, [], p);
+  assert.equal(classify([f(fits[0]!)], rf, false).kind, 'docs');
+});
+
+test('classify stops matching once CLASSIFY_BUDGET_MS is spent: each file not yet checked counts as irreversible, and the kind is behaviour', () => {
+  assert.equal(CLASSIFY_BUDGET_MS, 1_000);
+  let t = -400; const jumps = { now: () => (t += 400) }; // 0 at the start, then 400, 800, 1200 before each file: the third finds it spent
+  const files = [f('docs/a.md'), f('docs/b.md'), f('docs/c.md'), f('migrations/0042.sql', 'added')];
+  const c = classify(files, rf, false, jumps);
+  assert.equal(c.kind, 'behaviour'); assert.deepEqual(c.irreversible, ['unchecked']);
+  assert.deepEqual(c.why, ['changes docs/c.md: too many files or patterns to check in time', 'adds migrations/0042.sql: too many files or patterns to check in time']);
+  const all = classify(files.slice(0, 3), rf, false, { now: () => 0 }); // with time to spare the same files are docs, and nothing is irreversible
+  assert.equal(all.kind, 'docs'); assert.deepEqual(all.irreversible, []);
+});
+
+test('an ordinary repo file and an ordinary diff classify fully, well inside the budget', () => {
+  const ordinary = Array.from({ length: 299 }, (_, i) => f(`packages/app/src/feature${i % 17}/module${i}/component${i}.tsx`));
+  const t = performance.now();
+  assert.ok(!classify(ordinary, rf, false).irreversible.includes('unchecked'));
+  assert.ok(performance.now() - t < CLASSIFY_BUDGET_MS / 2, `${performance.now() - t} ms`);
 });
 
 test('paths and globs are compared in one Unicode form (NFC)', () => {
@@ -266,14 +323,24 @@ test('built-in irreversible paths apply whatever the repo file says, and each gl
     '**/docker-compose*': 'docker-compose.override.yml', '**/compose.yaml': 'compose.yaml', '**/compose.yml': 'deploy/compose.yml', '**/*.tf': 'infra/main.tf',
     '**/*.tfvars': 'infra/prod.tfvars', '**/fly.toml': 'fly.toml', '**/vercel.json': 'web/vercel.json', '**/netlify.toml': 'netlify.toml',
     '**/k8s/**': 'deploy/k8s/app.yaml', '**/Chart.yaml': 'deploy/app/Chart.yaml', '**/Chart.lock': 'deploy/app/Chart.lock', '**/values.yaml': 'deploy/app/values.yaml',
-    '**/values-*.yaml': 'deploy/app/values-prod.yaml', 'helm/**': 'helm/templates/deployment.tpl', 'charts/**': 'charts/app/templates/service.tpl',
+    '**/values-*.yaml': 'deploy/app/values-prod.yaml', '**/helm/**': 'deploy/helm/api/templates/deployment.yaml', 'charts/**': 'charts/redis-1.2.3.tgz',
+    '**/charts/*/templates/**': 'infra/charts/api/templates/rbac.yaml', '**/charts/*/crds/**': 'ops/charts/web/crds/crd.yaml',
+    '**/charts/*/values*.yaml': 'infra/charts/api/values.prod.yaml', '.helm/**': '.helm/templates/deployment.yaml',
     'CODEOWNERS': 'CODEOWNERS', 'docs/CODEOWNERS': 'docs/CODEOWNERS', '.gitlab-ci.yml': '.gitlab-ci.yml', '.circleci/**': '.circleci/config.yml',
     '.buildkite/**': '.buildkite/pipeline.yml', '**/Jenkinsfile': 'ci/Jenkinsfile', 'azure-pipelines.yml': 'azure-pipelines.yml', '**/cloudbuild.yaml': 'deploy/cloudbuild.yaml',
     '**/Containerfile': 'Containerfile', '**/kubernetes/**': 'kubernetes/deploy.yaml', '**/wrangler.toml': 'wrangler.toml',
     '**/serverless.yml': 'serverless.yml',
+    '**/serverless.yaml': 'serverless.yaml', '.travis.yml': '.travis.yml', 'bitbucket-pipelines.yml': 'bitbucket-pipelines.yml', '.drone.yml': '.drone.yml',
+    '.woodpecker.yml': '.woodpecker.yml', '.woodpecker/**': '.woodpecker/build.yml', '**/Jenkinsfile.*': 'ci/Jenkinsfile.release', '**/*.Dockerfile': 'docker/api.Dockerfile',
+    '**/Dockerfile-*': 'Dockerfile-dev', '**/Procfile': 'Procfile', '**/render.yaml': 'render.yaml', '**/railway.json': 'railway.json', '**/railway.toml': 'web/railway.toml',
+    '**/skaffold.yaml': 'skaffold.yaml', '**/kustomization.yaml': 'deploy/overlays/prod/kustomization.yaml', '**/*.tf.json': 'infra/main.tf.json',
+    '**/terragrunt.hcl': 'infra/live/terragrunt.hcl',
+    '**/firestore.rules': 'firestore.rules', '**/storage.rules': 'firebase/storage.rules', '**/database.rules.json': 'database.rules.json',
     '**/*.env': 'config/production.env', '**/*.tfstate': 'terraform.tfstate', '**/*.tfstate.*': 'infra/terraform.tfstate.backup', '**/.npmrc': '.npmrc',
     '**/.netrc': 'home/.netrc', '**/.pypirc': '.pypirc', '**/id_ecdsa*': 'keys/id_ecdsa', '**/id_dsa*': 'keys/id_dsa.pub', '**/*.p8': 'ios/AuthKey_ABC123.p8',
     '**/*.jks': 'android/upload.jks', '**/*.keystore': 'android/app/release.keystore', '**/kubeconfig*': 'kubeconfig.yaml', '**/.htpasswd': 'web/.htpasswd',
+    '**/.kube/config': 'home/.kube/config', '**/.docker/config.json': '.docker/config.json', '**/.dev.vars': '.dev.vars',
+    '**/service-account*.json': 'gcp/service-account-prod.json', '**/*.asc': 'keys/release.asc', '**/*.gpg': 'keys/backup.gpg',
     '**/.env*': '.env.production', '**/*.pem': 'certs/server.pem', '**/*.key': 'certs/server.key', '**/*.p12': 'signing/app.p12', '**/*.pfx': 'signing/app.pfx',
     '**/id_rsa*': 'keys/id_rsa.pub', '**/id_ed25519*': 'id_ed25519', '**/*credentials*': 'gcp-credentials.json', '**/*credentials*/**': 'aws_credentials/config',
     '**/*secret*': 'config/client_secret.json', '**/*secret*/**': 'secrets/app.json',
@@ -299,7 +366,7 @@ test('the risk fields and ui come from the paths', () => {
 });
 
 test('a removed test file is listed', () => {
-  const c = classify([{ path: 'test/a.test.ts', status: 'removed', previousPath: null, link: false }], rf, false);
+  const c = classify([{ path: 'test/a.test.ts', status: 'removed', previousPath: null, link: false, chart: false }], rf, false);
   assert.deepEqual(c.testsRemoved, ['test/a.test.ts']); assert.deepEqual(c.risk, ['tests_changed', 'tests_removed']);
 });
 
@@ -375,8 +442,8 @@ test('the diff is read from the compare API, every page (GitHub pages the commit
   const got = await diffFiles(gh, 'alex/site', BASE, HEAD);
   assert.equal(got.length, list.length); assert.equal(compareCalls(), 3);
   assert.deepEqual(got.slice(120, 124), [
-    { path: 'archive/0042.sql', status: 'renamed', previousPath: 'migrations/0042.sql', link: false }, { path: 'docs/b.md', status: 'added', previousPath: 'docs/a.md', link: false },
-    { path: 'bin/run', status: 'modified', previousPath: null, link: false }, { path: 'old.ts', status: 'removed', previousPath: null, link: false },
+    { path: 'archive/0042.sql', status: 'renamed', previousPath: 'migrations/0042.sql', link: false, chart: false }, { path: 'docs/b.md', status: 'added', previousPath: 'docs/a.md', link: false, chart: false },
+    { path: 'bin/run', status: 'modified', previousPath: null, link: false, chart: false }, { path: 'old.ts', status: 'removed', previousPath: null, link: false, chart: false },
   ]);
   assert.equal(got.at(-1)!.path, 'src/f299.ts');
   assert.ok(classify(got, rf, false).irreversible.includes('migration'));
@@ -418,7 +485,7 @@ test('a diff that cannot be read in full is refused, never classified as smaller
     { files: [{ filename: 'a.ts', status: 'mystery' }] }, { files: [{ status: 'added' }] }, { files: [{ filename: '', status: 'added' }] },
     { files: [{ filename: 'a.ts', status: 'renamed', previous_filename: 7 }] }, { files: 'a.ts' },
     // a path git itself cannot store (an empty, . or .. segment), or one longer than any real repo needs: GitHub never lists one
-    ...['src/../migrations/x.sql', './a.ts', 'a//b.ts', '/a.ts', 'a/', 'a/./b', '..', `src/${'a'.repeat(DIFF_PATH_MAX_CHARS)}.ts`].map((p) => ({ files: [{ filename: p, status: 'added' }] })),
+    ...['src/../migrations/x.sql', './a.ts', 'a//b.ts', '/a.ts', 'a/', 'a/./b', '..'].map((p) => ({ files: [{ filename: p, status: 'added' }] })),
     { files: [{ filename: 'a.ts', status: 'renamed', previous_filename: 'migrations/../a.ts' }] },
   ];
   for (const body of bad) {
@@ -453,9 +520,9 @@ test('a compare of 250 commits is read through GitHub\'s /repositories/{id} next
 });
 
 test('a Link that never ends stops at GITHUB_MAX_PAGES and is refused', async () => {
-  let served = 0;
+  let served = 0; // each link names a new page: one naming the same page again is refused at once (R10 in github.test.ts)
   fake.route('GET', '/repos/alex/site/compare/*basehead', () => ({
-    status: 200, body: { files: [] }, headers: ++served > GITHUB_MAX_PAGES + 5 ? {} as Record<string, string> : { link: `<${fake.url}/repos/alex/site/compare/${BASE}...${HEAD}?page=2>; rel="next"` },
+    status: 200, body: { files: [] }, headers: ++served > GITHUB_MAX_PAGES + 5 ? {} as Record<string, string> : { link: `<${fake.url}/repos/alex/site/compare/${BASE}...${HEAD}?page=${served + 1}>; rel="next"` },
   }));
   await assert.rejects(diffFiles(gh, 'alex/site', BASE, HEAD), (e: unknown) => e instanceof DiffError && /pages/.test(e.message));
   assert.equal(compareCalls(), GITHUB_MAX_PAGES);
@@ -474,6 +541,29 @@ test('a symlink or a submodule changed at the head or at the base is found from 
   assert.deepEqual(c.irreversible, ['links_and_submodules']);
   assert.deepEqual(c.why, ['adds web/logo: a symlink or a submodule', 'changes vendor/lib: a symlink or a submodule', 'removes docs/old: a symlink or a submodule',
     'moves old/link to new/place: a symlink or a submodule']);
+});
+
+test('a changed file under a folder holding a Chart.yaml, at the head or at the base, is marked; a charts folder with none is not', async () => {
+  fake.setCompare('alex/site', BASE, HEAD, [{ filename: 'ops/web/templates/x.yaml', status: 'modified' }, { filename: 'ops/web/README.md', status: 'added' },
+    { filename: 'ops/webx/a.yaml', status: 'modified' }, { filename: 'deploy/templates/a.yaml', status: 'modified' }, { filename: 'new/place.yaml', status: 'renamed', previous_filename: 'old/api/templates/a.yaml' },
+    { filename: 'src/components/charts/Bar.tsx', status: 'modified' }, { filename: 'OPS/Web/b.yaml', status: 'added' }]);
+  fake.setTree('alex/site', HEAD, [{ path: 'ops/web/Chart.yaml', mode: '100644' }, { path: 'Deploy/Chart.yaml', mode: '100644' }, { path: 'src/components/charts/Bar.tsx', mode: '100644' }]);
+  fake.setTree('alex/site', BASE, [{ path: 'old/api/Chart.yaml', mode: '100644' }]); // a chart the change moves away
+  const got = await diffFiles(gh, 'alex/site', BASE, HEAD);
+  assert.deepEqual(got.map((d) => [d.path, d.chart]), [['ops/web/templates/x.yaml', true], ['ops/web/README.md', true], ['ops/webx/a.yaml', false],
+    ['deploy/templates/a.yaml', true], ['new/place.yaml', true], ['src/components/charts/Bar.tsx', false], ['OPS/Web/b.yaml', true]]); // case on either side
+  const c = classify(got, bare, false);
+  assert.deepEqual(c.irreversible, ['ci_and_deploy']); assert.equal(c.why.length, 5); assert.ok(!c.why.some((w) => w.includes('Bar.tsx') || w.includes('webx')));
+  fake.setTree('alex/site', HEAD, [{ path: 'Chart.yaml', mode: '100644' }]); // the repo is a chart: every file counts
+  assert.ok((await diffFiles(gh, 'alex/site', BASE, HEAD)).every((d) => d.chart));
+});
+
+test('a listed path too long to check is read, not refused, and the file counts as irreversible', async () => {
+  const long = [`src/${'a'.repeat(DIFF_SEGMENT_MAX_CHARS + 1)}.ts`, Array.from({ length: 6 }, () => 'b'.repeat(100)).join('/')];
+  fake.setCompare('alex/site', BASE, HEAD, [...long.map((filename) => ({ filename, status: 'added' })), { filename: 'a.ts', status: 'renamed', previous_filename: `x/${'y'.repeat(300)}` }]);
+  const got = await diffFiles(gh, 'alex/site', BASE, HEAD);
+  assert.equal(got.length, 3);
+  assert.deepEqual(classify(got, rf, false).irreversible, ['path_unreadable']); assert.equal(classify(got, rf, false).why.length, 3);
 });
 
 test('a tree GitHub cut short or did not describe, at the head or at the base, refuses the diff', async () => {

@@ -7,31 +7,38 @@ import { posix } from 'node:path';
 import { parse } from 'yaml';
 import type { ChangeKind, Sha } from '@dulystaff/contract';
 import {
-  DIFF_PATH_MAX_CHARS, GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, REPO_FILE_MAX_PATTERNS, GITHUB_PAGE_SIZE, REPO_GLOB_MAX_BRACES, REPO_GLOB_MAX_CHARS, REPO_GLOB_MAX_EXPANSIONS, REPO_GLOB_MAX_STARS,
+  CLASSIFY_BUDGET_MS, DIFF_PATH_MAX_CHARS, DIFF_SEGMENT_MAX_CHARS, GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, REPO_FILE_MAX_PATTERNS,
+  REPO_GLOB_MAX_BRACES, REPO_GLOB_MAX_CHARS, REPO_GLOB_MAX_EXPANSIONS, REPO_GLOB_MAX_STARS,
 } from './constants.ts';
 import { GitHubError, type GitHub } from './github.ts';
-import type { PathKey, RepoFile } from './ports.ts';
+import type { Clock, PathKey, RepoFile } from './ports.ts';
 
 export type { PathKey, RepoFile } from './ports.ts';
 
 // Paths in the irreversible set in every repo, whatever its repo file says (docs/design.md, "Approvals"; docs/security.md, the
 // irreversible set and CODEOWNERS): a repo file cannot list them away. Secrets are found by name only; reading contents is F24.
-export const BUILT_IN_IRREVERSIBLE: Record<'repo_file' | 'ci_and_deploy' | 'secrets', string[]> = {
+export const BUILT_IN_IRREVERSIBLE: Record<'repo_file' | 'permissions_and_auth_settings' | 'ci_and_deploy' | 'secrets', string[]> = {
   repo_file: ['.dulystaff/**'], // the whole folder, not only repo.yaml: it moves the paths the policy reads
+  permissions_and_auth_settings: ['**/firestore.rules', '**/storage.rules', '**/database.rules.json'], // Firebase rules: who may read and write the data
   ci_and_deploy: [
     '.github/**', 'CODEOWNERS', 'docs/CODEOWNERS', // workflows, dependabot, and CODEOWNERS wherever GitHub reads it: who must review
-    '.gitlab-ci.yml', '.circleci/**', '.buildkite/**', '**/Jenkinsfile', 'azure-pipelines.yml', '**/cloudbuild.yaml', // other CI
-    '**/Dockerfile', '**/Dockerfile.*', '**/Containerfile', '**/docker-compose*', '**/compose.yaml', '**/compose.yml', // containers
-    '**/*.tf', '**/*.tfvars', // Terraform
-    '**/fly.toml', '**/vercel.json', '**/netlify.toml', '**/wrangler.toml', '**/serverless.yml', // hosting
-    '**/k8s/**', '**/kubernetes/**', // Kubernetes
-    // Helm by its own files, and its folders at the root only: a UI folder named charts is common and is not Helm
-    '**/Chart.yaml', '**/Chart.lock', '**/values.yaml', '**/values-*.yaml', 'helm/**', 'charts/**',
+    '.gitlab-ci.yml', '.circleci/**', '.buildkite/**', '.travis.yml', 'bitbucket-pipelines.yml', '.drone.yml', '.woodpecker.yml', '.woodpecker/**', // other CI
+    '**/Jenkinsfile', '**/Jenkinsfile.*', 'azure-pipelines.yml', '**/cloudbuild.yaml',
+    '**/Dockerfile', '**/Dockerfile.*', '**/Dockerfile-*', '**/*.Dockerfile', '**/Containerfile', '**/docker-compose*', '**/compose.yaml', '**/compose.yml', // containers
+    '**/*.tf', '**/*.tf.json', '**/*.tfvars', '**/terragrunt.hcl', // Terraform
+    '**/fly.toml', '**/vercel.json', '**/netlify.toml', '**/wrangler.toml', '**/serverless.yml', '**/serverless.yaml', '**/Procfile', '**/render.yaml', // hosting
+    '**/railway.json', '**/railway.toml',
+    '**/k8s/**', '**/kubernetes/**', '**/skaffold.yaml', '**/kustomization.yaml', // Kubernetes
+    // Helm: any helm folder, a chart's own files and folders, and charts/ at the root; a UI folder named charts elsewhere is not Helm.
+    // diffFiles also marks each file under a folder whose tree holds a Chart.yaml, wherever it sits.
+    '**/helm/**', '.helm/**', '**/Chart.yaml', '**/Chart.lock', '**/values.yaml', '**/values-*.yaml', 'charts/**',
+    '**/charts/*/templates/**', '**/charts/*/crds/**', '**/charts/*/values*.yaml',
   ],
   secrets: [
-    '**/.env*', '**/*.env', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/*.p8', '**/*.jks', '**/*.keystore', // keys and env files
-    '**/id_rsa*', '**/id_ed25519*', '**/id_ecdsa*', '**/id_dsa*', // SSH keys
-    '**/.npmrc', '**/.netrc', '**/.pypirc', '**/.htpasswd', '**/kubeconfig*', '**/*.tfstate', '**/*.tfstate.*', // files that hold tokens
+    '**/.env*', '**/*.env', '**/.dev.vars', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/*.p8', '**/*.jks', '**/*.keystore', // keys and env files
+    '**/*.asc', '**/*.gpg', '**/id_rsa*', '**/id_ed25519*', '**/id_ecdsa*', '**/id_dsa*', // PGP and SSH keys
+    '**/.npmrc', '**/.netrc', '**/.pypirc', '**/.htpasswd', '**/kubeconfig*', '**/.kube/config', '**/.docker/config.json', // files that hold tokens
+    '**/*.tfstate', '**/*.tfstate.*', '**/service-account*.json',
     '**/*credentials*', '**/*credentials*/**', '**/*secret*', '**/*secret*/**',
   ],
 };
@@ -134,34 +141,42 @@ export async function readRepoFile(gh: GitHub, repo: string, base: Sha): Promise
 }
 
 // link: the path, or the old path of a rename, is a symlink or a submodule at the head or at the base.
-export interface DiffFile { path: string; status: 'added' | 'modified' | 'removed' | 'renamed'; previousPath: string | null; link: boolean }
+// chart: either path is under a folder whose tree, at the head or at the base, holds a Chart.yaml (a Helm chart).
+export interface DiffFile { path: string; status: 'added' | 'modified' | 'removed' | 'renamed'; previousPath: string | null; link: boolean; chart: boolean }
 // GitHub's statuses: a copy is a new file; a mode change, or an entry listed as unchanged, is a change. Any other status is refused.
 const STATUS = new Map<string, DiffFile['status']>([
   ['added', 'added'], ['modified', 'modified'], ['removed', 'removed'], ['renamed', 'renamed'], ['copied', 'added'], ['changed', 'modified'], ['unchanged', 'modified'],
 ]);
-// A path as git stores it: no empty, . or .. segment (git refuses those, so GitHub never lists one), and not longer than any real repo needs.
-const pathOk = (p: unknown): p is string => typeof p === 'string' && p !== '' && p.length <= DIFF_PATH_MAX_CHARS && !/(^|\/)\.{0,2}(\/|$)/.test(p);
+// A path as git stores it: no empty, . or .. segment (git refuses those, so GitHub never lists one). A path too long to check is
+// read, and classify counts it as irreversible.
+const pathOk = (p: unknown): p is string => typeof p === 'string' && p !== '' && !/(^|\/)\.{0,2}(\/|$)/.test(p);
 function toDiffFile(f: unknown): DiffFile {
   const m = isMap(f) ? f : {} as Record<string, unknown>;
   const path = m['filename']; const status = typeof m['status'] === 'string' ? STATUS.get(m['status']) : undefined; const prev = m['previous_filename'] ?? null;
   if (!pathOk(path) || status === undefined || (prev !== null && !pathOk(prev)) || (status === 'renamed' && prev === null)) {
     throw new DiffError(`GitHub listed a changed file it did not describe in full: ${JSON.stringify(f)?.slice(0, 200)}`);
   }
-  return { path, status, previousPath: prev as string | null, link: false };
+  return { path, status, previousPath: prev as string | null, link: false, chart: false };
 }
 
-// The paths that are a symlink (mode 120000) or a submodule (160000) in one commit, from its whole tree: the compare API gives no mode.
-async function linksAt(gh: GitHub, repo: string, sha: Sha): Promise<Set<string>> {
+// From one commit's whole tree (the compare API gives no mode): the paths that are a symlink (mode 120000) or a submodule (160000),
+// and, in lower case, the folders that hold a Chart.yaml ('' for the root).
+async function treeFacts(gh: GitHub, repo: string, sha: Sha): Promise<{ links: string[]; charts: string[] }> {
   const r: { data: unknown } = await gh.request('GET', `/repos/${repo}/git/trees/${sha}?recursive=1`, { repo });
   const tree = isMap(r.data) && r.data['truncated'] === false ? r.data['tree'] : undefined;
   if (!Array.isArray(tree) || !tree.every((e) => isMap(e) && typeof e['path'] === 'string' && typeof e['mode'] === 'string')) {
-    throw new DiffError(`GitHub did not send the whole tree of ${repo} at ${sha}, so its symlinks and submodules are not known`);
+    throw new DiffError(`GitHub did not send the whole tree of ${repo} at ${sha}, so its symlinks, submodules and charts are not known`);
   }
-  return new Set((tree as { path: string; mode: string }[]).filter((e) => e.mode === '120000' || e.mode === '160000').map((e) => e.path));
+  const entries = tree as { path: string; mode: string }[];
+  const chart = /(^|\/)chart\.yaml$/;
+  return {
+    links: entries.filter((e) => e.mode === '120000' || e.mode === '160000').map((e) => e.path),
+    charts: entries.map((e) => e.path.toLowerCase()).filter((p) => chart.test(p)).map((p) => p.replace(chart, '')),
+  };
 }
 
-// The files changed from base to head, from the compare API, every page, each marked when it is a symlink or a submodule at the head or
-// the base. Refused (DiffError), never cut: a list as long as GitHub's compare limit (it lists the files on the first page only, at most
+// The files changed from base to head, from the compare API, every page, each marked when it is a symlink or a submodule, or sits in a
+// Helm chart, at the head or the base. Refused (DiffError), never cut: a list as long as GitHub's compare limit (it lists the files on the first page only, at most
 // GITHUB_COMPARE_FILES_MAX, and says nothing of the rest; so any larger diff is refused too), a file it did not describe, or a tree it
 // cut short. A next page that is not this comparison is refused by the client (WrongCredential), which asks this path again.
 export async function diffFiles(gh: GitHub, repo: string, base: Sha, head: Sha): Promise<DiffFile[]> {
@@ -180,58 +195,75 @@ export async function diffFiles(gh: GitHub, repo: string, base: Sha, head: Sha):
     path = r.next;
   }
   if (out.length >= GITHUB_COMPARE_FILES_MAX) throw new DiffError(`${what} lists ${out.length} files, GitHub's most for a comparison, so it may be cut short`);
-  const links = new Set([...await linksAt(gh, repo, head), ...await linksAt(gh, repo, base)]);
-  return out.map((f) => ({ ...f, link: pathsOf(f).some((p) => links.has(p)) }));
+  const atHead = await treeFacts(gh, repo, head); const atBase = await treeFacts(gh, repo, base);
+  const links = new Set([...atHead.links, ...atBase.links]); const charts = [...atHead.charts, ...atBase.charts];
+  const inChart = (p: string) => { const l = p.toLowerCase(); return charts.some((d) => d === '' || l.startsWith(`${d}/`)); };
+  return out.map((f) => ({ ...f, link: pathsOf(f).some((p) => links.has(p)), chart: pathsOf(f).some(inChart) }));
 }
 
 const nfc = (s: string) => s.normalize('NFC');
+// A path too long to check: a segment over NAME_MAX, or the whole over DIFF_PATH_MAX_CHARS. Such a file counts as irreversible, and
+// every path is matched cut to those caps, which only bounds the work: a segment with two stars costs the square of its length.
+const tooLong = (p: string) => p.length > DIFF_PATH_MAX_CHARS || p.split('/').some((s) => s.length > DIFF_SEGMENT_MAX_CHARS);
+const cut = (p: string) => p.split('/').map((s) => s.slice(0, DIFF_SEGMENT_MAX_CHARS)).join('/').slice(0, DIFF_PATH_MAX_CHARS);
+
 // The strict match the kind uses: the path as GitHub lists it, case and all (in one Unicode form). `*.md` matches only the top level.
-export const matches = (path: string, globs: string[]): boolean => globs.some((g) => posix.matchesGlob(nfc(path), nfc(g)));
+export const matches = (path: string, globs: string[]): boolean => globs.some((g) => posix.matchesGlob(cut(nfc(path)), nfc(g)));
 
 // The wide match the irreversible set and the risk use. It always covers the strict match, and adds every spelling that could be the
 // protected path: any case, \ as a separator, . and .. resolved (and not), dot files (which a glob's * skips), and the path as a folder,
 // so a submodule or a symlink standing where a protected folder goes counts. Matching more only asks the owner more often.
-// Each spelling and each glob form is tried once (the cost grows with every pair); the folder needs only the resolved spellings.
+// Each spelling and glob form is tried once, and never the pair the strict match tried (the cost grows with every pair); the folder
+// needs only the resolved spellings.
 const DOT = '\u0001'; // stands in for a dot that starts a segment, in the path and the glob alike
 const undot = (s: string) => s.replace(/(^|[/{,])\./g, `$1${DOT}`);
 function touches(path: string, globs: string[]): boolean {
   if (matches(path, globs)) return true;
-  const p = nfc(path).toLowerCase().replaceAll('\\', '/');
+  const raw = cut(nfc(path)); const p = raw.toLowerCase().replaceAll('\\', '/');
   const n = posix.normalize(p).replace(/^(?:\.{1,2}\/|\/)+/, '');
   const forms = [...new Set([p, undot(p), n, undot(n), `${n}/x`, `${undot(n)}/x`])];
   return globs.some((g) => {
-    const lower = nfc(g).toLowerCase();
-    return [...new Set([lower, undot(lower)])].some((glob) => forms.some((form) => posix.matchesGlob(form, glob)));
+    const strict = nfc(g); const lower = strict.toLowerCase();
+    return [...new Set([lower, undot(lower)])].some((glob) => forms.some((form) => !(form === raw && glob === strict) && posix.matchesGlob(form, glob)));
   });
 }
 
 export type RiskField = 'migration' | 'repo_file' | 'auth' | 'dependency' | 'ui' | 'tests_changed' | 'tests_removed';
-export type Irreversible = 'migration' | 'repo_file' | 'permissions_and_auth_settings' | 'ci_and_deploy' | 'secrets' | 'links_and_submodules';
+// path_unreadable: a path too long to check. unchecked: a file classify had no time left for (CLASSIFY_BUDGET_MS).
+export type Irreversible = 'migration' | 'repo_file' | 'permissions_and_auth_settings' | 'ci_and_deploy' | 'secrets' | 'links_and_submodules' | 'path_unreadable' | 'unchecked';
 export interface Classification { kind: ChangeKind; risk: RiskField[]; irreversible: Irreversible[]; ui: boolean; testsRemoved: string[]; why: string[] }
 const RISKS: RiskField[] = ['migration', 'repo_file', 'auth', 'dependency', 'ui', 'tests_changed', 'tests_removed'];
-const IRREVERSIBLE: Irreversible[] = ['migration', 'repo_file', 'permissions_and_auth_settings', 'ci_and_deploy', 'secrets', 'links_and_submodules'];
+const IRREVERSIBLE: Irreversible[] = ['migration', 'repo_file', 'permissions_and_auth_settings', 'ci_and_deploy', 'secrets', 'links_and_submodules', 'path_unreadable', 'unchecked'];
 const RISK_OF: Partial<Record<Irreversible, RiskField>> = { migration: 'migration', repo_file: 'repo_file', permissions_and_auth_settings: 'auth' };
 const REASON: Record<Irreversible, string> = {
   migration: 'a migration', repo_file: 'the .dulystaff folder', permissions_and_auth_settings: 'permission and auth settings',
   ci_and_deploy: 'CI or deploy settings', secrets: 'a file that may hold secrets', links_and_submodules: 'a symlink or a submodule',
+  path_unreadable: 'a file path too long to check', unchecked: 'too many files or patterns to check in time',
 };
 const VERB = { added: 'adds', modified: 'changes', removed: 'removes', renamed: 'moves' } as const;
 // A file's paths: its path and, for a rename, its old path. A rule that reaches either reaches the file.
 const pathsOf = (f: DiffFile) => (f.previousPath === null ? [f.path] : [f.path, f.previousPath]);
 
 // kind: docs when every path matches paths.docs, dependency when every path matches the manifests or lockfiles, refactor when the plan
-// says so, and behaviour otherwise (and for no files at all). why: one line per irreversible file.
-export function classify(files: DiffFile[], rf: RepoFile, refactor: boolean): Classification {
-  const all = files.flatMap(pathsOf);
-  const only = (globs: string[]) => all.length > 0 && all.every((p) => matches(p, globs));
+// says so, and behaviour otherwise (and for no files at all, or any file too long to check or left unchecked). why: one line per
+// irreversible file. The budget is checked between files: once CLASSIFY_BUDGET_MS is spent, each file left counts as irreversible.
+export function classify(files: DiffFile[], rf: RepoFile, refactor: boolean, clock: Clock = { now: () => performance.now() }): Classification {
+  const start = clock.now();
   const deps = [...rf.paths.manifests, ...rf.paths.lockfiles];
-  const kind: ChangeKind = only(rf.paths.docs) ? 'docs' : only(deps) ? 'dependency' : refactor ? 'refactor' : 'behaviour';
-  const globsOf: Record<Exclude<Irreversible, 'links_and_submodules'>, string[]> = { migration: rf.paths.migrations, permissions_and_auth_settings: rf.paths.auth, ...BUILT_IN_IRREVERSIBLE };
-
+  const globsOf: Record<Exclude<Irreversible, 'links_and_submodules' | 'path_unreadable' | 'unchecked'>, string[]> = {
+    ...BUILT_IN_IRREVERSIBLE, migration: rf.paths.migrations, permissions_and_auth_settings: [...rf.paths.auth, ...BUILT_IN_IRREVERSIBLE.permissions_and_auth_settings],
+  };
+  let docs = files.length > 0; let dependency = files.length > 0;
   const risk = new Set<RiskField>(); const irreversible = new Set<Irreversible>(); const testsRemoved: string[] = []; const why: string[] = [];
   for (const f of files) {
-    const hit = (globs: string[]) => pathsOf(f).some((p) => touches(p, globs));
-    const on = IRREVERSIBLE.filter((i) => (i === 'links_and_submodules' ? f.link : hit(globsOf[i])));
+    const line = f.status === 'renamed' && f.previousPath !== null ? `moves ${f.previousPath} to ${f.path}` : `${VERB[f.status]} ${f.path}`;
+    if (clock.now() - start > CLASSIFY_BUDGET_MS) { docs = false; dependency = false; irreversible.add('unchecked'); why.push(`${line}: ${REASON.unchecked}`); continue; }
+    const paths = pathsOf(f); const unreadable = paths.some(tooLong);
+    docs &&= !unreadable && paths.every((p) => matches(p, rf.paths.docs));
+    dependency &&= !unreadable && paths.every((p) => matches(p, deps));
+    const hit = (globs: string[]) => paths.some((p) => touches(p, globs));
+    const on = IRREVERSIBLE.filter((i) => (i === 'links_and_submodules' ? f.link : i === 'path_unreadable' ? unreadable : i === 'unchecked' ? false
+      : i === 'ci_and_deploy' ? f.chart || hit(globsOf[i]) : hit(globsOf[i])));
     for (const i of on) { irreversible.add(i); const r = RISK_OF[i]; if (r) risk.add(r); }
     if (hit(deps)) risk.add('dependency');
     if (hit(rf.paths.ui)) risk.add('ui');
@@ -239,8 +271,9 @@ export function classify(files: DiffFile[], rf: RepoFile, refactor: boolean): Cl
     // A test removed, or moved where the test paths (strictly) do not reach, is a test gone.
     const gone = f.status === 'removed' ? f.path : f.status === 'renamed' && f.previousPath !== null && !matches(f.path, rf.paths.tests) ? f.previousPath : null;
     if (gone !== null && touches(gone, rf.paths.tests)) testsRemoved.push(gone);
-    if (on.length > 0) why.push(`${f.status === 'renamed' && f.previousPath !== null ? `moves ${f.previousPath} to ${f.path}` : `${VERB[f.status]} ${f.path}`}: ${on.map((i) => REASON[i]).join('; ')}`);
+    if (on.length > 0) why.push(`${line}: ${on.map((i) => REASON[i]).join('; ')}`);
   }
   if (testsRemoved.length > 0) risk.add('tests_removed');
+  const kind: ChangeKind = docs ? 'docs' : dependency ? 'dependency' : refactor ? 'refactor' : 'behaviour';
   return { kind, risk: RISKS.filter((r) => risk.has(r)), irreversible: IRREVERSIBLE.filter((i) => irreversible.has(i)), ui: risk.has('ui'), testsRemoved, why };
 }

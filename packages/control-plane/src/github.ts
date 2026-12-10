@@ -309,8 +309,10 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     if (lower !== at.toLowerCase() && !(rest && byId && (byId[1] ?? '') === (rest[1] ?? ''))) {
       throw new WrongCredential(`GitHub ${verb} ${route}: the next page it names, ${next.pathname}, is not this list`);
     }
-    const query = new URL(base + path).searchParams;
+    const query = new URL(base + path).searchParams; const asked = query.toString();
     for (const k of ['page', 'per_page', 'after', 'before']) { const v = next.searchParams.get(k); if (v === null) query.delete(k); else query.set(k, v); }
+    // a link that pages by anything else (since, say) maps back to this very page: following it would read it GITHUB_MAX_PAGES times
+    if (query.toString() === asked) throw new WrongCredential(`GitHub ${verb} ${route}: the next page it names is the same page again`);
     return query.size > 0 ? `${at}?${query}` : at;
   }
 
