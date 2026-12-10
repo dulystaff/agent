@@ -1,12 +1,12 @@
-import type { DecisionCard, Signal } from '@dulystaff/contract';
+import type { DecisionCard } from '@dulystaff/contract';
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import { httpsOnly, passkeyLabel } from '../format';
 import { approveWithPasskey, type PasskeyOutcome } from '../passkey';
 import { useApp } from '../store';
+import { ChecksList, ChecksPill } from './Evidence';
 import { Icon } from './Icons';
 import { failed, Sheet } from './Sheet';
 
-const MARK: Record<Signal, string> = { pass: 'm-ok', fail: '', pending: 'm-run', skipped: 'm-todo' };
 type Said = { text: string; alert?: boolean };
 
 // The cards whose Face ID prompt is open. It lives outside the component: the owner can close the sheet mid-prompt, and a new
@@ -49,8 +49,6 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
   const { id } = decision;
   const label = passkeyLabel(navigator.userAgent, navigator.maxTouchPoints);
   const head = decision.head?.slice(0, 7);
-  const passes = decision.evidence.filter((s) => s.result === 'pass').length;
-  const failedChecks = decision.evidence.some((s) => s.result === 'fail'); // red means a failure, not a step that is skipped or still running
   const links = decision.links.flatMap((l) => { const href = httpsOnly(l.url); return href ? [{ label: l.label, href }] : []; });
   const where = [decision.taskId !== null && `Task #${decision.taskId}`, head && `head ${head}`].filter(Boolean).join(', ');
 
@@ -108,7 +106,7 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
         {where && <p className="fine">{where}</p>}
         <h2 id={titleId}>{decision.title}</h2>
         <p className="acts">
-          {decision.evidence.length > 0 && <span className={`st ${failedChecks ? 'bad' : passes === decision.evidence.length ? 'm-ok' : 'line'}`}>{passes} of {decision.evidence.length} checks pass</span>}
+          <ChecksPill evidence={decision.evidence} />
           {decision.undo && <span className="st line">{decision.undo}</span>}
           {decision.cost && <span className="st line">{decision.cost}</span>}
         </p>
@@ -122,15 +120,7 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
       {decision.evidence.length > 0 && (
         <section>
           <h3 className="lbl">Evidence pack{head && <> <span className="lbl-x">for head {head}</span></>}</h3>
-          <ul className="checks">
-            {decision.evidence.map((s) => (
-              <li key={s.name}>
-                <b>{s.name}</b>
-                <span className={MARK[s.result]}>{s.result === 'fail' && <Icon name="fail" />}{s.result}</span>
-                {s.detail && <small>{s.detail}</small>}
-              </li>
-            ))}
-          </ul>
+          <ChecksList evidence={decision.evidence} />
         </section>
       )}
       {decision.risk.length > 0 && (
