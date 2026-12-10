@@ -4,11 +4,11 @@ How v0.1 is designed to work. Nothing here is built yet; what ships when is in [
 
 ## The idea
 
-A one-person company is understaffed by definition. Coding agents help, but they work as you, in your session, with your accounts, and afterwards it is hard to say who decided what, on what evidence, and how to undo it.
+The more work you hand to AI agents, the harder it is to say what was done. Coding agents help, but they work as you, in your session, with your accounts, and the record is spread across terminals, chats and pull requests. Afterwards it is hard to say who decided what, on what evidence, and how to undo it.
 
-Dulystaff is a design for an AI staff member you run yourself. **v0.1: label an issue, get a merged pull request with a receipt.** Its six parts are listed in the [roadmap](../ROADMAP.md#v01); this page describes how they work.
+Dulystaff is a design for an AI staff member you run yourself: an agent at its own desk, and one ledger of everything it does. **v0.1: label an issue, get a merged pull request with a receipt.** Its six parts are listed in the [roadmap](../ROADMAP.md#v01); this page describes how they work.
 
-**It is for** a solo developer who already ships with Claude Code and GitHub, can give the agent a machine of its own, and is willing to judge a pull request by its results. **It is not for** teams, life admin, people who want a hosted service, or anyone who needs a guarantee that an agent cannot be fooled.
+**It is for** anyone who builds with AI agents; the use cases are in the [README](../README.md#who-it-is-for). **v0.1 is for** people who already ship with Claude Code and GitHub, can give the agent a machine of its own, and are willing to judge a pull request by its results. Each copy has one owner in v0.1; a shared agent for a small team is a later question. **It is not for** life admin, people who want a hosted service, or anyone who needs a guarantee that an agent cannot be fooled.
 
 ## How it works
 

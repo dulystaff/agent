@@ -2,6 +2,12 @@
 
 **Paperwork, done properly.** Dulystaff looks like well-made office paperwork: a receipt with its stub, blue ink, a yellow flag where you sign. No mascots, no sparkles, no glowing brains.
 
+## Message
+
+- **Tagline:** An AI staff member with its own desk.
+- **Core line:** the sentence under the tagline in the [README](../README.md). Use it word for word.
+- **Audience:** anyone who builds with AI agents. A one-person company is one [use case](../README.md#who-it-is-for) among several, never the whole audience.
+
 ## Name
 
 - Write **Dulystaff** in sentences and `dulystaff` in commands.

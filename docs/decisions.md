@@ -11,7 +11,7 @@ The project's defaults as of 2026-12-10. Most are a setting in your Charter. If 
 | Front door (v0.2) | Cloudflare Tunnel and Access on your domain | Tailscale Funnel (free Personal plan) | No open port, a real HTTPS name for passkeys, and Access puts a login in front of the web app. Funnel exposes it publicly with no access layer. |
 | Which work uses your plan | Everything you start, watched or not | Only sessions you start and watch | The point is that your plan does the work. |
 | Plan share | Up to 97% of the weekly limit, paced across the week | A lower share, for example 70% | Pacing spreads the work across the week. Start lower if you use Claude Code a lot yourself. |
-| Merging | Merge on evidence, one PR at a time per repo | Ask before every merge | A solo owner can read evidence for every PR, not every diff. |
+| Merging | Merge on evidence, one PR at a time per repo | Ask before every merge | One owner can read evidence for every PR, not every diff. |
 | What needs your approval | The irreversible set, which includes every Charter change | Approval for every deploying merge | If everything needs approval, it becomes a reflex. |
 | How trust starts | The first merge in each repo asks you; a revert makes that repo's merges ask for 7 days | A week of proposals only | A real example to judge, without a week of no work. |
 | Verifier | Checks run by code, then two independent runs on Opus 5.5 | One run, or a cheaper model | The verifier is the merge gate. Code checks what can be computed; the model judges the rest. |

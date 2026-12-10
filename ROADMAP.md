@@ -21,7 +21,7 @@ Throwaway experiments on a real Mac, before any product code. No build plan unti
 
 ## v0.1
 
-**Label an issue, get a merged pull request with a receipt.** For one owner, on one machine of its own. GitHub is the only front end; how that works is in the [design](docs/design.md#how-it-works).
+**Label an issue, get a merged pull request with a receipt.** For one owner, on one machine of its own. GitHub is the only front end, so the first users will be people who build in GitHub; how that works is in the [design](docs/design.md#how-it-works).
 
 - Tasks from a labelled GitHub issue, with the plan as a reply
 - Claude Code sessions in worktrees, on your own plan, on a machine of its own

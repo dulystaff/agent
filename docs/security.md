@@ -49,7 +49,7 @@ Branch protection on private repos needs a paid GitHub plan. Without it, only Du
 
 1. **Prompt injection.** Treating other people's text as data lowers the risk. It does not end it.
 2. **Merging on evidence.** Tests and verifiers miss bugs, so mistakes can land on main and in production. The watch window and the revert shorten them.
-3. **Anthropic's terms** (checked 2026-12-09). Pro, Max and Ultra fall under the Consumer Terms, which bar access "through automated or non-human means" unless Anthropic permits it. Claude Code's legal page says plan limits assume ordinary, individual usage. In the EEA and Switzerland the Consumer Terms say "Non-commercial use only", and a one-person company is a business. Enforcement can come without notice, and a suspension would stop the agent and your own Claude use together. Nobody at Anthropic has confirmed this use.
+3. **Anthropic's terms** (checked 2026-12-09). Pro, Max and Ultra fall under the Consumer Terms, which bar access "through automated or non-human means" unless Anthropic permits it. Claude Code's legal page says plan limits assume ordinary, individual usage. In the EEA and Switzerland the Consumer Terms say "Non-commercial use only", and work for a business, your own or a client's, is commercial. Enforcement can come without notice, and a suspension would stop the agent and your own Claude use together. Nobody at Anthropic has confirmed this use.
 4. **A shared weekly limit.** The agent and your own sessions draw from one limit.
 5. **The machine boundary.** A VM on your own Mac shares its hardware and network; a spare Mac keeps them apart. Inside either, the sandbox is not yet at version 1.0.
 6. **A weaker approval in v0.1.** A GitHub review, not a passkey; see [above](#approvals-in-v01).

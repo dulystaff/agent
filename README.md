@@ -7,12 +7,23 @@
 
 <h3 align="center">An AI staff member with its own desk.</h3>
 
-<p align="center">An open-source, always-on AI staff member for a one-person company.<br>It will work under its own accounts and leave a receipt for everything it does.</p>
+<p align="center">An open-source, always-on AI staff member for anyone who builds with AI agents.<br>It will work under its own accounts and keep one record of everything it does:<br>what was done, who decided, the evidence, and how to undo it.</p>
 
 > [!IMPORTANT]
 > **Status: design stage, no code yet. Feedback wanted.**
 >
 > This repo holds the design, the roadmap and an example Charter. There is nothing to install yet. Every sentence that describes behaviour describes the plan.
+
+## Who it is for
+
+- Developers running several coding agents: one record of what each did and why
+- Open-source maintainers: issues in, reviewed pull requests out
+- One-person companies
+- Freelancers and contractors: one workspace per client (planned)
+- Work that runs for weeks, like a launch campaign (planned)
+- Small teams: a copy for each person, or a shared one (planned)
+
+v0.1 starts with the GitHub loop, so its first users will build in GitHub.
 
 **v0.1: label an issue, get a merged pull request with a receipt.**
 

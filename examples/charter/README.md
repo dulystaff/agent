@@ -1,6 +1,6 @@
 # Example Charter
 
-Everything here is fictional: the owner **Alex** (they/them), the agent **Otto**, the studio and every number. Nothing reads these files yet, and the names of fields, tools and levels are provisional.
+Everything here is fictional: the owner **Alex** (they/them), the agent **Otto**, the studio and every number. Alex's one-person company is one example of who Dulystaff is for; the others are in the [README](../../README.md#who-it-is-for). Nothing reads these files yet, and the names of fields, tools and levels are provisional.
 
 The Charter is how you shape what your agent does: plain files in **your own private git repo**, separate from the public Dulystaff code. Otto reads the Charter and may propose changes to it. Only you can apply one ([how](#how-to-change-behaviour)).
 
@@ -10,7 +10,7 @@ The Charter is how you shape what your agent does: plain files in **your own pri
 |---|---|---|
 | [`BRAIN.md`](BRAIN.md) | soft | The agent's identity file: who Otto is, whom it works for, how it works and sounds |
 | [`owner.md`](owner.md) | soft | You: hours, languages, priorities |
-| [`company.md`](company.md) | soft | Context about your business. Not read in v0.1 |
+| [`company.md`](company.md) | soft | Context about your business or project. Not read in v0.1 |
 | [`rules.yaml`](rules.yaml) | **hard** | Time zone, approvals, autonomy, merging, plan usage |
 | [`agents/*.md`](agents/) | **hard** header, soft brief | Each agent: model, tools and budget in the header; how it works below |
 
@@ -25,7 +25,7 @@ Copy this folder into a new private repo, then:
 1. `owner.md`: your name, hours, languages and priorities.
 2. `rules.yaml`: `timezone` and `issue_label`.
 3. `rules.yaml`: `merge.no_merge_after`, which is Alex's own rule. Delete it or write yours.
-4. `BRAIN.md`: the agent's name, the business, and how it signs.
+4. `BRAIN.md`: the agent's name, your business or project, and how it signs.
 5. `agents/designer.md`: drop `planning_model` if your plan does not include Fable.
 
 Leave the rest at its defaults until you have seen a week of receipts. Never put secrets in the Charter.

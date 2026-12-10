@@ -7,6 +7,7 @@ Dulystaff is at the design stage. **There is no code yet**, so the most useful t
 [Open a feedback issue](https://github.com/dulystaff/agent/issues/new?template=feedback.yml). The questions that matter most:
 
 - **If you run your own agent setup: what worked, and what broke?**
+- What would you use it for? Is your case among the [use cases](README.md#who-it-is-for)?
 - Would you merge on evidence without reading the diff? What evidence would you need?
 - Is a GitHub review a strong enough approval for v0.1, until Face ID arrives in v0.2? See [approvals](docs/security.md#approvals-in-v01).
 - What would you cut from the [roadmap](ROADMAP.md)? What is missing?
