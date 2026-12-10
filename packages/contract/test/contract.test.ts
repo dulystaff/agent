@@ -67,3 +67,8 @@ test('the site policy loads nothing from another origin, runs nothing inline and
   assert.doesNotMatch(SITE_CSP, /unsafe-|data:|\*|https?:|frame-ancestors/);
   for (const d of SITE_CSP.split('; ').slice(1)) assert.match(d, /^[a-z-]+ '(self|none)'$/);
 });
+test('the site policy is the one in the site plan, directive by directive, so none can be dropped from it and the meta tag together', () => {
+  assert.deepEqual(SITE_CSP.split('; '), [
+    "default-src 'none'", "script-src 'self'", "style-src 'self'", "font-src 'self'", "img-src 'self'", "connect-src 'self'", "base-uri 'none'", "form-action 'self'",
+  ]);
+});

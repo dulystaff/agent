@@ -68,13 +68,13 @@ h2{font:700 16px/1.3 var(--sans);font-stretch:92%}
 
 /* ---------- controls ---------- */
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:44px;padding:8px 14px;border:1px solid var(--edge);border-radius:6px;
-  background:var(--sheet);color:var(--ink);font:600 14px/1.2 var(--sans);text-decoration:none;white-space:nowrap;cursor:pointer;
+  background-color:var(--sheet);color:var(--ink);font:600 14px/1.2 var(--sans);text-decoration:none;white-space:nowrap;cursor:pointer;
   transition:background-color .12s ease-out,border-color .12s ease-out}
 .btn:hover{border-color:var(--ink)}
-.btn.pri{background:var(--blue);border-color:var(--blue);color:var(--on-blue)}
-.btn.pri:hover{background:var(--ink);border-color:var(--ink);color:var(--paper)}
+.btn.pri{background-color:var(--blue);border-color:var(--blue);color:var(--on-blue)} /* background-color, not the shorthand: it would reset the busy look's background-clip */
+.btn.pri:hover{background-color:var(--ink);border-color:var(--ink);color:var(--paper)}
 .btn.danger{border-color:var(--red);color:var(--red)}
-.btn.quiet{border-color:transparent;background:none;color:var(--ink-2);padding-inline:8px}
+.btn.quiet{border-color:transparent;background-color:transparent;color:var(--ink-2);padding-inline:8px}
 .btn.quiet:hover{color:var(--ink);text-decoration:underline}
 .btn.sm{min-height:36px;padding:6px 10px;font-size:13px}
 [aria-disabled="true"]{border-style:dashed;background-clip:padding-box;cursor:progress} /* busy, dashed while it runs, the brand's mark for work under way. Not disabled, which drops keyboard focus; no colour changes, so contrast holds */
@@ -101,7 +101,7 @@ select{font:400 13px/1.3 var(--mono)}
   padding:6px max(var(--pad),env(safe-area-inset-right,0px)) 6px max(var(--pad),env(safe-area-inset-left,0px))} /* a phone: 6+44+6+33+6+1 = 96 px with the status on two lines */
 .plate{display:inline-flex;align-items:center;gap:8px;flex:1 1 0;min-width:0;max-width:max-content;color:var(--ink);font:800 17px/1 var(--sans);font-stretch:92%;text-decoration:none}
 .plate svg{width:24px;height:24px}
-.plate span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap} /* a long agent name is cut, so it never wraps the bar */
+.plate span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.25} /* a long agent name is cut, so it never wraps the bar; 1.25 holds the font's ascent to descent, so g, y and p are not cut, and stays under the 24 px mark */
 .mk-stub{fill:var(--blue)} .mk-body{fill:var(--ink)}
 .nav{display:none}
 .pill:empty{position:absolute} /* the live region for the Paused pill stays in the tree and takes no room: no display trick, which can drop its role */

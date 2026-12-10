@@ -339,7 +339,7 @@ const HOOKS: Record<string, (body: Body) => unknown> = {
 
 // Every path outside /api/ and /__test/ is the site: an /assets/ file, or the page itself (so /tasks/13 loads it too).
 function serveStatic(path: string, res: ServerResponse) {
-  res.setHeader('content-security-policy', `${SITE_CSP}; frame-ancestors 'none'`); // as the control plane sends it: only a header can carry frame-ancestors
+  res.setHeader('content-security-policy', `${SITE_CSP}; frame-ancestors 'none'`); // as the control plane's site API is to send it: only a header can carry frame-ancestors
   if (!path.startsWith('/assets/')) return res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(page);
   try {
     const file = readFileSync(join(dist, normalize(path))); // normalize keeps a leading-slash path under dist

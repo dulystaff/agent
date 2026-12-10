@@ -21,6 +21,8 @@ const phoneOnly = (name: string) => test.skip(name !== 'phone-light', 'a phone c
 type Rgba = [number, number, number, number];
 interface Duly {
   what(el: Element): string; // one way to name an element in a failure
+  parse(color: string): Rgba;
+  ground(el: Element | null): Rgba; // the colour under el
   contrast(color: string, el: Element, under: Element | null): number;
   ring(el: Element): string | null; // what is wrong with el's focus ring, or null
   still(): void; // ends every fade and slide, so the screen is read as it settles
@@ -99,7 +101,7 @@ function pageHelpers() {
     }
     return 'no outline and no box shadow';
   };
-  window.duly = { what, contrast, ring, still, seen: new Set() };
+  window.duly = { what, parse, ground, contrast, ring, still, seen: new Set() };
 }
 test.beforeEach(async ({ page }) => { await page.addInitScript(pageHelpers); });
 
@@ -133,8 +135,8 @@ test('nothing loads from another origin, and the CSP is never broken', async ({ 
   await ready(page); // Setup with its link, then sign-in
   hints.push(...await offHints());
   const served = (await page.goto('/'))!;
-  // A stub check: the stub sends the contract's SITE_CSP as the header, as the control plane will (its site API task imports the
-  // same constant), and the meta tag is checked against the constant, so neither is read from the other.
+  // A stub check: the stub sends the contract's SITE_CSP as the header, as the control plane's site API (its Task 22) is to send it,
+  // and the meta tag is checked against the constant, so neither is read from the other.
   expect(served.headers()['content-security-policy']).toBe(`${SITE_CSP}; frame-ancestors 'none'`);
   expect(await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content')).toBe(SITE_CSP);
   for (const r of ROUTES) {
@@ -157,6 +159,7 @@ test('nothing loads from another origin, and the CSP is never broken', async ({ 
   expect(await page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length)).toBe(0);
   expect(context.serviceWorkers()).toEqual([]);
   expect(logged).toEqual([]);
+  expect(violations).toEqual([]);
   // The control: a broken rule must be heard, once under each copy of the policy (the header and the meta tag, so the header is
   // enforced, not only sent). Wait for both, then the list must hold them and nothing else.
   await page.evaluate(() => document.body.setAttribute('style', 'color: red'));
@@ -166,12 +169,13 @@ test('nothing loads from another origin, and the CSP is never broken', async ({ 
 
 // ---- colour ----
 
-// Every element drawn in the flag yellow, and which of the three places it may appear were seen.
+// Every element drawn in the flag yellow (it has a box and is visible), and which of the three places it may appear were seen.
 const yellow = (page: Page) => page.evaluate(() => {
   const y = 'rgb(255, 216, 74)', allowed = ['.slip.wait', '.n', '.flag'];
   const marked = [...document.querySelectorAll('body *')].filter((el) => {
-    const s = getComputedStyle(el);
-    return s.backgroundColor === y || [s.borderTopColor, s.borderLeftColor].includes(y) && s.borderTopWidth !== '0px';
+    const s = getComputedStyle(el), r = el.getBoundingClientRect();
+    const drawn = r.width > 0 && r.height > 0 && el.checkVisibility({ visibilityProperty: true, opacityProperty: true });
+    return drawn && (s.backgroundColor === y || [s.borderTopColor, s.borderLeftColor].includes(y) && s.borderTopWidth !== '0px');
   });
   return { stray: marked.filter((el) => !el.matches(allowed.join(', '))).map(window.duly.what), seen: allowed.filter((sel) => marked.some((el) => el.matches(sel))) };
 });
@@ -180,6 +184,8 @@ test('yellow appears only on waiting slips, the waiting count and the Sign here 
   await ready(page);
   await settle(page);
   expect((await yellow(page)).seen, 'the finder sees all three on Today').toEqual(['.slip.wait', '.n', '.flag']);
+  await page.evaluate(() => { for (const f of document.querySelectorAll<HTMLElement>('.flag')) f.style.display = 'none'; });
+  expect((await yellow(page)).seen, 'a flag that is not drawn is not seen').toEqual(['.slip.wait', '.n']);
   for (const r of ROUTES) {
     await page.goto(r);
     await settle(page);
@@ -196,7 +202,7 @@ test('yellow appears only on waiting slips, the waiting count and the Sign here 
 async function lowContrast(page: Page) {
   await page.mouse.move(0, 0);
   return page.evaluate(() => {
-    const { contrast, what, still } = window.duly;
+    const { contrast, what, still, parse } = window.duly;
     still(); // a fade half way is not the colour
     const modal = document.querySelector('dialog[open]');
     const bad: string[] = [];
@@ -208,7 +214,7 @@ async function lowContrast(page: Page) {
         const got = contrast(s.color, el, el);
         if (got < need) bad.push(`${what(el)}: text ${s.color} is ${got.toFixed(2)}:1, needs ${need}`);
       }
-      if (el.matches('.btn, input[type=text], select, textarea') && parseFloat(s.borderTopWidth) > 0 && !s.borderTopColor.endsWith(', 0)')) {
+      if (el.matches('.btn, input[type=text], select, textarea') && parseFloat(s.borderTopWidth) > 0 && parse(s.borderTopColor)[3] > 0) {
         const got = contrast(s.borderTopColor, el, el.parentElement);
         if (got < 3) bad.push(`${what(el)}: edge ${s.borderTopColor} is ${got.toFixed(2)}:1, needs 3`);
       }
@@ -216,12 +222,21 @@ async function lowContrast(page: Page) {
     return bad;
   });
 }
-// Every button on the screen made busy at once, as one would be while its call runs.
-const allBusy = (page: Page) => page.evaluate(() => {
-  for (const b of document.querySelectorAll('.btn')) b.setAttribute('aria-disabled', 'true');
-  const s = getComputedStyle(document.querySelector('.btn')!);
-  return { border: s.borderTopStyle, cursor: s.cursor };
-});
+// Every button on the screen made busy at once, as one would be while its call runs. Answers how many are primary, and every visible
+// one whose busy look does not show: a dashed edge with the page behind its gaps (background-clip padding-box, or a filled button
+// hides its dashes) and a progress cursor. The first primary button is read again under the pointer, as hover sets its own fill.
+async function allBusy(page: Page) {
+  await page.evaluate(() => { for (const b of document.querySelectorAll('.btn')) b.setAttribute('aria-disabled', 'true'); });
+  const wrong = () => page.evaluate(() => [...document.querySelectorAll('.btn')].filter((b) => b.checkVisibility()).flatMap((b) => {
+    const s = getComputedStyle(b);
+    return s.borderTopStyle === 'dashed' && s.backgroundClip === 'padding-box' && s.cursor === 'progress' ? [] : [`${window.duly.what(b)}: ${s.borderTopStyle}, ${s.backgroundClip}, ${s.cursor}`];
+  }));
+  const idle = await wrong();
+  const pri = page.locator('.btn.pri:visible');
+  const under = await pri.count() ? await pri.first().boundingBox() : null;
+  if (under) await page.mouse.move(under.x + under.width / 2, under.y + under.height / 2); // the pointer only: hover() waits on a busy button
+  return { primary: await pri.count(), wrong: [...new Set([...idle, ...await wrong()])] };
+}
 
 test('every text and every control edge meets WCAG AA on the real screens, in light and dark, busy buttons too', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' }); // no fade still running while the colours are read
@@ -239,12 +254,14 @@ test('every text and every control edge meets WCAG AA on the real screens, in li
   await openSheet(page, page.getByRole('button', { name: /^Approve with/ }).first());
   expect(await lowContrast(page), 'the approval sheet').toEqual([]);
   await page.keyboard.press('Escape');
-  expect(await allBusy(page), 'the busy look').toEqual({ border: 'dashed', cursor: 'progress' });
+  const busy = await allBusy(page);
+  expect(busy.primary, 'primary buttons on Today').toBeGreaterThan(0);
+  expect(busy.wrong, 'the busy look on Today').toEqual([]);
   expect(await lowContrast(page), 'Today with every button busy').toEqual([]);
   await page.reload();
   await settle(page);
   await openSheet(page, page.getByRole('button', { name: 'Lock down' }));
-  await allBusy(page);
+  expect((await allBusy(page)).wrong, 'the busy look in the Lock down sheet').toEqual([]);
   expect(await lowContrast(page), 'the Lock down sheet with its buttons busy').toEqual([]);
   await page.reload();
   await settle(page);
@@ -253,6 +270,13 @@ test('every text and every control edge meets WCAG AA on the real screens, in li
   // The control: a heading in its own background's colour must be reported, and nothing else.
   await page.evaluate(() => { document.querySelector<HTMLElement>('h1')!.style.color = getComputedStyle(document.body).backgroundColor; });
   expect(await lowContrast(page)).toEqual([expect.stringMatching(/^h1 "Locked down\.": text .* is 1\.00:1, needs 3$/)]);
+  // And an edge too faint for 3:1, drawn in the colour under it with its blue taken out: an opaque colour whose last channel is 0.
+  await page.evaluate(() => {
+    document.querySelector<HTMLElement>('h1')!.style.color = '';
+    const b = document.querySelector<HTMLElement>('.btn.pri')!, [r, g] = window.duly.ground(b.parentElement);
+    b.style.borderColor = `rgb(${r}, ${g}, 0)`;
+  });
+  expect(await lowContrast(page)).toEqual([expect.stringMatching(/^button\.btn\.pri "Release with .*": edge rgb\(\d+, \d+, 0\) is 1\.\d\d:1, needs 3$/)]);
 });
 
 // ---- phone width ----
@@ -397,6 +421,25 @@ test('a long agent name ends in an ellipsis and never wraps the top bar', async 
     await page.setViewportSize({ width: 390, height: 844 });
     if (!paused) await pause.click();
   }
+});
+
+test('a name with g, y and p keeps its descenders in the top bar, and the plate shows the whole name as its title', async ({ page, request }) => {
+  await ready(page);
+  await request.post('/__test/state', { data: { agentName: 'Peggy Jupp' } });
+  await page.reload();
+  const plate = page.getByRole('link', { name: 'Peggy Jupp' });
+  await expect(plate).toHaveAttribute('title', 'Peggy Jupp');
+  // The text's box (its font's ascent to descent) must sit inside the span, which clips: overflow is hidden for the ellipsis.
+  const m = await plate.evaluate(async (a) => {
+    await document.fonts.ready;
+    const span = a.querySelector('span')!, range = document.createRange();
+    range.selectNodeContents(span);
+    const text = range.getBoundingClientRect(), box = span.getBoundingClientRect();
+    return { textTop: text.top, textBottom: text.bottom, top: box.top, bottom: box.bottom, bar: document.querySelector('header.top')!.getBoundingClientRect().height };
+  });
+  test.info().annotations.push({ type: 'name box', description: `text ${m.textTop.toFixed(2)} to ${m.textBottom.toFixed(2)}, span ${m.top.toFixed(2)} to ${m.bottom.toFixed(2)}, bar ${m.bar} px` });
+  expect(m.textTop).toBeGreaterThanOrEqual(m.top - 0.01);
+  expect(m.textBottom).toBeLessThanOrEqual(m.bottom + 0.01);
 });
 
 // ---- the keyboard ----

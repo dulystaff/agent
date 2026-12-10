@@ -60,6 +60,10 @@ it('the plate is the agent name and goes to Today; Passkeys goes to the passkeys
   expect((await screen.findByRole('link', { name: 'Otto' })).getAttribute('href')).toBe('/');
   expect(screen.getByRole('link', { name: 'Passkeys' }).getAttribute('href')).toBe('/passkeys');
 });
+it('the plate carries the whole agent name as its title, so a name cut by the ellipsis can still be read', async () => {
+  renderWithApp(<TopBar />, { api: withToday({ state: { ...fixtures.today.state, agentName: 'Bartholomew Featherstone' } }) });
+  expect((await screen.findByRole('link', { name: 'Bartholomew Featherstone' })).getAttribute('title')).toBe('Bartholomew Featherstone');
+});
 it('a click on a place moves inside the app', async () => {
   renderWithApp(<TopBar />);
   fireEvent.click((await screen.findAllByRole('link', { name: 'Ledger' }))[0]!);
