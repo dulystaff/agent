@@ -54,22 +54,21 @@ export const GITHUB_COMPARE_FILES_MAX = 300; // GitHub's compare API lists at mo
 // The two caps on a listed path, counted in NFC. A longer path counts as irreversible ("a file path too long to check"), and is matched cut to them.
 export const DIFF_PATH_MAX_CHARS = 512;
 export const DIFF_SEGMENT_MAX_CHARS = 255; // NAME_MAX, for one segment
-// classify checks it between files; once spent, each file not yet checked counts as irreversible. Measured on Node 26 over 299 renamed
-// files with one-segment names at the 255 cap: the worst repo files found under the glob grammar (64 two-star patterns that never
-// match, against dotted upper-case names) cost 5 to 10 ms a file, so 101 to 198 files are left unchecked, and the whole diff would need
-// about 3 s. The fixture repo file with 299 ordinary paths takes about 45 ms and checks every file.
+// classify checks it between files; once spent, each file not yet checked counts as irreversible. Measured on Node 26 with the
+// matcher in repo-file.ts, over 299 renamed files: the fixture repo file with ordinary paths takes about 45 ms, and round 4's worst
+// (64 two-star patterns against one-segment names at the 255 cap) about 250 ms, both checking every file. The worst found for this
+// matcher, 64 patterns of about 120 `?` or 25 `**` against names at the caps, cost 8 to 20 ms a file, so 171 to 267 files are left
+// unchecked; one such file takes at most 25 ms in a fresh process.
 export const CLASSIFY_BUDGET_MS = 1_000;
-// A glob in the repo file is matched against every path of a diff, and the paths come from the PR, so the glob grammar in repo-file.ts
-// and these caps bound the cost. Two stars in one segment cost at most the square of the name, about 17 microseconds a match on 255 characters;
-// three took 17 ms, four took seconds, and braces holding a / once joined segments into one with six (15.7 s for one file).
-// The worst repo file found costs one renamed file 9 to 15 ms, and 47 to 61 ms in a fresh process, where each pattern runs for the first time.
+// A glob in the repo file is matched against every path of a diff, and the paths come from the PR. The matcher's cost is bounded by
+// these caps (the bound is beside it in repo-file.ts). Under path.matchesGlob, three stars in one segment took 17 ms, four took
+// seconds, and six ** took 63 s for one file.
 export const REPO_GLOB_MAX_CHARS = 128;
 export const REPO_GLOB_MAX_BRACES = 4; // `{` groups in one glob, so `{src,lib}/**/*.{test,spec}.{ts,js}` fits
-// Patterns the braces expand to: four groups of 15 alternatives fit in 128 characters and make 50,625. Sixteen two-star alternatives
-// cost about 0.25 ms a match on a 255-character name.
+// Patterns the braces expand to: four groups of 15 alternatives fit in 128 characters and make 50,625. Each pattern is matched on its own.
 export const REPO_GLOB_MAX_EXPANSIONS = 16;
-export const REPO_GLOB_MAX_STARS = 2; // `*` in one path segment, counted after the braces expand, so a `**` segment still fits
-export const REPO_FILE_MAX_PATTERNS = 64; // patterns summed over every glob of every key: each two-star one adds 0.05 to 0.13 ms to a renamed file at the cap
+export const REPO_GLOB_MAX_STARS = 2; // `*` in one path segment, counted after the braces expand; kept from the regular-expression matcher, though the table's cost does not grow with stars
+export const REPO_FILE_MAX_PATTERNS = 64; // patterns summed over every glob of every key: each costs a renamed file at most about 0.3 ms at the caps
 
 // Task 17: the task queue
 export const REPORT_MAX_BYTES = 64 * 1024; // the most bytes a session's report may hold; a longer one fails its step, and only this much of it is kept

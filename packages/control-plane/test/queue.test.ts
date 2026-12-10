@@ -514,6 +514,16 @@ test('the designer runs only when UI files changed', async () => {
   assert.deepEqual(stepNames(plain.id).slice(3), ['verifier_1', 'verifier_2']);
 });
 
+test('UI paths go through the repo-file matcher: a ** glob costs a checks result no time, and a dot segment does not hide a UI file', async () => {
+  const before = repoFile.paths.ui; repoFile.paths.ui = [`${'**/a/'.repeat(4)}**/b`]; // path.matchesGlob took 2.7 s on this file, and 63 s with five
+  try {
+    const t = q.create(siteTask(0))!; await startCoder(); await finishCoder(t);
+    const start = performance.now(); runner.checksEnded(t.id, H1, true, { files: [`${'a/'.repeat(126)}.x/${'a/'.repeat(125)}b`] }); const ms = performance.now() - start;
+    await q.tick();
+    assert.ok(ms < 50, `${ms} ms`); assert.ok(stepNames(t.id).includes('designer_review'));
+  } finally { repoFile.paths.ui = before; }
+});
+
 test('verifiers run in parallel after the code checks; the PR opens after both pass, with one check run per signal', async () => {
   const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
   runner.checksEnded(t.id, H1, true); const before = runner.started.length; await q.tick();

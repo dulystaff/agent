@@ -1,4 +1,3 @@
-import { posix } from 'node:path';
 import type { Agent, AgentState, PlanStepName, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
   TaskSummary, TaskType } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
@@ -13,6 +12,7 @@ import type { Ledger } from './ledger.ts';
 import type { Notices } from './notices.ts';
 import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, EffectResult, Effects, RepoFile, RunnerEvents, RunnerPort, StepOutcome } from './ports.ts';
 import { buildPrompt, quote, type Answer } from './prompt.ts';
+import { matches } from './repo-file.ts';
 import { cutBytes, parseReport, type ChangeReport, type DirectionsReport, type PlanReport, type Question, type Report } from './reports.ts';
 
 // Code fixes the steps of each task type; a plan's text cannot add or skip one. pr, ci, merge and watch are the merge gate's.
@@ -351,7 +351,7 @@ export function createQueue(deps: QueueDeps): Queue {
       && Array.isArray(e.files) && e.files.every((f) => typeof f === 'string') && typeof e.testsWeakened === 'boolean';
     const checks = valid ? e.checks.map((c) => ({ name: cut(c.name), pass: c.pass, detail: cut(c.detail) })) : [];
     const pass = valid && checks.length > 0 && checks.every((c) => c.pass);
-    const ui = valid && e.files.some((f) => (given.uiPaths ?? []).some((g) => posix.matchesGlob(f, g)));
+    const ui = valid && e.files.some((f) => matches(f, given.uiPaths ?? [])); // the repo-file matcher: bounded, whatever the PR names its files
     const failures = !valid ? ['The code checks sent a result that could not be read.'] : checks.length === 0 ? ['No code check ran.']
       : checks.filter((c) => !c.pass).map((c) => `code_checks: ${c.name}: ${c.detail}`);
     setStep(s.id, { state: pass ? 'done' : 'failed', ended_at: iso(), minutes: (clock.now() - Date.parse(s.started_at!)) / 60_000,

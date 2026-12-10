@@ -9,7 +9,7 @@ import {
 import { createGitHub, GitHubError, WrongCredential, type GitHub } from '../src/github.ts';
 import { createLog } from '../src/log.ts';
 import {
-  BUILT_IN_IRREVERSIBLE, classify, DiffError, diffFiles, matches, parseRepoFile, readRepoFile, RepoFileError,
+  BUILT_IN_IRREVERSIBLE, classify, DiffError, diffFiles, globMatcher, matches, parseRepoFile, readRepoFile, RepoFileError,
   type DiffFile, type Irreversible, type PathKey, type RepoFile,
 } from '../src/repo-file.ts';
 import { fakeClock } from './helpers/clock.ts';
@@ -137,6 +137,7 @@ test('repo-file globs follow a small grammar, so one match costs a bounded time;
     ['src/{a,b', /\{ with no \}/], ['src/a}', /\} with no \{/],
     // a class lists characters and ranges, with no nesting
     ['src/[[:alpha:]]', /class/], ['src/[]x', /class/], ['src/[ab', /\[ with no \]/], ['src/ab]', /\] with no \[/],
+    ['x[{a]*b*,z[}]', /class/], ['x[{a]*b*c*,z[}]', /class/], ['src/[!]', /class/], ['src/[^]x', /class/], // round 5: braces across classes; a class of nothing
     ['src\\auth/**', /backslash/], ['migrations//x', /empty segment/], ['migrations/', /empty segment/],
     ['*a*b*', /stars/], ['x/*a*a*/y', /stars/], ['***', /stars/],
   ];
@@ -158,7 +159,7 @@ test('the repo file as a whole expands to at most REPO_FILE_MAX_PATTERNS pattern
   assert.throws(() => parseRepoFile(at(65)), (e: unknown) => e instanceof RepoFileError && e.problems.length === 1 && /\b65 patterns/.test(e.message) && /\b64\b/.test(e.message));
 });
 
-test('the worst globs accepted, with the built-ins, classify 299 hostile renamed paths quickly, every file checked (measured about 0.3 s; 1 s is the budget)', () => {
+test('the worst globs accepted, with the built-ins, classify 299 hostile renamed paths quickly, every file checked (measured about 0.2 s; 1 s is the budget)', () => {
   const worst = ['**/*{A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P}*/**/*.A*/**/.B*/**/*.SQL', '**/*{A,B}*/**/*{E,F}*/**/*{I,J}*/**/*{K,L}*/**/*.SQL'];
   for (const g of worst) parseRepoFile(withMigrations(g)); // both are accepted
   const seg = (i: number) => `.A${'a'.repeat(40)}\\.${'E'.repeat(8)}a${i}`;
@@ -170,21 +171,109 @@ test('the worst globs accepted, with the built-ins, classify 299 hostile renamed
   assert.ok(!c.irreversible.includes('unchecked'), `${c.why.filter((w) => w.endsWith('in time')).length} files left unchecked`);
 });
 
+// A repo file of 64 globs, glob(0) to glob(63), spread over the seven keys.
+const repoFile = (glob: (i: number) => string) => parseRepoFile(withPaths(`\n${KEYS.map((k, j) => `  ${k}: ${JSON.stringify(Array.from({ length: 64 }, (_, i) => glob(i)).filter((_, i) => i % 7 === j))}`).join('\n')}`));
+
 test('the worst repo file the grammar accepts costs one file a bounded time, and a diff of 299 such files ends within the budget plus one file (review round 4)', () => {
   // 64 two-star patterns that never match, against one-segment names at the 255 cap, dotted and in upper case so each wide spelling is a full match
-  const repoFile = (glob: (i: number) => string) => parseRepoFile(withPaths(`\n${KEYS.map((k, j) => `  ${k}: ${JSON.stringify(Array.from({ length: 64 }, (_, i) => glob(i)).filter((_, i) => i % 7 === j))}`).join('\n')}`));
   const name = (i: number) => `.${'A'.repeat(250)}${String(i).padStart(4, '0')}`;
   const file = (i: number) => moved(name(2 * i), name(2 * i + 1));
   for (const glob of [(i: number) => `.*a*X${i}`, (i: number) => `.*a*X${i}/**`]) {
     const r = repoFile(glob);
     const t = performance.now(); classify([file(9_000)], r, false); const ms = performance.now() - t;
-    assert.ok(ms < 500, `${glob(0)}: ${ms} ms for one file`); // measured 47 to 61 ms on each pattern's first run, 9 to 15 ms after; the old grammar let one take 15.7 s
+    assert.ok(ms < 500, `${glob(0)}: ${ms} ms for one file`); // about 2 ms with our matcher (47 to 61 ms with path.matchesGlob); the old grammar let one take 15.7 s
   }
   const r = repoFile((i) => `.*a*X${i}/**`);
   const t = performance.now(); const c = classify(Array.from({ length: 299 }, (_, i) => file(i)), r, false); const ms = performance.now() - t;
   assert.ok(ms < CLASSIFY_BUDGET_MS + 500, `${ms} ms for 299 files`); // the budget is checked between files, so it overruns by one file at most
-  const unchecked = c.why.filter((w) => w.endsWith('in time')).length; // about 190 here: such a diff asks for the owner's Face ID
+  const unchecked = c.why.filter((w) => w.endsWith('in time')).length; // none here (about 260 ms); a file left unchecked asks for the owner's Face ID
   assert.deepEqual(c.irreversible, unchecked > 0 ? ['unchecked'] : []); assert.equal(c.why.length, unchecked); assert.equal(c.kind, 'behaviour');
+});
+
+test('one file costs at most 50 ms whatever its ** segments and dot segments: every probe of review round 5', () => {
+  const short = `${'a/'.repeat(255)}b`; // 511 characters in 256 one-character segments
+  const dotted = (d: number) => `${'a/'.repeat(d)}.x/b`; const mid = `${'a/'.repeat(126)}.x/${'a/'.repeat(125)}b`;
+  const q4 = ['**/b', '**/a/**/b', '**/a/**/a/**/b', '**/a/**/a/**/a/**/b', `${'**/a/'.repeat(8)}**/b`, '**/?/**/?/**/?', '**/*/**/*/**/*', '**/a/**/*a*/**/*', '**/{a,?}/**/a/**/b'];
+  const cases: [string, string, boolean | null][] = [ // glob, path, whether it matches (null: not asserted)
+    ...[2, 3, 4, 5, 6, 24].map((k): [string, string, boolean] => [`${'**/a/'.repeat(k)}**/c`, short, false]), // q1; 24 is the most that fit in 128 characters
+    [`${'**/a/'.repeat(20)}**/c`, short, false], [`${'**/*a*/'.repeat(14)}**/c`, short, false], [`${'**/*a*/'.repeat(14)}**/c`, `${'aa/'.repeat(170)}b`, false], // q2
+    [`${'**/?/'.repeat(20)}**/c`, short, false], [`${'**/a/**/b/'.repeat(10)}**/c`, `${'a/b/'.repeat(127)}b`, false], [`${'**/*/'.repeat(20)}c`, short, false],
+    [`**/*${'a'.repeat(60)}*/**`, `${`${'a'.repeat(59)}b`.repeat(4)}/x`, false], [`**/*${'a?'.repeat(30)}*/**`, `${'a'.repeat(255)}/x`, true],
+    ['**/[a-zA-Z0-9_.-][a-zA-Z0-9_.-][a-zA-Z0-9_.-]*[!x][!y]*/**', `${'a'.repeat(255)}/x`, true],
+    ...[2, 3, 4, 5].flatMap((k) => [60, 120, 250].map((d): [string, string, boolean] => [`${'**/a/'.repeat(k)}**/b`, dotted(d), true])), // q3: a dot segment no longer stops **
+    ...q4.flatMap((g) => [dotted(252), mid, `${'a/'.repeat(252)}xx/b`].map((p): [string, string, null] => [g, p, null])), // q4
+    ...[4, 5, 8, 24].map((k): [string, string, boolean] => [`${'**/a/'.repeat(k)}**/b`, mid, true]), // q5
+    ['**/*{A,B}*/**/*{E,F}*/**/*{I,J}*/**/*{K,L}*/**/*.SQL', `${'AEIK/'.repeat(50)}.x/${'AEIK/'.repeat(50)}a.SQL`, true], // q10
+  ];
+  const timed = (r: RepoFile, file: DiffFile) => { const t = performance.now(); const c = classify([file], r, false); return { c, ms: performance.now() - t }; };
+  for (const [g, path, hit] of cases) {
+    const r = parseRepoFile(withMigrations(g)); // every probe glob is accepted
+    for (const file of [f(path), moved(`${path}Z`, path)]) {
+      const { c, ms } = timed(r, file);
+      assert.ok(ms <= 50, `${ms.toFixed(1)} ms: ${g} on ${path.length} characters`); // matchesGlob took 2.7 s, 63 s and over 180 s on some
+      if (hit !== null) assert.equal(c.irreversible.includes('migration'), hit, `${g} on ${path.slice(0, 40)}`);
+    }
+  }
+  const late = (end: string) => `${'a/'.repeat(252)}.x/${end}`; // q6 and q7: 64 such globs in one repo file
+  for (const glob of [(i: number) => `**/a/**/[!${String.fromCharCode(0x4e00 + i)}]/**/?`, (i: number) => `**/a/[!${String.fromCharCode(0x4e00 + i)}]/**/?`]) {
+    const r = repoFile(glob);
+    for (const file of [f(late('b')), moved(late('C').toUpperCase(), late('b'))]) {
+      const { c, ms } = timed(r, file);
+      assert.ok(ms <= 50, `${ms.toFixed(1)} ms: ${glob(0)}`); assert.ok(c.irreversible.includes('migration'), glob(0)); // each glob takes the path now
+    }
+  }
+});
+
+test('the matcher follows minimatch where a glob can say it: ** at the end takes a segment, a brace group with no comma or after $ is text', () => {
+  assert.equal(matches('a', ['a/**']), false); assert.equal(matches('a/b', ['a/**']), true); assert.equal(matches('b', ['**/b']), true); assert.equal(matches('a/b', ['a/**/b']), true);
+  assert.equal(matches('a', ['**']), true); assert.equal(matches('ab', ['a**']), true); assert.equal(matches('a/b', ['*']), false);
+  assert.equal(matches('{a}/x', ['{a}/x']), true); assert.equal(matches('a/x', ['{a}/x']), false);
+  assert.equal(matches('x${a,b}', ['x${a,b}']), true); assert.equal(matches('x$a', ['x${a,b}']), false); assert.equal(matches('xa', ['x{a,b}']), true);
+  assert.equal(matches('a-', ['[a-]?']), true); assert.equal(matches('-', ['[-a]']), true); assert.equal(matches('b', ['[z-a]']), false); assert.equal(matches('b', ['[!a]']), true);
+  assert.equal(matches('x', ['[!]']), false); assert.equal(matches('ab', ['?']), false); assert.equal(matches('docs/ab.md', ['docs/?.md']), false); // as minimatch
+  assert.equal(matches('.env', ['*']), true); assert.equal(matches('a/.x/b', ['a/**/b']), true); assert.equal(matches('.x', ['?x']), true); // dots: more, never less
+  for (const g of ['{a}/x', 'x${a,b}']) parseRepoFile(withMigrations(g)); // both stand in a repo file, as text
+});
+
+// Globs and paths from the tests in this file, for the equivalence table.
+const TABLE_GLOBS = ['{src,lib}/**/*.{test,spec}.{ts,js}', '{a,b}/{c,d}/{e,f}/{g,h}', `{${'abcdefghijklmnop'.split('').join(',')}}/**`, '*.test.*', '**/x/**', 'a..b/c',
+  'src/(a)', 'docs/[a-z]?.md', '{a,b}/x', 'docs/{intro,guide?}.md', 'a{,.local}', '[!.]x/**', 'src/[a-z_]*.ts', '**', '**/a**', '*,x', 'a(b)/**', '#x', '!x', 'src/Auth/**',
+  'migrations/*{.sql,.js}', 'config/app{.json,.yml}', 'migrations/**', 'src/auth/*{.ts,.js}', '.env{,.local}', 'config/secrets{.json,.yml}', 'db/schema{.sql,.rb}',
+  'src/[.]env', 'src/\\.env', 'src/@(.env|x)', '{.github,ci}/**', 'db/*.sql', '**/migrations/**', 'src/auth/**/*.{ts,js}', 'src/auth/**/*@(.ts|.js)', '*.md', 'docs/?.md',
+  'migrations/auth/**', '**/auth/**', 'deps/**', 'test/**', 'web/**', 'docs/**', 'package.json', 'package-lock.json', 'src/auth/**',
+  '**/*{A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P}*/**/*.A*/**/.B*/**/*.SQL', '**/*{A,B}*/**/*{E,F}*/**/*{I,J}*/**/*{K,L}*/**/*.SQL', '{a}/x', 'x${a,b}'];
+const TABLE_PATHS = ['Migrations/0042.sql', 'MIGRATIONS/0042.SQL', './migrations/0042.sql', 'src/../migrations/0042.sql', 'migrations/../src/a.ts', '/migrations/0042.sql',
+  'migrations//0042.sql', 'migrations\\0042.sql', 'migrations/.0042.sql', 'migrations/.hidden/0042.sql', 'SRC/Auth/login.ts', 'src/auth/.htaccess', '.Dulystaff/Repo.yaml',
+  './.dulystaff/repo.yaml', 'x/../.dulystaff/repo.yaml', 'migrations/0042.sql', 'migrations/0042.js', 'src/auth/login.ts', '.env.local', '.env', 'config/secrets.json',
+  'db/schema.sql', 'src/.env', 'src/x', '.github/workflows/x.yml', 'ci/a.yml', 'db/x.sql', 'a/.b/migrations/x.sql', 'src/auth/a/b.js', 'README.md', 'src/auth/login.rb',
+  'docs/İ.md', 'test/fixtures/.dulystaff/repo.yaml', 'docs/repo.yaml', 'src/migrations/0042.sql', 'db/0042_migrations.sql', 'src/auth.ts', 'docs/src/auth/login.md',
+  'docs/github/ci.md', 'src/keyboard.ts', 'src/env.ts', 'src/components/charts/Bar.tsx', 'web/charts/line.ts', 'deploy/helm/api/templates/_helpers.tpl',
+  'ops/charts/web/templates/secret.yaml', 'deploy/helm/api/values.prod.yaml', 'Charts/api/templates/x.yaml', 'deploy/kustomize/base/deployment.yaml', 'helmfile.yaml',
+  'src/helm/icon.svg', 'docs/a.md', 'package.json', 'package-lock.json', 'src/a.ts', 'Docs/a.md', 'README.MD', './docs/a.md', 'docs/../src/a.ts', 'docs/./a.md', 'docs//a.md',
+  'PACKAGE.json', 'src/auth', 'migrations', '.github', 'test/a.test.ts', 'web/app.css', 'Config/App.TOML', 'docs/secrets.md', 'docs/a/b.md', 'src/a.md', '{a}/x', 'x${a,b}', 'x$a'];
+
+test('the matcher agrees with path.matchesGlob on every repo-file glob and path in these tests, except where it matches more: dots, and paths GitHub never lists', () => {
+  // path.matchesGlob as on Linux, on any platform: on macOS it ignores case in wildcard segments, so A to Z become caseless symbols first
+  const caseless = (s: string) => s.replace(/[A-Z]/g, (c) => String.fromCharCode(0x2460 + c.charCodeAt(0) - 65));
+  const was = (p: string, g: string) => posix.matchesGlob(caseless(p), caseless(g));
+  const listed = (p: string) => !/(^|\/)\.{0,2}(\/|$)/.test(p); // a path git can store, as GitHub lists it
+  const dotted = (p: string) => /(^|\/)\./.test(p); // a segment that starts with a dot, which minimatch's wildcards skip
+  const accepted = (g: string) => { try { parseRepoFile(withMigrations(g)); return true; } catch { return false; } };
+  const globs = [...new Set([...Object.values(BUILT_IN_IRREVERSIBLE).flat(), ...Object.values(rf.paths).flat(), ...TABLE_GLOBS])].filter(accepted);
+  const paths = [...new Set([...Object.values(SAMPLES), ...TABLE_PATHS])];
+  const more: string[] = []; let same = 0;
+  for (const g of globs) {
+    for (const p of paths) {
+      const before = was(p, g), now = matches(p, [g]);
+      if (before === now) { same += 1; continue; }
+      if (now) { more.push(`${p} ~ ${g}`); assert.ok(!listed(p) || dotted(p), `${p} ~ ${g}: more, on a path with no dot segment`); continue; }
+      // less: only for a path GitHub never lists, which minimatch rewrote first; the irreversible set still takes it, through its resolved spelling
+      assert.ok(!listed(p), `${p} ~ ${g}: the strict match takes less`);
+      assert.ok(classify([f(p)], only('migrations', g), false).irreversible.includes('migration'), `${p} ~ ${g}: the irreversible set takes less`);
+    }
+  }
+  assert.ok(globs.length >= 150 && paths.length >= 170 && same > 25_000, `${globs.length} globs, ${paths.length} paths, ${same} the same`);
+  assert.ok(more.length > 0);
 });
 
 // --- matching ---
@@ -208,8 +297,21 @@ test('the kind fails safe: no files, a rename from outside, or a path the strict
   assert.equal(classify([], rf, false).kind, 'behaviour'); // never "docs" because nothing failed to match
   assert.equal(classify([moved('src/a.ts', 'docs/a.md')], rf, false).kind, 'behaviour');
   assert.equal(classify([moved('src/a.ts', 'package.json')], rf, false).kind, 'behaviour');
-  // (a wildcard segment ignores case on macOS, where matchesGlob passes nocase for magic segments, so README.MD is not a case here)
-  for (const p of ['Docs/a.md', './docs/a.md', 'docs/../src/a.ts', 'PACKAGE.json']) assert.equal(classify([f(p)], rf, false).kind, 'behaviour', p);
+  // case counts the same on every platform, since the matcher is our own (path.matchesGlob ignored case in wildcard segments on macOS);
+  // a path git cannot store (an empty, . or .. segment) is never a docs or dependency change
+  for (const p of ['Docs/a.md', 'README.MD', './docs/a.md', 'docs/../src/a.ts', 'docs/./a.md', 'docs//a.md', 'PACKAGE.json', './package.json']) {
+    assert.equal(classify([f(p)], rf, false).kind, 'behaviour', p);
+  }
+  assert.equal(matches('README.MD', ['*.md']), false); assert.equal(matches('README.md', ['*.md']), true);
+});
+
+test('with refactor true, no files, a file too long to check or a file left unchecked is still a behaviour change', () => {
+  assert.equal(classify([], rf, true).kind, 'behaviour');
+  assert.equal(classify([f(`src/${'a'.repeat(DIFF_SEGMENT_MAX_CHARS + 1)}.ts`)], rf, true).kind, 'behaviour');
+  assert.equal(classify([f(`src/${QA.repeat(128)}.ts`)], rf, true).kind, 'behaviour'); // too long only in NFC
+  let t = -400; const jumps = { now: () => (t += 400) };
+  assert.equal(classify([f('src/a.ts'), f('src/b.ts'), f('src/c.ts')], rf, true, jumps).kind, 'behaviour');
+  assert.equal(classify([f('src/a.ts'), f('src/b.ts'), f('src/c.ts')], rf, true, { now: () => 0 }).kind, 'refactor');
 });
 
 // --- the irreversible set and the risk ---
@@ -408,8 +510,8 @@ test('a name NFC makes longer, before a protected folder, is matched in full wit
 });
 
 test('no path form and glob pair is matched twice in one classify call', (t) => {
-  const real = posix.matchesGlob; const seen = new Map<string, number>();
-  t.mock.method(posix, 'matchesGlob', (p: string, g: string) => { const k = JSON.stringify([p, g]); seen.set(k, (seen.get(k) ?? 0) + 1); return real(p, g); });
+  const real = globMatcher.match; const seen = new Map<string, number>();
+  t.mock.method(globMatcher, 'match', (p: string, g: string, c?: Parameters<typeof real>[2]) => { const k = JSON.stringify([p, g]); seen.set(k, (seen.get(k) ?? 0) + 1); return real(p, g, c); });
   const both: RepoFile = { ...rf, paths: { ...rf.paths, ui: ['test/**', 'web/**'], docs: ['docs/**', '*.md', 'package.json'] } }; // one glob under two keys
   classify([moved('test/a.test.ts', 'Old/A.test.ts'), f('package.json'), f('package.json', 'removed'), f('test/b.test.ts', 'removed'), moved('docs/A.md', 'docs/a.md')],
     both, false, { now: () => 0 });
@@ -437,8 +539,8 @@ test('paths and globs are compared in one Unicode form (NFC)', () => {
   assert.ok(classify([f(`${nfc.toUpperCase()}/x.ts`)], only('auth', `${nfd}/**`), false).irreversible.includes('permissions_and_auth_settings'));
 });
 
-test('built-in irreversible paths apply whatever the repo file says, and each glob in the list is needed', () => {
-  const samples: Record<string, string> = {
+// One path per built-in glob, which that glob alone takes in its list (the equivalence table below uses them too).
+const SAMPLES: Record<string, string> = {
     '.dulystaff/**': '.dulystaff/notes.md',
     '.github/**': '.github/workflows/ci.yml', '**/Dockerfile': 'services/api/Dockerfile', '**/Dockerfile.*': 'Dockerfile.prod',
     '**/docker-compose*': 'docker-compose.override.yml', '**/compose.yaml': 'compose.yaml', '**/compose.yml': 'deploy/compose.yml', '**/*.tf': 'infra/main.tf',
@@ -467,7 +569,15 @@ test('built-in irreversible paths apply whatever the repo file says, and each gl
     '**/.env*': '.env.production', '**/*.pem': 'certs/server.pem', '**/*.key': 'certs/server.key', '**/*.p12': 'signing/app.p12', '**/*.pfx': 'signing/app.pfx',
     '**/id_rsa*': 'keys/id_rsa.pub', '**/id_ed25519*': 'id_ed25519', '**/*credentials*': 'gcp-credentials.json', '**/*credentials*/**': 'aws_credentials/config',
     '**/*secret*': 'config/client_secret.json', '**/*secret*/**': 'secrets/app.json',
-  };
+    '**/serverless.ts': 'serverless.ts', '**/serverless.json': 'api/serverless.json', '**/serverless.js': 'serverless.js', '**/cloudbuild.yml': 'cloudbuild.yml', // round 5
+    '**/cloudbuild.json': 'deploy/cloudbuild.json', '**/skaffold.yml': 'skaffold.yml', '**/Pulumi.yaml': 'infra/Pulumi.yaml', '**/Pulumi.*.yaml': 'infra/Pulumi.prod.yaml',
+    '**/buildspec.yml': 'buildspec.yml', '**/appspec.yml': 'appspec.yml', '**/amplify.yml': 'amplify.yml', '**/cdk.json': 'infra/cdk.json', '**/heroku.yml': 'heroku.yml',
+    '**/apprunner.yaml': 'apprunner.yaml',
+};
+
+test('built-in irreversible paths apply whatever the repo file says, and each glob in the list is needed', () => {
+  const samples = SAMPLES;
+  assert.deepEqual(classify([f('app.yaml')], bare, false).irreversible, []); // too generic a name to protect
   const all = Object.entries(BUILT_IN_IRREVERSIBLE).flatMap(([which, globs]) => globs.map((g) => [g, which as Irreversible, globs] as const));
   assert.deepEqual(Object.keys(samples).sort(), all.map(([g]) => g).sort()); // a glob added to the list needs a sample here
   for (const [g, which, globs] of all) {

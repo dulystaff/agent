@@ -27,8 +27,10 @@ export const BUILT_IN_IRREVERSIBLE: Record<'repo_file' | 'permissions_and_auth_s
     '**/Dockerfile', '**/Dockerfile.*', '**/Dockerfile-*', '**/*.Dockerfile', '**/Containerfile', '**/docker-compose*', '**/compose.yaml', '**/compose.yml', // containers
     '**/*.tf', '**/*.tf.json', '**/*.tfvars', '**/terragrunt.hcl', // Terraform
     '**/fly.toml', '**/vercel.json', '**/netlify.toml', '**/wrangler.toml', '**/serverless.yml', '**/serverless.yaml', '**/Procfile', '**/render.yaml', // hosting
-    '**/railway.json', '**/railway.toml', '**/firebase.json',
-    '**/k8s/**', '**/kubernetes/**', '**/skaffold.yaml', '**/kustomization.yaml', '**/kustomization.yml', '**/Kustomization', // Kubernetes
+    '**/railway.json', '**/railway.toml', '**/firebase.json', '**/heroku.yml', '**/apprunner.yaml', '**/amplify.yml',
+    '**/serverless.ts', '**/serverless.json', '**/serverless.js', '**/cloudbuild.yml', '**/cloudbuild.json', // more hosting and build
+    '**/Pulumi.yaml', '**/Pulumi.*.yaml', '**/cdk.json', '**/buildspec.yml', '**/appspec.yml', // Pulumi, AWS CDK, CodeBuild and CodeDeploy (not app.yaml: too generic)
+    '**/k8s/**', '**/kubernetes/**', '**/skaffold.yaml', '**/skaffold.yml', '**/kustomization.yaml', '**/kustomization.yml', '**/Kustomization', // Kubernetes
     // Helm: any helm or werf .helm folder, a chart's own files and folders, and charts/ at the root; a UI folder named charts elsewhere
     // is not Helm. diffFiles also marks each file under a folder whose tree holds a Chart.yaml, wherever it sits.
     '**/helm/**', '**/.helm/**', '**/Chart.yaml', '**/Chart.lock', '**/values.yaml', '**/values-*.yaml', 'charts/**',
@@ -69,24 +71,24 @@ function expansions(g: string): number {
   }
   return total;
 }
-// The patterns a glob's braces expand to. The grammar below has no nested braces.
-const expand = (g: string): string[] => g.split(/(\{[^{}]*\})/).reduce<string[]>((out, part, i) => {
-  const alts = i % 2 === 1 ? part.slice(1, -1).split(',') : [part];
+// The patterns a glob's braces expand to, as brace expansion does it: a group with no comma, or right after $, stays text. The
+// grammar below has no nested braces.
+const expand = (g: string): string[] => g.split(/(\{[^{}]*\})/).reduce<string[]>((out, part, i, all) => {
+  const alts = i % 2 === 1 && part.includes(',') && !all[i - 1]!.endsWith('$') ? part.slice(1, -1).split(',') : [part];
   return out.flatMap((o) => alts.map((a) => o + a));
 }, ['']);
 
-// The glob grammar of a repo file. Every glob is matched against every path of a PR, and the PR picks the paths, so the grammar
-// bounds what one match costs: each segment is one regular expression with at most two stars (at worst the square of a 255-character
-// name), and minimatch walks ** segments without going back into an earlier one. Anything else is refused, naming the rule.
+// The glob grammar of a repo file. A glob outside it is refused, naming the rule; a glob inside it means the same to the matcher
+// below as to path.matchesGlob, except that wildcards take a leading dot.
 //   glob    = segment *("/" segment)        from the repo root: no leading /, and no empty, . or .. segment (GitHub lists none)
 //   segment = "**" | 1*part                 at most REPO_GLOB_MAX_STARS "*" in a segment, counted after the braces expand
 //   part    = literal | "?" | "*" | class | braces
-//   class   = "[" 1*(char | char "-" char) "]"     closed in its segment; no "[" inside (no nesting, no [:alpha:]); ! or ^ first negates
-//   braces  = "{" alt *("," alt) "}"        closed in its segment; an alternative is text and "?" only: no "/", "*", class or braces
-//   literal = any character but \ * ? [ ] { }      (matchesGlob reads \ as a /; "(" after @ ? * + ! would start an extglob)
+//   class   = "[" ["!" | "^"] 1*(char | char "-" char) "]"   closed in its segment; no "[", "{" or "}" inside
+//   braces  = "{" alt *("," alt) "}"        closed in its segment; an alternative is text and "?" only: no "/", "*", class or braces;
+//                                           a group with no comma, or right after $, is text, as brace expansion leaves it
+//   literal = any character but \ * ? [ ] { }      ("(" right after @ ? * + ! is refused too: it would be an extglob)
 // The caps: REPO_GLOB_MAX_CHARS characters, REPO_GLOB_MAX_BRACES groups, REPO_GLOB_MAX_EXPANSIONS patterns, and REPO_FILE_MAX_PATTERNS
-// for the whole file. A brace range (..) is refused, since brace expansion would count it out (one took 25.7 s for one file), and so
-// is an extglob (@(a|a) 21 times took about 29 s for 299 files).
+// for the whole file. A brace range (..) is refused: brace expansion would count it out, and the matcher does not.
 function segmentProblem(s: string): string | null {
   if (s === '**') return null;
   if (s === '') return 'has an empty segment (// or a / at the end), which no path GitHub lists has';
@@ -97,7 +99,7 @@ function segmentProblem(s: string): string | null {
     const end = s.indexOf(c === '[' ? ']' : '}', i + 1);
     if (end < 0) return c === '[' ? 'has a [ with no ] to close it in its segment' : 'has a { with no } to close it in its segment: a brace alternative may not hold a /';
     const body = s.slice(i + 1, end);
-    if (c === '[' && (body === '' || body.includes('['))) return 'has a class [...] that is empty or holds a [: a class lists characters and ranges, with no nesting';
+    if (c === '[' && (/^[!^]?$/.test(body) || /[[{}]/.test(body))) return 'has a class [...] that is empty or holds [, { or }: a class lists characters and ranges, with no nesting';
     if (c === '{' && /[*[\]{]/.test(body)) return 'has a brace alternative holding *, a class or braces: an alternative is only text and ?';
     i = end;
   }
@@ -106,9 +108,9 @@ function segmentProblem(s: string): string | null {
 function globProblem(g: string): string | null {
   if (g === '' || g.startsWith('/') || g.split('/').some((s) => s === '.' || s === '..')) return 'is not a glob from the repo root';
   if (g.length > REPO_GLOB_MAX_CHARS) return `is longer than ${REPO_GLOB_MAX_CHARS} characters`;
-  if (g.includes('\\')) return 'has a backslash, which matching reads as a /: write / instead';
+  if (g.includes('\\')) return 'has a backslash: write / between folders';
   if (/\{[^}]*\.\./.test(g)) return 'has a range (..) in braces, which can expand to any number of patterns';
-  if (/[@?*+!]\(/.test(g)) return 'has an extglob, @( ), ?( ), *( ), +( ) or !( ), which can take exponential time on a crafted file name';
+  if (/[@?*+!]\(/.test(g)) return 'has an extglob, @( ), ?( ), *( ), +( ) or !( ), which the matcher does not take';
   for (const s of g.split('/')) { const why = segmentProblem(s); if (why !== null) return why; }
   if (count(g, /\{/g) > REPO_GLOB_MAX_BRACES) return `has more than ${REPO_GLOB_MAX_BRACES} brace groups`;
   if (expansions(g) > REPO_GLOB_MAX_EXPANSIONS) return `expands to more than ${REPO_GLOB_MAX_EXPANSIONS} patterns`;
@@ -240,31 +242,110 @@ const nfc = (s: string) => s.normalize('NFC');
 const tooLong = (p: string) => p.length > DIFF_PATH_MAX_CHARS || p.split('/').some((s) => s.length > DIFF_SEGMENT_MAX_CHARS);
 const cut = (p: string) => p.split('/').map((s) => s.slice(0, DIFF_SEGMENT_MAX_CHARS)).join('/').slice(0, DIFF_PATH_MAX_CHARS);
 
-// One matchesGlob per pair of path form and glob in a classify call: a rename, the strict match inside the wide one, the kind's own
-// checks and a glob listed under two keys would otherwise ask for the same pair again.
-type Memo = Map<string, Map<string, boolean>>;
+// The glob matcher, our own in place of path.matchesGlob, so one match costs a bounded time whatever the PR names its files (Node's
+// minimatch backtracks through every placement of ** once a section stops at a dot segment: 63 s for one file with six **).
+// Dynamic programming, never backtracking. Braces expand first (at most REPO_GLOB_MAX_EXPANSIONS patterns). A pattern and a path are
+// lists of segments: `**` takes zero or more whole segments (one or more at the end, as in minimatch, so `a/**` does not take `a`);
+// any other segment takes one path segment, through a table over its tokens (a literal, `?`, `*` or a class) and that segment's
+// characters. One pattern costs at most (pattern segments + 1) x (path segments + 1) cells plus, for each segment cell, tokens x
+// characters: at the caps under 128 x 512 + 65 x 257, about 82,000 steps (a lower-cased spelling can be up to twice as long). No case
+// is exponential. Unlike minimatch, `*`, `?` and `**` take a leading dot like any other character: that matches more, never less,
+// which fails safe for the irreversible set. Case counts the same on every platform, as the matcher does not ask the platform
+// (path.matchesGlob ignored case in wildcard segments on macOS); the wide match adds the lower-case spellings itself.
+type Token = null | ((ch: string) => boolean); // null is `*`
+type Segment = string | Token[]; // `**`, a literal segment, or tokens
+function classOf(body: string): (ch: string) => boolean {
+  const not = body[0] === '!' || body[0] === '^'; const b = not ? body.slice(1) : body;
+  const has = (ch: string) => {
+    for (let i = 0; i < b.length; i++) {
+      if (b[i + 1] === '-' && i + 2 < b.length) { if (b[i]! <= ch && ch <= b[i + 2]!) return true; i += 2; } else if (b[i] === ch) return true;
+    }
+    return false;
+  };
+  return not ? (ch) => b !== '' && !has(ch) : has;
+}
+function segmentOf(s: string): Segment {
+  if (s === '**' || !/[*?[]/.test(s)) return s;
+  const tokens: Token[] = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!; const end = c === '[' ? s.indexOf(']', i + 2) : -1; // a ] first in a class is one of its characters
+    if (c === '*') { if (tokens.at(-1) !== null) tokens.push(null); } else if (c === '?') tokens.push(() => true);
+    else if (end > 0) { tokens.push(classOf(s.slice(i + 1, end))); i = end; } else tokens.push((ch) => ch === c);
+  }
+  return tokens;
+}
+function segmentHit(tokens: Token[], s: string): boolean {
+  if (!tokens.includes(null)) return tokens.length === s.length && tokens.every((t, k) => t !== null && t(s[k]!)); // no star: one character each
+  let row = new Uint8Array(s.length + 1); row[0] = 1; // row[k]: the tokens so far take the first k characters
+  for (const t of tokens) {
+    const next = new Uint8Array(s.length + 1); let any = 0;
+    if (t === null) for (let k = 0; k <= s.length; k++) { any |= row[k]!; next[k] = any; }
+    else for (let k = 0; k < s.length; k++) if (row[k] && t(s[k]!)) { next[k + 1] = 1; any = 1; }
+    if (!any) return false;
+    row = next;
+  }
+  return row[s.length] === 1;
+}
+function patternHit(segments: Segment[], parts: string[], seen: Memo['segmentHits']): boolean {
+  const fixed = segments.filter((s) => s !== '**').length + (segments.at(-1) === '**' ? 1 : 0); // each takes one path segment, a final ** one or more
+  if (segments.includes('**') ? fixed > parts.length : fixed !== parts.length) return false;
+  let reach = new Uint8Array(parts.length + 1); reach[0] = 1; // reach[j]: the segments so far take the first j path segments
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!; const next = new Uint8Array(parts.length + 1); let any = 0;
+    if (seg === '**') {
+      const last = i === segments.length - 1;
+      for (let j = 0; j <= parts.length; j++) { const before = any; any |= reach[j]!; next[j] = last ? before : any; }
+    } else {
+      for (let j = 0; j < parts.length; j++) if (reach[j] && (typeof seg === 'string' ? seg === parts[j] : once(seen, seg, parts[j]!))) { next[j + 1] = 1; any = 1; }
+    }
+    if (!any) return false;
+    reach = next;
+  }
+  return reach[parts.length] === 1;
+}
+// A glob segment against a path segment, once per classify call: the patterns braces expand to share most of their segments.
+function once(seen: Memo['segmentHits'], seg: Token[], part: string): boolean {
+  let parts = seen.get(seg); if (parts === undefined) seen.set(seg, (parts = new Map()));
+  let hit = parts.get(part); if (hit === undefined) parts.set(part, (hit = segmentHit(seg, part)));
+  return hit;
+}
+
+// One match per pair of path form and glob in a classify call: a rename, the strict match inside the wide one, the kind's own checks
+// and a glob listed under two keys would otherwise ask for the same pair again. Each glob's patterns, and each segment, compile once.
+interface Memo {
+  hits: Map<string, Map<string, boolean>>; patterns: Map<string, Segment[][]>; segments: Map<string, Segment>; segmentHits: Map<Token[], Map<string, boolean>>;
+}
+const newMemo = (): Memo => ({ hits: new Map(), patterns: new Map(), segments: new Map(), segmentHits: new Map() });
+// An object, so a test can count the calls.
+export const globMatcher = {
+  match(path: string, glob: string, memo: Memo = newMemo()): boolean {
+    const segmentOnce = (s: string) => { let seg = memo.segments.get(s); if (seg === undefined) memo.segments.set(s, (seg = segmentOf(s))); return seg; };
+    let patterns = memo.patterns.get(glob);
+    if (patterns === undefined) memo.patterns.set(glob, (patterns = expand(glob).map((p) => p.split('/').map(segmentOnce))));
+    const parts = path.split('/');
+    return patterns.some((segments) => patternHit(segments, parts, memo.segmentHits));
+  },
+};
 function globHit(memo: Memo, form: string, glob: string): boolean {
-  let forms = memo.get(glob); if (forms === undefined) memo.set(glob, (forms = new Map()));
-  let hit = forms.get(form); if (hit === undefined) forms.set(form, (hit = posix.matchesGlob(form, glob)));
+  let forms = memo.hits.get(glob); if (forms === undefined) memo.hits.set(glob, (forms = new Map()));
+  let hit = forms.get(form); if (hit === undefined) forms.set(form, (hit = globMatcher.match(form, glob, memo)));
   return hit;
 }
 const strictly = (memo: Memo, p: string, globs: string[]) => globs.some((g) => globHit(memo, p, g));
 
 // The strict match the kind uses: the path as GitHub lists it, case and all, in NFC. `*.md` matches only the top level.
-export const matches = (path: string, globs: string[]): boolean => strictly(new Map(), cut(nfc(path)), globs.map(nfc));
+export const matches = (path: string, globs: string[]): boolean => strictly(newMemo(), cut(nfc(path)), globs.map(nfc));
 
 // The wide match the irreversible set and the risk use, for a path and globs already in NFC. It always covers the strict match, and
-// adds every spelling that could be the protected path: any case, \ as a separator, . and .. resolved (and not), dot files (which a
-// glob's * skips), and the path as a folder, so a submodule or a symlink standing where a protected folder goes counts. Matching more
-// only asks the owner more often. The folder needs only the resolved spellings.
-const DOT = '\u0001'; // stands in for a dot that starts a segment, in the path and the glob alike
-const undot = (s: string) => s.replace(/(^|[/{,])\./g, `$1${DOT}`);
+// adds every spelling that could be the protected path: any case, \ as a separator, . and .. resolved (and not), and the path as a
+// folder, so a submodule or a symlink standing where a protected folder goes counts. A dot file needs no spelling of its own, since the
+// matcher's wildcards take a leading dot. Matching more only asks the owner more often.
 function touches(memo: Memo, p: string, globs: string[]): boolean {
   if (strictly(memo, p, globs)) return true;
   const l = p.toLowerCase().replaceAll('\\', '/');
   const n = posix.normalize(l).replace(/^(?:\.{1,2}\/|\/)+/, '');
-  const forms = [...new Set([l, undot(l), n, undot(n), `${n}/x`, `${undot(n)}/x`])];
-  return globs.some((g) => { const lower = g.toLowerCase(); return [...new Set([lower, undot(lower)])].some((glob) => forms.some((form) => globHit(memo, form, glob))); });
+  const forms = [...new Set([l, n, `${n}/x`])];
+  return globs.some((g) => { const lower = g.toLowerCase(); return forms.some((form) => globHit(memo, form, lower)); });
 }
 
 export type RiskField = 'migration' | 'repo_file' | 'auth' | 'dependency' | 'ui' | 'tests_changed' | 'tests_removed';
@@ -283,24 +364,26 @@ const VERB = { added: 'adds', modified: 'changes', removed: 'removes', renamed: 
 // A file's paths: its path and, for a rename, its old path. A rule that reaches either reaches the file.
 const pathsOf = (f: DiffFile) => (f.previousPath === null ? [f.path] : [f.path, f.previousPath]);
 
-// kind: docs when every path matches paths.docs, dependency when every path matches the manifests or lockfiles, refactor when the plan
-// says so, and behaviour otherwise (and for no files at all, or any file too long to check or left unchecked). why: one line per
-// irreversible file. The budget is checked between files: once CLASSIFY_BUDGET_MS is spent, each file left counts as irreversible.
+// kind: behaviour for no files at all, or any file too long to check or left unchecked, whatever the plan says. Otherwise docs when
+// every path matches paths.docs, dependency when every path matches the manifests or lockfiles (a path git cannot store, with an empty,
+// . or .. segment, matches neither), refactor when the plan says so, and behaviour otherwise. why: one line per irreversible file.
+// The budget is checked between files: once CLASSIFY_BUDGET_MS is spent, each file left counts as irreversible.
 export function classify(files: DiffFile[], rf: RepoFile, refactor: boolean, clock: Clock = { now: () => performance.now() }): Classification {
-  const start = clock.now(); const memo: Memo = new Map();
+  const start = clock.now(); const memo = newMemo();
   const norm = (globs: string[]) => globs.map(nfc);
   const docsGlobs = norm(rf.paths.docs); const deps = norm([...rf.paths.manifests, ...rf.paths.lockfiles]); const ui = norm(rf.paths.ui); const tests = norm(rf.paths.tests);
   const globsOf: Record<Exclude<Irreversible, 'links_and_submodules' | 'path_unreadable' | 'unchecked'>, string[]> = { // the built-ins are ASCII, so NFC already
     ...BUILT_IN_IRREVERSIBLE, migration: norm(rf.paths.migrations), permissions_and_auth_settings: norm([...rf.paths.auth, ...BUILT_IN_IRREVERSIBLE.permissions_and_auth_settings]),
   };
-  let docs = files.length > 0; let dependency = files.length > 0;
+  let docs = true; let dependency = true; let whole = files.length > 0; // whole: some files, each read in full and checked
   const risk = new Set<RiskField>(); const irreversible = new Set<Irreversible>(); const testsRemoved: string[] = []; const why: string[] = [];
   for (const f of files) {
     const line = f.status === 'renamed' && f.previousPath !== null ? `moves ${f.previousPath} to ${f.path}` : `${VERB[f.status]} ${f.path}`;
-    if (clock.now() - start > CLASSIFY_BUDGET_MS) { docs = false; dependency = false; irreversible.add('unchecked'); why.push(`${line}: ${REASON.unchecked}`); continue; }
+    if (clock.now() - start > CLASSIFY_BUDGET_MS) { whole = false; irreversible.add('unchecked'); why.push(`${line}: ${REASON.unchecked}`); continue; }
     const normal = pathsOf(f).map(nfc); const unreadable = normal.some(tooLong); const paths = normal.map(cut);
-    docs &&= !unreadable && paths.every((p) => strictly(memo, p, docsGlobs));
-    dependency &&= !unreadable && paths.every((p) => strictly(memo, p, deps));
+    whole &&= !unreadable;
+    docs &&= paths.every((p) => pathOk(p) && strictly(memo, p, docsGlobs));
+    dependency &&= paths.every((p) => pathOk(p) && strictly(memo, p, deps));
     const hit = (globs: string[]) => paths.some((p) => touches(memo, p, globs));
     const on = IRREVERSIBLE.filter((i) => (i === 'links_and_submodules' ? f.link : i === 'path_unreadable' ? unreadable : i === 'unchecked' ? false
       : i === 'ci_and_deploy' ? f.chart || hit(globsOf[i]) : hit(globsOf[i])));
@@ -314,6 +397,6 @@ export function classify(files: DiffFile[], rf: RepoFile, refactor: boolean, clo
     if (on.length > 0) why.push(`${line}: ${on.map((i) => REASON[i]).join('; ')}`);
   }
   if (testsRemoved.length > 0) risk.add('tests_removed');
-  const kind: ChangeKind = docs ? 'docs' : dependency ? 'dependency' : refactor ? 'refactor' : 'behaviour';
+  const kind: ChangeKind = !whole ? 'behaviour' : docs ? 'docs' : dependency ? 'dependency' : refactor ? 'refactor' : 'behaviour';
   return { kind, risk: RISKS.filter((r) => risk.has(r)), irreversible: IRREVERSIBLE.filter((i) => irreversible.has(i)), ui: risk.has('ui'), testsRemoved, why };
 }
