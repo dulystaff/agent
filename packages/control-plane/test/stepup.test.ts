@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import type { WebAuthnJSON } from '@dulystaff/contract';
 import { CHALLENGE_MS } from '../src/constants.ts';
+import { createControl } from '../src/control.ts';
 import type { OpenInput } from '../src/decisions.ts';
-import { NotFoundError, ProofError, StaleError } from '../src/errors.ts';
+import { HttpError, NotFoundError, ProofError, StaleError } from '../src/errors.ts';
 import { ORIGIN, passkeyWorld, RP_ID, softAuthenticator, type Tamper } from './helpers/authenticator.ts';
 import { question, release } from './helpers/db.ts';
 
@@ -147,29 +148,33 @@ for (const [what, tamper] of refusals) {
 
 test('a revoked passkey is refused before GitHub is asked: no approval, no session, and the card keeps its nonce', async () => {
   const tablet = softAuthenticator({ origin: ORIGIN, rpId: RP_ID });
-  await w.addWithLink(tablet, "Alex's tablet");
+  await w.addWithLink(tablet, "Alex's tablet"); // its add and the setup link's own entry: 2 more receipts
+  const tabletSession = (await w.sessions.signIn({ response: tablet.sign(await w.sessions.signInOptions()) })).sessionId;
   w.db.prepare('UPDATE passkeys SET revoked_at = ? WHERE id = ?').run(new Date(w.clock.now()).toISOString(), w.phone.id);
-  const opts = await w.step.challenge(id, w.sid);
+  const opts = await w.step.challenge(id, tabletSession);
   const nonce = w.decisions.get(id)!.nonce;
   const sessions = w.count('sessions');
   w.live.head = OTHER; // a moved head would bring the card back: it must not be reached
-  await assert.rejects(approve(id, w.auth.sign(opts)), ProofError);
+  await assert.rejects(w.step.approve(id, { response: w.auth.sign(opts) }, tabletSession), ProofError);
   await assert.rejects(signInWith({}), ProofError);
   assert.equal(w.live.reads, 0);
   assert.equal(w.decisions.get(id)!.nonce, nonce);
-  notApproved(id, 1);
+  notApproved(id, 2);
   assert.equal(w.count('sessions'), sessions, 'no session');
   w.live.head = H1;
-  await approve(id, tablet.sign(opts)); // the passkey that is still active signs the same challenge
+  await w.step.approve(id, { response: tablet.sign(opts) }, tabletSession); // the passkey that is still active signs the same challenge
   assert.equal(approvalRows(id), 1);
 });
 
 test('a passkey revoked while GitHub is asked for the head is refused', async () => {
-  const opts = await w.step.challenge(id, w.sid);
+  const tablet = softAuthenticator({ origin: ORIGIN, rpId: RP_ID });
+  await w.addWithLink(tablet, "Alex's tablet");
+  const tabletSession = (await w.sessions.signIn({ response: tablet.sign(await w.sessions.signInOptions()) })).sessionId; // stays live: only the signer is revoked
+  const opts = await w.step.challenge(id, tabletSession);
   w.live.onRead = () => { w.db.prepare('UPDATE passkeys SET revoked_at = ? WHERE id = ?').run(new Date(w.clock.now()).toISOString(), w.phone.id); };
-  await assert.rejects(approve(id, w.auth.sign(opts)), ProofError);
+  await assert.rejects(w.step.approve(id, { response: w.auth.sign(opts) }, tabletSession), ProofError);
   assert.equal(w.live.reads, 1);
-  notApproved();
+  notApproved(id, 2);
 });
 
 test('a card that changes while GitHub is asked for the head is refused: no approval for what the signer never saw', async () => {
@@ -178,6 +183,25 @@ test('a card that changes while GitHub is asked for the head is refused: no appr
   await assert.rejects(approve(id, w.auth.sign(opts)), StaleError);
   notApproved();
   assert.equal(w.decisions.get(id)!.head, OTHER);
+});
+
+test('a GitHub head read that ends after the challenge expired is refused: no approval is saved', async () => {
+  const opts = await w.step.challenge(id, w.sid);
+  w.live.onRead = () => { w.clock.advance(CHALLENGE_MS + 1); };
+  await assert.rejects(approve(id, w.auth.sign(opts)), ProofError);
+  notApproved();
+});
+
+test('Lock down while GitHub is asked for the head ends the session, so no approval is saved: 401', async () => {
+  const control = createControl({
+    db: w.db, decisions: w.decisions, ledger: w.ledger, notices: w.notices, bus: w.bus, clock: w.clock,
+    agentName: 'Otto', ownerName: 'Alex', runner: { async stopAll() {} }, pace: () => null, sessionsRunning: () => 0,
+  });
+  const opts = await w.step.challenge(id, w.sid);
+  w.live.onRead = () => { void control.lockDown(); }; // its transaction runs at once
+  await assert.rejects(approve(id, w.auth.sign(opts)), (e) => e instanceof HttpError && e.status === 401);
+  assert.equal(control.state().lockedDown, true);
+  notApproved(id, 1); // the one more entry is Lock down's
 });
 
 test("the same session's new challenge while GitHub is asked for the head voids the response in flight", async () => {

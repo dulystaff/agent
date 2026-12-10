@@ -6,7 +6,7 @@ import { CHALLENGE_MS } from './constants.ts';
 import { tx, type Db } from './db.ts';
 import { PROOF, type DecisionRow, type Decisions } from './decisions.ts';
 import { NotFoundError, ProofError, StaleError } from './errors.ts';
-import type { Passkeys } from './passkeys.ts';
+import { LIVE_SESSION, sessionEnded, type Passkeys } from './passkeys.ts';
 import type { Clock } from './ports.ts';
 
 export interface StepUp {
@@ -22,12 +22,14 @@ const bound = (nonce: string, actionHash: string) => createHash('sha256').update
 // GitHub read. Each session has its own challenge per card, so a stolen session asking for one never voids the owner's (the review's
 // S7); a session's new challenge voids only its own one before. Each works once, within CHALLENGE_MS, and only while the card's nonce
 // is the one it was made under, so a card that changed voids them all. A refused try leaves it for another. They live in memory, as
-// sign-in's do, and expired ones are dropped at the next challenge. Nothing here logs.
+// sign-in's do, and expired ones are dropped at the next challenge. The approval is saved only if, at that moment, the challenge is
+// still in time and the approving session still counts. Nothing here logs.
 export function createStepUp(deps: {
   db: Db; config: Pick<Config, 'rpId'>; decisions: Decisions; passkeys: Passkeys; clock: Clock; liveHead: (d: DecisionRow) => Promise<Sha | null>;
 }): StepUp {
   const { db, config, decisions, passkeys, clock, liveHead } = deps;
   const open = new Map<string, { nonce: string; cardNonce: string; at: number }>(); // `<card>:<session>`
+  const liveSession = db.prepare(`SELECT 1 FROM sessions s JOIN passkeys p ON p.id = s.passkey WHERE s.id = ? AND ${LIVE_SESSION}`);
   // The card, while it can still be approved. A passkey card that can no longer succeed closes first, so it is never signed for,
   // and the refusal says why (a new passkey that waited too long, say) rather than only that the card is closed.
   const openRow = (id: number): DecisionRow => {
@@ -60,8 +62,10 @@ export function createStepUp(deps: {
           throw new StaleError('the pull request has a new commit: the card is back for it');
         }
       }
-      tx(db, () => {
-        if (open.get(key) !== c) throw new ProofError('this challenge was used or replaced: try again'); // during the awaits above
+      tx(db, () => { // checked again here, for what may have changed during the awaits above (a slow GitHub read, say)
+        if (open.get(key) !== c) throw new ProofError('this challenge was used or replaced: try again');
+        if (clock.now() - c.at > CHALLENGE_MS) throw new ProofError('the challenge has expired: try again'); // decisions cannot see it: its own challenge opens below
+        if (!liveSession.get(sessionId, new Date(clock.now()).toISOString())) throw sessionEnded(); // Lock down, say
         if (decisions.get(decisionId)?.nonce !== c.cardNonce) throw new StaleError('this card has changed since the challenge: reload it');
         passkeys.recordUse(passkeyId, counter);
         // The card's challenge is opened with the nonce that was signed and used at once, so the approval keeps that nonce as evidence.

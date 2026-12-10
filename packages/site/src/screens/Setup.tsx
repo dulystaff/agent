@@ -9,13 +9,15 @@ import { passkeyLabel } from '../format';
 import { registerPasskey } from '../passkey';
 import { navigate } from '../routes';
 import { useApp } from '../store';
-import { keyCodeFailed, keyFailed, LEFT_ON_DEVICE, leftOnDevice, madeError, NAME_MAX, notDone, withDeviceCode, type Said } from './passkeyLines';
+import { keyCodeFailed, keyCodeOf, keyFailed, LEFT_ON_DEVICE, leftOnDevice, madeError, NAME_MAX, notDone, withDeviceCode, type Said } from './passkeyLines';
 
 // The contract answers a used or expired link with 422 (a failed proof), and the server may use any other refusal too.
 // The page cannot tell them from a passkey that failed its check, so the line owns up to both.
 const EXPIRED: Said = { text: 'This link has expired or has been used, or your passkey was not accepted. Run the admin command on the machine for a new link.', alert: true };
 const DOWN: Said = { text: 'The machine did not answer. Try again in a minute.', alert: true };
 const OTHER: Said = { text: 'Something went wrong. No passkey was made. Try again.', alert: true };
+// An error with a key code came after the ceremony: the device made the passkey, and a refusal (a 401 or a 403) means the server added nothing.
+const OTHER_AFTER: Said = { text: 'Something went wrong. Nothing was added. Try again.', alert: true };
 
 // A 409 on a link. The link closes any waiting add itself, so a waiting passkey never refuses it: the name is taken, or the site already
 // knows this passkey (added, or removed). The server answers inside the transaction that would use the link up, so it rolls back and
@@ -31,7 +33,7 @@ function lineFor(error: unknown): Said {
     if (error.kind === 'stale' || error.kind === 'refused') return EXPIRED;
     if (error.kind === 'down' || error.kind === 'server') return DOWN;
   }
-  return OTHER;
+  return keyCodeOf(error) ? OTHER_AFTER : OTHER;
 }
 
 export function Setup({ token }: { token: string }) {

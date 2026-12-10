@@ -222,6 +222,26 @@ it('an error nobody planned for says so in plain words, and has no dead end', as
   expect((await screen.findByRole('alert')).textContent).toBe('Something went wrong. No passkey was made. Try again.');
   expect(document.body.textContent).not.toMatch(/Today|boom/);
 });
+it.each([
+  ['signed out (401)', new ApiError('signed-out', 401)],
+  ['an Access refusal (403)', new ApiError('access', 403)],
+])('%s once the device made the passkey: the line starts with its key code, says nothing was added, and never says no passkey was made', async (_, error) => {
+  vi.mocked(registerPasskey).mockRejectedValue(after(error));
+  renderWithApp(<Setup token="tok1" />);
+  make();
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toBe(`Your device just made a passkey with key code ${DEVICE}. Something went wrong. Nothing was added. Try again.`);
+  expect(alert.textContent).not.toMatch(/No passkey was made/);
+  expect(screen.getByText(LEFT)).toBeTruthy();
+  expect(makeButton().disabled).toBe(false);
+});
+it('an error without a key code (before the ceremony) keeps the line that says no passkey was made', async () => {
+  vi.mocked(registerPasskey).mockRejectedValue(new ApiError('signed-out', 401));
+  renderWithApp(<Setup token="tok1" />);
+  make();
+  expect((await screen.findByRole('alert')).textContent).toBe('Something went wrong. No passkey was made. Try again.');
+  expect(screen.queryByText(LEFT)).toBeNull();
+});
 it('locked down: says so and that no passkey was made', async () => {
   vi.mocked(registerPasskey).mockRejectedValue(new ApiError('refused', 423));
   renderWithApp(<Setup token="tok1" />);

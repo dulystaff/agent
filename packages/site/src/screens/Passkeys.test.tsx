@@ -628,6 +628,17 @@ describe('Add', () => {
       expect(alert.textContent).not.toMatch(/No passkey was made/);
       expect(screen.getByText(LEFT)).toBeTruthy();
     });
+    it('an add from a session that ended (401, after the ceremony): the session ended, nothing was added, the device may keep the passkey, and the site looks at Today so the shell asks to sign in', async () => {
+      vi.mocked(registerPasskey).mockRejectedValueOnce(after(new ApiError('signed-out', 401)));
+      const { api } = renderWithApp(<Passkeys />);
+      await typeName('Security key');
+      const before = callsOf(api, 'today').length;
+      fireEvent.click(addButton());
+      expect((await screen.findByRole('alert')).textContent).toBe(`${MADE}You are signed out. Nothing was added.`);
+      expect(screen.getByText(LEFT)).toBeTruthy();
+      await waitFor(() => expect(callsOf(api, 'today').length).toBeGreaterThan(before));
+      expect(grabApp().startedAdd).toBeUndefined(); // nothing was started
+    });
     it('the same refusals before the ceremony (no key code on them) keep their lines', async () => {
       vi.mocked(registerPasskey).mockRejectedValueOnce(new ApiError('refused', 423));
       renderWithApp(<Passkeys />);
