@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { loadConfig } from '../src/config.ts';
 import {
   CLASSIFY_BUDGET_MS, DIFF_PATH_MAX_CHARS, DIFF_SEGMENT_MAX_CHARS, GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, REPO_FILE_MAX_PATTERNS, REPO_GLOB_MAX_BRACES, REPO_GLOB_MAX_CHARS,
@@ -124,6 +124,31 @@ test('a glob that could take too long to match is refused: too long, too many br
   for (const g of kept) assert.deepEqual(parseRepoFile(withMigrations(g)).paths.migrations, [g], g);
 });
 
+test('repo-file globs follow a small grammar, so one match costs a bounded time; anything else is refused with the rule it breaks (review round 4)', () => {
+  const t = Date.now();
+  const refused: [string, RegExp][] = [
+    // a brace alternative holding a / joined counted segments into one matched segment: 4 such globs took 15.7 s for one file
+    ['*a*{,/}*b*', /close it in its segment/], ['{*a*,x/}*b*', /close it in its segment/], ['*a*{,/}*b*{,/}*c*', /close it in its segment/],
+    ['*a*{,/}*b*{,/}*c*{,/}*d*', /close it in its segment/], ['**/*a*{,/}*b*{,/}*c*{,/}*d*', /close it in its segment/],
+    ['*a*{,/}*b*{,/}*c*{,/}*d*{,/}*e*', /close it in its segment/], ['*a*{,/}*b*{,/}*c*{,/}*d*{,/}*X*', /close it in its segment/],
+    ['*{,/}*{,/}*x', /close it in its segment/], ['*{,/}*{,/}*{,/}*x', /close it in its segment/], ['*{,/}*{,/}*{,/}*{,/}*x', /close it in its segment/],
+    // an alternative holds plain text and ? only
+    ['a{b*,c}', /alternative/], ['*a*{b*,c}', /alternative/], ['{a,**}/x', /alternative/], ['{a,{b,c}}', /alternative/], ['{a,[bc]}', /alternative/],
+    ['src/{a,b', /\{ with no \}/], ['src/a}', /\} with no \{/],
+    // a class lists characters and ranges, with no nesting
+    ['src/[[:alpha:]]', /class/], ['src/[]x', /class/], ['src/[ab', /\[ with no \]/], ['src/ab]', /\] with no \[/],
+    ['src\\auth/**', /backslash/], ['migrations//x', /empty segment/], ['migrations/', /empty segment/],
+    ['*a*b*', /stars/], ['x/*a*a*/y', /stars/], ['***', /stars/],
+  ];
+  for (const [g, why] of refused) {
+    assert.throws(() => parseRepoFile(withMigrations(g)), (e: unknown) => e instanceof RepoFileError && /paths\.migrations/.test(e.message) && why.test(e.message), g);
+  }
+  assert.ok(Date.now() - t < 1_000); // refused without matching
+  const kept = ['{a,b}/x', 'docs/{intro,guide?}.md', 'a{,.local}', '[!.]x/**', 'src/[a-z_]*.ts', '**', '**/a**', '*,x', 'a(b)/**', '#x', '!x'];
+  for (const g of kept) assert.deepEqual(parseRepoFile(withMigrations(g)).paths.migrations, [g], g);
+  for (const g of Object.values(BUILT_IN_IRREVERSIBLE).flat()) parseRepoFile(withMigrations(g)); // the built-ins fit the grammar too
+});
+
 test('the repo file as a whole expands to at most REPO_FILE_MAX_PATTERNS patterns: 64 is kept, 65 is refused', () => {
   const others = KEYS.filter((k) => k !== 'migrations').reduce((n, k) => n + rf.paths[k].length, 0); // the fixture's other globs, one pattern each
   const migrations = (n: number) => [...Array.from({ length: n - 16 }, (_, i) => `m${i}/**`), `{${'abcdefghijklmnop'.split('').join(',')}}/**`]; // the brace counts 16
@@ -133,15 +158,33 @@ test('the repo file as a whole expands to at most REPO_FILE_MAX_PATTERNS pattern
   assert.throws(() => parseRepoFile(at(65)), (e: unknown) => e instanceof RepoFileError && e.problems.length === 1 && /\b65 patterns/.test(e.message) && /\b64\b/.test(e.message));
 });
 
-test('the worst globs accepted, with the built-ins, classify 299 hostile renamed paths quickly (measured about 0.2 s; 1 s is the budget)', () => {
+test('the worst globs accepted, with the built-ins, classify 299 hostile renamed paths quickly, every file checked (measured about 0.3 s; 1 s is the budget)', () => {
   const worst = ['**/*{A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P}*/**/*.A*/**/.B*/**/*.SQL', '**/*{A,B}*/**/*{E,F}*/**/*{I,J}*/**/*{K,L}*/**/*.SQL'];
   for (const g of worst) parseRepoFile(withMigrations(g)); // both are accepted
   const seg = (i: number) => `.A${'a'.repeat(40)}\\.${'E'.repeat(8)}a${i}`;
   const path = (i: number) => { let p = seg(i); for (let k = 1; `${p}/${seg(i + k)}/.Ix.K.sQl`.length <= DIFF_PATH_MAX_CHARS; k++) p += `/${seg(i + k)}`; return `${p}/.Ix.K.sQl`; };
   const hostile = Array.from({ length: 299 }, (_, i): DiffFile => ({ path: path(i), status: 'renamed', previousPath: path(i + 1_000).toUpperCase(), link: false, chart: false }));
   const t = Date.now();
-  classify(hostile, { ...rf, paths: Object.fromEntries(KEYS.map((k) => [k, worst])) as Record<PathKey, string[]> }, false);
+  const c = classify(hostile, { ...rf, paths: Object.fromEntries(KEYS.map((k) => [k, worst])) as Record<PathKey, string[]> }, false);
   assert.ok(Date.now() - t < 3_000, `${Date.now() - t} ms`); // generous for a slow CI machine; a range alone took 25.7 s for one file
+  assert.ok(!c.irreversible.includes('unchecked'), `${c.why.filter((w) => w.endsWith('in time')).length} files left unchecked`);
+});
+
+test('the worst repo file the grammar accepts costs one file a bounded time, and a diff of 299 such files ends within the budget plus one file (review round 4)', () => {
+  // 64 two-star patterns that never match, against one-segment names at the 255 cap, dotted and in upper case so each wide spelling is a full match
+  const repoFile = (glob: (i: number) => string) => parseRepoFile(withPaths(`\n${KEYS.map((k, j) => `  ${k}: ${JSON.stringify(Array.from({ length: 64 }, (_, i) => glob(i)).filter((_, i) => i % 7 === j))}`).join('\n')}`));
+  const name = (i: number) => `.${'A'.repeat(250)}${String(i).padStart(4, '0')}`;
+  const file = (i: number) => moved(name(2 * i), name(2 * i + 1));
+  for (const glob of [(i: number) => `.*a*X${i}`, (i: number) => `.*a*X${i}/**`]) {
+    const r = repoFile(glob);
+    const t = performance.now(); classify([file(9_000)], r, false); const ms = performance.now() - t;
+    assert.ok(ms < 500, `${glob(0)}: ${ms} ms for one file`); // measured 47 to 61 ms on each pattern's first run, 9 to 15 ms after; the old grammar let one take 15.7 s
+  }
+  const r = repoFile((i) => `.*a*X${i}/**`);
+  const t = performance.now(); const c = classify(Array.from({ length: 299 }, (_, i) => file(i)), r, false); const ms = performance.now() - t;
+  assert.ok(ms < CLASSIFY_BUDGET_MS + 500, `${ms} ms for 299 files`); // the budget is checked between files, so it overruns by one file at most
+  const unchecked = c.why.filter((w) => w.endsWith('in time')).length; // about 190 here: such a diff asks for the owner's Face ID
+  assert.deepEqual(c.irreversible, unchecked > 0 ? ['unchecked'] : []); assert.equal(c.why.length, unchecked); assert.equal(c.kind, 'behaviour');
 });
 
 // --- matching ---
@@ -261,6 +304,7 @@ test('Helm charts count wherever they sit: every path of the review\'s probe', (
     ['helm/api/templates/deployment.yaml', ['ci_and_deploy']], ['charts/api/templates/deployment.yaml', ['ci_and_deploy']], ['Charts/api/templates/x.yaml', ['ci_and_deploy']],
     ['deploy/k8s/x.yaml', ['ci_and_deploy']], ['deploy/kustomize/overlays/prod/kustomization.yaml', ['ci_and_deploy']],
     ['src/helm/icon.svg', ['ci_and_deploy']], // a folder named helm counts: UI folders by that name are rare
+    ['services/api/.helm/templates/deployment.yaml', ['ci_and_deploy']], ['infra/charts/api/values/prod.yaml', ['ci_and_deploy']], // review round 4
     // nothing in these paths says Helm or deploy; a Chart.yaml in their tree would still make them count (see diffFiles)
     ['manifests/deployment.yaml', []], ['deploy/kustomize/base/deployment.yaml', []], ['helmfile.yaml', []], ['deploy/helmfile.d/10-api.yaml', []],
     ['src/components/charts/Bar.tsx', []],
@@ -296,7 +340,83 @@ test('classify stops matching once CLASSIFY_BUDGET_MS is spent: each file not ye
   assert.deepEqual(c.why, ['changes docs/c.md: too many files or patterns to check in time', 'adds migrations/0042.sql: too many files or patterns to check in time']);
   const all = classify(files.slice(0, 3), rf, false, { now: () => 0 }); // with time to spare the same files are docs, and nothing is irreversible
   assert.equal(all.kind, 'docs'); assert.deepEqual(all.irreversible, []);
+  // a dependency change that runs out of time is a behaviour change too
+  t = -400;
+  const deps = classify([f('package.json'), f('package-lock.json'), f('package.json', 'added')], rf, false, jumps);
+  assert.equal(deps.kind, 'behaviour'); assert.deepEqual(deps.why, ['adds package.json: too many files or patterns to check in time']);
+  assert.equal(classify([f('package.json'), f('package-lock.json'), f('package.json', 'added')], rf, false, { now: () => 0 }).kind, 'dependency');
 });
+
+test('a clock that lands exactly on CLASSIFY_BUDGET_MS still checks the file: the budget is spent only past it', () => {
+  let calls = 0; const onTheBudget = { now: () => (calls++ === 0 ? 0 : CLASSIFY_BUDGET_MS) };
+  const c = classify([f('docs/a.md'), f('migrations/0042.sql', 'added')], rf, false, onTheBudget);
+  assert.deepEqual(c.irreversible, ['migration']); assert.deepEqual(c.why, ['adds migrations/0042.sql: a migration']);
+});
+
+test('a path too long to check is never a dependency change, even where the dependency paths would take it', () => {
+  const long = `deps/${'a'.repeat(DIFF_SEGMENT_MAX_CHARS + 1)}`;
+  const c = classify([f(long)], only('manifests', 'deps/**'), false);
+  assert.equal(c.kind, 'behaviour'); assert.deepEqual(c.irreversible, ['path_unreadable']); assert.ok(c.risk.includes('dependency'));
+  assert.equal(classify([f('deps/a')], only('manifests', 'deps/**'), false).kind, 'dependency'); // the same paths, short, are a dependency change
+});
+
+// --- one Unicode form, first ---
+
+const QA = 'क़', SHIN = 'שּׁ'; // NFC makes QA two code units, and SHIN WITH DAGESH AND SHIN DOT three
+const nfcLen = (p: string) => [p.normalize('NFC').length, Math.max(...p.normalize('NFC').split('/').map((s) => s.length))];
+
+test('a path is put in NFC once, first, and every check reads that form: a name NFC makes longer cannot slip past the caps (review round 4)', () => {
+  assert.deepEqual([QA.normalize('NFC').length, SHIN.normalize('NFC').length], [2, 3]);
+  const S = SHIN.repeat(250);
+  const probes: [string, Irreversible[]][] = [
+    [`certs/${QA.repeat(200)}.pem`, ['path_unreadable']], [`${S}/${S}/Dockerfile`, ['path_unreadable']], [`${S}/${S}/main.tf`, ['path_unreadable']],
+    [`${S}/${S}/.env`, ['path_unreadable']], [`${SHIN.repeat(200)}/${SHIN.repeat(200)}/.env`, ['path_unreadable']],
+    [`${S}/Dockerfile`, ['ci_and_deploy', 'path_unreadable']], // cut at the caps after NFC, the name still fits and is matched
+    [`${QA.repeat(126)}.md.ts`, ['path_unreadable']],
+  ];
+  for (const [path, want] of probes) {
+    assert.ok(path.length <= DIFF_PATH_MAX_CHARS && Math.max(...path.split('/').map((s) => s.length)) <= DIFF_SEGMENT_MAX_CHARS, `${path.length}: raw, it fits the caps`);
+    const [whole, seg] = nfcLen(path);
+    assert.ok(whole! > DIFF_PATH_MAX_CHARS || seg! > DIFF_SEGMENT_MAX_CHARS, 'in NFC it does not');
+    for (const file of [f(path, 'added'), moved(path, 'a.txt'), moved('a.txt', path)]) {
+      const c = classify([file], rf, false);
+      assert.deepEqual(c.irreversible, want, `${file.status} ${path.slice(-12)}`); assert.equal(c.kind, 'behaviour');
+    }
+  }
+  assert.equal(classify([f(`${QA.repeat(126)}.md.ts`)], rf, false).kind, 'behaviour'); // never docs by *.md: the name was cut to end in .md
+  // at the caps in NFC a path is matched in full; one code unit over, it is flagged
+  assert.deepEqual(nfcLen(`certs/${QA.repeat(125)}.pem`), [260, 254]);
+  assert.deepEqual(classify([f(`certs/${QA.repeat(125)}.pem`)], rf, false).irreversible, ['secrets']);
+  assert.deepEqual(classify([f(`certs/${QA.repeat(126)}.pem`)], rf, false).irreversible, ['path_unreadable']);
+});
+
+test('a name NFC makes longer, before a protected folder, is matched in full within the caps and flagged past them', () => {
+  const mig = only('migrations', '**/migrations/**'), auth = only('auth', '**/auth/**');
+  assert.deepEqual(classify([f(`${QA.repeat(120)}/migrations/0042.sql`, 'added')], mig, false).irreversible, ['migration']);
+  assert.deepEqual(classify([f(`${QA.repeat(127)}/auth/login.ts`)], auth, false).irreversible, ['permissions_and_auth_settings']); // a 254 segment
+  assert.deepEqual(classify([f(`${QA.repeat(128)}/auth/login.ts`)], auth, false).irreversible, ['permissions_and_auth_settings', 'path_unreadable']); // 256
+  const near = `${SHIN.repeat(170)}/${SHIN}/migrations/0042.sql`; // 192 raw; in NFC a 510 segment, cut to 255, and the folder still fits
+  assert.deepEqual([near.length, ...nfcLen(near)], [192, 534, 510]);
+  assert.deepEqual(classify([f(near, 'added')], mig, false).irreversible, ['migration', 'path_unreadable']);
+  const far = `${SHIN.repeat(100)}/${SHIN.repeat(100)}/migrations/0042.sql`; // two segments cut to 255 fill the 512: the folder falls past the cut
+  assert.deepEqual([far.length, ...nfcLen(far)], [221, 621, 300]);
+  assert.deepEqual(classify([f(far, 'added')], mig, false).irreversible, ['path_unreadable']);
+  assert.deepEqual(classify([moved(far, 'archive/0042.sql')], mig, false).irreversible, ['path_unreadable']);
+  const farAuth = `${SHIN.repeat(85)}/${SHIN.repeat(85)}/auth/login.ts`; // segments of 255 in NFC fit; the whole, 525, does not
+  assert.deepEqual([farAuth.length, ...nfcLen(farAuth)], [185, 525, 255]);
+  assert.deepEqual(classify([f(farAuth)], auth, false).irreversible, ['path_unreadable']);
+});
+
+test('no path form and glob pair is matched twice in one classify call', (t) => {
+  const real = posix.matchesGlob; const seen = new Map<string, number>();
+  t.mock.method(posix, 'matchesGlob', (p: string, g: string) => { const k = JSON.stringify([p, g]); seen.set(k, (seen.get(k) ?? 0) + 1); return real(p, g); });
+  const both: RepoFile = { ...rf, paths: { ...rf.paths, ui: ['test/**', 'web/**'], docs: ['docs/**', '*.md', 'package.json'] } }; // one glob under two keys
+  classify([moved('test/a.test.ts', 'Old/A.test.ts'), f('package.json'), f('package.json', 'removed'), f('test/b.test.ts', 'removed'), moved('docs/A.md', 'docs/a.md')],
+    both, false, { now: () => 0 });
+  const twice = [...seen].filter(([, n]) => n > 1).map(([k]) => k);
+  assert.ok(seen.size > 50, `${seen.size} pairs`); assert.deepEqual(twice, []);
+});
+
 
 test('an ordinary repo file and an ordinary diff classify fully, well inside the budget', () => {
   const ordinary = Array.from({ length: 299 }, (_, i) => f(`packages/app/src/feature${i % 17}/module${i}/component${i}.tsx`));
@@ -311,6 +431,7 @@ test('paths and globs are compared in one Unicode form (NFC)', () => {
   assert.ok(classify([f(`${nfd}/x.ts`)], only('auth', `${nfc}/**`), false).irreversible.includes('permissions_and_auth_settings'));
   assert.ok(classify([f(`${nfc}/x.ts`)], only('auth', `${nfd}/**`), false).irreversible.includes('permissions_and_auth_settings'));
   assert.equal(classify([f(`${nfd}/a.md`)], only('docs', `${nfc}/**`), false).kind, 'docs');
+  assert.equal(matches(`${nfd}/a.md`, [`${nfc}/**`]), true); assert.equal(matches(`${nfc}/a.md`, [`${nfd}/**`]), true); // the exported strict match too
   // another case and another Unicode form together: only the wide match, in NFC, takes it
   assert.ok(classify([f(`${nfd.toUpperCase()}/x.ts`)], only('auth', `${nfc}/**`), false).irreversible.includes('permissions_and_auth_settings'));
   assert.ok(classify([f(`${nfc.toUpperCase()}/x.ts`)], only('auth', `${nfd}/**`), false).irreversible.includes('permissions_and_auth_settings'));
@@ -325,7 +446,9 @@ test('built-in irreversible paths apply whatever the repo file says, and each gl
     '**/k8s/**': 'deploy/k8s/app.yaml', '**/Chart.yaml': 'deploy/app/Chart.yaml', '**/Chart.lock': 'deploy/app/Chart.lock', '**/values.yaml': 'deploy/app/values.yaml',
     '**/values-*.yaml': 'deploy/app/values-prod.yaml', '**/helm/**': 'deploy/helm/api/templates/deployment.yaml', 'charts/**': 'charts/redis-1.2.3.tgz',
     '**/charts/*/templates/**': 'infra/charts/api/templates/rbac.yaml', '**/charts/*/crds/**': 'ops/charts/web/crds/crd.yaml',
-    '**/charts/*/values*.yaml': 'infra/charts/api/values.prod.yaml', '.helm/**': '.helm/templates/deployment.yaml',
+    '**/charts/*/values*.yaml': 'infra/charts/api/values.prod.yaml', '**/.helm/**': 'services/api/.helm/templates/deployment.yaml',
+    '**/charts/*/values/**': 'infra/charts/api/values/prod.yaml', '**/kustomization.yml': 'deploy/kustomization.yml', '**/Kustomization': 'deploy/Kustomization',
+    '.woodpecker.yaml': '.woodpecker.yaml', '**/firebase.json': 'firebase.json', '**/sa-key*.json': 'gcp/sa-key-prod.json',
     'CODEOWNERS': 'CODEOWNERS', 'docs/CODEOWNERS': 'docs/CODEOWNERS', '.gitlab-ci.yml': '.gitlab-ci.yml', '.circleci/**': '.circleci/config.yml',
     '.buildkite/**': '.buildkite/pipeline.yml', '**/Jenkinsfile': 'ci/Jenkinsfile', 'azure-pipelines.yml': 'azure-pipelines.yml', '**/cloudbuild.yaml': 'deploy/cloudbuild.yaml',
     '**/Containerfile': 'Containerfile', '**/kubernetes/**': 'kubernetes/deploy.yaml', '**/wrangler.toml': 'wrangler.toml',

@@ -22,23 +22,23 @@ export const BUILT_IN_IRREVERSIBLE: Record<'repo_file' | 'permissions_and_auth_s
   permissions_and_auth_settings: ['**/firestore.rules', '**/storage.rules', '**/database.rules.json'], // Firebase rules: who may read and write the data
   ci_and_deploy: [
     '.github/**', 'CODEOWNERS', 'docs/CODEOWNERS', // workflows, dependabot, and CODEOWNERS wherever GitHub reads it: who must review
-    '.gitlab-ci.yml', '.circleci/**', '.buildkite/**', '.travis.yml', 'bitbucket-pipelines.yml', '.drone.yml', '.woodpecker.yml', '.woodpecker/**', // other CI
-    '**/Jenkinsfile', '**/Jenkinsfile.*', 'azure-pipelines.yml', '**/cloudbuild.yaml',
+    '.gitlab-ci.yml', '.circleci/**', '.buildkite/**', '.travis.yml', 'bitbucket-pipelines.yml', '.drone.yml', '.woodpecker.yml', '.woodpecker.yaml', // other CI
+    '.woodpecker/**', '**/Jenkinsfile', '**/Jenkinsfile.*', 'azure-pipelines.yml', '**/cloudbuild.yaml',
     '**/Dockerfile', '**/Dockerfile.*', '**/Dockerfile-*', '**/*.Dockerfile', '**/Containerfile', '**/docker-compose*', '**/compose.yaml', '**/compose.yml', // containers
     '**/*.tf', '**/*.tf.json', '**/*.tfvars', '**/terragrunt.hcl', // Terraform
     '**/fly.toml', '**/vercel.json', '**/netlify.toml', '**/wrangler.toml', '**/serverless.yml', '**/serverless.yaml', '**/Procfile', '**/render.yaml', // hosting
-    '**/railway.json', '**/railway.toml',
-    '**/k8s/**', '**/kubernetes/**', '**/skaffold.yaml', '**/kustomization.yaml', // Kubernetes
-    // Helm: any helm folder, a chart's own files and folders, and charts/ at the root; a UI folder named charts elsewhere is not Helm.
-    // diffFiles also marks each file under a folder whose tree holds a Chart.yaml, wherever it sits.
-    '**/helm/**', '.helm/**', '**/Chart.yaml', '**/Chart.lock', '**/values.yaml', '**/values-*.yaml', 'charts/**',
-    '**/charts/*/templates/**', '**/charts/*/crds/**', '**/charts/*/values*.yaml',
+    '**/railway.json', '**/railway.toml', '**/firebase.json',
+    '**/k8s/**', '**/kubernetes/**', '**/skaffold.yaml', '**/kustomization.yaml', '**/kustomization.yml', '**/Kustomization', // Kubernetes
+    // Helm: any helm or werf .helm folder, a chart's own files and folders, and charts/ at the root; a UI folder named charts elsewhere
+    // is not Helm. diffFiles also marks each file under a folder whose tree holds a Chart.yaml, wherever it sits.
+    '**/helm/**', '**/.helm/**', '**/Chart.yaml', '**/Chart.lock', '**/values.yaml', '**/values-*.yaml', 'charts/**',
+    '**/charts/*/templates/**', '**/charts/*/crds/**', '**/charts/*/values*.yaml', '**/charts/*/values/**',
   ],
   secrets: [
     '**/.env*', '**/*.env', '**/.dev.vars', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/*.p8', '**/*.jks', '**/*.keystore', // keys and env files
     '**/*.asc', '**/*.gpg', '**/id_rsa*', '**/id_ed25519*', '**/id_ecdsa*', '**/id_dsa*', // PGP and SSH keys
     '**/.npmrc', '**/.netrc', '**/.pypirc', '**/.htpasswd', '**/kubeconfig*', '**/.kube/config', '**/.docker/config.json', // files that hold tokens
-    '**/*.tfstate', '**/*.tfstate.*', '**/service-account*.json',
+    '**/*.tfstate', '**/*.tfstate.*', '**/service-account*.json', '**/sa-key*.json',
     '**/*credentials*', '**/*credentials*/**', '**/*secret*', '**/*secret*/**',
   ],
 };
@@ -69,18 +69,50 @@ function expansions(g: string): number {
   }
   return total;
 }
-// Why a glob may not stand in the repo file, or null. GitHub lists paths with no leading / or ./ and no . or .. segment, so such a
-// glob never matches, and a protected path written that way would be switched off without a word. Every glob is matched against
-// every path of a PR, and the PR picks the paths, so a glob also stays within the limits that keep that fast: brace ranges and
-// extglobs are refused outright (one range took 25.7 s for one file; @(a|a) 21 times about 29 s for 299 files).
+// The patterns a glob's braces expand to. The grammar below has no nested braces.
+const expand = (g: string): string[] => g.split(/(\{[^{}]*\})/).reduce<string[]>((out, part, i) => {
+  const alts = i % 2 === 1 ? part.slice(1, -1).split(',') : [part];
+  return out.flatMap((o) => alts.map((a) => o + a));
+}, ['']);
+
+// The glob grammar of a repo file. Every glob is matched against every path of a PR, and the PR picks the paths, so the grammar
+// bounds what one match costs: each segment is one regular expression with at most two stars (at worst the square of a 255-character
+// name), and minimatch walks ** segments without going back into an earlier one. Anything else is refused, naming the rule.
+//   glob    = segment *("/" segment)        from the repo root: no leading /, and no empty, . or .. segment (GitHub lists none)
+//   segment = "**" | 1*part                 at most REPO_GLOB_MAX_STARS "*" in a segment, counted after the braces expand
+//   part    = literal | "?" | "*" | class | braces
+//   class   = "[" 1*(char | char "-" char) "]"     closed in its segment; no "[" inside (no nesting, no [:alpha:]); ! or ^ first negates
+//   braces  = "{" alt *("," alt) "}"        closed in its segment; an alternative is text and "?" only: no "/", "*", class or braces
+//   literal = any character but \ * ? [ ] { }      (matchesGlob reads \ as a /; "(" after @ ? * + ! would start an extglob)
+// The caps: REPO_GLOB_MAX_CHARS characters, REPO_GLOB_MAX_BRACES groups, REPO_GLOB_MAX_EXPANSIONS patterns, and REPO_FILE_MAX_PATTERNS
+// for the whole file. A brace range (..) is refused, since brace expansion would count it out (one took 25.7 s for one file), and so
+// is an extglob (@(a|a) 21 times took about 29 s for 299 files).
+function segmentProblem(s: string): string | null {
+  if (s === '**') return null;
+  if (s === '') return 'has an empty segment (// or a / at the end), which no path GitHub lists has';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === ']' || c === '}') return `has a ${c} with no ${c === ']' ? '[' : '{'} before it`;
+    if (c !== '[' && c !== '{') continue;
+    const end = s.indexOf(c === '[' ? ']' : '}', i + 1);
+    if (end < 0) return c === '[' ? 'has a [ with no ] to close it in its segment' : 'has a { with no } to close it in its segment: a brace alternative may not hold a /';
+    const body = s.slice(i + 1, end);
+    if (c === '[' && (body === '' || body.includes('['))) return 'has a class [...] that is empty or holds a [: a class lists characters and ranges, with no nesting';
+    if (c === '{' && /[*[\]{]/.test(body)) return 'has a brace alternative holding *, a class or braces: an alternative is only text and ?';
+    i = end;
+  }
+  return null;
+}
 function globProblem(g: string): string | null {
   if (g === '' || g.startsWith('/') || g.split('/').some((s) => s === '.' || s === '..')) return 'is not a glob from the repo root';
   if (g.length > REPO_GLOB_MAX_CHARS) return `is longer than ${REPO_GLOB_MAX_CHARS} characters`;
+  if (g.includes('\\')) return 'has a backslash, which matching reads as a /: write / instead';
   if (/\{[^}]*\.\./.test(g)) return 'has a range (..) in braces, which can expand to any number of patterns';
   if (/[@?*+!]\(/.test(g)) return 'has an extglob, @( ), ?( ), *( ), +( ) or !( ), which can take exponential time on a crafted file name';
+  for (const s of g.split('/')) { const why = segmentProblem(s); if (why !== null) return why; }
   if (count(g, /\{/g) > REPO_GLOB_MAX_BRACES) return `has more than ${REPO_GLOB_MAX_BRACES} brace groups`;
   if (expansions(g) > REPO_GLOB_MAX_EXPANSIONS) return `expands to more than ${REPO_GLOB_MAX_EXPANSIONS} patterns`;
-  if (g.split('/').some((s) => count(s, /\*/g) > REPO_GLOB_MAX_STARS)) return `has more than ${REPO_GLOB_MAX_STARS} stars in one segment`;
+  if (expand(g).some((p) => p.split('/').some((s) => s !== '**' && count(s, /\*/g) > REPO_GLOB_MAX_STARS))) return `has more than ${REPO_GLOB_MAX_STARS} stars in one segment`;
   return null;
 }
 
@@ -201,31 +233,38 @@ export async function diffFiles(gh: GitHub, repo: string, base: Sha, head: Sha):
   return out.map((f) => ({ ...f, link: pathsOf(f).some((p) => links.has(p)), chart: pathsOf(f).some(inChart) }));
 }
 
+// Paths and globs are put in NFC once, first, and every check reads that form. NFC can make a name longer (U+0958 becomes two code
+// units, U+FB2C three), so the caps are checked after it. A path too long to check, a segment over NAME_MAX or the whole over
+// DIFF_PATH_MAX_CHARS, counts as irreversible, and is matched cut to the caps; cut changes no other path, since both read one form.
 const nfc = (s: string) => s.normalize('NFC');
-// A path too long to check: a segment over NAME_MAX, or the whole over DIFF_PATH_MAX_CHARS. Such a file counts as irreversible, and
-// every path is matched cut to those caps, which only bounds the work: a segment with two stars costs the square of its length.
 const tooLong = (p: string) => p.length > DIFF_PATH_MAX_CHARS || p.split('/').some((s) => s.length > DIFF_SEGMENT_MAX_CHARS);
 const cut = (p: string) => p.split('/').map((s) => s.slice(0, DIFF_SEGMENT_MAX_CHARS)).join('/').slice(0, DIFF_PATH_MAX_CHARS);
 
-// The strict match the kind uses: the path as GitHub lists it, case and all (in one Unicode form). `*.md` matches only the top level.
-export const matches = (path: string, globs: string[]): boolean => globs.some((g) => posix.matchesGlob(cut(nfc(path)), nfc(g)));
+// One matchesGlob per pair of path form and glob in a classify call: a rename, the strict match inside the wide one, the kind's own
+// checks and a glob listed under two keys would otherwise ask for the same pair again.
+type Memo = Map<string, Map<string, boolean>>;
+function globHit(memo: Memo, form: string, glob: string): boolean {
+  let forms = memo.get(glob); if (forms === undefined) memo.set(glob, (forms = new Map()));
+  let hit = forms.get(form); if (hit === undefined) forms.set(form, (hit = posix.matchesGlob(form, glob)));
+  return hit;
+}
+const strictly = (memo: Memo, p: string, globs: string[]) => globs.some((g) => globHit(memo, p, g));
 
-// The wide match the irreversible set and the risk use. It always covers the strict match, and adds every spelling that could be the
-// protected path: any case, \ as a separator, . and .. resolved (and not), dot files (which a glob's * skips), and the path as a folder,
-// so a submodule or a symlink standing where a protected folder goes counts. Matching more only asks the owner more often.
-// Each spelling and glob form is tried once, and never the pair the strict match tried (the cost grows with every pair); the folder
-// needs only the resolved spellings.
+// The strict match the kind uses: the path as GitHub lists it, case and all, in NFC. `*.md` matches only the top level.
+export const matches = (path: string, globs: string[]): boolean => strictly(new Map(), cut(nfc(path)), globs.map(nfc));
+
+// The wide match the irreversible set and the risk use, for a path and globs already in NFC. It always covers the strict match, and
+// adds every spelling that could be the protected path: any case, \ as a separator, . and .. resolved (and not), dot files (which a
+// glob's * skips), and the path as a folder, so a submodule or a symlink standing where a protected folder goes counts. Matching more
+// only asks the owner more often. The folder needs only the resolved spellings.
 const DOT = '\u0001'; // stands in for a dot that starts a segment, in the path and the glob alike
 const undot = (s: string) => s.replace(/(^|[/{,])\./g, `$1${DOT}`);
-function touches(path: string, globs: string[]): boolean {
-  if (matches(path, globs)) return true;
-  const raw = cut(nfc(path)); const p = raw.toLowerCase().replaceAll('\\', '/');
-  const n = posix.normalize(p).replace(/^(?:\.{1,2}\/|\/)+/, '');
-  const forms = [...new Set([p, undot(p), n, undot(n), `${n}/x`, `${undot(n)}/x`])];
-  return globs.some((g) => {
-    const strict = nfc(g); const lower = strict.toLowerCase();
-    return [...new Set([lower, undot(lower)])].some((glob) => forms.some((form) => !(form === raw && glob === strict) && posix.matchesGlob(form, glob)));
-  });
+function touches(memo: Memo, p: string, globs: string[]): boolean {
+  if (strictly(memo, p, globs)) return true;
+  const l = p.toLowerCase().replaceAll('\\', '/');
+  const n = posix.normalize(l).replace(/^(?:\.{1,2}\/|\/)+/, '');
+  const forms = [...new Set([l, undot(l), n, undot(n), `${n}/x`, `${undot(n)}/x`])];
+  return globs.some((g) => { const lower = g.toLowerCase(); return [...new Set([lower, undot(lower)])].some((glob) => forms.some((form) => globHit(memo, form, glob))); });
 }
 
 export type RiskField = 'migration' | 'repo_file' | 'auth' | 'dependency' | 'ui' | 'tests_changed' | 'tests_removed';
@@ -248,29 +287,30 @@ const pathsOf = (f: DiffFile) => (f.previousPath === null ? [f.path] : [f.path, 
 // says so, and behaviour otherwise (and for no files at all, or any file too long to check or left unchecked). why: one line per
 // irreversible file. The budget is checked between files: once CLASSIFY_BUDGET_MS is spent, each file left counts as irreversible.
 export function classify(files: DiffFile[], rf: RepoFile, refactor: boolean, clock: Clock = { now: () => performance.now() }): Classification {
-  const start = clock.now();
-  const deps = [...rf.paths.manifests, ...rf.paths.lockfiles];
-  const globsOf: Record<Exclude<Irreversible, 'links_and_submodules' | 'path_unreadable' | 'unchecked'>, string[]> = {
-    ...BUILT_IN_IRREVERSIBLE, migration: rf.paths.migrations, permissions_and_auth_settings: [...rf.paths.auth, ...BUILT_IN_IRREVERSIBLE.permissions_and_auth_settings],
+  const start = clock.now(); const memo: Memo = new Map();
+  const norm = (globs: string[]) => globs.map(nfc);
+  const docsGlobs = norm(rf.paths.docs); const deps = norm([...rf.paths.manifests, ...rf.paths.lockfiles]); const ui = norm(rf.paths.ui); const tests = norm(rf.paths.tests);
+  const globsOf: Record<Exclude<Irreversible, 'links_and_submodules' | 'path_unreadable' | 'unchecked'>, string[]> = { // the built-ins are ASCII, so NFC already
+    ...BUILT_IN_IRREVERSIBLE, migration: norm(rf.paths.migrations), permissions_and_auth_settings: norm([...rf.paths.auth, ...BUILT_IN_IRREVERSIBLE.permissions_and_auth_settings]),
   };
   let docs = files.length > 0; let dependency = files.length > 0;
   const risk = new Set<RiskField>(); const irreversible = new Set<Irreversible>(); const testsRemoved: string[] = []; const why: string[] = [];
   for (const f of files) {
     const line = f.status === 'renamed' && f.previousPath !== null ? `moves ${f.previousPath} to ${f.path}` : `${VERB[f.status]} ${f.path}`;
     if (clock.now() - start > CLASSIFY_BUDGET_MS) { docs = false; dependency = false; irreversible.add('unchecked'); why.push(`${line}: ${REASON.unchecked}`); continue; }
-    const paths = pathsOf(f); const unreadable = paths.some(tooLong);
-    docs &&= !unreadable && paths.every((p) => matches(p, rf.paths.docs));
-    dependency &&= !unreadable && paths.every((p) => matches(p, deps));
-    const hit = (globs: string[]) => paths.some((p) => touches(p, globs));
+    const normal = pathsOf(f).map(nfc); const unreadable = normal.some(tooLong); const paths = normal.map(cut);
+    docs &&= !unreadable && paths.every((p) => strictly(memo, p, docsGlobs));
+    dependency &&= !unreadable && paths.every((p) => strictly(memo, p, deps));
+    const hit = (globs: string[]) => paths.some((p) => touches(memo, p, globs));
     const on = IRREVERSIBLE.filter((i) => (i === 'links_and_submodules' ? f.link : i === 'path_unreadable' ? unreadable : i === 'unchecked' ? false
       : i === 'ci_and_deploy' ? f.chart || hit(globsOf[i]) : hit(globsOf[i])));
     for (const i of on) { irreversible.add(i); const r = RISK_OF[i]; if (r) risk.add(r); }
     if (hit(deps)) risk.add('dependency');
-    if (hit(rf.paths.ui)) risk.add('ui');
-    if (hit(rf.paths.tests)) risk.add('tests_changed');
-    // A test removed, or moved where the test paths (strictly) do not reach, is a test gone.
-    const gone = f.status === 'removed' ? f.path : f.status === 'renamed' && f.previousPath !== null && !matches(f.path, rf.paths.tests) ? f.previousPath : null;
-    if (gone !== null && touches(gone, rf.paths.tests)) testsRemoved.push(gone);
+    if (hit(ui)) risk.add('ui');
+    if (hit(tests)) risk.add('tests_changed');
+    // A test removed, or moved where the test paths (strictly) do not reach, is a test gone: 0 is the path, 1 the old path.
+    const gone = f.status === 'removed' ? 0 : f.status === 'renamed' && paths.length === 2 && !strictly(memo, paths[0]!, tests) ? 1 : -1;
+    if (gone >= 0 && touches(memo, paths[gone]!, tests)) testsRemoved.push(pathsOf(f)[gone]!);
     if (on.length > 0) why.push(`${line}: ${on.map((i) => REASON[i]).join('; ')}`);
   }
   if (testsRemoved.length > 0) risk.add('tests_removed');
