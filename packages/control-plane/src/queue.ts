@@ -262,7 +262,7 @@ export function createQueue(deps: QueueDeps): Queue {
     if (t.mode === 'start') return startWork(fresh);
     decisions.open({ kind: 'plan_ok', taskId: t.id, head: null, action: { kind: 'plan_ok', task: t.id, plan: fresh.plan_hash },
       shows: shows(fresh, { title: `Start the work: ${fresh.title}`,
-        why: t.source === 'label' ? 'Someone else wrote the issue. Its text is data, so the plan waits for your OK.' : 'You chose Plan first.',
+        why: t.source === 'label' ? 'This issue was not written and edited only by you, so the plan waits for your OK.' : 'You chose Plan first.',
         options: [{ id: 'ok', label: 'Start', instruction: 'Start the work as planned.', recommended: true }] }) });
     setTask(t.id, { state: 'waiting' });
   }
@@ -697,7 +697,7 @@ export function createQueue(deps: QueueDeps): Queue {
         const t = taskRow(taskId);
         if (!t || t.type === 'revert' || t.state !== 'merging' || t.head === head) return;
         setTask(taskId, { head, state: 'working' });
-        entry(taskId, `The PR's head moved to ${head.slice(0, 7)}: its checks run again`);
+        entry(taskId, `The PR's head moved to ${head.slice(0, 7)}: its checks run again, and approvals for the old head no longer count`);
         queueStep(t, 'code_checks', head, [], head); // the evidence is bound to the head
       });
     },

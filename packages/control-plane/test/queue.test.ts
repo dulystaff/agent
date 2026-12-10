@@ -236,6 +236,14 @@ test('a label on someone else\'s issue parks the plan', async () => {
   await q.tick(); assert.equal(runner.started.length, 1);
 });
 
+test('a parked label task says the issue was not written and edited only by you, whoever wrote it', async () => {
+  // The poller parks your own issue too: when someone else edited it, an App opened it, or it has more edits than one read shows.
+  for (const issueAuthor of [99, 1]) {
+    const t = q.create(labelTask({ mode: 'plan_first', issueAuthor, issue: 100 + issueAuthor }))!; await runPlan();
+    assert.equal(decisions.forTask(t.id)[0]!.why, 'This issue was not written and edited only by you, so the plan waits for your OK.');
+  }
+});
+
 test('a label on your own issue goes on at once', async () => {
   const t = q.create(labelTask())!; await runPlan(); await q.tick();
   assert.equal(lastStarted().step, 'coder'); assert.equal(decisions.forTask(t.id).length, 0);
