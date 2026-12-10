@@ -102,11 +102,11 @@ it('a used link answers 422, the contract\'s proof refusal, and says the same', 
   expect(await screen.findByText(EXPIRED)).toBeTruthy();
   expect(screen.queryByText(/was not accepted\. No passkey/)).toBeNull();
 });
-// A 409 on a setup link: the server answers it when a passkey already waits for approval (a link cannot add one then), or when the
-// name is taken. It is thrown inside the transaction that would use the link up, so the link still works. The code is the one the
-// device made, kept on the error by registerPasskey.
+// A 409 on a setup link: the link always works, since it closes any waiting add card inside its own transaction, so a 409 means only that
+// the name is taken or this passkey is already known to the site. It is thrown inside the transaction that would use the link up, so
+// the link still works. The code is the one the device made, kept on the error by registerPasskey.
 const DEVICE = 'AF7 D0B';
-const BUSY = (code?: string) => `${code ? `Your device just made a passkey with key code ${code}. ` : ''}It was not added, and this link still works. A passkey is already waiting for approval, so this link cannot add one now, or this name is taken. A waiting passkey runs out within 10 minutes: try again with this same link then, or use another name. If the link has expired by then, run the admin command on the machine for a new link. If this keeps happening, someone else may be adding passkeys: sign in with a passkey you already have and use Lock down, which drops a waiting one.`;
+const NO_ADD = (code?: string) => `${code ? `Your device just made a passkey with key code ${code}. ` : ''}It was not added, and this link still works. This name is taken, or this passkey is already known to the site. Use another name and try again with this same link.`;
 const LEFT = "Your device may keep a passkey this site never saw. You can delete it in your device's passkey settings.";
 const KEY_FAILED = 'Your device made the passkey, but its key code could not be worked out, so nothing was sent. Try again with the same link.';
 const after = <E extends Error>(error: E, keyCode = DEVICE) => Object.assign(error, { keyCode }); // what registerPasskey does to an error that comes after the ceremony
@@ -116,12 +116,12 @@ const noBlindApproval = () => {
   expect(document.body.textContent).not.toMatch(/Approve it on Today|Today|sudo|dulystaff-admin/);
 };
 
-it('a 409 after the ceremony shows the code the device made, says the link still works, and what to do; the same link works again', async () => {
+it('a 409 after the ceremony shows the code the device made, says the link still works, the name is taken or the passkey known, and what to do; the same link works again', async () => {
   vi.mocked(registerPasskey).mockRejectedValueOnce(after(new ApiError('stale', 409))).mockResolvedValueOnce('done');
   renderWithApp(<Setup token="tok1" />);
   make();
   const line = await screen.findByRole('alert');
-  expect(line.textContent).toBe(BUSY(DEVICE));
+  expect(line.textContent).toBe(NO_ADD(DEVICE));
   expect(screen.queryByText(EXPIRED)).toBeNull(); // the link did not expire
   expect(makeButton().disabled).toBe(false);
   expect(nameField().value).toBe('Phone');
@@ -134,15 +134,16 @@ it('a 409 without a key code says the same, without the sentence about a code', 
   vi.mocked(registerPasskey).mockRejectedValue(new ApiError('stale', 409));
   renderWithApp(<Setup token="tok1" />);
   make();
-  expect((await screen.findByRole('alert')).textContent).toBe(BUSY());
+  expect((await screen.findByRole('alert')).textContent).toBe(NO_ADD());
   expect(screen.queryByText(LEFT)).toBeNull(); // nothing says the device made a passkey
 });
-it('a 409 never sends the owner to Today, and names only the admin command the page already named', async () => {
+it('a 409 does not say a passkey is waiting, does not tell the owner to Lock down, and sends no one to Today: a link closes a waiting add itself', async () => {
   vi.mocked(registerPasskey).mockRejectedValue(after(new ApiError('stale', 409)));
   renderWithApp(<Setup token="tok1" />);
   make();
   await screen.findByRole('alert');
   noBlindApproval();
+  expect(document.body.textContent).not.toMatch(/waiting|Lock down|admin command|expire/i);
 });
 
 // The device may keep a passkey the site never saw, after any failure that comes after the ceremony.

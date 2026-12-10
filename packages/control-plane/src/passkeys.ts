@@ -3,6 +3,7 @@ import { paths, STATUS, type AddPasskeyRequest, type Opened, type PasskeyOptions
 import {
   generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse, type AuthenticationResponseJSON, type RegistrationResponseJSON,
 } from '@simplewebauthn/server';
+import type { Bus } from './bus.ts';
 import { sha256hex } from './canonical.ts';
 import type { Config } from './config.ts';
 import { CHALLENGE_MS, PASSKEY_NAME_MAX, PENDING_PASSKEY_MS, SETUP_LINK_MS } from './constants.ts';
@@ -34,7 +35,7 @@ export interface Passkeys {
   // back. Every failure is the same ProofError, which repeats nothing from the response or the library's message (that holds the challenge).
   verify(response: unknown, expectedChallenge: string | ((challenge: string) => boolean)): Promise<{ passkeyId: number; counter: number }>;
   recordUse(passkeyId: number, counter: number): void; // in the caller's transaction; refuses a passkey revoked since verify
-  sweep(): void; // closes passkey cards that can no longer succeed; step-up calls it first, and the timers may too
+  sweep(): void; // closes passkey cards that can no longer succeed; step-up calls it first, every state event (Lock down) runs it, and the timers may too
   whyDead(row: Pick<DecisionRow, 'kind' | 'action'>): string | null; // why a passkey card cannot succeed now; null when it can, or is another kind
 }
 
@@ -46,6 +47,7 @@ const WAITED = `this new passkey waited more than ${minutes(PENDING_PASSKEY_MS)}
 const WAITING = 'a passkey is already waiting for approval. Approve it only if you started it and its key code matches the one your device showed. '
   + 'If you did not start it, use Lock down: that drops it. Signing out drops only one you started on this device.';
 const ENDED = 'the session that made this passkey has ended: start again from the Passkeys page';
+const DROPPED = 'a passkey that was dropped had this key code: make a new one on your device'; // never the code: no hint for a grinder
 // What to say about a credential that is stored already: added, or removed (a removed one never comes back).
 const known = (row: Record<string, unknown>) => (row['revoked_at'] === null ? 'this passkey is added already' : 'this passkey was removed: make a new one on that device');
 
@@ -92,8 +94,8 @@ export function newSetupLink(db: Db, origin: string, clock: Clock): string {
 // a Face ID card that names them, until a passkey the owner already has approves it. Removing one is a Face ID card too. Pending
 // creation options live in memory, one set per setup link or per session, each good for one try within CHALLENGE_MS. Only the clone
 // warning logs, and it names the passkey's row, never its credential ID.
-export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions: Decisions; ledger: Ledger; clock: Clock; notices: Notices; log: Log }): Passkeys {
-  const { db, config, decisions, ledger, clock, notices, log } = deps;
+export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions: Decisions; ledger: Ledger; clock: Clock; notices: Notices; log: Log; bus: Bus }): Passkeys {
+  const { db, config, decisions, ledger, clock, notices, log, bus } = deps;
   const iso = () => new Date(clock.now()).toISOString();
   const pending = new Map<string, { challenge: string; at: number }>(); // `setup:<token hash>` or `session:<id>`
   const byCredential = db.prepare('SELECT * FROM passkeys WHERE credential_id = ?');
@@ -102,6 +104,8 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
   const active = db.prepare('SELECT * FROM passkeys WHERE revoked_at IS NULL ORDER BY id');
   const activeCount = () => Number(db.prepare('SELECT count(*) n FROM passkeys WHERE revoked_at IS NULL').get()!['n']);
   const openCards = db.prepare("SELECT id, kind, action FROM decisions WHERE kind = 'passkey_change' AND state = 'open' ORDER BY id");
+  // An add card that closed without approval (expired, its session ended, replaced): approved ones are 'answered', never 'closed'.
+  const droppedCode = db.prepare("SELECT 1 FROM decisions WHERE kind = 'passkey_change' AND state = 'closed' AND json_extract(action, '$.keyCode') = ?");
   const liveSession = db.prepare(`SELECT 1 FROM sessions s JOIN passkeys p ON p.id = s.passkey WHERE s.id = ? AND ${LIVE_SESSION}`);
   const insert = db.prepare('INSERT INTO passkeys (credential_id, public_key, counter, name, added_at, added_how) VALUES (?, ?, ?, ?, ?, ?)');
   const revoke = db.prepare('UPDATE passkeys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL');
@@ -116,7 +120,7 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
     if (rows().some((r) => fold(r.name) === fold(name))) throw new StaleError('another passkey has this name already: choose another name');
   }
   // One waiting add across every session, so there is never a second card to take for the owner's (a lookalike name and a ground key code
-  // read the same). Call it in the transaction that opens a card or adds a passkey, after a sweep, so a dead card blocks nothing.
+  // read the same). Call it in the transaction that opens a card: its sweep comes first, so a dead card blocks nothing.
   function checkNoneWaiting(): void {
     sweep();
     if (waitingAdds().length > 0) throw new StaleError(WAITING);
@@ -166,21 +170,18 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
       if (why) decisions.close(c.id, why);
     }
   }
+  // Lock down ends every session, then publishes the state: the cards those sessions left waiting close then, not at the next sweep.
+  bus.subscribe((e) => { if (e.name === 'state') sweep(); });
 
   // Both kinds act at once, inside the approval's transaction, then use the approval up. Each checks again here what it checked when
   // its card opened: two removal cards approved one after the other must not leave no passkey, and a new passkey must still be in time,
-  // not added yet, and its session must still count.
+  // not added yet, and its session must still count. A dead card gets the status and reason step-up gives for it.
   decisions.on('passkey_change', (row, approval) => {
+    const why = whyDead(row);
+    if (why) throw new StaleError(why);
     const act = JSON.parse(row.action) as Action;
-    if (act.passkey === 'add') {
-      const why = whyDead(row);
-      if (why) throw new StaleError(why); // the status and reason step-up gives for a dead card
-      add({ ...act, publicKey: Buffer.from(act.publicKey, 'base64url') }, 'face_id');
-    } else {
-      if (!activeById.get(act.id)) throw new StaleError('this passkey was removed already');
-      if (activeCount() <= 1) throw new BadRequestError(LAST);
-      revoke.run(iso(), act.id);
-    }
+    if (act.passkey === 'add') add({ ...act, publicKey: Buffer.from(act.publicKey, 'base64url') }, 'face_id');
+    else revoke.run(iso(), act.id);
     decisions.markUsed(approval.id);
     sweep(); // a removal may leave other removal cards that can no longer succeed, and an add may make a duplicate card pointless
   });
@@ -216,7 +217,10 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
       if (req.setupToken !== undefined) {
         return tx(db, () => {
           setupHash(req.setupToken); // again, inside the transaction that uses it up
-          checkNoneWaiting(); // a card left by Lock down is swept first, so it does not block recovery
+          sweep();
+          // The link proves access to the machine, so a waiting add (a stolen session's, say) never holds up recovery (the review's S8),
+          // and there is still never more than one card. A refusal below rolls these closes back.
+          for (const c of cards()) if (c.act.passkey === 'add') decisions.close(c.id, 'replaced by a setup-link add');
           checkNameFree(name);
           setState(db, 'setup_token', null);
           return view(byId.get(add(c, 'setup_link')) as unknown as PasskeyRow);
@@ -227,8 +231,12 @@ export function createPasskeys(deps: { db: Db; config: PasskeyConfig; decisions:
       const code = keyCode(Buffer.from(c.credentialId, 'base64url'));
       const action: AddAction = { passkey: 'add', name, keyCode: code, credentialId: c.credentialId, publicKey: Buffer.from(c.publicKey).toString('base64url'),
         counter: c.counter, session: sessionId!, expiresAt: new Date(clock.now() + PENDING_PASSKEY_MS).toISOString() };
+      sweep(); // on its own, so a refusal below does not roll a dead card back onto Today
       return tx(db, () => {
         checkNoneWaiting(); // never a second card, and never a replaced one
+        // A key ground to the code of a card that closed unapproved would read exactly like it, and the owner's device showed that code
+        // (the review's S7). A real device makes a new credential, with a new code, each time.
+        if (droppedCode.get(code)) throw new StaleError(DROPPED);
         checkNameFree(name);
         return { decisionId: decisions.open({ kind: 'passkey_change', taskId: null, head: null, action, shows: card('add', `Add the passkey ${name}, key code ${code}`,
           `Approve only if you just added this passkey and this code matches the one your device showed. It will sign in and approve like your others. It waits ${minutes(PENDING_PASSKEY_MS)} for your Face ID, then it is dropped.`,

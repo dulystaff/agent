@@ -191,7 +191,7 @@ describe('Remove', () => {
 
 describe('Add', () => {
   const NOT_ACCEPTED = 'The passkey was not accepted, or it took too long. No passkey was added. Start again with Add a passkey.';
-  const ALREADY = 'Nothing was added. This passkey is already added, its name is taken, or another passkey is waiting for approval. Check the list and Today, then start again with Add a passkey.';
+  const ALREADY = 'Nothing was added. This passkey is already added, its name is taken, another passkey is waiting for approval, or a passkey that was dropped had the same key code. Check the list and Today, then start again with Add a passkey: your device makes a new passkey each time.';
   const DEVICE = 'AF7 D0B'; // the key code of a passkey the device made, kept on an error that came after the ceremony
   const MADE = `Your device just made a passkey with key code ${DEVICE}. `;
   const WAITING_ELSEWHERE = `${MADE}A passkey is already waiting for approval. Approve it only if you started it and its key code matches this one. If the codes differ, you did not start it: use Lock down, which drops it. Signing out drops only a passkey you started on this device.`;
@@ -571,6 +571,12 @@ describe('Add', () => {
     });
     it('neither is known: shows the key code, says what it may be, and to check the list and Today', async () => {
       expect((await conflict('Security key')).textContent).toBe(`${MADE}${ALREADY}`);
+    });
+    it('a key code the server has seen on a dropped passkey (also a 409, with nothing waiting) is covered by that line: start again, with a new passkey', async () => {
+      const text = (await conflict('Security key')).textContent!;
+      expect(text).toMatch(/a passkey that was dropped had the same key code/);
+      expect(text).toMatch(/start again with Add a passkey: your device makes a new passkey each time/);
+      noBlindApproval();
     });
   });
 

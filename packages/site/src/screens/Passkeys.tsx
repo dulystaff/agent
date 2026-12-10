@@ -16,7 +16,8 @@ type Card = { id: number } & ({ kind: 'add' } | { kind: 'remove'; passkey: Passk
 
 const NOT_ACCEPTED: Said = { text: 'The passkey was not accepted, or it took too long. No passkey was added. Start again with Add a passkey.', alert: true };
 const TAKEN: Said = { text: 'That name is already taken. Pick another name.', alert: true };
-const ALREADY = 'Nothing was added. This passkey is already added, its name is taken, or another passkey is waiting for approval. Check the list and Today, then start again with Add a passkey.';
+// The server also refuses a key code that a dropped passkey had (a fresh passkey makes a new code), so the cause list includes it.
+const ALREADY = 'Nothing was added. This passkey is already added, its name is taken, another passkey is waiting for approval, or a passkey that was dropped had the same key code. Check the list and Today, then start again with Add a passkey: your device makes a new passkey each time.';
 const BAD_NAME: Said = { text: 'That name was not accepted. Try another name.', alert: true };
 const CLOSED: Said = { text: 'That card closed or ran out of time, and your list shows no new passkey. Start again with Add a passkey.', alert: true };
 const NOT_LISTED: Said = { text: 'Your approval was accepted, but the new passkey is not in the list. Reload the page to check before you try again.' };

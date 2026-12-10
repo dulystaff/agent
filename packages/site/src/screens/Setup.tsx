@@ -17,13 +17,11 @@ const EXPIRED: Said = { text: 'This link has expired or has been used, or your p
 const DOWN: Said = { text: 'The machine did not answer. Try again in a minute.', alert: true };
 const OTHER: Said = { text: 'Something went wrong. No passkey was made. Try again.', alert: true };
 
-// A 409 on a link: a passkey already waits for approval (a link cannot add one then), or this name is taken. The server answers it inside
-// the transaction that would use the link up, so the link still works. The owner can only wait, change the name, or Lock down from a
-// passkey they already have; the machine has an admin command for a new link, and no command to lock down.
-const waitingLine = (error: unknown): Said => ({
-  text: `${deviceMade(error)}It was not added, and this link still works. A passkey is already waiting for approval, so this link cannot add one now, or this name is taken. `
-    + 'A waiting passkey runs out within 10 minutes: try again with this same link then, or use another name. If the link has expired by then, run the admin command on the machine for a new link. '
-    + 'If this keeps happening, someone else may be adding passkeys: sign in with a passkey you already have and use Lock down, which drops a waiting one.',
+// A 409 on a link. The link closes any waiting add itself, so a waiting passkey never refuses it: the name is taken, or the site already
+// knows this passkey (added, or removed). The server answers inside the transaction that would use the link up, so it rolls back and
+// the link still works.
+const notAdded = (error: unknown): Said => ({
+  text: `${deviceMade(error)}It was not added, and this link still works. This name is taken, or this passkey is already known to the site. Use another name and try again with this same link.`,
   alert: true,
 });
 
@@ -32,7 +30,7 @@ function lineFor(error: unknown): Said {
   if (error instanceof Error && error.name === 'InvalidStateError') return madeError(error);
   if (error instanceof ApiError) {
     if (error.status === 423) return madeError(error); // locked down
-    if (error.status === 409) return waitingLine(error);
+    if (error.status === 409) return notAdded(error);
     if (error.kind === 'stale' || error.kind === 'refused') return EXPIRED;
     if (error.kind === 'down' || error.kind === 'server') return DOWN;
   }

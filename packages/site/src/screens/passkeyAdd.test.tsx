@@ -171,7 +171,8 @@ it('with a setup link, a 409 after the ceremony shows the real key code and the 
   fireEvent.click(screen.getByRole('button', { name: /^Make a passkey with/ }));
   const line = (await screen.findByRole('alert')).textContent!;
   expect(line.startsWith('Your device just made a passkey with key code EAE 75A. It was not added, and this link still works.')).toBe(true);
-  expect(line).not.toMatch(/expired or has been used/);
+  expect(line).toBe('Your device just made a passkey with key code EAE 75A. It was not added, and this link still works. This name is taken, or this passkey is already known to the site. Use another name and try again with this same link.');
+  expect(line).not.toMatch(/expired or has been used|waiting|Lock down/);
   expect(screen.getByText("Your device may keep a passkey this site never saw. You can delete it in your device's passkey settings.")).toBeTruthy();
   expect(document.body.textContent).not.toMatch(/Today|Approve it on/);
 
