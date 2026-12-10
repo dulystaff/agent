@@ -51,7 +51,7 @@ export function passkeyLabel(userAgent: string, maxTouchPoints: number): 'Face I
 // code ("Add the passkey Phone, key code 3F9 C2A"); the owner compares it with the one the device made.
 export const keyCodeLine = (code: string) => `Your new passkey's key code is ${code}. Approve the card only if it shows the same code.`;
 export const OTHER_PAGE = 'This passkey was made on another page or device. Approve it only if you made it just now and the code on your device matches.';
-export const ADD_WAITS = 'It waits 10 minutes for your approval, then it is dropped. If you do nothing, no passkey is added.';
+export const ADD_WAITS = 'It waits 10 minutes for your approval, then it is dropped. Signing out (if you started it on this device), Lock down or a setup link drop it sooner. If you do nothing, no passkey is added.';
 
 // A link from the server is shown as a link only when it is https. Returns the parsed form, so what is checked is what is used.
 export function httpsOnly(url?: string): string | undefined {

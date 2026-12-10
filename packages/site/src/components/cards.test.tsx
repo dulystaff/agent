@@ -117,7 +117,7 @@ it('a parked plan starts with one tap', async () => {
 });
 it('a card that adds a passkey says it waits 10 minutes, not that it has no deadline', () => {
   renderWithApp(<DecisionCard decision={fixtures.passkeyAddDecision} />);
-  expect(screen.getByText('It waits 10 minutes for your approval, then it is dropped. If you do nothing, no passkey is added.')).toBeTruthy();
+  expect(screen.getByText('It waits 10 minutes for your approval, then it is dropped. Signing out (if you started it on this device), Lock down or a setup link drop it sooner. If you do nothing, no passkey is added.')).toBeTruthy();
   expect(screen.queryByText(/No deadline/)).toBeNull();
 });
 it('a plan card links to its task and says what the plan is', () => {

@@ -22,8 +22,14 @@ export const keyCodeOf = (error: unknown): string | undefined => (error instance
 export const keyCodeFailed = (error: unknown) => error instanceof Error && error.name === 'KeyCodeError';
 export const leftOnDevice = (error: unknown) => keyCodeOf(error) !== undefined || keyCodeFailed(error);
 export const LEFT_ON_DEVICE = "Your device may keep a passkey this site never saw. You can delete it in your device's passkey settings.";
-// "Your device just made a passkey with key code AF7 D0B. ", or nothing when the error has no code. The owner matches it against a waiting card's.
+// "Your device just made a passkey with key code AF7 D0B. ", or nothing when the error has no code. It names the passkey the device holds;
+// it is never compared with a waiting card's code, because every ceremony makes a new credential and so a new code.
 export const deviceMade = (error: unknown) => { const code = keyCodeOf(error); return code ? `Your device just made a passkey with key code ${code}. ` : ''; };
+// A line shown for an error that came after the ceremony starts with the passkey the device made. Once, whatever the line already says.
+export const withDeviceCode = (error: unknown, line: Said): Said => {
+  const made = deviceMade(error);
+  return made && !line.text.startsWith(made) ? { ...line, text: `${made}${line.text}` } : line;
+};
 // `next` is what to do now, which differs between the Passkeys page and a setup link.
 export const keyFailed = (next: string): Said => ({ text: `Your device made the passkey, but its key code could not be worked out, so nothing was sent. ${next}`, alert: true });
 
@@ -33,5 +39,6 @@ export function madeError(error: unknown): Said {
   if (error instanceof Error && error.name === 'InvalidStateError') {
     return { text: 'This device already has a passkey for this site. Use another device or a security key.', alert: true };
   }
-  return { text: failed(error, 'No passkey was made.'), alert: true };
+  // After the ceremony the device holds the passkey, so "No passkey was made" would be false next to the left-on-device line.
+  return { text: failed(error, keyCodeOf(error) ? 'Nothing was added.' : 'No passkey was made.'), alert: true };
 }

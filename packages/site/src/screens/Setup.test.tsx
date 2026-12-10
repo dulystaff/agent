@@ -165,6 +165,19 @@ it.each([
   if (left) expect(screen.getByText(LEFT).getAttribute('role')).toBeNull(); // a plain line under the alert
   else expect(screen.queryByText(LEFT)).toBeNull();
 });
+it.each([
+  ['no answer once the passkey was sent', after(new ApiError('down', 0)), DOWN],
+  ['an expired-link answer once the passkey was sent', after(new ApiError('refused', 422)), EXPIRED],
+  ['locked down once the passkey was sent', after(new ApiError('refused', 423)), 'The site is locked down. Nothing was added.'],
+])('%s: the line starts with the key code the device made, and never says no passkey was made', async (_, error, line) => {
+  vi.mocked(registerPasskey).mockRejectedValue(error);
+  renderWithApp(<Setup token="tok1" />);
+  make();
+  const alert = await screen.findByRole('alert');
+  expect(alert.textContent).toBe(`Your device just made a passkey with key code ${DEVICE}. ${line}`);
+  expect(alert.textContent).not.toMatch(/No passkey was made/);
+  expect(screen.getByText(LEFT)).toBeTruthy();
+});
 it('a key code that could not be worked out says nothing was sent, and to try the same link again', async () => {
   vi.mocked(registerPasskey).mockRejectedValue(Object.assign(new Error('x'), { name: 'KeyCodeError' }));
   renderWithApp(<Setup token="tok1" />);

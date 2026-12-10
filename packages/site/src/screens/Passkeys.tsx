@@ -9,32 +9,37 @@ import { failed } from '../components/Sheet';
 import { clock, keyCodeLine, minutesAgo, passkeyLabel } from '../format';
 import { registerPasskey } from '../passkey';
 import { useApp, type StartedAdd } from '../store';
-import { deviceMade, keyCodeFailed, keyFailed, LEFT_ON_DEVICE, leftOnDevice, madeError, NAME_MAX, notDone, type Said } from './passkeyLines';
+import { keyCodeFailed, keyFailed, LEFT_ON_DEVICE, leftOnDevice, madeError, NAME_MAX, notDone, withDeviceCode, type Said } from './passkeyLines';
 
 // The card the owner is signing: for the add this tab started (kept in the store) or for removing a passkey.
 type Card = { id: number } & ({ kind: 'add' } | { kind: 'remove'; passkey: PasskeyView });
 
 const NOT_ACCEPTED: Said = { text: 'The passkey was not accepted, or it took too long. No passkey was added. Start again with Add a passkey.', alert: true };
 const TAKEN: Said = { text: 'That name is already taken. Pick another name.', alert: true };
-// The server also refuses a key code that a dropped passkey had (a fresh passkey makes a new code), so the cause list includes it.
-const ALREADY = 'Nothing was added. This passkey is already added, its name is taken, another passkey is waiting for approval, or a passkey that was dropped had the same key code. Check the list and Today, then start again with Add a passkey: your device makes a new passkey each time.';
+// The server also refuses a key code it has offered on an add card before (a fresh passkey makes a new code), so the cause list includes it.
+const ALREADY = 'Nothing was added. This passkey is already added, its name is taken, another passkey is waiting for approval, or a passkey with this key code was offered before. Check the list and Today, then start again with Add a passkey: your device makes a new passkey each time.';
+// The passkey the device just made has its own key code, and the card that waits has the code it was shown with: the two never match, so
+// the owner is never asked to compare them. The owner approves that card only if they started it, by the code they saw then.
+const WAITING_ELSEWHERE: Said = { text: 'It was not added: another passkey is already waiting for approval. Approve that one only if you started it and its code matches the code shown when you started it. If you did not start it, use Lock down, which drops it.', alert: true };
+const TODAY_DOWN: Said = { text: 'Your passkey was made and is waiting for approval, but Today could not be loaded, so its card cannot be shown yet. Try Review the card in a moment.', alert: true };
+const REVIEW_DOWN: Said = { text: 'Today could not be loaded, so the card cannot be shown. Try again in a moment.', alert: true };
 const BAD_NAME: Said = { text: 'That name was not accepted. Try another name.', alert: true };
 const CLOSED: Said = { text: 'That card closed or ran out of time, and your list shows no new passkey. Start again with Add a passkey.', alert: true };
 const NOT_LISTED: Said = { text: 'Your approval was accepted, but the new passkey is not in the list. Reload the page to check before you try again.' };
-// This tab started the add, so its card can be reviewed here. A 409 from an add this tab did not start points to Today instead, with the code to match.
+// This tab started the add, so its card can be reviewed here.
 const WAITING_HERE = 'A passkey is already waiting for approval. Review its card, or wait until it expires.';
 // A 401 means the session is gone and a 423 means the site is locked down: both change what the whole site shows.
 const changesTheSite = (error: unknown) => error instanceof ApiError && (error.kind === 'signed-out' || error.status === 423);
 
-// The server compares names in NFC and lower case; so does the page.
-const same = (a: string, b: string) => a.normalize('NFC').toLowerCase() === b.normalize('NFC').toLowerCase();
+// The server folds names with NFKC and lower case (a fullwidth letter is the plain one); so does the page.
+const same = (a: string, b: string) => a.normalize('NFKC').toLowerCase() === b.normalize('NFKC').toLowerCase();
 // A new row proves the add only when it carries the name that was asked for: another session may add a passkey meanwhile.
 const arrived = (list: PasskeyView[], started: StartedAdd) => list.some((k) => !started.had.includes(k.id) && same(k.name, started.name));
 
 // The contract's answers to adding a passkey: 422 (options used, expired or not this session's), 409 and 400 (a bad name).
-// A 409 is "a passkey waits already", "the name is taken" or "added already", and it does not say which, so the page tells them
-// apart by what it knows: the name is in the list, or an add card waits on Today. The name comes first: it is the one the owner can fix.
-// A waiting card the page did not start gets the key code the device made, to match against that card's. Anything else is the common line.
+// A 409 is "a passkey waits already", "the name is taken", "added already" or "this key code was offered before", and it does not
+// say which, so the page tells them apart by what it knows: the name is in the list, or an add card waits on Today. The name comes
+// first: it is the one the owner can fix. The caller puts the key code the device made in front (withDeviceCode).
 function addError(error: unknown, name: string, waiting: boolean, list: PasskeyView[] | undefined): Said {
   if (keyCodeFailed(error)) return keyFailed('Start again with Add a passkey.');
   if (error instanceof ApiError) {
@@ -42,9 +47,7 @@ function addError(error: unknown, name: string, waiting: boolean, list: PasskeyV
     if (error.status === 400) return BAD_NAME;
     if (error.status === 409) {
       if (list?.some((k) => same(k.name, name))) return TAKEN;
-      const made = deviceMade(error);
-      if (waiting) return { text: `${made}A passkey is already waiting for approval. Approve it only if you started it and its key code matches this one. If the codes differ, you did not start it: use Lock down, which drops it. Signing out drops only a passkey you started on this device.`, alert: true };
-      return { text: `${made}${ALREADY}`, alert: true };
+      return waiting ? WAITING_ELSEWHERE : { text: ALREADY, alert: true };
     }
   }
   return madeError(error);
@@ -56,7 +59,7 @@ function removeError(error: unknown): Said {
 }
 
 export function Passkeys() {
-  const { api, today, reloadToday, startedAdd: started, setStartedAdd: setStarted } = useApp();
+  const { api, today, error, reloadToday, startedAdd: started, setStartedAdd: setStarted } = useApp();
   const [list, setList] = useState<PasskeyView[]>();
   const [loadFailed, setLoadFailed] = useState(false);
   const [name, setName] = useState('');
@@ -65,7 +68,11 @@ export function Passkeys() {
   const [said, setSaid] = useState<Said>();
   const [left, setLeft] = useState(false); // the last failure came after the ceremony: the device may hold a passkey the site never saw
   const latest = useRef(0);
-  const waiting = started && today?.waiting.some((d) => d.id === started.id) ? started : undefined; // its card is still on Today
+  // The card still waits while Today shows it, and while Today cannot be loaded: only a load that works and shows it gone says it closed.
+  const waiting = started && (error || today?.waiting.some((d) => d.id === started.id)) ? started : undefined;
+  const h1 = useRef<HTMLHeadingElement>(null);
+  const status = useRef<HTMLParagraphElement>(null);
+  const refocus = useRef(false);
 
   // Only the newest load lands. The list is the server's, so every change ends by loading it again.
   const load = useCallback(async () => {
@@ -83,6 +90,17 @@ export function Passkeys() {
     }
   }, [api, reloadToday]);
   useEffect(() => void load(), [load]);
+
+  // A sheet puts focus back on what opened it. When that is gone or off (Review leaves with the card; Add and Remove are off while a
+  // call runs), focus is nowhere: the status line takes it, or the heading until a status line comes.
+  useEffect(() => {
+    if (card) { refocus.current = true; return; }
+    if (!refocus.current) return;
+    const at = document.activeElement;
+    if (at && at !== document.body && at !== h1.current && document.body.contains(at)) { refocus.current = false; return; }
+    (status.current ?? h1.current)?.focus();
+    if (status.current) refocus.current = false;
+  }, [card, said]);
 
   // The card left Today while no sheet is open: approved on another device, or closed by the server (10 minutes, or its session
   // ended). Only the list can say which, and only a new row with the asked name counts as added. Add is on again.
@@ -115,8 +133,9 @@ export function Passkeys() {
     try {
       const result = await registerPasskey(api, { name: newName });
       if (typeof result === 'object') {
-        await reloadToday(); // the card arrives in Today.waiting
-        setStarted({ id: result.decisionId, name: newName, had: known.map((k) => k.id), keyCode: result.keyCode });
+        const todayError = await reloadToday(); // the card arrives in Today.waiting
+        setStarted({ id: result.decisionId, name: newName, had: known.map((k) => k.id), keyCode: result.keyCode }); // kept, whatever Today says
+        if (todayError) { setBusy(false); setSaid(TODAY_DOWN); return; } // a sheet would say "This card has closed" about a card that waits
         setCard({ id: result.decisionId, kind: 'add' });
         return; // still busy: the card is open
       }
@@ -130,7 +149,7 @@ export function Passkeys() {
       }
     } catch (e) {
       setLeft(leftOnDevice(e));
-      fail(addError(e, newName, today?.waiting.some((d) => d.passkeyChange === 'add') ?? false, known), e);
+      fail(withDeviceCode(e, addError(e, newName, today?.waiting.some((d) => d.passkeyChange === 'add') ?? false, known)), e);
     }
   }
 
@@ -143,6 +162,14 @@ export function Passkeys() {
     } catch (e) {
       fail(removeError(e), e);
     }
+  }
+
+  // Today that could not be loaded may be hiding the card, so it is loaded again first; the sheet then shows the card as it is.
+  async function review(id: number) {
+    setBusy(true);
+    setSaid(undefined);
+    if (error && (await reloadToday())) { setBusy(false); setSaid(REVIEW_DOWN); return; }
+    setCard({ id, kind: 'add' });
   }
 
   async function approved(c: Card) {
@@ -183,7 +210,7 @@ export function Passkeys() {
   return (
     <main className="page narrow pk">
       <header className="hello">
-        <h1>Passkeys</h1>
+        <h1 ref={h1} tabIndex={-1}>Passkeys</h1>
         <p className="fine">Keep at least two: one on your phone, one on another device or a security key.</p>
       </header>
 
@@ -207,13 +234,13 @@ export function Passkeys() {
       {list?.length === 1 && <p className="fine">Add another passkey before you remove this one.</p>}
       {changeWaiting && <p className="fine">A passkey change is already waiting for Face ID on Today. Approve it there only if you started it, then remove a passkey.</p>}
 
-      {said && <p className={said.alert ? 'note' : 'fine'} role={said.alert ? 'alert' : 'status'}>{said.text}</p>}
+      {said && <p ref={status} tabIndex={-1} className={said.alert ? 'note' : 'fine'} role={said.alert ? 'alert' : 'status'}>{said.text}</p>}
       {waiting && (
         <>
           {/* The sheet shows this line as the live one while it is open; announcing it twice would read it twice. */}
           <p className="note" role={card ? undefined : 'status'}>{keyCodeLine(waiting.keyCode)}</p>
           <p className="fine">{WAITING_HERE}</p>
-          <div className="acts"><button type="button" className="btn" disabled={busy} onClick={() => { setBusy(true); setSaid(undefined); setCard({ id: waiting.id, kind: 'add' }); }}>Review the card</button></div>
+          <div className="acts"><button type="button" className="btn" disabled={busy} onClick={() => void review(waiting.id)}>Review the card</button></div>
         </>
       )}
       {left && <p className="fine">{LEFT_ON_DEVICE}</p>}

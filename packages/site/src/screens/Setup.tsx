@@ -9,7 +9,7 @@ import { passkeyLabel } from '../format';
 import { registerPasskey } from '../passkey';
 import { navigate } from '../routes';
 import { useApp } from '../store';
-import { deviceMade, keyCodeFailed, keyFailed, LEFT_ON_DEVICE, leftOnDevice, madeError, NAME_MAX, notDone, type Said } from './passkeyLines';
+import { keyCodeFailed, keyFailed, LEFT_ON_DEVICE, leftOnDevice, madeError, NAME_MAX, notDone, withDeviceCode, type Said } from './passkeyLines';
 
 // The contract answers a used or expired link with 422 (a failed proof), and the server may use any other refusal too.
 // The page cannot tell them from a passkey that failed its check, so the line owns up to both.
@@ -20,17 +20,14 @@ const OTHER: Said = { text: 'Something went wrong. No passkey was made. Try agai
 // A 409 on a link. The link closes any waiting add itself, so a waiting passkey never refuses it: the name is taken, or the site already
 // knows this passkey (added, or removed). The server answers inside the transaction that would use the link up, so it rolls back and
 // the link still works.
-const notAdded = (error: unknown): Said => ({
-  text: `${deviceMade(error)}It was not added, and this link still works. This name is taken, or this passkey is already known to the site. Use another name and try again with this same link.`,
-  alert: true,
-});
+const NOT_ADDED: Said = { text: 'It was not added, and this link still works. This name is taken, or this passkey is already known to the site. Use another name and try again with this same link.', alert: true };
 
 function lineFor(error: unknown): Said {
   if (keyCodeFailed(error)) return keyFailed('Try again with the same link.');
   if (error instanceof Error && error.name === 'InvalidStateError') return madeError(error);
   if (error instanceof ApiError) {
     if (error.status === 423) return madeError(error); // locked down
-    if (error.status === 409) return notAdded(error);
+    if (error.status === 409) return NOT_ADDED;
     if (error.kind === 'stale' || error.kind === 'refused') return EXPIRED;
     if (error.kind === 'down' || error.kind === 'server') return DOWN;
   }
@@ -54,10 +51,10 @@ export function Setup({ token }: { token: string }) {
     try {
       const result = await registerPasskey(api, { name: asked, setupToken: token });
       if (result === 'done') return setMade(true);
-      // A setup link makes the passkey at once. A card to approve means the server did not take the link; a 409 is thrown, and lineFor says EXPIRED.
+      // A setup link makes the passkey at once. A card to approve means the server did not take the link.
       setSaid(typeof result === 'object' ? EXPIRED : notDone(result));
     } catch (e) {
-      setSaid(lineFor(e));
+      setSaid(withDeviceCode(e, lineFor(e))); // after the ceremony, the line starts with the key code the device made
       setLeft(leftOnDevice(e));
     }
     setBusy(false);

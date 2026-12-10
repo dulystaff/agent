@@ -401,7 +401,7 @@ describe('approving with Face ID', () => {
     });
     it('the footer says the new passkey waits 10 minutes, not "No deadline"; other cards keep their line', () => {
       open({ decision: add });
-      expect(screen.getByText('It waits 10 minutes for your approval, then it is dropped. If you do nothing, no passkey is added.')).toBeTruthy();
+      expect(screen.getByText('It waits 10 minutes for your approval, then it is dropped. Signing out (if you started it on this device), Lock down or a setup link drop it sooner. If you do nothing, no passkey is added.')).toBeTruthy();
       expect(screen.queryByText(/No deadline/)).toBeNull();
       cleanup();
       open({ decision: fixtures.passkeyDecision });

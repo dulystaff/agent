@@ -148,16 +148,21 @@ it("a card this tab did not start: Today's sheet says it was made on another pag
   expect(screen.queryByText(/Your new passkey's key code is/)).toBeNull();
 });
 
-it('a 409 after the ceremony: the code of the passkey the device made is shown with the "codes differ" guidance, and the device may keep the passkey', async () => {
-  const api = server({ addPasskey: () => Promise.reject(new ApiError('stale', 409)) }, addCard); // a card of another session already waits
+it('a 409 after the ceremony, with another passkey waiting: the code of the passkey the device just made is shown, and the owner is never asked to compare it with the waiting card', async () => {
+  // The card that waits is another add, with its own code. The device just made EAE 75A: every ceremony makes a new credential, so the two never match.
+  const waiting = { ...structuredClone(addCard), id: 30, title: 'Add the passkey "Alex\'s watch", key code 3F9 C2A' };
+  expect(waiting.title).not.toContain('EAE 75A');
+  const api = server({ addPasskey: () => Promise.reject(new ApiError('stale', 409)) }, waiting);
   renderWithApp(<Passkeys />, { api });
   await screen.findByText(fixtures.passkeys[0]!.name);
   await waitFor(() => expect(grabApp().today?.waiting).toHaveLength(1));
   typeName(NAME);
   fireEvent.click(screen.getByRole('button', { name: 'Add a passkey' }));
-  expect((await screen.findByRole('alert')).textContent).toBe(
-    'Your device just made a passkey with key code EAE 75A. A passkey is already waiting for approval. Approve it only if you started it and its key code matches this one. If the codes differ, you did not start it: use Lock down, which drops it. Signing out drops only a passkey you started on this device.',
+  const line = (await screen.findByRole('alert')).textContent!;
+  expect(line).toBe(
+    'Your device just made a passkey with key code EAE 75A. It was not added: another passkey is already waiting for approval. Approve that one only if you started it and its code matches the code shown when you started it. If you did not start it, use Lock down, which drops it.',
   );
+  expect(line).not.toMatch(/matches this one|the codes differ/i);
   expect(screen.getByText("Your device may keep a passkey this site never saw. You can delete it in your device's passkey settings.")).toBeTruthy();
   expect(document.body.textContent).not.toMatch(/Approve it on Today/);
   expect(vi.mocked(startRegistration)).toHaveBeenCalledTimes(1); // one ceremony, and the code was worked out from it
