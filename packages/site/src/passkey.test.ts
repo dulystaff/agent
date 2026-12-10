@@ -1,8 +1,8 @@
 import { browserSupportsWebAuthn, startAuthentication, startRegistration } from '@simplewebauthn/browser';
-import type { Opened } from '@dulystaff/contract';
+import { createHash } from 'node:crypto';
 import { beforeEach, expect, expectTypeOf, it, vi } from 'vitest';
 import { ApiError } from './api';
-import { approveWithPasskey, registerPasskey, signInWithPasskey, type PasskeyOutcome } from './passkey';
+import { approveWithPasskey, keyCode, registerPasskey, signInWithPasskey, type PasskeyOutcome, type WaitingPasskey } from './passkey';
 import { fakeApi } from './test/fakeApi';
 import { fixtures } from './test/fixtures';
 
@@ -19,11 +19,12 @@ beforeEach(() => {
 });
 
 // A type test: it is checked by `npm run typecheck`, since expectTypeOf does nothing at run time. A caller that switches on
-// the outcome must see the four names, so a typo such as 'canceled' is a compile error, not a branch that never runs.
+// the outcome must see the names, so a typo such as 'canceled' is a compile error, not a branch that never runs. Making a
+// passkey has no 'stale': a 409 there is thrown, because it means "already added" or "the card closed".
 it('the helpers promise the outcome names, not a plain string', () => {
   expectTypeOf(approveWithPasskey).returns.resolves.toEqualTypeOf<PasskeyOutcome>();
   expectTypeOf(signInWithPasskey).returns.resolves.toEqualTypeOf<PasskeyOutcome>();
-  expectTypeOf(registerPasskey).returns.resolves.toEqualTypeOf<PasskeyOutcome | Opened>();
+  expectTypeOf(registerPasskey).returns.resolves.toEqualTypeOf<Exclude<PasskeyOutcome, 'stale'> | WaitingPasskey>();
 });
 
 it('approve: asks for the challenge, signs it, sends the response', async () => {
@@ -85,40 +86,110 @@ it('sign-in: cancelled sends nothing, and an unsupported browser asks for nothin
   expect(other.calls).toEqual([]);
 });
 
-it('register: a card to approve first is handed back, and no passkey is made', async () => {
-  const api = fakeApi({ passkeyOptions: async () => ({ decisionId: fixtures.passkeyDecision.id }) });
-  expect(await registerPasskey(api, { name: 'Phone' })).toEqual({ decisionId: fixtures.passkeyDecision.id });
-  expect(vi.mocked(startRegistration)).not.toHaveBeenCalled();
+// The key code of regResponse's credential ID ("cred-2"): the first 6 hex characters of the SHA-256 of its decoded bytes.
+const added = { decisionId: fixtures.passkeyAddDecision.id, keyCode: 'EAE 75A' };
+const sha256Hex = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex').toUpperCase();
+
+it('keyCode: the first 6 characters of the uppercase hex SHA-256 of the credential ID bytes, as "3F9 C2A"', async () => {
+  // SHA-256("abc") is ba7816bf 8f01cfea ...; "abc" in base64url is YWJj. A fixed vector, so the server's can be matched to it.
+  expect(await keyCode('YWJj')).toBe('BA7 816');
+  expect(await keyCode(fixtures.regResponse.rawId)).toBe('EAE 75A');
+});
+// The control plane's vectors: raw credential ID bytes in hex, and the code it works out for them. Both sides must give the same.
+it.each([
+  ['000102030405060708090a0b0c0d0e0f', 'BE4 5CB'],
+  ['a1b2c3d4e5f60718293a4b5c6d7e8f90', 'D6F 99A'],
+])("keyCode: the control plane's vector %s gives %s", async (hex, code) => {
+  expect(await keyCode(Buffer.from(hex, 'hex').toString('base64url'))).toBe(code);
+});
+it('keyCode: hashes the decoded bytes, not the base64url text, and reads the url alphabet', async () => {
+  const bytes = Buffer.from([0xfb, 0xff, 0xfe, 0x00, 0x3e, 0x3f]); // base64 "+//+AD4/", base64url "-__-AD4_": the characters that differ
+  const rawId = bytes.toString('base64url');
+  expect(rawId).toBe('-__-AD4_');
+  const hex = sha256Hex(bytes);
+  expect(await keyCode(rawId)).toBe(`${hex.slice(0, 3)} ${hex.slice(3, 6)}`);
+  const text = sha256Hex(Buffer.from(rawId));
+  expect(hex.slice(0, 6)).not.toBe(text.slice(0, 6)); // the vector tells the two apart
+  expect(await keyCode('Zg')).toBe(`${sha256Hex(Buffer.from('f')).slice(0, 3)} ${sha256Hex(Buffer.from('f')).slice(3, 6)}`); // no padding needed
+});
+it('keyCode: is 3 + 3 uppercase hex characters, whatever the bytes', async () => {
+  for (const id of ['AA', 'AAAA', 'Y3JlZC0x', 'Y3JlZC0y', '-__-AD4_']) expect(await keyCode(id)).toMatch(/^[0-9A-F]{3} [0-9A-F]{3}$/);
+});
+it('register, signed in: options, one ceremony, then the passkey is sent and a card to approve comes back, with the key code of that passkey', async () => {
+  vi.mocked(startRegistration).mockResolvedValue(fixtures.regResponse);
+  const api = fakeApi();
+  expect(await registerPasskey(api, { name: 'Phone' })).toEqual(added);
+  expect(vi.mocked(startRegistration)).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(startRegistration)).toHaveBeenCalledWith({ optionsJSON: fixtures.creationOptions });
+  // The options come before the ceremony, and nothing but the name and the response goes with the passkey.
+  expect(api.calls).toEqual([
+    { name: 'passkeyOptions', args: [{}] },
+    { name: 'addPasskey', args: [{ name: 'Phone', response: fixtures.regResponse }] },
+  ]);
+});
+it('register, signed in: a key code that cannot be worked out is thrown before the passkey is sent, so nothing waits on the server', async () => {
+  vi.mocked(startRegistration).mockResolvedValue({ ...fixtures.regResponse, rawId: '!!not base64!!' });
+  const api = fakeApi();
+  await expect(registerPasskey(api, { name: 'Phone' })).rejects.toMatchObject({ name: 'KeyCodeError' }); // the page tells it from a browser error by name
   expect(names(api)).toEqual(['passkeyOptions']);
 });
-it('register: with options, makes the passkey and sends it with the name and token', async () => {
+it('register, signed in: no second ceremony is asked for, and no approval is made', async () => {
+  vi.mocked(startRegistration).mockResolvedValue(fixtures.regResponse);
+  await registerPasskey(fakeApi(), { name: 'Phone' });
+  expect(vi.mocked(startRegistration)).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(startAuthentication)).not.toHaveBeenCalled();
+});
+it('register, with a setup link: options and the passkey both carry the token, and the passkey is done', async () => {
   vi.mocked(startRegistration).mockResolvedValue(fixtures.regResponse);
   const api = fakeApi();
   expect(await registerPasskey(api, { name: 'Phone', setupToken: 't1' })).toBe('done');
   expect(vi.mocked(startRegistration)).toHaveBeenCalledWith({ optionsJSON: fixtures.creationOptions });
-  // The name is for addPasskey only: the options request takes the token and the decision, as the contract says.
+  // The name is for addPasskey only: the options request takes the token, as the contract says.
   expect(api.calls[0]).toEqual({ name: 'passkeyOptions', args: [{ setupToken: 't1' }] });
   expect(api.calls.at(-1)).toEqual({ name: 'addPasskey', args: [{ name: 'Phone', setupToken: 't1', response: fixtures.regResponse }] });
-});
-it('register: after the card is approved, the decision id goes to both calls', async () => {
-  vi.mocked(startRegistration).mockResolvedValue(fixtures.regResponse);
-  const api = fakeApi();
-  expect(await registerPasskey(api, { name: 'Security key', decisionId: 21 })).toBe('done');
-  expect(api.calls[0]).toEqual({ name: 'passkeyOptions', args: [{ decisionId: 21 }] });
-  expect(api.calls[1]).toEqual({ name: 'addPasskey', args: [{ name: 'Security key', decisionId: 21, response: fixtures.regResponse }] });
 });
 it('register: cancelled adds nothing, and an unsupported browser asks for nothing', async () => {
   vi.mocked(startRegistration).mockRejectedValue(cancelled);
   const api = fakeApi();
-  expect(await registerPasskey(api, { name: 'Phone', setupToken: 't1' })).toBe('cancelled');
-  expect(names(api)).toEqual(['passkeyOptions']);
+  expect(await registerPasskey(api, { name: 'Phone' })).toBe('cancelled');
+  expect(names(api)).toEqual(['passkeyOptions']); // the passkey is not sent
   vi.mocked(browserSupportsWebAuthn).mockReturnValue(false);
   const other = fakeApi();
-  expect(await registerPasskey(other, { name: 'Phone', setupToken: 't1' })).toBe('unsupported');
+  expect(await registerPasskey(other, { name: 'Phone' })).toBe('unsupported');
   expect(other.calls).toEqual([]);
 });
-it('register: an API error (an expired link, say) is thrown to the caller', async () => {
+it('register: cancelled with a setup link adds nothing either', async () => {
+  vi.mocked(startRegistration).mockRejectedValue(cancelled);
+  const api = fakeApi();
+  expect(await registerPasskey(api, { name: 'Phone', setupToken: 't1' })).toBe('cancelled');
+  expect(names(api)).toEqual(['passkeyOptions']);
+});
+it('register: an API error is thrown to the caller, and a 409 is not an outcome the caller could mistake for a moved card', async () => {
   const expired = new ApiError('refused', 400);
-  const api = fakeApi({ passkeyOptions: () => Promise.reject(expired) });
-  await expect(registerPasskey(api, { name: 'Phone', setupToken: 'old' })).rejects.toBe(expired);
+  await expect(registerPasskey(fakeApi({ passkeyOptions: () => Promise.reject(expired) }), { name: 'Phone', setupToken: 'old' })).rejects.toBe(expired);
+  vi.mocked(startRegistration).mockResolvedValue(fixtures.regResponse);
+  for (const error of [new ApiError('refused', 422), new ApiError('stale', 409), new ApiError('signed-out', 401)]) {
+    await expect(registerPasskey(fakeApi({ addPasskey: () => Promise.reject(error) }), { name: 'Phone' })).rejects.toBe(error);
+  }
+  const used = new ApiError('refused', 422);
+  await expect(registerPasskey(fakeApi({ passkeyOptions: () => Promise.reject(used) }), { name: 'Phone' })).rejects.toBe(used);
+});
+it('register: a failure after the ceremony keeps the key code of the passkey the device made, and one before it has none', async () => {
+  vi.mocked(startRegistration).mockResolvedValue(fixtures.regResponse);
+  for (const error of [new ApiError('stale', 409), new ApiError('refused', 422), new ApiError('refused', 400), new ApiError('down', 0)]) {
+    await expect(registerPasskey(fakeApi({ addPasskey: () => Promise.reject(error) }), { name: 'Phone' })).rejects.toMatchObject({ status: error.status, keyCode: 'EAE 75A' });
+  }
+  const before = new ApiError('refused', 423);
+  const thrown = await registerPasskey(fakeApi({ passkeyOptions: () => Promise.reject(before) }), { name: 'Phone' }).catch((e: unknown) => e);
+  expect(thrown).toBe(before);
+  expect('keyCode' in before).toBe(false); // the options call failed: the device made nothing
+  const broken = browserError('InvalidStateError');
+  vi.mocked(startRegistration).mockRejectedValue(broken);
+  await expect(registerPasskey(fakeApi(), { name: 'Phone' })).rejects.toBe(broken);
+  expect('keyCode' in broken).toBe(false); // the ceremony failed: the device made nothing
+});
+it('register: a browser error that is not a cancel, such as a passkey this device already has, is thrown', async () => {
+  const broken = browserError('InvalidStateError');
+  vi.mocked(startRegistration).mockRejectedValue(broken);
+  await expect(registerPasskey(fakeApi(), { name: 'Phone' })).rejects.toBe(broken);
 });

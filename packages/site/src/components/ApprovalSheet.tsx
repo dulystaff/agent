@@ -1,6 +1,7 @@
 import type { DecisionCard } from '@dulystaff/contract';
 import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
-import { httpsOnly, passkeyLabel } from '../format';
+import { ApiError } from '../api';
+import { ADD_WAITS, httpsOnly, keyCodeLine, OTHER_PAGE, passkeyLabel } from '../format';
 import { approveWithPasskey, type PasskeyOutcome } from '../passkey';
 import { useApp } from '../store';
 import { ChecksList, ChecksPill } from './Evidence';
@@ -26,8 +27,10 @@ export function resetPrompting() {
 
 // What the owner sees before Face ID: what will happen, why it waits, each signal, the risk, the cost and the undo.
 // The Face ID button comes last, so the evidence is read first. There is no Reject: "Not now" leaves the card as it is.
+// A card that adds a passkey shows the key code the device made (kept in the store by the page that started it) to compare with the
+// title's, or says the passkey was made elsewhere, wherever the sheet is opened from.
 export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: DecisionCard; onClose(): void; onApproved(): void }) {
-  const { api, reloadToday } = useApp();
+  const { api, reloadToday, startedAdd, setStartedAdd } = useApp();
   const titleId = useId();
   const [said, setSaid] = useState<Said>();
   const [approved, setApproved] = useState(false);
@@ -56,9 +59,16 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
     head && `head ${head}`,
   ].filter(Boolean).join(', ');
 
+  // A new passkey waits 10 minutes, and its card closes with its session. Approving late is refused (422, or 409 when the card is gone):
+  // for that card the way on is a new start, not another look at evidence.
+  const adds = decision.passkeyChange === 'add';
+  const note = adds ? (startedAdd?.id === id ? keyCodeLine(startedAdd.keyCode) : OTHER_PAGE) : undefined;
+  const lateAdd: Said | undefined = adds
+    ? { text: 'This new passkey waited too long, or your approval was not accepted. Nothing was approved. Close this card and start again with Add a passkey.', alert: true }
+    : undefined;
   const outcomes: Record<Exclude<PasskeyOutcome, 'done'>, Said> = {
     cancelled: { text: `${label[0]!.toUpperCase()}${label.slice(1)} was cancelled. Nothing was approved.` },
-    stale: { text: 'This card changed after a new push. Read the evidence again.', alert: true },
+    stale: lateAdd ?? { text: 'This card changed after a new push. Read the evidence again.', alert: true },
     unsupported: { text: 'This browser cannot use passkeys. Open the site in Safari or Chrome on your phone.', alert: true },
   };
 
@@ -70,10 +80,11 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
       outcome = await approveWithPasskey(api, id);
     } catch (e) {
       // A refusal means nothing was approved; a lost answer may hide an approval, so `failed` sends the owner to Today.
-      setSaid({ text: failed(e, 'Nothing was approved.'), alert: true });
+      setSaid(lateAdd && e instanceof ApiError && e.status === 422 ? lateAdd : { text: failed(e, 'Nothing was approved.'), alert: true });
     }
     if (outcome === 'done') {
       setApproved(true); // stays disabled: the card is closing
+      if (adds && startedAdd?.id === id) setStartedAdd(undefined); // the code is used up
       // The approved state must not depend on the caller, and the flag clears even if the reload rejects (the store reports its own load errors).
       void reloadToday().finally(() => setPrompting(id, false)).catch(() => {});
       if (mounted.current) {
@@ -102,7 +113,7 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
             <button className="btn pri" disabled={promptOpen || approved} onClick={approve}><Icon name="face" />Approve with {label}</button>
             <button className="btn quiet" onClick={onClose}>Not now</button>
           </div>
-          <p className="fine">No deadline. If you do nothing, nothing happens.</p>
+          <p className="fine">{adds ? ADD_WAITS : 'No deadline. If you do nothing, nothing happens.'}</p>
         </>
       }
     >
@@ -115,6 +126,7 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
           {decision.cost && <span className="st line">{decision.cost}</span>}
         </p>
       </header>
+      {note && <p className="note" role="status">{note}</p>}
       {decision.why && (
         <section>
           <h3 className="lbl">Why it waits for you</h3>
