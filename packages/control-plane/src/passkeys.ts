@@ -44,7 +44,7 @@ const minutes = (ms: number) => `${ms / 60_000} minutes`;
 const WAITED = `this new passkey waited more than ${minutes(PENDING_PASSKEY_MS)}: start again from the Passkeys page`;
 // Never "approve it": an attacker may have added first, and the waiting card then holds the attacker's key under the owner's name.
 const WAITING = 'a passkey is already waiting for approval. Approve it only if you started it and its key code matches the one your device showed. '
-  + 'If you did not start it, sign out (that drops it) or use Lock down.';
+  + 'If you did not start it, use Lock down: that drops it. Signing out drops only one you started on this device.';
 const ENDED = 'the session that made this passkey has ended: start again from the Passkeys page';
 // What to say about a credential that is stored already: added, or removed (a removed one never comes back).
 const known = (row: Record<string, unknown>) => (row['revoked_at'] === null ? 'this passkey is added already' : 'this passkey was removed: make a new one on that device');

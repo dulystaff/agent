@@ -31,7 +31,7 @@ const is422 = (e: unknown) => e instanceof ProofError && e.status === 422;
 const is401 = (e: unknown) => e instanceof HttpError && e.status === 401 && e.code === 'session';
 const is409 = (e: unknown) => e instanceof StaleError && e.status === 409;
 const WAITING_TEXT = 'a passkey is already waiting for approval. Approve it only if you started it and its key code matches the one your device showed. '
-  + 'If you did not start it, sign out (that drops it) or use Lock down.';
+  + 'If you did not start it, use Lock down: that drops it. Signing out drops only one you started on this device.';
 const ENDED_TEXT = 'the session that made this passkey has ended: start again from the Passkeys page';
 const waiting = (e: unknown) => is409(e) && (e as Error).message === WAITING_TEXT;
 const HEAD = 'a'.repeat(40);
