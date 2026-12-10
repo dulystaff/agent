@@ -33,8 +33,10 @@ export function SignIn() {
     setSaid(undefined);
     try {
       const outcome = await signInWithPasskey(api);
-      if (outcome === 'done') await reloadToday(); // the session is set; Today loads, and the shell shows it
-      else if (outcome === 'unsupported') setSaid(notDone(outcome));
+      if (outcome === 'done') {
+        // The session is set; Today loads, and the shell shows it. A 401 even so means the session did not hold.
+        if ((await reloadToday())?.kind === 'signed-out') setSaid(NOT_ACCEPTED);
+      } else if (outcome === 'unsupported') setSaid(notDone(outcome));
       else if (outcome === 'cancelled') setSaid({ text: `${label[0]!.toUpperCase()}${label.slice(1)} was cancelled. You are not signed in.` }); // the owner's choice, not an error
       else setSaid(OTHER); // 'stale' is a card that moved, and a sign-in has no card
     } catch (e) {

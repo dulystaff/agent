@@ -117,11 +117,27 @@ it('Older receipts loads the next page below, with the same filters', async () =
   const api = fakeApi({ ledger: async (q: LedgerQuery) => (q.before === 2319 ? second : first) });
   renderWithApp(<Ledger />, { api });
   fireEvent.change(await screen.findByLabelText('Agent'), { target: { value: 'coder' } });
-  fireEvent.click(await screen.findByRole('button', { name: 'Older receipts' }));
+  // The filter's reload is on its way, and the button is off until its page lands: the button of the page before it can show first.
+  await waitFor(() => expect((screen.getByRole('button', { name: 'Older receipts' }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(screen.getByRole('button', { name: 'Older receipts' }));
   await waitFor(() => expect(lastQuery(api)).toEqual({ agent: 'coder', before: 2319 }));
   await waitFor(() => expect([...document.querySelectorAll('details')].map((d) => d.id)).toEqual(['r2321', 'r2320', 'r2319', 'r2318']));
   expect(screen.getByText('4 receipts')).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Older receipts' })).toBeNull(); // no older page
+});
+it('while a filter reloads, Older receipts is off, so the old cursor is never sent with the new filter', async () => {
+  const gates: ((p: LedgerPage) => void)[] = [];
+  const first = page(all.slice(0, 2), 2319);
+  const api = fakeApi({ ledger: (q: LedgerQuery) => (q.agent ? new Promise<LedgerPage>((resolve) => { gates.push(resolve); }) : Promise.resolve(structuredClone(first))) });
+  renderWithApp(<Ledger />, { api });
+  const older = (await screen.findByRole('button', { name: 'Older receipts' })) as HTMLButtonElement; // the page before the filter
+  fireEvent.change(screen.getByLabelText('Agent'), { target: { value: 'coder' } });
+  expect(gates).toHaveLength(1); // the filter's reload is in flight
+  expect(older.disabled).toBe(true);
+  fireEvent.click(older);
+  expect(ledgerCalls(api)).toEqual([{}, { agent: 'coder' }]); // nothing with before: 2319
+  await act(async () => { gates[0]!(structuredClone(first)); });
+  expect(older.disabled).toBe(false);
 });
 it('Older receipts sends the page cursor, and is pressed once at a time', async () => {
   let resolve!: (p: LedgerPage) => void;

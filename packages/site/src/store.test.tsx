@@ -78,9 +78,22 @@ it('reloads Today and publishes reset when the stream comes back', async () => {
   grabApp().subscribe((e) => seen.push(e.type));
   act(() => grabApp().setStream('down'));
   expect(grabApp().stream).toBe('down');
+  await waitFor(() => expect(todayCalls(api)).toBe(2)); // the load as it went down
   act(() => grabApp().setStream('open'));
-  await waitFor(() => expect(todayCalls(api)).toBe(2));
+  await waitFor(() => expect(todayCalls(api)).toBe(3)); // and the load as it came back
   expect(seen).toContain('reset');
+});
+it('reloads Today once when the stream goes down, so an ended session or Access login shows, and not again while it stays down', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const { api } = renderWithApp(<Probe />);
+  await screen.findByText(/paused=false/);
+  act(() => grabApp().setStream('down'));
+  act(() => grabApp().setStream('down')); // the browser reports each failed retry
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(todayCalls(api)).toBe(2);
+  act(() => grabApp().setStream('down'));
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(todayCalls(api)).toBe(2);
 });
 it('keeps the error kind when Today fails', async () => {
   renderWithApp(<Probe />, { api: fakeApi({ today: () => Promise.reject(new ApiError('signed-out', 401)) }) });
@@ -107,6 +120,8 @@ it('reloads Today once when the stream comes back, and not again after the delay
   await screen.findByText(/paused=false/);
   act(() => grabApp().setStream('down'));
   act(() => grabApp().setStream('open'));
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(todayCalls(api)).toBe(2); // the load on mount, and one for the drop and the return together
   await act(() => vi.advanceTimersByTimeAsync(300));
   expect(todayCalls(api)).toBe(2);
 });
@@ -146,4 +161,17 @@ it('keeps the last Today when a reload fails, and clears the error on the next g
   fail = false;
   await act(() => grabApp().reloadToday());
   expect(grabApp().error).toBeUndefined();
+});
+
+it('keeps the passkey this tab is adding (card number, name, key code) for any screen, and forgets it when told', () => {
+  function Shows() {
+    const { startedAdd } = useApp();
+    return <p>{startedAdd ? `${startedAdd.id} ${startedAdd.name} ${startedAdd.keyCode}` : 'none'}</p>;
+  }
+  renderWithApp(<Shows />);
+  expect(screen.getByText('none')).toBeTruthy();
+  act(() => grabApp().setStartedAdd({ id: 22, name: "Alex's iPad", had: [1, 2], keyCode: 'EAE 75A' }));
+  expect(screen.getByText("22 Alex's iPad EAE 75A")).toBeTruthy();
+  act(() => grabApp().setStartedAdd(undefined));
+  expect(screen.getByText('none')).toBeTruthy();
 });

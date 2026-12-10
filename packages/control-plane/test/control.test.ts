@@ -10,7 +10,7 @@ import { BadRequestError, LockedError, ProofError } from '../src/errors.ts';
 import { createLedger, type Ledger } from '../src/ledger.ts';
 import { createNotices, type Notices } from '../src/notices.ts';
 import type { GuardAction } from '../src/ports.ts';
-import { fakeClock, type FakeClock } from './helpers/clock.ts';
+import { fakeClock, runActive, type FakeClock } from './helpers/clock.ts';
 import { approveFaceId, insertSession, question, tempDb } from './helpers/db.ts';
 
 const HOUR = 3_600_000;
@@ -48,8 +48,7 @@ const stateEvents = () => events.filter((e) => e.name === 'state').map((e) => e.
 const cardEvents = () => events.filter((e) => e.name === 'decision').map((e) => e.data as DecisionCard);
 const deadlineIn = (id: number) => Date.parse(decisions.card(decisions.get(id)!).deadline!.at) - clock.now();
 const lockedAndReleased = async () => { await c.lockDown(); approveFaceId(decisions, c.openRelease()); };
-// Time passing as the real timer sees it: a tick every ACTIVE_TICK_MS. A test that advances the clock by more than ACTIVE_GAP_MAX_MS at once is a sleep.
-const run = (ms: number) => { for (let left = ms; left > 0; left -= ACTIVE_TICK_MS) { clock.advance(Math.min(left, ACTIVE_TICK_MS)); c.tick(); } };
+const run = (ms: number) => runActive(clock, c, ms);
 
 // ---- the guard
 

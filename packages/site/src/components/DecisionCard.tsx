@@ -1,7 +1,7 @@
 import type { AgentState, DecisionCard as Decision } from '@dulystaff/contract';
 import { useId, useState } from 'react';
 import { ApiError } from '../api';
-import { clock, passkeyLabel } from '../format';
+import { ADD_WAITS, clock, passkeyLabel } from '../format';
 import { href } from '../routes';
 import { useApp } from '../store';
 import { ApprovalSheet } from './ApprovalSheet';
@@ -33,6 +33,7 @@ export function DeadlineLines({ decision: d }: { decision: Decision }) {
   const name = today?.state.agentName ?? 'Otto';
   const halted = haltedWord(today?.state);
   const deadline = d.deadline ?? undefined;
+  if (!deadline && d.passkeyChange === 'add') return <p className="fine">{ADD_WAITS}</p>; // a new passkey waits 10 minutes
   if (!deadline) return <p className="fine">{d.kind === 'plan_ok' ? 'No deadline. If you do nothing, nothing starts.' : 'No deadline. If you do nothing, nothing happens.'}</p>;
   return (
     <>

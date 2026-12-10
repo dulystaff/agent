@@ -53,5 +53,19 @@ export const TERMS_MAX_BYTES = 2 * 1024 * 1024; // the most bytes of one terms p
 // Task 12: the ledger copy
 export const LEDGER_BEHIND_NOTICE_MS = 15 * 60_000; // proposed: when LedgerCopy.behindSince() is this old, the startup task raises a notice
 
+// Task 17: the task queue
+export const REPORT_MAX_BYTES = 64 * 1024; // the most bytes a session's report may hold; a longer one fails its step, and only this much of it is kept
+export const DIRECTIONS_MAX = 3; // the designer proposes 1 to this many directions
+export const PLAN_WEEK_MS = 7 * DAY_MS; // the plan's weekly limit window, for pacing
+export const TASK_TITLE_MAX = 80; // a task's title (the plan's, or before it the first line of your words) is cut at this length; at most 256, GitHub's limit for an issue title
+export const RUNNER_TEXT_MAX = 500; // a check's detail, a progress target or a session ID from the runner is cut at this length
+
 // Task 11: the event stream
 export const SSE_BACKLOG_MAX_BYTES = 1024 * 1024; // the most bytes one stream may hold unsent; past it the stream ends with a reload (a full replay of EVENT_BUFFER events fits)
+
+// Task 10: passkeys
+export const PENDING_PASSKEY_MS = 10 * 60_000; // proposed: how long a passkey added while signed in waits, inactive, for its Face ID card
+export const PASSKEY_NAME_MAX = 64; // the longest name a passkey may have (the site uses the same limit)
+
+// Task 17: the task queue, review round 1
+export const TOOL_NAME_MAX = 100; // the longest tool name an unknown-action card takes from the runner
