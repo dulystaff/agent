@@ -56,3 +56,6 @@ export const DIRECTIONS_MAX = 3; // the designer proposes 1 to this many directi
 export const PLAN_WEEK_MS = 7 * DAY_MS; // the plan's weekly limit window, for pacing
 export const TASK_TITLE_MAX = 80; // a task's title (the plan's, or before it the first line of your words) is cut at this length
 export const RUNNER_TEXT_MAX = 500; // a check's detail, a progress target or a session ID from the runner is cut at this length
+
+// Task 11: the event stream
+export const SSE_BACKLOG_MAX_BYTES = 1024 * 1024; // the most bytes one stream may hold unsent; past it the stream ends with a reload (a full replay of EVENT_BUFFER events fits)
