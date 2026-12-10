@@ -14,6 +14,7 @@ import { Setup } from './Setup';
 import { Today } from './Today';
 
 vi.mock('@simplewebauthn/browser', () => ({ startAuthentication: vi.fn(), startRegistration: vi.fn(), browserSupportsWebAuthn: vi.fn(() => true) }));
+const MAKE = /^Make a passkey( with (Face ID|Touch ID))?$/; // the Setup button's exact labels
 
 const NAME = "Alex's iPad";
 const addCard = fixtures.passkeyAddDecision;
@@ -95,7 +96,7 @@ it('with a setup link: options and the passkey carry the token, the passkey is m
   const api = fakeApi();
   renderWithApp(<Setup token="tok1" />, { api, route: '/setup#token=tok1' });
   typeName(NAME);
-  fireEvent.click(screen.getByRole('button', { name: /^Make a passkey with/ }));
+  fireEvent.click(screen.getByRole('button', { name: MAKE }));
   expect(await screen.findByText(/Passkey added\./)).toBeTruthy();
   expect(calls(api)).toEqual([
     { name: 'passkeyOptions', args: [{ setupToken: 'tok1' }] },
@@ -173,7 +174,7 @@ it('with a setup link, a 409 after the ceremony shows the real key code and the 
   const api = fakeApi({ addPasskey: async (body) => { if (n++ === 0) throw new ApiError('stale', 409); return { ...fixtures.passkeys[1]!, name: body.name }; } });
   renderWithApp(<Setup token="tok1" />, { api, route: '/setup#token=tok1' });
   typeName(NAME);
-  fireEvent.click(screen.getByRole('button', { name: /^Make a passkey with/ }));
+  fireEvent.click(screen.getByRole('button', { name: MAKE }));
   const line = (await screen.findByRole('alert')).textContent!;
   expect(line.startsWith('Your device just made a passkey with key code EAE 75A. It was not added, and this link still works.')).toBe(true);
   expect(line).toBe('Your device just made a passkey with key code EAE 75A. It was not added, and this link still works. This name is taken, or this passkey is already known to the site. Use another name and try again with this same link.');
@@ -181,7 +182,7 @@ it('with a setup link, a 409 after the ceremony shows the real key code and the 
   expect(screen.getByText("Your device may keep a passkey this site never saw. You can delete it in your device's passkey settings.")).toBeTruthy();
   expect(document.body.textContent).not.toMatch(/Today|Approve it on/);
 
-  fireEvent.click(screen.getByRole('button', { name: /^Make a passkey with/ })); // the same page, the same link
+  fireEvent.click(screen.getByRole('button', { name: MAKE })); // the same page, the same link
   expect(await screen.findByText(/Passkey added\./)).toBeTruthy();
   expect(calls(api)).toEqual([
     { name: 'passkeyOptions', args: [{ setupToken: 'tok1' }] },

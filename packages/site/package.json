@@ -7,7 +7,7 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "TZ=UTC vitest run",
-    "stub": "node e2e/stub-server.ts 4173",
+    "stub": "STUB_DEV=1 node e2e/stub-server.ts 4173",
     "e2e": "playwright test"
   },
   "dependencies": {
@@ -17,6 +17,7 @@
     "react-dom": "19.3.1"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.2",
     "@testing-library/dom": "10.4.2",
     "@testing-library/react": "16.3.3",
     "@types/react": "19.3.3",

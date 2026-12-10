@@ -13,8 +13,9 @@ const DOWN = 'The machine did not answer. Try again in a minute.';
 beforeEach(() => { vi.mocked(registerPasskey).mockReset(); });
 afterEach(() => vi.restoreAllMocks());
 
+const MAKE = /^Make a passkey( with (Face ID|Touch ID))?$/; // the button's exact labels
 const nameField = () => screen.getByLabelText('Name this passkey') as HTMLInputElement;
-const makeButton = () => screen.getByRole('button', { name: /^Make a passkey with/ }) as HTMLButtonElement;
+const makeButton = () => screen.getByRole('button', { name: MAKE }) as HTMLButtonElement;
 const type = (value: string) => fireEvent.change(nameField(), { target: { value } });
 const make = (value = 'Phone') => { type(value); fireEvent.click(makeButton()); };
 
@@ -23,7 +24,23 @@ it('is a page that says what it is for, how long the link lasts, and asks for a 
   expect(screen.getByRole('heading', { level: 1, name: 'Make a passkey for this site' })).toBeTruthy();
   expect(screen.getByText('This link works once, for 15 minutes. Use the device you will approve with.')).toBeTruthy();
   expect(nameField().getAttribute('type')).toBe('text');
-  expect(makeButton().textContent).toMatch(/^Make a passkey with (Face ID|Touch ID|your passkey)$/);
+  expect(makeButton().textContent).toMatch(MAKE);
+});
+
+it('the button names Face ID or Touch ID only on an Apple device; anywhere else it says "Make a passkey"', () => {
+  const agents = [
+    ['Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) Safari', 'Make a passkey with Face ID'],
+    ['Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) Safari', 'Make a passkey with Touch ID'],
+    ['Mozilla/5.0 (X11; Linux x86_64) Chrome', 'Make a passkey'],
+    ['Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edge', 'Make a passkey'],
+    ['Mozilla/5.0 (Linux; Android 16) Chrome Mobile', 'Make a passkey'],
+  ];
+  for (const [agent, text] of agents) {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(agent!);
+    const { unmount } = renderWithApp(<Setup token="tok1" />);
+    expect(makeButton().textContent, agent).toBe(text);
+    unmount();
+  }
 });
 
 it('keeps the name to 64 characters', () => {
@@ -83,7 +100,7 @@ it('once the passkey is made the form is gone: the link cannot be used twice', a
   renderWithApp(<Setup token="tok1" />, { route: '/setup#token=tok1' });
   make();
   await screen.findByText(/Passkey added\./);
-  expect(screen.queryByRole('button', { name: /^Make a passkey with/ })).toBeNull();
+  expect(screen.queryByRole('button', { name: MAKE })).toBeNull();
   expect(screen.queryByLabelText('Name this passkey')).toBeNull();
 });
 

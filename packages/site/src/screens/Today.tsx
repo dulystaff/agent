@@ -76,7 +76,8 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
           const url = httpsOnly(n.link ?? undefined);
           return (
             <p className="note" key={n.id}>
-              <span id={`${noticeId}${n.id}`}>{n.text}</span>{url && <> <a href={url} target="_blank" rel="noopener noreferrer">Read it</a></>}
+              {/* Locked down, nothing on the page leads anywhere: Release is the only way off the screen. */}
+              <span id={`${noticeId}${n.id}`}>{n.text}</span>{url && !locked && <> <a href={url} target="_blank" rel="noopener noreferrer">Read it</a></>}
               {!locked && <> <button type="button" className="btn" aria-describedby={`${noticeId}${n.id}`} onClick={() => void dismiss(n.id)}>Dismiss</button></>}
             </p>
           );
