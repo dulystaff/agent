@@ -13,11 +13,13 @@ export const identity = {
 };
 
 // A bare repo with one commit on main, standing in for a GitHub remote. `url` is a file URL: no network.
-export async function bareRemote(): Promise<{ dir: string; url: string }> {
+// `empty: true` leaves it with no commit and no main, as GitHub makes a new repo with no README.
+export async function bareRemote(o: { empty?: boolean } = {}): Promise<{ dir: string; url: string }> {
   const parent = tempDir('remote');
   const dir = join(parent, 'remote.git');
   await git(['init', '--bare', '-b', 'main', dir], { cwd: parent });
   const url = `file://${dir}`;
+  if (o.empty) return { dir, url };
   const seed = join(parent, 'seed');
   await git(['clone', url, seed], { cwd: parent });
   writeFileSync(join(seed, 'README.md'), '# Larch site\n');
