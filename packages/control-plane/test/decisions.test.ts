@@ -167,9 +167,14 @@ test('closeForTask closes the task\'s open and approved cards, voids their appro
   assert.equal(decisionEvents().length, 2, 'a second call closes nothing more');
 });
 
+test('close takes the card only: a card keeps no reason, so none is passed', () => {
+  const arity: 1 = d.close.length as Parameters<Decisions['close']>['length']; // the type check fails while close takes a reason
+  assert.equal(arity, 1);
+});
+
 test('close takes a card out of Waiting on you once, and it cannot be answered or refreshed after', () => {
   const id = d.open(question()); const nonce = d.get(id)!.nonce; events.length = 0;
-  d.close(id, 'the task stopped'); d.close(id, 'the task stopped');
+  d.close(id); d.close(id);
   assert.deepEqual(decisionEvents(), [{ id, closed: true }]);
   assert.equal(d.get(id)!.state, 'closed'); assert.deepEqual(d.openCards(), []);
   assert.throws(() => d.answer(id, { nonce, head: null, choice: 'a' }, sid), StaleError);
@@ -225,7 +230,7 @@ test('a tap records your edited instruction, or else the option\'s own', () => {
   assert.deepEqual([approvalRow(q).choice, approvalRow(q).instruction], ['b', 'Use layout b.']);
   const p = d.open(planOk()); tap(p, 'ok', { instruction: 'Start, but keep the old footer.' });
   assert.equal(approvalRow(p).instruction, 'Start, but keep the old footer.');
-  d.close(q, 'test'); const again = d.open(question());
+  d.close(q); const again = d.open(question());
   assert.throws(() => tap(again, 'a', { instruction: '  ' }), BadRequestError);
   assert.equal(approvals(again).length, 0);
 });
@@ -391,7 +396,7 @@ test('a handler that acts at once marks its approval used, and the card moves on
 test('a Face ID approval nothing has used yet is voided when its card is closed', () => {
   const id = d.open(passkeyChange()); const a = approveFaceId(d, id);
   assert.equal(d.get(id)!.state, 'approved'); assert.equal(d.unusedApproval(id)?.id, a);
-  d.close(id, 'the task stopped');
+  d.close(id);
   assert.equal(d.get(id)!.state, 'closed');
   assert.equal(d.unusedApproval(id), null);
   assert.throws(() => d.markUsed(a), StaleError);
@@ -438,7 +443,7 @@ test('a changed head, action or card voids an approval: it is not offered, and i
     assert.equal(approvalById(a).used_at, null);
   }
   const id = d.open(merge(15)); const a = approveFaceId(d, id);
-  d.close(id, 'the PR was closed'); // closed without being used: its approval goes with it
+  d.close(id); // closed without being used: its approval goes with it
   assert.equal(d.unusedApproval(id), null);
   assert.throws(() => d.markUsed(a), StaleError);
   assert.equal(approvalById(a).used_at, null);
@@ -551,7 +556,7 @@ test('a handler that brings its card back leaves the card on the site, with no C
 test('an answer, an approval, a refresh or a close in a transaction that rolls back never reaches the site', () => {
   const q = d.open(question()); const r = d.open(release()); const m = d.open(merge(9)); const c = d.open(planOk()); events.length = 0;
   const later = (fn: () => void) => assert.throws(() => tx(db, () => { fn(); throw new Error('later'); }), /later/);
-  later(() => tap(q)); later(() => approveFaceId(d, r)); later(() => d.refresh(m, { head: H2 })); later(() => d.close(c, 'test'));
+  later(() => tap(q)); later(() => approveFaceId(d, r)); later(() => d.refresh(m, { head: H2 })); later(() => d.close(c));
   assert.deepEqual(events, []);
   assert.deepEqual([q, r, m, c].map((id) => d.get(id)!.state), ['open', 'open', 'open', 'open']);
   assert.equal(d.get(m)!.head, H1); assert.equal(count('approvals'), 0); assert.equal(count('receipts'), 0);

@@ -1,9 +1,11 @@
 // Polling GitHub as Otto, with its token (no webhooks): the owner's labels start tasks, a new push on a task's PR moves its head, and
 // each repo with a task in merging goes to the merge gate. Everything GitHub sends is data. Each field is checked before use, text is
 // cut before it is stored, and no field names a repo, branch or task the control plane did not know already: repos come from the repos
-// table, tasks from the tasks table.
+// table, tasks from the tasks table, and every read checks that GitHub's numeric ID for the repo is still the one the row holds.
 import type { Sha } from '@dulystaff/contract';
-import { GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, ISSUE_READ_LIST_MAX, ISSUE_TEXT_MAX_BYTES, OTTO_TOKEN_WARN_MS, POLL_FAIL_NOTICE_MS } from './constants.ts';
+import {
+  GITHUB_CLOCK_AHEAD_MAX_MS, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, ISSUE_READ_LIST_MAX, ISSUE_TEXT_MAX_BYTES, OTTO_TOKEN_WARN_MS, POLL_FAIL_NOTICE_MS,
+} from './constants.ts';
 import { tx, type Db } from './db.ts';
 import type { Decisions } from './decisions.ts';
 import { GitHubError, GuardRefused, TokenRevoked, type GitHub, type RepoListing } from './github.ts';
@@ -26,11 +28,11 @@ type Json = Record<string, unknown>;
 const obj = (v: unknown): Json => (typeof v === 'object' && v !== null ? v as Json : {});
 const posInt = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) > 0;
 const REPO_NAME = /^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9._-]+$/; // the characters GitHub allows in an owner and a repo name
-// The issue as one read: its text, state and labels, who wrote it, who edited its body and who renamed it. The text and the edit list
-// come from the same answer, so the edits checked are the edits of the text used. A query, so the client counts it as a read.
+// The issue as one read: the repo's ID, the issue's text and state, who wrote it, who edited its body and who renamed it. The text and
+// the edit list come from the same answer, so the edits checked are the edits of the text used. A query, so the client counts it as a read.
 const ISSUE_READ = `query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) { issue(number: $number) {
-    number title body state labels(first: ${ISSUE_READ_LIST_MAX}) { nodes { name } }
+  repository(owner: $owner, name: $name) { databaseId issue(number: $number) {
+    number title body state
     author { ... on User { databaseId } }
     userContentEdits(first: ${ISSUE_READ_LIST_MAX}) { totalCount nodes { editor { ... on User { databaseId } } } }
     timelineItems(itemTypes: [RENAMED_TITLE_EVENT], first: ${ISSUE_READ_LIST_MAX}) { totalCount nodes { ... on RenamedTitleEvent { actor { ... on User { databaseId } } } } }
@@ -38,31 +40,41 @@ const ISSUE_READ = `query($owner: String!, $name: String!, $number: Int!) {
 }`;
 const LOST = (n: string) => `The agent's GitHub account can no longer reach ${n}. The account was removed from it, or the repo was deleted, or it moved to an owner the agent has no token for. Work is paused. Give the account access again, then resume with a tap. This notice clears when the repo is listed again.`;
 const CONFLICT = (n: string) => `The repos on GitHub no longer match what the agent knew about ${n}. A repo was renamed or moved onto a name the agent already had, two repos traded names, or a new repo took an old name. Work is paused and ${n} is not polled, so no state moves to the wrong repo. Give one of the repos a new name on GitHub, then resume with a tap.`;
+const HELD = (n: string) => `GitHub listed two repos with the ID of ${n} at once. ${n} is not polled until GitHub lists that ID once again, which usually happens at the next check. Nothing is paused.`;
 
 // The only parts of an issue event the poller keeps. at: created_at in epoch ms, NaN when GitHub did not give a time.
 interface Ev { id: number; event: unknown; actor: unknown; label: unknown; issue: unknown; at: number; viaApp: boolean }
 interface Row { full_name: string; gh_id: number | null; lost_at: string | null }
-type Listed = Omit<RepoListing, 'id'> & { id: number | null };
+interface PolledRow { full_name: string; gh_id: number | null; events_cursor: number | null; events_cursor_at: string | null }
 // A failure in the control plane's own part of a poll (the queue, the cards, the gate), with its own fixed words for the notice.
 class Local extends Error {
   what: string;
   constructor(what: string) { super(what); this.name = 'Local'; this.what = what; }
 }
+// GitHub gave another repo's ID under a name the row holds: the name now belongs to another repo.
+class Conflict extends Error { constructor() { super('GitHub gave another repo ID for this name'); this.name = 'Conflict'; } }
+// The row was renamed or marked lost while the poll ran: the rest of this repo's poll writes nothing.
+class Skip extends Error { constructor() { super('the repo was renamed or lost while it was polled'); this.name = 'Skip'; } }
 
-// GitHub's repo list against the rows: each listed ID claims its row first, then a listing with no row by ID claims the row of its name.
-// No state ever moves to another repo, so these are conflicts, and their rows are lost until GitHub's list is clear again: a listed name
-// whose row has another ID, a rename onto a name a row already holds, and two listings that claim one row.
-function match(listed: Listed[], rows: Row[]) {
+// GitHub's repo list against the rows. An ID GitHub lists twice is left out of this refresh, and its row is held out until GitHub lists it
+// once again. Then each listed ID claims its row, and a listing with no row by ID claims the row of its name if that row has no ID yet.
+// No state ever moves to another repo, so these are conflicts, and their rows are lost until GitHub's list is clear: a listed name whose
+// row has another ID, a rename onto a name another row holds, and two listings that claim one row.
+function match(listed: RepoListing[], rows: Row[]) {
+  const seen = new Map<number, number>(); for (const r of listed) seen.set(r.id, (seen.get(r.id) ?? 0) + 1);
+  const once = listed.filter((r) => seen.get(r.id) === 1);
   const byId = new Map(rows.filter((r) => r.gh_id !== null).map((r) => [r.gh_id!, r]));
   const byName = new Map(rows.map((r) => [r.full_name, r]));
-  const claims = new Map<Row, Listed[]>(); const conflicts = new Set<Row>(); const skip = new Set<Listed>();
-  const claim = (row: Row, r: Listed) => claims.set(row, [...(claims.get(row) ?? []), r]);
-  for (const r of listed) { const row = r.id === null ? undefined : byId.get(r.id); if (row) claim(row, r); }
-  for (const r of listed) {
-    if (r.id !== null && byId.has(r.id)) continue;
+  const held = new Set(rows.filter((r) => r.gh_id !== null && seen.get(r.gh_id)! > 1));
+  const claims = new Map<Row, RepoListing[]>(); const conflicts = new Set<Row>(); const skip = new Set<RepoListing>();
+  const claim = (row: Row, r: RepoListing) => claims.set(row, [...(claims.get(row) ?? []), r]);
+  for (const r of once) { const row = byId.get(r.id); if (row) claim(row, r); }
+  for (const r of once) {
+    if (byId.has(r.id)) continue;
     const row = byName.get(r.fullName);
     if (row === undefined) continue; // a new repo
-    if (row.gh_id !== null && r.id !== null) { conflicts.add(row); skip.add(r); } else claim(row, r); // an ID on one side only: the name decides
+    if (held.has(row)) skip.add(r);
+    else if (row.gh_id !== null) { conflicts.add(row); skip.add(r); } else claim(row, r); // a row with no ID yet is found by its name
   }
   for (const [row, rs] of claims) {
     const onto = byName.get(rs[0]!.fullName);
@@ -70,19 +82,21 @@ function match(listed: Listed[], rows: Row[]) {
     else if (onto !== undefined && onto !== row) { conflicts.add(row); conflicts.add(onto); }
   }
   for (const row of conflicts) for (const r of claims.get(row) ?? []) skip.add(r);
-  const applied = listed.filter((r) => !skip.has(r));
+  const applied = once.filter((r) => !skip.has(r));
   const renames = applied.flatMap((r) => { const row = [...claims].find(([, rs]) => rs.includes(r))?.[0]; return row && row.full_name !== r.fullName ? [[row.full_name, r.fullName] as const] : []; });
-  const gone = rows.filter((r) => r.lost_at === null && !claims.has(r) && !conflicts.has(r));
-  return { applied, renames, conflicts, gone };
+  const gone = rows.filter((r) => r.lost_at === null && !claims.has(r) && !conflicts.has(r) && !held.has(r));
+  return { applied, renames, conflicts, gone, held: [...held].filter((r) => !conflicts.has(r)) };
 }
 
 export function createPoller(deps: PollerDeps): Poller {
   const { db, gh, guard, notices, clock } = deps;
   const iso = () => new Date(clock.now()).toISOString();
-  const polled = db.prepare('SELECT full_name, events_cursor, events_cursor_at FROM repos WHERE lost_at IS NULL ORDER BY full_name');
+  const polled = db.prepare('SELECT full_name, gh_id, events_cursor, events_cursor_at FROM repos WHERE lost_at IS NULL ORDER BY full_name');
   const allRows = db.prepare('SELECT full_name, gh_id, lost_at FROM repos ORDER BY full_name');
-  const setCursor = db.prepare('UPDATE repos SET events_cursor = ? WHERE full_name = ?');
-  const setFirstCursor = db.prepare('UPDATE repos SET events_cursor = ?, events_cursor_at = ? WHERE full_name = ?');
+  const live = db.prepare('SELECT 1 FROM repos WHERE full_name = ? AND lost_at IS NULL');
+  // Both write only while the row still has that name and is not lost: a poll in flight writes nothing for a row a refresh just changed.
+  const setCursor = db.prepare('UPDATE repos SET events_cursor = ? WHERE full_name = ? AND lost_at IS NULL');
+  const setFirstCursor = db.prepare('UPDATE repos SET events_cursor = ?, events_cursor_at = ? WHERE full_name = ? AND lost_at IS NULL');
   const merging = db.prepare("SELECT id, pr, head FROM tasks WHERE repo = ? AND state = 'merging' ORDER BY id");
   const headOf = db.prepare('SELECT head FROM tasks WHERE id = ?');
   const liveCards = db.prepare("SELECT id, head FROM decisions WHERE task = ? AND state IN ('open', 'approved') ORDER BY id");
@@ -91,13 +105,14 @@ export function createPoller(deps: PollerDeps): Poller {
   const upsert = db.prepare(`INSERT INTO repos (full_name, gh_id, installation, private) VALUES (?, ?, ?, ?) ON CONFLICT(full_name) DO UPDATE
     SET gh_id = COALESCE(repos.gh_id, excluded.gh_id), installation = COALESCE(excluded.installation, repos.installation), private = excluded.private,
     lost_at = NULL`);
-  const markLost = db.prepare('UPDATE repos SET lost_at = ? WHERE full_name = ?');
+  const markLost = db.prepare('UPDATE repos SET lost_at = ? WHERE full_name = ? AND lost_at IS NULL');
 
   // A Lock down that landed during an await acts on nothing more: asked again before each write and before the gate.
   const allowed = () => { if (!guard.allows('github_read')) throw new GuardRefused('github_read'); };
-  const local = (what: string, fn: () => void) => { try { fn(); } catch (e) { if (e instanceof GuardRefused) throw e; throw new Local(what); } };
+  const local = (what: string, fn: () => void) => { try { fn(); } catch (e) { if (e instanceof GuardRefused || e instanceof Skip) throw e; throw new Local(what); } };
 
-  // A failure is lasting once the same thing has failed for POLL_FAIL_NOTICE_MS: one notice then, cleared by the next success.
+  // A failure is lasting once the same thing has failed for POLL_FAIL_NOTICE_MS: one notice then, cleared by the next success. A repo's
+  // labels and its PRs fail on their own keys (repo, and repo#prs), so one that works never clears the other's failure.
   const failingSince = new Map<string, number>();
   const failed = (key: string, text: string) => {
     const since = failingSince.get(key) ?? clock.now();
@@ -105,12 +120,20 @@ export function createPoller(deps: PollerDeps): Poller {
     if (clock.now() - since >= POLL_FAIL_NOTICE_MS) notices.raise('poll_failed', key, `${text} This has failed since ${new Date(since).toISOString()}. Polling keeps trying.`);
   };
   const worked = (key: string) => { failingSince.delete(key); notices.clear('poll_failed', key); };
-  const forget = (key: string) => { failingSince.delete(key); for (const kind of ['poll_failed', 'poll_events_cut', 'repo_access_lost']) notices.clear(kind, key); };
+  const forget = (repo: string) => {
+    for (const key of [repo, `${repo}#prs`]) { failingSince.delete(key); for (const kind of ['poll_failed', 'poll_events_cut', 'repo_access_lost']) notices.clear(kind, key); }
+  };
   // A Lock down stops the run and is no failure; a revoked token is the client's to report (onRevoked). Anything else is a failure.
   const caught = (e: unknown, key: string, what: string): 'stop' | void => {
     if (e instanceof GuardRefused) return 'stop';
     if (e instanceof Local) failed(key, `${e.what}.`);
     else if (!(e instanceof TokenRevoked)) failed(key, `Could not read ${what} from GitHub.`);
+  };
+  // GitHub's ID for the repo, as an answer gives it, against the row's. A row with no ID yet checks nothing.
+  const sameRepo = (row: PolledRow, id: unknown, where: string) => {
+    if (row.gh_id === null) return;
+    if (typeof id !== 'number') throw new Error(`GitHub gave no repo ID with ${where}`);
+    if (id !== row.gh_id) throw new Conflict();
   };
 
   // Every node of a list (at most ISSUE_READ_LIST_MAX, all of them shown) is by the owner.
@@ -120,22 +143,25 @@ export function createPoller(deps: PollerDeps): Poller {
   };
 
   // The task a label event starts, or null when it starts nothing. Throws when GitHub cannot say, so the event is tried again.
-  async function taskFor(repo: string, e: Ev, want: string | null, owner: number): Promise<NewTask | null> {
+  async function taskFor(row: PolledRow, e: Ev, want: string | null, owner: number): Promise<NewTask | null> {
     if (want === null || e.event !== 'labeled' || e.label !== want || e.actor !== owner || e.viaApp || !posInt(e.issue)) return null; // an App acting for you is not you
-    const n = e.issue;
-    // REST, for the two things GraphQL does not say: whether it is a PR, and whether an App opened it.
+    const repo = row.full_name; const n = e.issue;
+    // REST: whether it is a PR, whether an App opened it, its labels (all of them) and its author's account ID (a bot's too).
     let rest: Json;
     try { rest = obj((await gh.request<unknown>('GET', `/repos/${repo}/issues/${n}`, { repo })).data); }
     catch (err) { if (err instanceof GitHubError && (err.status === 404 || err.status === 410)) return null; throw err; } // gone, or a PR
-    if (rest['number'] !== n || 'pull_request' in rest) return null;
+    const author = obj(rest['user'])['id'];
+    const labelled = Array.isArray(rest['labels']) && rest['labels'].some((l) => (typeof l === 'string' ? l : obj(l)['name']) === want);
+    if (rest['number'] !== n || 'pull_request' in rest || !labelled || !posInt(author)) return null; // it must still have the label
     const [login, name] = repo.split('/');
-    const read = obj(obj(await gh.graphql<unknown>(ISSUE_READ, { owner: login, name, number: n }, repo))['repository'])['issue'];
-    if (typeof read !== 'object' || read === null) throw new Error(`GitHub did not give issue #${n} of ${repo}`);
-    const g = read as Json; const author = obj(g['author'])['databaseId']; const labels = obj(g['labels'])['nodes'];
-    // It must still have the label, be open and be this issue, with an author's account ID.
-    if (!Array.isArray(labels) || !labels.some((l) => obj(l)['name'] === want) || g['state'] !== 'OPEN' || g['number'] !== n || !posInt(author)) return null;
+    const data = obj(obj(await gh.graphql<unknown>(ISSUE_READ, { owner: login, name, number: n }, repo))['repository']);
+    sameRepo(row, data['databaseId'], `issue #${n}`);
+    if (typeof data['issue'] !== 'object' || data['issue'] === null) throw new Error(`GitHub did not give issue #${n} of ${repo}`);
+    const g = data['issue'] as Json;
+    if (g['state'] !== 'OPEN' || g['number'] !== n) return null;
     // Someone else's text is data: start only when the owner wrote the issue and made every body edit and every title rename.
-    const yours = author === owner && rest['performed_via_github_app'] == null && allBy(g['userContentEdits'], 'editor', owner) && allBy(g['timelineItems'], 'actor', owner);
+    const yours = author === owner && obj(g['author'])['databaseId'] === owner && rest['performed_via_github_app'] == null
+      && allBy(g['userContentEdits'], 'editor', owner) && allBy(g['timelineItems'], 'actor', owner);
     const text = `${typeof g['title'] === 'string' ? g['title'] : ''}\n\n${typeof g['body'] === 'string' ? g['body'] : ''}`;
     return { repo, source: 'label', mode: yours ? 'start' : 'plan_first', text: cutBytes(text, ISSUE_TEXT_MAX_BYTES), issue: n, issueAuthor: author };
   }
@@ -143,7 +169,8 @@ export function createPoller(deps: PollerDeps): Poller {
   // The repo's issue events, newest first, paged until one at or below the cursor. A 304 gives the copy kept, so an event a failed
   // poll left behind is still seen. With no cursor yet (the first poll after setup), only the newest ID and GitHub's own time are kept:
   // nothing starts, and no event from before that time ever does.
-  async function labels(repo: string, cursor: number | null, cursorAt: string | null, want: string | null, owner: number): Promise<void> {
+  async function labels(row: PolledRow, want: string | null, owner: number): Promise<void> {
+    const repo = row.full_name; const cursor = row.events_cursor;
     const prefix = `/repos/${repo}/issues/events?`.toLowerCase();
     const fresh = new Map<number, Ev>();
     let newest = 0, newestAt = Number.NEGATIVE_INFINITY, githubNow = Number.NaN;
@@ -161,6 +188,7 @@ export function createPoller(deps: PollerDeps): Poller {
       for (const raw of r.data) {
         const e = obj(raw); const id = e['id'];
         if (!posInt(id)) continue;
+        if (typeof obj(e['repo'])['id'] === 'number') sameRepo(row, obj(e['repo'])['id'], 'an event'); // when GitHub names the event's repo
         const at = typeof e['created_at'] === 'string' ? Date.parse(e['created_at']) : Number.NaN;
         newest = Math.max(newest, id); if (!Number.isNaN(at)) newestAt = Math.max(newestAt, at);
         if (cursor === null || id <= cursor) { reached = true; continue; }
@@ -169,32 +197,40 @@ export function createPoller(deps: PollerDeps): Poller {
       }
       path = cursor === null || reached ? null : r.next;
     }
-    if (cursor === null) { // GitHub's time: its Date header, or else its newest event's; never this machine's clock, which may run ahead
-      const at = Number.isNaN(githubNow) ? newestAt : githubNow;
-      if (!Number.isFinite(at)) throw new Error(`GitHub gave no time with the events of ${repo}`);
-      allowed(); setFirstCursor.run(newest, new Date(Math.floor(at / 1000) * 1000).toISOString(), repo); return;
+    if (cursor === null) {
+      // GitHub's time: its Date header, or else its newest event's, at most GITHUB_CLOCK_AHEAD_MAX_MS ahead of this clock; this clock
+      // only when GitHub gave neither.
+      const githubAt = Number.isNaN(githubNow) ? newestAt : githubNow;
+      const at = Number.isFinite(githubAt) ? Math.min(githubAt, clock.now() + GITHUB_CLOCK_AHEAD_MAX_MS) : clock.now();
+      allowed();
+      if (setFirstCursor.run(newest, new Date(Math.floor(at / 1000) * 1000).toISOString(), repo).changes !== 1) throw new Skip();
+      return;
     }
-    const since = cursorAt === null ? Number.NEGATIVE_INFINITY : Date.parse(cursorAt);
+    const since = row.events_cursor_at === null ? Number.NEGATIVE_INFINITY : Date.parse(row.events_cursor_at);
     for (const e of [...fresh.values()].sort((a, b) => a.id - b.id)) {
-      const task = e.at >= since ? await taskFor(repo, e, want, owner) : null; // an event with no time, or from before the first poll, starts nothing
+      const task = e.at >= since ? await taskFor(row, e, want, owner) : null; // an event with no time, or from before the first poll, starts nothing
       allowed();
       local(`The task for a label in ${repo} could not be written`, () => tx(db, () => {
         if (task) deps.queue.create(task);
-        if (setCursor.run(e.id, repo).changes !== 1) throw new Error('the repo was renamed meanwhile'); // undoes the task: the next poll reads it under the new name
+        if (setCursor.run(e.id, repo).changes !== 1) throw new Skip(); // renamed or lost meanwhile: the task is undone with it
       }));
     }
   }
 
   // A new head on a merging task's PR: the queue judges it again. Cards bound to the old head close, so the gate opens them again with the
   // new head's evidence; the task's other cards get a new nonce. Either way an approval given before is void.
-  async function heads(repo: string): Promise<void> {
+  async function heads(row: PolledRow): Promise<void> {
+    const repo = row.full_name;
     const tasks = merging.all(repo) as { id: number; pr: number | null; head: Sha | null }[];
     for (const t of tasks) {
       if (t.pr === null) continue;
-      const head = obj(obj((await gh.request<unknown>('GET', `/repos/${repo}/pulls/${t.pr}`, { repo, etag: true })).data)['head'])['sha'];
+      const pr = obj((await gh.request<unknown>('GET', `/repos/${repo}/pulls/${t.pr}`, { repo, etag: true })).data);
+      sameRepo(row, obj(obj(pr['base'])['repo'])['id'], `PR #${t.pr}`);
+      const head = obj(pr['head'])['sha'];
       if (typeof head !== 'string' || head === t.head) continue;
       allowed();
       local(`The new head of a PR in ${repo} could not be recorded`, () => tx(db, () => {
+        if (!live.get(repo)) throw new Skip();
         deps.queue.headMoved(t.id, head);
         if (headOf.get(t.id)?.['head'] !== head) return; // the queue did not take it (not a SHA, or a revert's PR): nothing changed
         for (const c of liveCards.all(t.id)) {
@@ -205,7 +241,16 @@ export function createPoller(deps: PollerDeps): Poller {
     }
     if (tasks.length === 0) return;
     allowed();
+    if (!live.get(repo)) throw new Skip();
     try { await deps.gate.tick(repo); } catch (e) { if (e instanceof GuardRefused) throw e; throw new Local(`The merge gate failed on ${repo}`); }
+  }
+
+  // GitHub gives another repo's ID under this name: pause, then mark the row lost, as a refresh does for a conflict.
+  async function conflict(repo: string): Promise<void> {
+    allowed();
+    await deps.onRevoked(repo.split('/')[0]!);
+    allowed();
+    tx(db, () => { if (markLost.run(iso(), repo).changes === 1) { forget(repo); notices.raise('repo_access_lost', repo, CONFLICT(repo)); } });
   }
 
   async function poll(): Promise<void> {
@@ -213,32 +258,43 @@ export function createPoller(deps: PollerDeps): Poller {
     const want = deps.label(), owner = deps.ownerId();
     if (posInt(owner)) notices.clear('owner_id_unknown', 'owner');
     else notices.raise('owner_id_unknown', 'owner', 'The owner\'s GitHub account ID is not known, so a label starts no task. PRs and merges are still watched.');
-    for (const r of polled.all() as { full_name: string; events_cursor: number | null; events_cursor_at: string | null }[]) {
+    for (const row of polled.all() as unknown as PolledRow[]) {
       if (!gh.pollAllowed()) continue; // under the rate-limit floor, or GitHub asked to wait
-      try {
-        if (posInt(owner)) await labels(r.full_name, r.events_cursor, r.events_cursor_at, want, owner);
-        await heads(r.full_name);
-        worked(r.full_name);
-      } catch (e) { if (caught(e, r.full_name, r.full_name) === 'stop') return; }
+      // Labels, then PRs and the gate, each in its own try: a failure in one never stops the other.
+      const parts: [string, string, () => Promise<void>][] = [
+        [row.full_name, row.full_name, () => (posInt(owner) ? labels(row, want, owner) : Promise.resolve())],
+        [`${row.full_name}#prs`, `the PRs of ${row.full_name}`, () => heads(row)],
+      ];
+      for (const [key, what, run] of parts) {
+        try { await run(); worked(key); continue; } catch (e) {
+          if (e instanceof Skip) break; // renamed or lost meanwhile: nothing more for this row
+          if (!(e instanceof Conflict)) { if (caught(e, key, what) === 'stop') return; continue; }
+        }
+        try { await conflict(row.full_name); } catch (e) { if (caught(e, key, what) === 'stop') return; }
+        break; // no task, no head and no gate for a repo GitHub now gives another ID for
+      }
     }
   }
 
-  // The repos Otto can push to, matched to the rows by GitHub's numeric ID first (match). A rename keeps the row, its state and its
-  // tasks. A row that is gone, or caught in a conflict, means Otto lost access, or cannot tell which repo it is: onRevoked first (a
-  // failed call is made again at the next refresh), then the row is marked lost, kept with its state, and polled no more.
+  // The repos Otto can push to, matched to the rows by GitHub's numeric ID first (match). A listing with a bad name or no valid ID is
+  // dropped. A rename keeps the row, its state and its tasks. A row that is gone, or caught in a conflict, means Otto lost access, or
+  // cannot tell which repo it is: onRevoked first (a failed call is made again at the next refresh), then the row is marked lost, kept
+  // with its state, and polled no more. A row lost already pauses nothing again, and keeps its notice.
   async function refresh(): Promise<void> {
     if (!guard.allows('github_read')) return;
     try {
-      const listed: Listed[] = (await gh.repos()).filter((r) => REPO_NAME.test(r.fullName)).map((r) => ({ ...r, id: posInt(r.id) ? r.id : null }));
+      const listed = (await gh.repos()).filter((r) => REPO_NAME.test(r.fullName) && posInt(r.id));
       const m = match(listed, allRows.all() as unknown as Row[]);
-      const lost = [...m.gone, ...m.conflicts].filter((r) => r.lost_at === null); // a row lost already pauses nothing again
+      const pause = [...m.gone, ...m.conflicts].filter((r) => r.lost_at === null);
       allowed();
-      for (const owner of new Set(lost.map((r) => r.full_name.split('/')[0]!))) await deps.onRevoked(owner);
+      for (const owner of new Set(pause.map((r) => r.full_name.split('/')[0]!))) await deps.onRevoked(owner);
       allowed();
+      const lose = (r: Row, text: string) => { if (markLost.run(iso(), r.full_name).changes === 1) { forget(r.full_name); notices.raise('repo_access_lost', r.full_name, text); } };
       tx(db, () => {
         for (const [from, to] of m.renames) { for (const s of renames) s.run(to, from); forget(from); }
         for (const r of m.applied) { upsert.run(r.fullName, r.id, r.installation, r.private ? 1 : 0); notices.clear('repo_access_lost', r.fullName); }
-        for (const r of lost) { markLost.run(iso(), r.full_name); forget(r.full_name); notices.raise('repo_access_lost', r.full_name, (m.conflicts.has(r) ? CONFLICT : LOST)(r.full_name)); }
+        for (const r of pause) lose(r, (m.conflicts.has(r) ? CONFLICT : LOST)(r.full_name));
+        for (const r of m.held) if (r.lost_at === null) lose(r, HELD(r.full_name)); // GitHub's list contradicts itself: held out, not paused
       });
       for (const t of gh.tokenEnds()) {
         const ends = t.at === null ? Number.NaN : Date.parse(t.at);

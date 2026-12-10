@@ -257,7 +257,7 @@ export function createCharterLoader(deps: CharterDeps): CharterLoader {
     decisions.refresh(live.id, { head, action, shows });
     return true;
   }
-  const closeCards = (kind: 'trusted_charter_commit' | 'signing_key_change') => { for (const c of decisions.openCards()) if (c.kind === kind) decisions.close(c.id, 'no longer needed'); };
+  const closeCards = (kind: 'trusted_charter_commit' | 'signing_key_change') => { for (const c of decisions.openCards()) if (c.kind === kind) decisions.close(c.id); };
   const notice = (kind: 'charter_stopped' | 'charter_invalid' | 'charter_key_unpinned', text: string) => {
     if (notices.open().find((n) => n.kind === kind)?.text === text) return;
     notices.clear(kind, 'charter');

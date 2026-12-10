@@ -4,7 +4,7 @@ import { writeFileSync } from 'node:fs';
 import type { Sha, TaskSummary } from '@dulystaff/contract';
 import { createBus } from '../src/bus.ts';
 import { loadConfig } from '../src/config.ts';
-import { DAY_MS, GITHUB_MAX_PAGES, ISSUE_TEXT_MAX_BYTES, OTTO_TOKEN_WARN_MS, POLL_FAIL_NOTICE_MS, POLL_MS } from '../src/constants.ts';
+import { DAY_MS, GITHUB_CLOCK_AHEAD_MAX_MS, GITHUB_MAX_PAGES, ISSUE_TEXT_MAX_BYTES, OTTO_TOKEN_WARN_MS, POLL_FAIL_NOTICE_MS, POLL_MS } from '../src/constants.ts';
 import { createControl, type Control } from '../src/control.ts';
 import { getState, type Db } from '../src/db.ts';
 import { createDecisions, type Decisions } from '../src/decisions.ts';
@@ -138,8 +138,8 @@ test('a failed read of the issue\'s edits starts nothing, and the label is tried
   fake.failNext('POST', '/graphql', 502); await poller.pollOnce(); assert.equal(created.length, 0);
   fake.route('POST', '/graphql', () => ({ status: 200, body: { data: { repository: { issue: null } } } })); // an answer with no issue is no answer
   await poller.pollOnce(); assert.equal(created.length, 0);
-  fake.route('POST', '/graphql', () => ({ status: 200, body: { data: { repository: { issue: { number: 1, title: 'Issue 1', body: '', state: 'OPEN',
-    labels: { nodes: [{ name: 'otto' }] }, author: { databaseId: ALEX }, userContentEdits: { totalCount: 0, nodes: [] }, timelineItems: { totalCount: 0, nodes: [] } } } } } }));
+  fake.route('POST', '/graphql', () => ({ status: 200, body: { data: { repository: { databaseId: idOf(R), issue: { number: 1, title: 'Issue 1', body: '', state: 'OPEN',
+    author: { databaseId: ALEX }, userContentEdits: { totalCount: 0, nodes: [] }, timelineItems: { totalCount: 0, nodes: [] } } } } } }));
   await poller.pollOnce(); assert.deepEqual(created.map((t) => [t.issue, t.mode]), [[1, 'start']]);
 });
 
@@ -148,6 +148,16 @@ test('the task\'s text comes from the same read as the edit list', async () => {
   fake.route('GET', '/repos/:o/:r/issues/1', () => ({ status: 200, body: openIssue(1, { title: 'Old title', body: 'Old body' }) })); // a REST copy that lags behind
   await poller.pollOnce();
   assert.deepEqual(created.map((t) => t.mode), ['start']); assert.equal(db.prepare('SELECT text FROM tasks').get()!['text'], 'New title\n\nNew body');
+});
+
+test('an issue a bot opened, with your label, starts in plan-first mode', async () => {
+  const BOT = 49_699_333;
+  await poller.pollOnce(); fake.addIssue(R, { number: 1, authorId: BOT, title: 'Bump a package', body: 'b' }); fake.label(R, 1, ALEX, 'otto');
+  fake.route('POST', '/graphql', () => ({ status: 200, body: { data: { repository: { databaseId: idOf(R), issue: { number: 1, title: 'Bump a package', body: 'b',
+    state: 'OPEN', author: {}, userContentEdits: { totalCount: 0, nodes: [] }, timelineItems: { totalCount: 0, nodes: [] } } } } } })); // a bot is no User: no databaseId
+  await poller.pollOnce();
+  assert.deepEqual(created.map((t) => [t.issue, t.mode]), [[1, 'plan_first']]);
+  assert.equal(db.prepare('SELECT issue_author FROM tasks').get()!['issue_author'], BOT);
 });
 
 test('a label added by an App acting for you starts nothing', async () => {
@@ -184,6 +194,12 @@ test('a label on a closed issue starts nothing', async () => {
   fake.label(R, 2, ALEX, 'otto'); fake.state.repos[R]!.issues[2]!.state = 'closed';
   fake.label(R, 3, ALEX, 'otto'); // the control case
   await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [3]);
+});
+
+test('a label past the hundredth still counts: labels are read from the issue itself', async () => {
+  await poller.pollOnce(); fake.addIssue(R, { number: 1, authorId: ALEX, title: 't', body: 'b' });
+  fake.state.repos[R]!.issues[1]!.labels = Array.from({ length: 100 }, (_, i) => `label-${i}`); fake.label(R, 1, ALEX, 'otto'); // the 101st
+  await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [1]);
 });
 
 test('a label on a repo the owner did not allow starts nothing, and that repo is not polled', async () => {
@@ -226,6 +242,20 @@ test('a local clock ahead of GitHub\'s does not skip a fresh label from the owne
   assert.equal(repoRow(R)!['events_cursor_at'], new Date(Math.floor((clock.now() - skewMs) / 1000) * 1000).toISOString());
   fake.label(R, 1, ALEX, 'otto'); // just after it, by GitHub's clock, which reads 30 seconds earlier than ours
   await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [1]);
+});
+
+test('a Date header far ahead of this clock holds labels back an hour at most', async () => {
+  fake.failNext('GET', '/repos/alex/site/issues/events', 200, [], { date: 'Fri, 01 Jan 2100 00:00:00 GMT' });
+  await poller.pollOnce();
+  assert.equal(repoRow(R)!['events_cursor_at'], new Date(clock.now() + GITHUB_CLOCK_AHEAD_MAX_MS).toISOString());
+  runActive(clock, control, GITHUB_CLOCK_AHEAD_MAX_MS + 1_000); fake.label(R, 1, ALEX, 'otto');
+  await poller.pollOnce(); assert.deepEqual(created.map((t) => t.issue), [1]);
+});
+
+test('a first poll with no Date header and no events takes this clock\'s time, and does not fail', async () => {
+  fake.failNext('GET', '/repos/alex/site/issues/events', 200, [], { date: '' });
+  await poller.pollOnce();
+  assert.deepEqual([repoRow(R)!['events_cursor'], repoRow(R)!['events_cursor_at']], [0, new Date(clock.now()).toISOString()]);
 });
 
 test('an events answer that is not a list sets no cursor and starts nothing', async () => {
@@ -371,7 +401,7 @@ test('a lock down half way through a poll acts on nothing more, and does not cou
 test('a lock down while a PR head is read moves no head and wakes no gate', async () => {
   const taskId = mergingTask(); await poller.pollOnce(); gateTicks.length = 0;
   let serve: Sha = H1;
-  fake.route('GET', '/repos/:o/:r/pulls/9', () => { guard.locked = true; return { status: 200, body: { number: 9, head: { sha: serve } } }; });
+  fake.route('GET', '/repos/:o/:r/pulls/9', () => { guard.locked = true; return { status: 200, body: { number: 9, head: { sha: serve }, base: { repo: { id: idOf(R) } } } }; });
   await poller.pollOnce(); assert.deepEqual(gateTicks, []); // the same head: nothing to move, and the gate is not woken
   guard.locked = false; serve = H2;
   await poller.pollOnce();
@@ -379,8 +409,14 @@ test('a lock down while a PR head is read moves no head and wakes no gate', asyn
   assert.equal(db.prepare('SELECT head FROM tasks WHERE id = ?').get(taskId)!['head'], H1);
 });
 
+test('a failure reading labels does not stop PR heads or the gate', async () => {
+  const taskId = mergingTask(); await poller.pollOnce(); gateTicks.length = 0; fake.setHead(R, 9, H2);
+  fake.failNext('GET', '/repos/alex/site/issues/events', 502); await poller.pollOnce();
+  assert.deepEqual([headMoved, gateTicks], [[[taskId, H2]], [R]]);
+});
+
 test('a repo GitHub keeps failing on raises one notice, polling never throws, and an answer clears it', async () => {
-  await poller.pollOnce();
+  mergingTask(); await poller.pollOnce(); // its PR reads work all along: they must not clear the labels' failure
   const failingPoll = async () => { fake.failNext('GET', '/repos/alex/site/issues/events', 502); await poller.pollOnce(); };
   await failingPoll(); assert.deepEqual(openOf('poll_failed'), []); // one failure is not a lasting one
   for (let ms = 0; ms < POLL_FAIL_NOTICE_MS; ms += POLL_MS) { runActive(clock, control, POLL_MS); await failingPoll(); }
@@ -404,6 +440,60 @@ test('a failure in the queue gets its own words, not GitHub\'s', async () => {
 });
 
 // ---- PR heads and the gate
+
+test('a repo deleted and another made under its name between refreshes pauses at the next poll, with no task and no head moved', async () => {
+  const taskId = mergingTask(); await poller.pollOnce(); gateTicks.length = 0;
+  fake.state.repos[R]!.id = idOf(R) + 1; // GitHub now gives another repo's ID for alex/site
+  fake.label(R, 1, ALEX, 'otto'); fake.setHead(R, 9, H2);
+  await poller.pollOnce();
+  assert.deepEqual([created, headMoved, gateTicks, revokedOwners], [[], [], [], ['alex']]);
+  assert.ok(repoRow(R)!['lost_at']); assert.match(openOf('repo_access_lost')[0]!.text, /no longer match/);
+  assert.equal(db.prepare('SELECT head FROM tasks WHERE id = ?').get(taskId)!['head'], H1);
+});
+
+test('a PR whose repo ID is another repo\'s moves no head and wakes no gate', async () => {
+  mergingTask(); await poller.pollOnce(); gateTicks.length = 0;
+  fake.state.repos[R]!.id = idOf(R) + 1; fake.setHead(R, 9, H2); // no label: only the PR is read
+  await poller.pollOnce();
+  assert.deepEqual([headMoved, gateTicks, revokedOwners], [[], [], ['alex']]); assert.ok(repoRow(R)!['lost_at']);
+});
+
+test('an event that names another repo\'s ID pauses before the issue is read', async () => {
+  await poller.pollOnce(); fake.addIssue(R, { number: 1, authorId: ALEX, title: 't', body: 'b' }); fake.state.repos[R]!.issues[1]!.labels = ['otto'];
+  fake.route('GET', '/repos/:o/:r/issues/events', () => ({ status: 200, body: [ev(900, 1, { repo: { id: idOf(R) + 1 } })] }));
+  fake.calls.length = 0; await poller.pollOnce();
+  assert.deepEqual([created, revokedOwners], [[], ['alex']]);
+  assert.equal(fake.calls.filter((c) => c.path.includes('/issues/1')).length, 0);
+});
+
+test('a poll that races a refresh marking its repo lost writes nothing', async () => {
+  const taskId = mergingTask(); await poller.pollOnce(); fake.label(R, 1, ALEX, 'otto'); fake.setHead(R, 9, H2);
+  const cursor = repoRow(R)!['events_cursor'];
+  let once = true; // right after the issue is read, a refresh finds Otto's account removed from the repo
+  const racing = createPoller({ ...sameDeps, gh: ghWith({ graphql: async <T>(...a: Parameters<GitHub['graphql']>) => {
+    const r = await gh.graphql<T>(...a); if (once) { once = false; fake.removeCollaborator(R); await poller.refreshRepos(); } return r;
+  } }) });
+  await racing.pollOnce();
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM tasks WHERE issue = 1').get()!['n'], 0); // the task row was rolled back with the cursor
+  assert.deepEqual(headMoved, []); assert.equal(repoRow(R)!['events_cursor'], cursor);
+  assert.equal(db.prepare('SELECT head FROM tasks WHERE id = ?').get(taskId)!['head'], H1);
+  assert.deepEqual(openOf('poll_failed'), []);
+});
+
+test('a PR read that races a refresh marking its repo lost moves no head and wakes no gate', async () => {
+  const taskId = mergingTask(); await poller.pollOnce(); gateTicks.length = 0;
+  // right after the PR is read, a refresh finds Otto's account removed from the repo (and the account is added back for the next read)
+  const racing = createPoller({ ...sameDeps, gh: ghWith({ request: async <T>(...a: Parameters<GitHub['request']>) => {
+    const r = await gh.request<T>(...a);
+    if (a[1].endsWith('/pulls/9')) { fake.removeCollaborator(R); await poller.refreshRepos(); fake.state.repos[R]!.accessible = true; }
+    return r;
+  } }) });
+  await racing.pollOnce(); assert.deepEqual(gateTicks, []); // the same head: only the gate was left, and the row is lost now
+  db.prepare('UPDATE repos SET lost_at = NULL WHERE full_name = ?').run(R); fake.setHead(R, 9, H2); // a new head this time
+  await racing.pollOnce();
+  assert.deepEqual([headMoved, gateTicks], [[], []]);
+  assert.equal(db.prepare('SELECT head FROM tasks WHERE id = ?').get(taskId)!['head'], H1);
+});
 
 test('a new push on a task\'s PR moves its head, closes its head-bound cards, and gives its other cards a new nonce', async () => {
   const taskId = mergingTask(); const card = mergeCard(taskId); approveFaceId(decisions, card);
@@ -522,11 +612,60 @@ test('a new repo under the name of one that is gone pauses, and does not take it
   assert.match(openOf('repo_access_lost')[0]!.text, /no longer match/);
 });
 
-test('two listed repos that claim one row pause, and neither takes its state', async () => {
+test('two listings with one ID and no row make no row and pause nothing; the rest of the list still counts', async () => {
+  listAs([[R, idOf(R)], ['alex/a', 77], ['alex/b', 77], ['alex/c', 78]]); await poller.refreshRepos();
+  assert.deepEqual(revokedOwners, []); assert.equal(db.prepare('SELECT COUNT(*) AS n FROM repos WHERE gh_id = 77').get()!['n'], 0);
+  assert.equal(repoRow('alex/c')!['gh_id'], 78); assert.equal(repoRow(R)!['lost_at'], null);
+  listAs([[R, idOf(R)], ['alex/a', 77], ['alex/c', 78]]); await poller.refreshRepos(); assert.equal(repoRow('alex/a')!['gh_id'], 77);
+});
+
+test('two listings that claim one row hold it out with a notice, pause nothing, and the next clean list brings it back', async () => {
   const X = idOf(R); setMerges(R, 3);
-  listAs([['alex/web', X], [R, 0]]); // alex/web by its ID, and alex/site by its name, as its ID is not one GitHub gives
-  await poller.refreshRepos();
-  assert.deepEqual(revokedOwners, ['alex']); assert.deepEqual(stateOf(R), [X, 3, true]); assert.equal(repoRow('alex/web'), undefined);
+  listAs([[R, X], ['alex/web', X]]); await poller.refreshRepos(); // GitHub lists alex/site's ID under two names at once
+  assert.deepEqual(revokedOwners, []); assert.deepEqual(stateOf(R), [X, 3, true]); assert.equal(repoRow('alex/web'), undefined);
+  assert.match(openOf('repo_access_lost')[0]!.text, /two repos with the ID/);
+  fake.calls.length = 0; await poller.pollOnce(); assert.equal(fake.calls.length, 0); // held out of polling meanwhile
+  listAs([[R, X]]); await poller.refreshRepos();
+  assert.deepEqual(stateOf(R), [X, 3, false]); assert.deepEqual(openOf('repo_access_lost'), []); assert.deepEqual(revokedOwners, []);
+});
+
+test('a listing with no valid repo ID is dropped, so its repo counts as gone and pauses', async () => {
+  listAs([[R, 0], ['alex/new', -5]]); await poller.refreshRepos();
+  assert.deepEqual(revokedOwners, ['alex']); assert.ok(repoRow(R)!['lost_at']); assert.equal(repoRow('alex/new'), undefined);
+  assert.match(openOf('repo_access_lost')[0]!.text, /can no longer reach/);
+});
+
+test('a conflict among repos that are lost already leaves their notices and pauses nothing', async () => {
+  const X = idOf(R); fake.addRepo('alex/web'); await poller.refreshRepos(); const W = idOf('alex/web');
+  listAs([]); await poller.refreshRepos(); // both leave the list: lost, with one pause
+  const before = openOf('repo_access_lost'); assert.equal(before.length, 2); revokedOwners.length = 0;
+  listAs([[R, W], ['alex/web', X]]); await poller.refreshRepos(); // they come back with their names traded
+  assert.deepEqual(revokedOwners, []); assert.deepEqual(openOf('repo_access_lost'), before);
+  assert.deepEqual([stateOf(R), stateOf('alex/web')], [[X, 0, true], [W, 0, true]]);
+});
+
+test('a chain of renames in one refresh pauses and moves no state', async () => {
+  const X = idOf(R); fake.addRepo('alex/web'); await poller.refreshRepos(); const W = idOf('alex/web'); setMerges(R, 3); setMerges('alex/web', 5);
+  listAs([['alex/web', X], ['alex/blog', W]]); await poller.refreshRepos(); // alex/web to alex/blog, and alex/site to alex/web, at once
+  assert.deepEqual(revokedOwners, ['alex']); assert.equal(repoRow('alex/blog'), undefined);
+  assert.deepEqual([stateOf(R), stateOf('alex/web')], [[X, 3, true], [W, 5, true]]);
+});
+
+test('the same chain over two refreshes is two clean renames', async () => {
+  const X = idOf(R); fake.addRepo('alex/web'); await poller.refreshRepos(); const W = idOf('alex/web'); setMerges(R, 3); setMerges('alex/web', 5);
+  listAs([[R, X], ['alex/blog', W]]); await poller.refreshRepos();
+  listAs([['alex/web', X], ['alex/blog', W]]); await poller.refreshRepos();
+  assert.deepEqual(revokedOwners, []); assert.equal(repoRow(R), undefined);
+  assert.deepEqual([stateOf('alex/web'), stateOf('alex/blog')], [[X, 3, false], [W, 5, false]]);
+});
+
+test('a conflict clears once GitHub\'s names are clear: the row comes back under its new name with its state, and the notice goes', async () => {
+  const X = idOf(R), Y = X + 1; setMerges(R, 3);
+  listAs([[R, Y], ['alex/web', X]]); await poller.refreshRepos(); // a new alex/site took the old name: paused
+  assert.deepEqual(stateOf(R), [X, 3, true]);
+  listAs([['alex/other', Y], ['alex/web', X]]); await poller.refreshRepos(); // the new repo is renamed on GitHub
+  assert.equal(repoRow(R), undefined); assert.deepEqual([stateOf('alex/web'), stateOf('alex/other')], [[X, 3, false], [Y, 0, false]]);
+  assert.deepEqual(openOf('repo_access_lost'), []); assert.deepEqual(revokedOwners, ['alex']);
 });
 
 test('marking a repo lost clears its polling notice', async () => {

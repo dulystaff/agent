@@ -206,7 +206,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   const pullJson = (r: FakeRepo, p: FakePull) => ({
     number: p.number, node_id: p.nodeId, title: p.title, body: p.body, state: p.state, merged: p.merged, merge_commit_sha: p.mergeCommit, draft: false,
     user: user(state.otto.id), html_url: web(r, `pull/${p.number}`), mergeable: true,
-    head: { ref: p.branch, sha: p.head }, base: { ref: p.base, sha: branchSha(r, p.base) },
+    head: { ref: p.branch, sha: p.head }, base: { ref: p.base, sha: branchSha(r, p.base), repo: { id: r.id ?? repoId(r.fullName) } },
   });
   const commentJson = (r: FakeRepo, c: FakeComment) => ({ id: c.id, body: c.body, user: user(c.userId), created_at: c.at, html_url: web(r, `issues/${c.issue}#issuecomment-${c.id}`), issue_url: `${url()}/repos/${r.fullName}/issues/${c.issue}` });
   const checkRunJson = (r: FakeRepo, c: FakeCheckRun) => ({
@@ -412,10 +412,10 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
       const r = findRepo(`${String(variables['owner'])}/${String(variables['name'])}`);
       if (!r || !r.accessible || lower(ownerOf(r.fullName)) !== lower(req.owner ?? '')) return { status: 200, body: { data: { repository: null }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a Repository' }] } };
       const i = r.issues[Number(variables['number'])];
-      if (!i) return { status: 200, body: { data: { repository: { issue: null } }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to an Issue' }] } };
+      if (!i) return { status: 200, body: { data: { repository: { databaseId: r.id ?? repoId(r.fullName), issue: null } }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to an Issue' }] } };
       const who = (w: FakeWho) => (w === 'bot' ? {} : { databaseId: w }); // `... on User { databaseId }` gives nothing for a bot
       const conn = (list: FakeWho[], key: string) => ({ totalCount: list.length, nodes: list.slice(0, 100).map((w) => ({ [key]: who(w) })) });
-      return { status: 200, body: { data: { repository: { issue: { number: i.number, title: i.title, body: i.body, state: i.state.toUpperCase(),
+      return { status: 200, body: { data: { repository: { databaseId: r.id ?? repoId(r.fullName), issue: { number: i.number, title: i.title, body: i.body, state: i.state.toUpperCase(),
         labels: { nodes: i.labels.slice(0, 100).map((name) => ({ name })) }, author: who(i.authorId),
         userContentEdits: conn(i.edits ?? [], 'editor'), timelineItems: conn(i.renames ?? [], 'actor') } } } } };
     }
