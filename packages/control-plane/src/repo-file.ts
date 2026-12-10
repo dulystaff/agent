@@ -6,11 +6,30 @@
 import { posix } from 'node:path';
 import { parse } from 'yaml';
 import type { ChangeKind, Sha } from '@dulystaff/contract';
-import { GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, MAX_DIFF_FILES } from './constants.ts';
+import {
+  GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, REPO_GLOB_MAX_BRACES, REPO_GLOB_MAX_CHARS, REPO_GLOB_MAX_STARS,
+} from './constants.ts';
 import { GitHubError, type GitHub } from './github.ts';
 import type { PathKey, RepoFile } from './ports.ts';
 
 export type { PathKey, RepoFile } from './ports.ts';
+
+// Paths in the irreversible set in every repo, whatever its repo file says (docs/design.md, "Approvals"; docs/security.md, the
+// irreversible set and CODEOWNERS): a repo file cannot list them away. Secrets are found by name only; reading contents is F24.
+export const BUILT_IN_IRREVERSIBLE: Record<'repo_file' | 'ci_and_deploy' | 'secrets', string[]> = {
+  repo_file: ['.dulystaff/**'], // the whole folder, not only repo.yaml: it moves the paths the policy reads
+  ci_and_deploy: [
+    '.github/**', // workflows, CODEOWNERS, dependabot: what runs, who must review, what updates itself
+    '**/Dockerfile', '**/Dockerfile.*', '**/docker-compose*', '**/compose.yaml', '**/compose.yml', // containers
+    '**/*.tf', '**/*.tfvars', // Terraform
+    '**/fly.toml', '**/vercel.json', '**/netlify.toml', // hosting
+    '**/k8s/**', '**/helm/**', // Kubernetes
+  ],
+  secrets: [
+    '**/.env*', '**/*.pem', '**/*.key', '**/*.p12', '**/*.pfx', '**/id_rsa*', '**/id_ed25519*',
+    '**/*credentials*', '**/*credentials*/**', '**/*secret*', '**/*secret*/**',
+  ],
+};
 
 const REPO_FILE = '.dulystaff/repo.yaml';
 const PATH_KEYS: Record<PathKey, true> = { tests: true, docs: true, ui: true, manifests: true, lockfiles: true, migrations: true, auth: true };
@@ -27,9 +46,18 @@ export class DiffError extends Error {
 }
 
 const isMap = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-// A glob that starts at the repo root. GitHub lists paths with no leading / or ./ and no . or .. segment, so any other glob never
-// matches, and a protected path written that way would be switched off without a word.
-const fromRoot = (g: string) => g !== '' && !g.startsWith('/') && !g.split('/').some((s) => s === '.' || s === '..');
+const count = (s: string, re: RegExp) => (s.match(re) ?? []).length;
+// Why a glob may not stand in the repo file, or null. GitHub lists paths with no leading / or ./ and no . or .. segment, so such a
+// glob never matches, and a protected path written that way would be switched off without a word. Every glob is matched against
+// every path of a PR, and the PR picks the paths, so a glob also stays within the limits that keep that fast.
+function globProblem(g: string): string | null {
+  if (g === '' || g.startsWith('/') || g.split('/').some((s) => s === '.' || s === '..')) return 'is not a glob from the repo root';
+  if (g.length > REPO_GLOB_MAX_CHARS) return `is longer than ${REPO_GLOB_MAX_CHARS} characters`;
+  if (count(g, /\{/g) > REPO_GLOB_MAX_BRACES) return `has more than ${REPO_GLOB_MAX_BRACES} brace groups`;
+  if (/[*+!]\(/.test(g)) return 'has a *( ), +( ) or !( ) pattern, which can take exponential time on a crafted file name';
+  if (g.split('/').some((s) => count(s, /\*/g) > REPO_GLOB_MAX_STARS)) return `has more than ${REPO_GLOB_MAX_STARS} stars in one segment`;
+  return null;
+}
 
 // Throws RepoFileError listing every problem. `test` and all seven path keys are required (an empty list is allowed); an unknown key,
 // at the top or under paths, is an error, so a misspelt key never silently leaves a path out.
@@ -59,7 +87,7 @@ export function parseRepoFile(text: string): RepoFile {
       const v = raw[k];
       if (v === undefined || v === null) { problems.push(`paths.${k} is required`); continue; }
       if (!Array.isArray(v) || !v.every((g) => typeof g === 'string')) { problems.push(`paths.${k} must be a list of globs`); continue; }
-      for (const g of v as string[]) if (!fromRoot(g)) problems.push(`paths.${k}: ${JSON.stringify(g)} is not a glob from the repo root`);
+      for (const g of v as string[]) { const why = globProblem(g); if (why !== null) problems.push(`paths.${k}: ${JSON.stringify(g)} ${why}`); }
       paths[k] = v as string[];
     }
   }
@@ -76,14 +104,17 @@ export async function readRepoFile(gh: GitHub, repo: string, base: Sha): Promise
     if (e instanceof GitHubError && e.status === 404) throw new RepoFileError([`there is no ${where}`]);
     throw e;
   }
-  // A file over 1 MB comes with encoding "none" and no content; a directory comes as a list; a symlink or a submodule has no content.
+  // A file over 1 MB comes with encoding "none" and no content; a directory comes as a list; a submodule has no content.
   if (!isMap(data) || data['encoding'] !== 'base64' || typeof data['content'] !== 'string') {
     throw new RepoFileError([`GitHub did not send ${where} in full as a file`]);
   }
+  // A symlink to a file comes as that file, with the target's path: only the file itself, at its own path, is the repo file.
+  if (data['type'] !== 'file' || data['path'] !== REPO_FILE) throw new RepoFileError([`${where} is not a plain file at that path (a symlink is refused)`]);
   return parseRepoFile(Buffer.from(data['content'], 'base64').toString('utf8'));
 }
 
-export interface DiffFile { path: string; status: 'added' | 'modified' | 'removed' | 'renamed'; previousPath: string | null }
+// link: the path, or the old path of a rename, is a symlink or a submodule at the head or at the base.
+export interface DiffFile { path: string; status: 'added' | 'modified' | 'removed' | 'renamed'; previousPath: string | null; link: boolean }
 // GitHub's statuses: a copy is a new file; a mode change, or an entry listed as unchanged, is a change. Any other status is refused.
 const STATUS = new Map<string, DiffFile['status']>([
   ['added', 'added'], ['modified', 'modified'], ['removed', 'removed'], ['renamed', 'renamed'], ['copied', 'added'], ['changed', 'modified'], ['unchanged', 'modified'],
@@ -94,12 +125,23 @@ function toDiffFile(f: unknown): DiffFile {
   if (typeof path !== 'string' || path === '' || status === undefined || (prev !== null && (typeof prev !== 'string' || prev === '')) || (status === 'renamed' && prev === null)) {
     throw new DiffError(`GitHub listed a changed file it did not describe in full: ${JSON.stringify(f)?.slice(0, 200)}`);
   }
-  return { path, status, previousPath: prev as string | null };
+  return { path, status, previousPath: prev as string | null, link: false };
 }
 
-// The files changed from base to head, from the compare API, every page. Refused (DiffError), never cut: more than MAX_DIFF_FILES files,
-// a list as long as GitHub's compare limit (it says nothing when it cuts the rest), a file it did not describe, or a next page that is
-// not this comparison (it would be another diff, or another repo of the same owner, read with the same token).
+// The paths that are a symlink (mode 120000) or a submodule (160000) in one commit, from its whole tree: the compare API gives no mode.
+async function linksAt(gh: GitHub, repo: string, sha: Sha): Promise<Set<string>> {
+  const r: { data: unknown } = await gh.request('GET', `/repos/${repo}/git/trees/${sha}?recursive=1`, { repo });
+  const tree = isMap(r.data) && r.data['truncated'] === false ? r.data['tree'] : undefined;
+  if (!Array.isArray(tree) || !tree.every((e) => isMap(e) && typeof e['path'] === 'string' && typeof e['mode'] === 'string')) {
+    throw new DiffError(`GitHub did not send the whole tree of ${repo} at ${sha}, so its symlinks and submodules are not known`);
+  }
+  return new Set((tree as { path: string; mode: string }[]).filter((e) => e.mode === '120000' || e.mode === '160000').map((e) => e.path));
+}
+
+// The files changed from base to head, from the compare API, every page, each marked when it is a symlink or a submodule at the head or
+// the base. Refused (DiffError), never cut: a list as long as GitHub's compare limit (it lists the files on the first page only, at most
+// GITHUB_COMPARE_FILES_MAX, and says nothing of the rest; so more than MAX_DIFF_FILES is refused too), a file it did not describe, a
+// tree it cut short, or a next page that is not this comparison (another diff, or another repo of the same owner, with the same token).
 export async function diffFiles(gh: GitHub, repo: string, base: Sha, head: Sha): Promise<DiffFile[]> {
   const what = `the diff of ${repo} ${base}...${head}`;
   if (!repoOk(repo) || !SHA.test(base) || !SHA.test(head)) throw new DiffError(`a diff is read for a repo (owner/name) between two full commit SHAs, not ${what}`);
@@ -111,36 +153,47 @@ export async function diffFiles(gh: GitHub, repo: string, base: Sha, head: Sha):
     if (path.split('?')[0]!.toLowerCase() !== route.toLowerCase()) throw new DiffError(`GitHub's next page is not ${what}`);
     const r: { data: unknown; next: string | null } = await gh.request('GET', path, { repo });
     const files = isMap(r.data) ? r.data['files'] : undefined;
-    if (page === 1 || files !== undefined) { // GitHub lists the files on the first page only; later pages page the commits
+    if (page === 1 || files !== undefined) { // later pages page the commits; one that does list files is counted, never dropped
       if (!Array.isArray(files)) throw new DiffError(`GitHub sent no list of files for ${what}`);
       for (const f of files) out.push(toDiffFile(f));
     }
-    if (out.length > MAX_DIFF_FILES) throw new DiffError(`${what} has more than ${MAX_DIFF_FILES} changed files`);
     path = r.next;
   }
   if (out.length >= GITHUB_COMPARE_FILES_MAX) throw new DiffError(`${what} lists ${out.length} files, GitHub's most for a comparison, so it may be cut short`);
-  return out;
+  const links = new Set([...await linksAt(gh, repo, head), ...await linksAt(gh, repo, base)]);
+  return out.map((f) => ({ ...f, link: pathsOf(f).some((p) => links.has(p)) }));
 }
 
-// The strict match the kind uses: the path exactly as GitHub lists it, case and all. `*.md` matches only the top level.
-export const matches = (path: string, globs: string[]): boolean => globs.some((g) => posix.matchesGlob(path, g));
+const nfc = (s: string) => s.normalize('NFC');
+// The strict match the kind uses: the path as GitHub lists it, case and all (in one Unicode form). `*.md` matches only the top level.
+export const matches = (path: string, globs: string[]): boolean => globs.some((g) => posix.matchesGlob(nfc(path), nfc(g)));
 
-// The wide match the irreversible set and the risk use: any spelling that could be the protected path counts. Any case, \ as a
-// separator, . and .. resolved (and not), and dot files, which a glob's * skips. Matching more only asks the owner more often.
+// The wide match the irreversible set and the risk use. It always covers the strict match, and adds every spelling that could be the
+// protected path: any case, \ as a separator, . and .. resolved (and not), dot files (which a glob's * skips), and the path as a folder,
+// so a submodule or a symlink standing where a protected folder goes counts. Matching more only asks the owner more often.
 const DOT = '\u0001'; // stands in for a dot that starts a segment, in the path and the glob alike
-// shortcut: a segment-leading dot written as \. or inside [] in a glob is not replaced; upgrade if a repo file needs one
 const undot = (s: string) => s.replace(/(^|[/{,])\./g, `$1${DOT}`);
 function touches(path: string, globs: string[]): boolean {
-  const p = path.toLowerCase().replaceAll('\\', '/');
-  const forms = [p, posix.normalize(p).replace(/^(?:\.{1,2}\/|\/)+/, '')].map(undot);
-  return globs.some((g) => { const glob = undot(g.toLowerCase()); return forms.some((f) => posix.matchesGlob(f, glob)); });
+  if (matches(path, globs)) return true;
+  const p = nfc(path).toLowerCase().replaceAll('\\', '/');
+  const n = posix.normalize(p).replace(/^(?:\.{1,2}\/|\/)+/, '');
+  const forms = new Set([p, n, undot(p), undot(n)].flatMap((s) => [s, `${s}/x`]));
+  return globs.some((g) => {
+    const lower = nfc(g).toLowerCase();
+    return [lower, undot(lower)].some((glob) => [...forms].some((form) => posix.matchesGlob(form, glob)));
+  });
 }
 
 export type RiskField = 'migration' | 'repo_file' | 'auth' | 'dependency' | 'ui' | 'tests_changed' | 'tests_removed';
-export type Irreversible = 'migration' | 'repo_file' | 'permissions_and_auth_settings';
+export type Irreversible = 'migration' | 'repo_file' | 'permissions_and_auth_settings' | 'ci_and_deploy' | 'secrets' | 'links_and_submodules';
 export interface Classification { kind: ChangeKind; risk: RiskField[]; irreversible: Irreversible[]; ui: boolean; testsRemoved: string[]; why: string[] }
 const RISKS: RiskField[] = ['migration', 'repo_file', 'auth', 'dependency', 'ui', 'tests_changed', 'tests_removed'];
-const IRREVERSIBLE: Irreversible[] = ['migration', 'repo_file', 'permissions_and_auth_settings'];
+const IRREVERSIBLE: Irreversible[] = ['migration', 'repo_file', 'permissions_and_auth_settings', 'ci_and_deploy', 'secrets', 'links_and_submodules'];
+const RISK_OF: Partial<Record<Irreversible, RiskField>> = { migration: 'migration', repo_file: 'repo_file', permissions_and_auth_settings: 'auth' };
+const REASON: Record<Irreversible, string> = {
+  migration: 'a migration', repo_file: 'the .dulystaff folder', permissions_and_auth_settings: 'permission and auth settings',
+  ci_and_deploy: 'CI or deploy settings', secrets: 'a file that may hold secrets', links_and_submodules: 'a symlink or a submodule',
+};
 const VERB = { added: 'adds', modified: 'changes', removed: 'removes', renamed: 'moves' } as const;
 // A file's paths: its path and, for a rename, its old path. A rule that reaches either reaches the file.
 const pathsOf = (f: DiffFile) => (f.previousPath === null ? [f.path] : [f.path, f.previousPath]);
@@ -152,24 +205,20 @@ export function classify(files: DiffFile[], rf: RepoFile, refactor: boolean): Cl
   const only = (globs: string[]) => all.length > 0 && all.every((p) => matches(p, globs));
   const deps = [...rf.paths.manifests, ...rf.paths.lockfiles];
   const kind: ChangeKind = only(rf.paths.docs) ? 'docs' : only(deps) ? 'dependency' : refactor ? 'refactor' : 'behaviour';
+  const globsOf: Record<Exclude<Irreversible, 'links_and_submodules'>, string[]> = { migration: rf.paths.migrations, permissions_and_auth_settings: rf.paths.auth, ...BUILT_IN_IRREVERSIBLE };
 
   const risk = new Set<RiskField>(); const irreversible = new Set<Irreversible>(); const testsRemoved: string[] = []; const why: string[] = [];
   for (const f of files) {
     const hit = (globs: string[]) => pathsOf(f).some((p) => touches(p, globs));
-    const reasons: string[] = [];
-    const protect = (globs: string[], field: RiskField, set: Irreversible, reason: string) => {
-      if (hit(globs)) { risk.add(field); irreversible.add(set); reasons.push(reason); }
-    };
-    protect(rf.paths.migrations, 'migration', 'migration', 'a migration');
-    protect([REPO_FILE], 'repo_file', 'repo_file', 'the repo file');
-    protect(rf.paths.auth, 'auth', 'permissions_and_auth_settings', 'permission and auth settings');
+    const on = IRREVERSIBLE.filter((i) => (i === 'links_and_submodules' ? f.link : hit(globsOf[i])));
+    for (const i of on) { irreversible.add(i); const r = RISK_OF[i]; if (r) risk.add(r); }
     if (hit(deps)) risk.add('dependency');
     if (hit(rf.paths.ui)) risk.add('ui');
     if (hit(rf.paths.tests)) risk.add('tests_changed');
     // A test removed, or moved where the test paths (strictly) do not reach, is a test gone.
     const gone = f.status === 'removed' ? f.path : f.status === 'renamed' && f.previousPath !== null && !matches(f.path, rf.paths.tests) ? f.previousPath : null;
     if (gone !== null && touches(gone, rf.paths.tests)) testsRemoved.push(gone);
-    if (reasons.length > 0) why.push(`${f.status === 'renamed' && f.previousPath !== null ? `moves ${f.previousPath} to ${f.path}` : `${VERB[f.status]} ${f.path}`}: ${reasons.join('; ')}`);
+    if (on.length > 0) why.push(`${f.status === 'renamed' && f.previousPath !== null ? `moves ${f.previousPath} to ${f.path}` : `${VERB[f.status]} ${f.path}`}: ${on.map((i) => REASON[i]).join('; ')}`);
   }
   if (testsRemoved.length > 0) risk.add('tests_removed');
   return { kind, risk: RISKS.filter((r) => risk.has(r)), irreversible: IRREVERSIBLE.filter((i) => irreversible.has(i)), ui: risk.has('ui'), testsRemoved, why };

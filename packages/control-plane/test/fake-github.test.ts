@@ -239,17 +239,34 @@ test('check runs and statuses of a commit: by head, by name or app, and the comb
   assert.equal((await otto(`/repos/${R}/commits/main/check-runs`)).body.total_count, 0); // a branch name is resolved
 });
 
-test('contents at a ref are base64 wrapped at 60 characters; compare lists files by page; a missing one is 404', async () => {
+test('contents at a ref are base64 wrapped at 60 characters; compare pages commits, with the files on page 1 only and at most 300; a missing one is 404', async () => {
   const text = `name: ${'x'.repeat(100)}\n`;
   fake.setContents(R, H1, '.dulystaff/repo.yaml', text);
   const file = (await otto(`/repos/${R}/contents/.dulystaff/repo.yaml?ref=${H1}`)).body;
   assert.equal(Buffer.from(file.content, 'base64').toString(), text); assert.ok(file.content.includes('\n') && file.content.split('\n')[0].length === 60);
   assert.equal((await otto(`/repos/${R}/contents/.dulystaff/repo.yaml?ref=${H2}`)).status, 404);
   assert.equal((await otto(`/repos/${R}/contents/missing.txt?ref=${H1}`)).status, 404);
-  fake.setCompare(R, H1, H2, Array.from({ length: 5 }, (_, i) => ({ filename: `f${i}.ts`, status: i === 4 ? 'renamed' : 'modified', ...(i === 4 ? { previous_filename: 'old.ts' } : {}) })), 2);
-  const first = (await otto(`/repos/${R}/compare/${H1}...${H2}?per_page=3`)).body; const second = (await otto(`/repos/${R}/compare/${H1}...${H2}?per_page=3&page=2`)).body;
-  assert.deepEqual([first.files.length, second.files.length, first.behind_by, second.files[1].previous_filename], [3, 2, 2, 'old.ts']);
+  fake.setCompare(R, H1, H2, Array.from({ length: 5 }, (_, i) => ({ filename: `f${i}.ts`, status: i === 4 ? 'renamed' : 'modified', ...(i === 4 ? { previous_filename: 'old.ts' } : {}) })), 2, 5);
+  const first = await otto(`/repos/${R}/compare/${H1}...${H2}?per_page=3`); const second = (await otto(`/repos/${R}/compare/${H1}...${H2}?per_page=3&page=2`)).body;
+  assert.deepEqual([first.body.files.length, first.body.commits.length, second.commits.length, first.body.behind_by, first.body.files[4].previous_filename, 'files' in second],
+    [5, 3, 2, 2, 'old.ts', false]);
+  assert.match(first.headers.get('link') ?? '', /page=2>; rel="next"/);
+  fake.setCompare(R, H1, H2, Array.from({ length: 301 }, (_, i) => ({ filename: `f${i}.ts`, status: 'added' })));
+  const cut = (await otto(`/repos/${R}/compare/${H1}...${H2}?per_page=100`)).body;
+  assert.deepEqual([cut.files.length, cut.files.at(-1).filename], [300, 'f299.ts']); // cut with no word, as GitHub does
   assert.equal((await otto(`/repos/${R}/compare/${H2}...${H1}`)).status, 404);
+});
+
+test('a tree lists each entry with its mode: the whole tree with recursive, the top level without, its truncated flag, and 404 for a commit it has not', async () => {
+  fake.setTree(R, H1, [{ path: 'README.md', mode: '100644' }, { path: 'vendor', mode: '160000' }, { path: 'web/link', mode: '120000' }]);
+  const all = (await otto(`/repos/${R}/git/trees/${H1}?recursive=1`)).body;
+  assert.deepEqual(all.tree.map((e: { path: string; mode: string; type: string }) => [e.path, e.mode, e.type]),
+    [['README.md', '100644', 'blob'], ['vendor', '160000', 'commit'], ['web/link', '120000', 'blob']]);
+  assert.equal(all.truncated, false);
+  assert.deepEqual((await otto(`/repos/${R}/git/trees/${H1}`)).body.tree.map((e: { path: string }) => e.path), ['README.md', 'vendor']);
+  fake.setTree(R, H2, [], true); assert.equal((await otto(`/repos/${R}/git/trees/${H2}?recursive=1`)).body.truncated, true);
+  assert.equal((await otto(`/repos/${R}/git/trees/${'3'.repeat(40)}?recursive=1`)).status, 404);
+  assert.equal((await otto(`/repos/${R}/git/trees/${H1}?recursive=1`, fake.ottoToken('larch-org'))).status, 404); // another owner's token
 });
 
 test('branch protection: the required checks with their apps, a rulesets list, and 404 for a branch that is not there', async () => {

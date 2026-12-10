@@ -52,6 +52,11 @@ export const TERMS_MAX_BYTES = 2 * 1024 * 1024; // the most bytes of one terms p
 
 // Task 8: the repo file and the diff
 export const GITHUB_COMPARE_FILES_MAX = 300; // GitHub's compare API lists at most this many files and says nothing when it cuts the rest
+// A glob in the repo file is matched against every path of a diff, and the paths come from the PR. Brace groups multiply (16 pairs
+// took 17.5 s), and three stars in one segment took 17 ms on a 255-character name (four took seconds), so a glob stays within these.
+export const REPO_GLOB_MAX_CHARS = 128;
+export const REPO_GLOB_MAX_BRACES = 2; // `{` groups in one glob
+export const REPO_GLOB_MAX_STARS = 2; // `*` in one path segment, so a `**` segment still fits
 
 // Task 11: the event stream
 export const SSE_BACKLOG_MAX_BYTES = 1024 * 1024; // the most bytes one stream may hold unsent; past it the stream ends with a reload (a full replay of EVENT_BUFFER events fits)

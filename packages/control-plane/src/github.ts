@@ -302,6 +302,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     if (at === null) throw new WrongCredential(`GitHub ${verb} ${route}: the path leaves the API`);
     const checkRepo = verb === 'POST' ? CHECK_RUN_PATH.exec(at)?.[1] : undefined;
     if (as === 'app' && !checkRepo && !(verb === 'GET' && APP_LOOKUP_PATH.test(at))) throw new WrongCredential(`the check-run App may not call ${verb} ${route}`);
+    if (as === 'app' && checkRepo && checkRepo.toLowerCase() !== o.repo?.toLowerCase()) throw new WrongCredential(`a check run for ${o.repo ?? 'no repo'} may not go to ${route}`);
     const write = o.write ?? (verb !== 'GET' && verb !== 'HEAD');
     const action: GuardAction = write ? 'github_write' : 'github_read';
     ask(action);
@@ -309,11 +310,16 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     let send: (ifNoneMatch?: string) => Promise<Raw>; let key: string;
     if (as === 'otto') {
       const owner = o.owner ?? o.repo?.split('/')[0] ?? null;
-      if (owner !== null) { // the token of one owner never goes to the path of another
-        let seen: string | null;
-        try { const m = /^\/repos\/([^/]*)/.exec(at); seen = m ? decodeURIComponent(m[1]!) : null; }
-        catch { throw new WrongCredential(`GitHub ${verb} ${route}: not a path the token of ${owner} may call`); }
-        if (seen !== null && seen.toLowerCase() !== owner.toLowerCase()) throw new WrongCredential(`the token for ${owner} may not call ${verb} ${route}`);
+      // The token of one owner never goes to the repos or the org of another. A repo named by id has an owner only a lookup could
+      // tell, so no token goes there; a path under /users names another account, so only a read goes there.
+      const m = /^\/(repos|repositories|orgs|users)(?=\/|$)(?:\/([^/]*))?/.exec(at);
+      let seen: string | null;
+      try { seen = m?.[2] === undefined ? null : decodeURIComponent(m[2]); }
+      catch { throw new WrongCredential(`GitHub ${verb} ${route}: not a path the token of ${owner} may call`); }
+      if (m?.[1] === 'repositories') throw new WrongCredential(`GitHub ${verb} ${route}: a repo named by id has no owner to check`);
+      if (m?.[1] === 'users' && verb !== 'GET') throw new WrongCredential(`GitHub ${verb} ${route}: Otto's token only reads under /users`);
+      if (owner !== null && seen !== null && (m?.[1] === 'repos' || m?.[1] === 'orgs') && seen.toLowerCase() !== owner.toLowerCase()) {
+        throw new WrongCredential(`the token for ${owner} may not call ${verb} ${route}`);
       }
       send = (ifNoneMatch) => callOtto(verb, path, owner, action, { body: o.body, ifNoneMatch }); key = `otto:${owner?.toLowerCase()} ${path}`;
     } else if (checkRepo) {

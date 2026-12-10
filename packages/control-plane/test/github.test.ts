@@ -746,3 +746,35 @@ test('R8: with a path prefix in apiUrl, a path that resolves outside it is refus
   await assert.rejects(gh.request('GET', '/app/../../../app/installations', { as: 'app' }), WrongCredential);
   assert.equal(fake.calls.length, 0);
 });
+
+test('R9: Otto\'s token never goes to a repo named by id, to the org of another owner, or to a write under /users', async () => {
+  fake.route('GET', '/orgs/:o/repos', () => ({ status: 200, body: [] }));
+  fake.route('GET', '/users/:u', (req) => ({ status: 200, body: { login: req.params['u'] } }));
+  const bad: [string, string, { repo?: string; owner?: string }][] = [
+    ['GET', '/repositories/123/compare/a...b', { repo: 'alex/site' }], ['GET', '/repositories/123', { owner: 'alex' }], ['GET', '/repositories', { owner: 'alex' }],
+    ['GET', '/repos/alex/../../repositories/123', { repo: 'alex/site' }], // the owner of an id is unknown without a lookup
+    ['GET', '/orgs/larch-org/repos', { owner: 'alex' }], ['GET', '/orgs/%6Carch-org/repos', { owner: 'alex' }], ['GET', '/orgs/alex/../larch-org/repos', { owner: 'alex' }],
+    ['POST', '/orgs/larch-org/repos', { owner: 'alex' }], ['GET', '/orgs//repos', { owner: 'alex' }],
+    ['POST', '/users/someone/x', { owner: 'alex' }], ['PUT', '/users/someone/following', { owner: 'alex' }], ['DELETE', '/users/someone', { owner: 'alex' }],
+  ];
+  for (const [method, path, o] of bad) {
+    await assert.rejects(gh.request(method, path, { ...o, body: method === 'GET' ? undefined : {} }), WrongCredential, `${method} ${path}`);
+  }
+  assert.equal(fake.calls.length, 0);
+  await gh.request('GET', '/orgs/larch-org/repos', { owner: 'larch-org' }); await gh.request('GET', '/orgs/LARCH-ORG/repos', { owner: 'larch-org' });
+  await gh.request('GET', '/users/someone', { owner: 'alex' }); await gh.request('GET', '/repositoriesx', { owner: 'alex' }).catch(() => {}); // another route
+  assert.equal(fake.calls.length, 4);
+});
+
+test('R9: a check run goes only to the repo the caller named, whatever the path resolves to', async () => {
+  const body = { name: 'dulystaff', head_sha: HEAD, status: 'completed', conclusion: 'success' };
+  const bad: [string, string | undefined][] = [
+    ['/repos/alex/site/../../larch-org/shop/check-runs', 'alex/site'], ['/repos/larch-org/shop/check-runs', 'alex/site'], ['/repos/alex/site/check-runs', undefined],
+  ];
+  for (const [path, repo] of bad) {
+    await assert.rejects(gh.request('POST', path, { ...(repo ? { repo } : {}), as: 'app', write: true, body }), WrongCredential, path);
+  }
+  assert.equal(fake.calls.length, 0); assert.deepEqual(fake.state.repos['larch-org/shop']!.checkRuns, []);
+  await gh.request('POST', '/repos/Larch-Org/shop/check-runs', { repo: 'larch-org/shop', as: 'app', write: true, body });
+  assert.equal(fake.state.repos['larch-org/shop']!.checkRuns.length, 1);
+});

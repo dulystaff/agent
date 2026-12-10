@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadConfig } from '../src/config.ts';
-import { GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, MAX_DIFF_FILES } from '../src/constants.ts';
+import { GITHUB_COMPARE_FILES_MAX, GITHUB_MAX_PAGES, MAX_DIFF_FILES, REPO_GLOB_MAX_CHARS } from '../src/constants.ts';
 import { createGitHub, GitHubError, type GitHub } from '../src/github.ts';
 import { createLog } from '../src/log.ts';
 import {
-  classify, DiffError, diffFiles, matches, parseRepoFile, readRepoFile, RepoFileError, type DiffFile, type PathKey, type RepoFile,
+  BUILT_IN_IRREVERSIBLE, classify, DiffError, diffFiles, matches, parseRepoFile, readRepoFile, RepoFileError,
+  type DiffFile, type Irreversible, type PathKey, type RepoFile,
 } from '../src/repo-file.ts';
 import { fakeClock } from './helpers/clock.ts';
 import { configFixture } from './helpers/config.ts';
@@ -22,15 +23,20 @@ const drop = (text: string, key: string) => text.split('\n').filter((l) => !l.tr
 const add = (text: string, line: string) => `${text.trimEnd()}\n${line}\n`;
 const set = (text: string, key: string, value: string) => text.split('\n').map((l) => (l.startsWith(`${key}:`) ? `${key}: ${value}` : l)).join('\n');
 const withPaths = (value: string) => `${fixture.split('\npaths:')[0]}\npaths: ${value}\n`; // the fixture with its whole paths block replaced
+const withMigrations = (glob: string) => fixture.replace('["migrations/**"]', JSON.stringify([glob]));
 
 const rf = parseRepoFile(fixture);
-const f = (path: string, status: DiffFile['status'] = 'modified'): DiffFile => ({ path, status, previousPath: null });
-const moved = (from: string, to: string): DiffFile => ({ path: to, status: 'renamed', previousPath: from });
+const EMPTY: Record<PathKey, string[]> = { tests: [], docs: [], ui: [], manifests: [], lockfiles: [], migrations: [], auth: [] };
+const bare: RepoFile = { ...rf, paths: EMPTY }; // a repo file that protects nothing of its own
+const only = (key: PathKey, glob: string): RepoFile => ({ ...rf, paths: { ...EMPTY, [key]: [glob] } });
+const f = (path: string, status: DiffFile['status'] = 'modified', link = false): DiffFile => ({ path, status, previousPath: null, link });
+const moved = (from: string, to: string): DiffFile => ({ path: to, status: 'renamed', previousPath: from, link: false });
 
 let fake: FakeGitHub, gh: GitHub;
 beforeEach(async () => {
   fake = await startFakeGitHub({ clock: fakeClock() });
   fake.addRepo('alex/site'); fake.addRepo('alex/other'); fake.addRepo('larch-org/shop');
+  fake.setTree('alex/site', BASE, []); fake.setTree('alex/site', HEAD, []); // no symlink or submodule unless a test says so
   const c = configFixture();
   const raw = structuredClone(c.valid) as unknown as { github: Record<string, unknown> };
   raw.github['apiUrl'] = fake.url;
@@ -93,9 +99,16 @@ test('a file that is not a mapping, not YAML, or holds the wrong types is refuse
 });
 
 test('a glob that could never match a path from the repo root is refused, so a protected path cannot be switched off by a typo', () => {
-  for (const g of ['./migrations/**', '/migrations/**', 'db/../migrations/**', 'db/./x', '']) {
-    assert.throws(() => parseRepoFile(fixture.replace('["migrations/**"]', JSON.stringify([g]))), /paths\.migrations/, g);
-  }
+  for (const g of ['./migrations/**', '/migrations/**', 'db/../migrations/**', 'db/./x', '']) assert.throws(() => parseRepoFile(withMigrations(g)), /paths\.migrations/, g);
+});
+
+test('a glob that could take too long to match is refused: too long, too many braces, too many stars in a segment, or a repeating pattern', () => {
+  const t = Date.now();
+  const refused = ['a'.repeat(REPO_GLOB_MAX_CHARS + 1), '{a,b}{a,b}{a,b}', '{a,b}'.repeat(16), '*a*b*', 'x/*a*a*/y', 'src/+(a|aa)b', 'src/*(a)', 'src/!(a)'];
+  for (const g of refused) assert.throws(() => parseRepoFile(withMigrations(g)), /paths\.migrations/, g);
+  assert.ok(Date.now() - t < 1_000); // 16 brace pairs took 17.5 s to match: the parser refuses them without matching
+  const kept = ['a'.repeat(REPO_GLOB_MAX_CHARS), '{a,b}/{c,d}', '*.test.*', '**/x/**', 'src/@(a|b)', 'src/?(a)'];
+  for (const g of kept) assert.deepEqual(parseRepoFile(withMigrations(g)).paths.migrations, [g], g);
 });
 
 // --- matching ---
@@ -136,16 +149,18 @@ test('a rename out of the migration or auth paths still counts', () => {
   const mig = classify([moved('migrations/0042.sql', 'archive/0042.sql')], rf, false);
   assert.ok(mig.irreversible.includes('migration'));
   assert.deepEqual(mig.why, ['moves migrations/0042.sql to archive/0042.sql: a migration']);
-  assert.ok(classify([moved('src/auth/login.ts', 'src/old/login.ts')], rf, false).irreversible.includes('permissions_and_auth_settings'));
+  const auth = classify([moved('src/auth/login.ts', 'src/old/login.ts')], rf, false);
+  assert.ok(auth.irreversible.includes('permissions_and_auth_settings')); assert.deepEqual(auth.risk, ['auth']);
   assert.ok(classify([moved('src/old/login.ts', 'src/auth/login.ts')], rf, false).irreversible.includes('permissions_and_auth_settings'));
 });
 
-test('a change to .dulystaff/repo.yaml is irreversible, whatever the change', () => {
-  for (const file of [f('.dulystaff/repo.yaml'), f('.dulystaff/repo.yaml', 'removed'), f('.dulystaff/repo.yaml', 'added'), moved('.dulystaff/repo.yaml', 'old.yaml')]) {
-    const c = classify([file], rf, false);
-    assert.deepEqual(c.irreversible, ['repo_file']); assert.ok(c.risk.includes('repo_file'));
+test('a change to .dulystaff/repo.yaml, or anything else in .dulystaff, is irreversible, whatever the change', () => {
+  for (const file of [f('.dulystaff/repo.yaml'), f('.dulystaff/repo.yaml', 'removed'), f('.dulystaff/repo.yaml', 'added'), moved('.dulystaff/repo.yaml', 'old.yaml'),
+    f('.dulystaff/repo.yaml.bak', 'added'), f('.dulystaff/notes/x.md', 'added')]) {
+    const c = classify([file], bare, false);
+    assert.deepEqual(c.irreversible, ['repo_file'], file.path); assert.ok(c.risk.includes('repo_file'));
   }
-  assert.deepEqual(classify([f('.dulystaff/repo.yaml')], rf, false).why, ['changes .dulystaff/repo.yaml: the repo file']);
+  assert.deepEqual(classify([f('.dulystaff/repo.yaml')], rf, false).why, ['changes .dulystaff/repo.yaml: the .dulystaff folder']);
 });
 
 test('one file in several protected sets is one line naming each', () => {
@@ -156,23 +171,87 @@ test('one file in several protected sets is one line naming each', () => {
 });
 
 test('path matching for the irreversible set is not fooled by case, by ./ or .. segments, by a backslash, or by a dot file', () => {
-  const tricks: [string, string][] = [
+  const tricks: [string, Irreversible][] = [
     ['Migrations/0042.sql', 'migration'], ['MIGRATIONS/0042.SQL', 'migration'], ['./migrations/0042.sql', 'migration'],
     ['src/../migrations/0042.sql', 'migration'], ['migrations/../src/a.ts', 'migration'], ['/migrations/0042.sql', 'migration'],
     ['migrations//0042.sql', 'migration'], ['migrations\\0042.sql', 'migration'], ['migrations/.0042.sql', 'migration'],
-    ['migrations/.hidden/0042.sql', 'migration'], ['SRC/Auth/login.ts', 'permissions_and_auth_settings'], ['src/auth/.env', 'permissions_and_auth_settings'],
+    ['migrations/.hidden/0042.sql', 'migration'], ['SRC/Auth/login.ts', 'permissions_and_auth_settings'], ['src/auth/.htaccess', 'permissions_and_auth_settings'],
     ['.Dulystaff/Repo.yaml', 'repo_file'], ['./.dulystaff/repo.yaml', 'repo_file'], ['x/../.dulystaff/repo.yaml', 'repo_file'],
   ];
-  for (const [path, set] of tricks) assert.deepEqual(classify([f(path)], rf, false).irreversible, [set], path);
+  for (const [path, which] of tricks) assert.deepEqual(classify([f(path)], rf, false).irreversible, [which], path);
   const upper: RepoFile = { ...rf, paths: { ...rf.paths, auth: ['src/Auth/**'] } }; // the glob's case does not matter either
   assert.deepEqual(classify([f('src/auth/login.ts')], upper, false).irreversible, ['permissions_and_auth_settings']);
+  // case and a dot after a brace together: neither the strict match nor the dot stand-in alone takes these
+  assert.deepEqual(classify([f('MIGRATIONS/0042.SQL')], only('migrations', 'migrations/*{.sql,.js}'), false).irreversible, ['migration']);
+  assert.deepEqual(classify([f('Config/App.TOML')], only('migrations', 'config/app{.json,.yml}'), false).irreversible, []);
+});
+
+test('the wide match always covers the strict one: brace, extglob, class and escaped globs included', () => {
+  const globs = ['migrations/**', 'migrations/*{.sql,.js}', 'src/auth/*{.ts,.js}', '.env{,.local}', 'config/secrets{.json,.yml}', 'db/schema{.sql,.rb}',
+    'src/[.]env', 'src/\\.env', 'src/@(.env|x)', '{.github,ci}/**', 'db/*.sql', '**/migrations/**', 'src/auth/**/*.{ts,js}', 'src/auth/**/*@(.ts|.js)', '*.md',
+    'docs/?.md'];
+  const paths = ['migrations/0042.sql', 'migrations/0042.js', 'src/auth/login.ts', '.env.local', '.env', 'config/secrets.json', 'db/schema.sql', 'src/.env',
+    'src/x', '.github/workflows/x.yml', 'ci/a.yml', 'db/x.sql', 'a/.b/migrations/x.sql', 'src/auth/a/b.js', 'README.md', 'src/auth/login.rb',
+    'docs/İ.md']; // a capital dotted I: one character, and two once lower-cased, so only the strict match takes it for `?`
+  let strict = 0;
+  for (const g of globs) {
+    for (const p of paths) {
+      if (!matches(p, [g])) continue;
+      strict += 1;
+      assert.ok(classify([f(p)], only('migrations', g), false).irreversible.includes('migration'), `${p} vs ${g}`);
+    }
+  }
+  assert.ok(strict >= 20, `only ${strict} strict matches in the table`);
+});
+
+test('a path that is a protected folder itself counts, so a submodule or a symlink in its place does too', () => {
+  assert.ok(classify([f('src/auth', 'added')], rf, false).irreversible.includes('permissions_and_auth_settings'));
+  assert.ok(classify([f('migrations', 'added')], rf, false).irreversible.includes('migration')); // a repo with no tracked migration yet
+  assert.ok(classify([moved('migrations', 'db')], rf, false).irreversible.includes('migration'));
+  assert.ok(classify([f('.github', 'added')], bare, false).irreversible.includes('ci_and_deploy'));
 });
 
 test('a path that only looks like a protected one in its basename is not in the irreversible set', () => {
-  for (const path of ['test/fixtures/.dulystaff/repo.yaml', 'docs/repo.yaml', '.dulystaff/repo.yaml.bak', 'src/migrations/0042.sql', 'db/0042_migrations.sql', 'src/auth.ts', 'docs/src/auth/login.md']) {
+  for (const path of ['test/fixtures/.dulystaff/repo.yaml', 'docs/repo.yaml', 'src/migrations/0042.sql', 'db/0042_migrations.sql', 'src/auth.ts', 'docs/src/auth/login.md',
+    'docs/github/ci.md', 'src/keyboard.ts', 'src/env.ts']) {
     const c = classify([f(path)], rf, false);
     assert.deepEqual(c.irreversible, [], path); assert.deepEqual(c.why, [], path);
   }
+});
+
+test('paths and globs are compared in one Unicode form (NFC)', () => {
+  const nfc = 'src/authé'.normalize('NFC'), nfd = nfc.normalize('NFD');
+  assert.notEqual(nfc, nfd);
+  assert.ok(classify([f(`${nfd}/x.ts`)], only('auth', `${nfc}/**`), false).irreversible.includes('permissions_and_auth_settings'));
+  assert.ok(classify([f(`${nfc}/x.ts`)], only('auth', `${nfd}/**`), false).irreversible.includes('permissions_and_auth_settings'));
+  assert.equal(classify([f(`${nfd}/a.md`)], only('docs', `${nfc}/**`), false).kind, 'docs');
+  // another case and another Unicode form together: only the wide match, in NFC, takes it
+  assert.ok(classify([f(`${nfd.toUpperCase()}/x.ts`)], only('auth', `${nfc}/**`), false).irreversible.includes('permissions_and_auth_settings'));
+  assert.ok(classify([f(`${nfc.toUpperCase()}/x.ts`)], only('auth', `${nfd}/**`), false).irreversible.includes('permissions_and_auth_settings'));
+});
+
+test('built-in irreversible paths apply whatever the repo file says, and each glob in the list is needed', () => {
+  const samples: Record<string, string> = {
+    '.dulystaff/**': '.dulystaff/notes.md',
+    '.github/**': '.github/workflows/ci.yml', '**/Dockerfile': 'services/api/Dockerfile', '**/Dockerfile.*': 'Dockerfile.prod',
+    '**/docker-compose*': 'docker-compose.override.yml', '**/compose.yaml': 'compose.yaml', '**/compose.yml': 'deploy/compose.yml', '**/*.tf': 'infra/main.tf',
+    '**/*.tfvars': 'infra/prod.tfvars', '**/fly.toml': 'fly.toml', '**/vercel.json': 'web/vercel.json', '**/netlify.toml': 'netlify.toml',
+    '**/k8s/**': 'deploy/k8s/app.yaml', '**/helm/**': 'helm/chart/values.yaml',
+    '**/.env*': '.env.production', '**/*.pem': 'certs/server.pem', '**/*.key': 'certs/server.key', '**/*.p12': 'signing/app.p12', '**/*.pfx': 'signing/app.pfx',
+    '**/id_rsa*': 'keys/id_rsa.pub', '**/id_ed25519*': 'id_ed25519', '**/*credentials*': 'gcp-credentials.json', '**/*credentials*/**': 'aws_credentials/config',
+    '**/*secret*': 'config/client_secret.json', '**/*secret*/**': 'secrets/app.json',
+  };
+  const all = Object.entries(BUILT_IN_IRREVERSIBLE).flatMap(([which, globs]) => globs.map((g) => [g, which as Irreversible, globs] as const));
+  assert.deepEqual(Object.keys(samples).sort(), all.map(([g]) => g).sort()); // a glob added to the list needs a sample here
+  for (const [g, which, globs] of all) {
+    const path = samples[g]!;
+    assert.ok(matches(path, [g]) && !globs.some((o) => o !== g && matches(path, [o])), `${path} is a sample for ${g} alone`);
+    for (const r of [rf, bare, { ...rf, paths: { ...rf.paths, docs: ['**'] } }]) assert.ok(classify([f(path)], r, false).irreversible.includes(which), `${path} ${which}`);
+  }
+  const docs = classify([f('docs/secrets.md')], rf, false); // the kind still comes from the repo file
+  assert.equal(docs.kind, 'docs'); assert.deepEqual(docs.irreversible, ['secrets']);
+  assert.deepEqual(classify([f('.github/workflows/ci.yml'), f('certs/server.pem', 'added')], bare, false).why,
+    ['changes .github/workflows/ci.yml: CI or deploy settings', 'adds certs/server.pem: a file that may hold secrets']);
 });
 
 test('the risk fields and ui come from the paths', () => {
@@ -183,7 +262,7 @@ test('the risk fields and ui come from the paths', () => {
 });
 
 test('a removed test file is listed', () => {
-  const c = classify([{ path: 'test/a.test.ts', status: 'removed', previousPath: null }], rf, false);
+  const c = classify([{ path: 'test/a.test.ts', status: 'removed', previousPath: null, link: false }], rf, false);
   assert.deepEqual(c.testsRemoved, ['test/a.test.ts']); assert.deepEqual(c.risk, ['tests_changed', 'tests_removed']);
 });
 
@@ -195,6 +274,12 @@ test('a test moved out of the test paths is listed as removed; one moved within 
   assert.deepEqual(classify([f('test/a.test.ts')], rf, false).testsRemoved, []);
   const other = classify([f('src/a.ts', 'removed'), moved('src/b.ts', 'lib/b.ts')], rf, false); // files outside the test paths
   assert.deepEqual(other.testsRemoved, []); assert.deepEqual(other.risk, []);
+});
+
+test('a file marked as a symlink or a submodule is irreversible, whatever its path', () => {
+  const c = classify([f('src/a.ts', 'modified', true), f('web/logo', 'added', true)], rf, false);
+  assert.deepEqual(c.irreversible, ['links_and_submodules']);
+  assert.deepEqual(c.why, ['changes src/a.ts: a symlink or a submodule', 'adds web/logo: a symlink or a submodule']);
 });
 
 // --- reading from GitHub ---
@@ -212,12 +297,23 @@ test('no repo file at the base commit is an error', async () => {
 });
 
 test('a repo file GitHub did not send in full, or that is not a file, is refused', async () => {
-  for (const body of [{ type: 'file', encoding: 'none', content: '' }, [{ type: 'file', name: 'repo.yaml' }], { type: 'symlink', target: 'x' }]) {
+  for (const body of [{ type: 'file', encoding: 'none', content: '', path: '.dulystaff/repo.yaml' }, [{ type: 'file', name: 'repo.yaml' }], { type: 'symlink', target: 'x' }]) {
     fake.route('GET', '/repos/alex/site/contents/*path', () => ({ status: 200, body }));
     await assert.rejects(readRepoFile(gh, 'alex/site', BASE), (e: unknown) => e instanceof RepoFileError && /did not send .* in full/.test(e.message), JSON.stringify(body));
   }
   fake.route('GET', '/repos/alex/site/contents/*path', () => ({ status: 500, body: { message: 'boom' } }));
   await assert.rejects(readRepoFile(gh, 'alex/site', BASE), (e: unknown) => e instanceof GitHubError && e.status === 500); // not "no file"
+});
+
+test('a repo file that is a symlink is refused, though GitHub answers one with its target\'s content as a file', async () => {
+  const content = Buffer.from(fixture).toString('base64');
+  for (const body of [{ type: 'file', encoding: 'base64', content, path: 'config/elsewhere.yaml' }, { type: 'symlink', encoding: 'base64', content, path: '.dulystaff/repo.yaml' },
+    { type: 'file', encoding: 'base64', content }]) {
+    fake.route('GET', '/repos/alex/site/contents/*path', () => ({ status: 200, body }));
+    await assert.rejects(readRepoFile(gh, 'alex/site', BASE), RepoFileError, JSON.stringify(body));
+  }
+  fake.route('GET', '/repos/alex/site/contents/*path', () => ({ status: 200, body: { type: 'file', encoding: 'base64', content, path: '.dulystaff/repo.yaml' } }));
+  assert.deepEqual(await readRepoFile(gh, 'alex/site', BASE), rf);
 });
 
 test('a base that is not a full SHA, or a repo that is not owner/name, is refused before any call', async () => {
@@ -232,26 +328,36 @@ test('a base that is not a full SHA, or a repo that is not owner/name, is refuse
 
 const files = (n: number, at = 0): FakeFile[] => Array.from({ length: n }, (_, i) => ({ filename: `src/f${at + i}.ts`, status: 'modified' }));
 const compareCalls = () => fake.calls.filter((c) => c.path.startsWith('/repos/alex/site/compare/')).length;
+const treeCalls = () => fake.calls.filter((c) => c.path.startsWith('/repos/alex/site/git/trees/')).map((c) => c.path);
 
-test('the diff is read from the compare API, every page, with each file\'s status and the old path of a rename', async () => {
+test('the diff is read from the compare API, every page (GitHub pages the commits; the files come on page 1), with each file\'s status and old path', async () => {
   const list: FakeFile[] = [...files(120), { filename: 'archive/0042.sql', status: 'renamed', previous_filename: 'migrations/0042.sql' },
     { filename: 'docs/b.md', status: 'copied', previous_filename: 'docs/a.md' }, { filename: 'bin/run', status: 'changed' }, { filename: 'old.ts', status: 'removed' },
     ...files(100, 200)];
-  fake.setCompare('alex/site', BASE, HEAD, list);
+  fake.setCompare('alex/site', BASE, HEAD, list, 0, 250);
   const got = await diffFiles(gh, 'alex/site', BASE, HEAD);
   assert.equal(got.length, list.length); assert.equal(compareCalls(), 3);
   assert.deepEqual(got.slice(120, 124), [
-    { path: 'archive/0042.sql', status: 'renamed', previousPath: 'migrations/0042.sql' }, { path: 'docs/b.md', status: 'added', previousPath: 'docs/a.md' },
-    { path: 'bin/run', status: 'modified', previousPath: null }, { path: 'old.ts', status: 'removed', previousPath: null },
+    { path: 'archive/0042.sql', status: 'renamed', previousPath: 'migrations/0042.sql', link: false }, { path: 'docs/b.md', status: 'added', previousPath: 'docs/a.md', link: false },
+    { path: 'bin/run', status: 'modified', previousPath: null, link: false }, { path: 'old.ts', status: 'removed', previousPath: null, link: false },
   ]);
   assert.equal(got.at(-1)!.path, 'src/f299.ts');
-  assert.ok(classify(got, rf, false).irreversible.includes('migration')); // the rename on page 2 is not lost
+  assert.ok(classify(got, rf, false).irreversible.includes('migration'));
+});
+
+test('a later page that does list files is counted, never dropped', async () => {
+  fake.route('GET', '/repos/alex/site/compare/*basehead', (req) => (req.query['page'] === '2'
+    ? { status: 200, body: { files: [{ filename: 'migrations/0042.sql', status: 'added' }] } }
+    : { status: 200, body: { files: files(2) }, headers: { link: `<${fake.url}/repos/alex/site/compare/${BASE}...${HEAD}?per_page=100&page=2>; rel="next"` } }));
+  const got = await diffFiles(gh, 'alex/site', BASE, HEAD);
+  assert.deepEqual(got.map((d) => d.path), ['src/f0.ts', 'src/f1.ts', 'migrations/0042.sql']);
 });
 
 test('more than 3,000 changed files is an error', async () => {
   assert.equal(MAX_DIFF_FILES, 3_000);
-  fake.setCompare('alex/site', BASE, HEAD, files(MAX_DIFF_FILES + 1));
-  await assert.rejects(diffFiles(gh, 'alex/site', BASE, HEAD), (e: unknown) => e instanceof DiffError && e.message.includes('more than 3000'));
+  fake.setCompare('alex/site', BASE, HEAD, files(MAX_DIFF_FILES + 1), 0, 40); // GitHub sends 300 of them on page 1, and says nothing of the rest
+  await assert.rejects(diffFiles(gh, 'alex/site', BASE, HEAD), DiffError);
+  assert.deepEqual(treeCalls(), []); // refused before anything else is read
 });
 
 test('a list as long as GitHub\'s compare limit may be cut short, so it is refused; one file fewer is read', async () => {
@@ -298,4 +404,33 @@ test('a Link that never ends stops at GITHUB_MAX_PAGES and is refused', async ()
   }));
   await assert.rejects(diffFiles(gh, 'alex/site', BASE, HEAD), (e: unknown) => e instanceof DiffError && /pages/.test(e.message));
   assert.equal(compareCalls(), GITHUB_MAX_PAGES);
+});
+
+test('a symlink or a submodule changed at the head or at the base is found from both whole trees, read once each', async () => {
+  fake.setCompare('alex/site', BASE, HEAD, [{ filename: 'web/logo', status: 'added' }, { filename: 'vendor/lib', status: 'modified' }, { filename: 'docs/old', status: 'removed' },
+    { filename: 'src/a.ts', status: 'modified' }, { filename: 'new/place', status: 'renamed', previous_filename: 'old/link' }, { filename: 'bin/tool', status: 'changed' }]);
+  fake.setTree('alex/site', HEAD, [{ path: 'web/logo', mode: '120000' }, { path: 'vendor/lib', mode: '160000' }, { path: 'src/a.ts', mode: '100644' },
+    { path: 'new/place', mode: '100644' }, { path: 'bin/tool', mode: '100755' }, { path: 'web/other', mode: '120000' }]);
+  fake.setTree('alex/site', BASE, [{ path: 'docs/old', mode: '120000' }, { path: 'src/a.ts', mode: '100644' }, { path: 'old/link', mode: '120000' }, { path: 'bin/tool', mode: '100644' }]);
+  const got = await diffFiles(gh, 'alex/site', BASE, HEAD);
+  assert.deepEqual(got.map((d) => [d.path, d.link]), [['web/logo', true], ['vendor/lib', true], ['docs/old', true], ['src/a.ts', false], ['new/place', true], ['bin/tool', false]]);
+  assert.deepEqual(treeCalls().sort(), [`/repos/alex/site/git/trees/${BASE}?recursive=1`, `/repos/alex/site/git/trees/${HEAD}?recursive=1`]);
+  const c = classify(got, rf, false);
+  assert.deepEqual(c.irreversible, ['links_and_submodules']);
+  assert.deepEqual(c.why, ['adds web/logo: a symlink or a submodule', 'changes vendor/lib: a symlink or a submodule', 'removes docs/old: a symlink or a submodule',
+    'moves old/link to new/place: a symlink or a submodule']);
+});
+
+test('a tree GitHub cut short or did not describe, at the head or at the base, refuses the diff', async () => {
+  fake.setCompare('alex/site', BASE, HEAD, files(3));
+  fake.setTree('alex/site', HEAD, [], true);
+  await assert.rejects(diffFiles(gh, 'alex/site', BASE, HEAD), (e: unknown) => e instanceof DiffError && e.message.includes(HEAD));
+  fake.setTree('alex/site', HEAD, []); fake.setTree('alex/site', BASE, [{ path: 'a', mode: '100644' }], true);
+  await assert.rejects(diffFiles(gh, 'alex/site', BASE, HEAD), (e: unknown) => e instanceof DiffError && e.message.includes(BASE));
+  for (const body of [{ tree: [] }, { truncated: false }, { truncated: false, tree: [{ path: 'a' }] }, { truncated: false, tree: [{ path: 7, mode: '120000' }] }, []]) {
+    fake.route('GET', '/repos/alex/site/git/trees/:sha', () => ({ status: 200, body }));
+    await assert.rejects(diffFiles(gh, 'alex/site', BASE, HEAD), DiffError, JSON.stringify(body));
+  }
+  fake.route('GET', '/repos/alex/site/git/trees/:sha', () => ({ status: 404, body: { message: 'Not Found' } }));
+  await assert.rejects(diffFiles(gh, 'alex/site', BASE, HEAD), (e: unknown) => e instanceof GitHubError && e.status === 404);
 });
