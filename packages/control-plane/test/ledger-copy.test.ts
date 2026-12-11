@@ -167,7 +167,9 @@ test('commits are by the App\'s bot on path A, by the agent\'s name at a reserve
   const at = (local: string, domain: string) => [local, domain].join('@'); // built from parts, so no address sits in the source
   const app = { appId: 12345, privateKeyFile: fx.keyFile };
   const cases: [string, Partial<Config['github']>, string][] = [
-    ['Otto', { identity: 'app', account: 'larch-otto[bot]', tokens: [], app }, `larch-otto[bot] <${at('12345+larch-otto[bot]', 'users.noreply.github.com')}>`],
+    // GitHub's noreply address for a bot holds the bot user's ID, not the App's; without it, the login alone, which no person can hold
+    ['Otto', { identity: 'app', account: 'larch-otto[bot]', tokens: [], app: { ...app, botId: 98765 } }, `larch-otto[bot] <${at('98765+larch-otto[bot]', 'users.noreply.github.com')}>`],
+    ['Otto', { identity: 'app', account: 'larch-otto[bot]', tokens: [], app }, `larch-otto[bot] <${at('larch-otto[bot]', 'users.noreply.github.com')}>`],
     ['Otto', { identity: 'app', account: '', tokens: [], app: null }, `Otto <${at('otto', 'noreply.invalid')}>`],
     ['Zoë Bot', { identity: 'app', account: '', tokens: [], app: null }, `Zoë Bot <${at('zobot', 'noreply.invalid')}>`],
     ['藤', { identity: 'app', account: '', tokens: [], app: null }, `藤 <${at('agent', 'noreply.invalid')}>`],

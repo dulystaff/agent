@@ -129,6 +129,15 @@ const hostile: [string, string, 'whole'?][] = [
   // Fix round 5: quoted cookie data is found by an = up to 256 characters on, and an sk- run with an uppercase letter is taken whole.
   ['repeated quoted cookie flags with no = in 256 characters', (' -b "' + 'a'.repeat(255)).repeat(4_000)],
   ['sk- and a 1 MB run with an uppercase letter', 'sk-A' + 'a-'.repeat(500_000), 'whole'],
+  // Final review, S1: an authorization query, escaped JSON, curl -u with no user, -b attached, PWD inside a name, --pass.
+  ['repeated authorization query names with no value', '?authorization=&'.repeat(60_000)],
+  ['repeated escaped Authorization names with no value', '\\"Authorization\\": \\"'.repeat(40_000)],
+  ['an escaped Authorization name and a 1 MB value of escapes', '\\"Authorization\\": \\"Bearer ' + '\\a'.repeat(500_000)],
+  ['repeated -u with no user and no password', ' -u :'.repeat(200_000)],
+  ['repeated -b attached with no =', ' -ba'.repeat(250_000)],
+  ['repeated -b attached with a name and no value', ' -ba='.repeat(200_000)],
+  ['repeated --pass with no value', ' --pass'.repeat(140_000)],
+  ['repeated PWD inside names with no separator', '_pwd_'.repeat(200_000)],
 ];
 for (const [name, text, whole] of hostile) {
   test(`redact stays fast on ${name}`, () => {

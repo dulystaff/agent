@@ -1,6 +1,8 @@
 import { lstatSync, readFileSync, statSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'yaml';
+import { LOOPBACK_HOSTS } from '@dulystaff/contract';
+import { METRICS_ADDRESS } from './constants.ts';
 
 export type TokenKind = 'fine_grained' | 'classic';
 export interface Config {
@@ -20,7 +22,8 @@ export interface Config {
     // token whose owner is the repo's owner. kind: fine_grained for an organization, classic for a personal account. `file` holds the token.
     tokens: { owner: string; kind: TokenKind; file: string }[];
     // Path A: Otto itself, from appFiles(stateDir), or null before the App is made. Path B: the check-run App, used for check runs only.
-    app: { appId: number; privateKeyFile: string } | null;
+    // botId: path A only, the App's bot user's ID, for GitHub's noreply address of its commits, when setup could read it.
+    app: { appId: number; privateKeyFile: string; botId?: number } | null;
     // Path A only, [] on path B: the owners besides the App's own whose installations count. A private App has its owner only; listing
     // more needs a public App, which anyone could install, and only these count.
     owners: string[];
@@ -33,8 +36,7 @@ export interface Config {
 }
 
 const DEFAULT_API_URL = 'https://api.github.com';
-const DEFAULT_METRICS = 'http://localhost:20241/metrics';
-const LOOPBACK = ['localhost', ['127', '0', '0', '1'].join('.'), '[::1]']; // the address built from parts, as the fake GitHub does, so none sits in the source
+const DEFAULT_METRICS = `http://${METRICS_ADDRESS}/metrics`;
 const DEFAULT_TERMS = ['https://www.anthropic.com/legal/consumer-terms', 'https://www.anthropic.com/legal/aup', 'https://code.claude.com/docs/en/changelog'];
 
 const isMap = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -144,7 +146,8 @@ export function loadConfig(file: string): Config {
       try { made = JSON.parse(readFileSync(f.json, 'utf8')); } catch { /* named below */ }
       const m = isMap(made) ? made : {};
       if (Number.isSafeInteger(m['appId']) && (m['appId'] as number) > 0 && typeof m['slug'] === 'string' && APP_SLUG.test(m['slug'])) {
-        app = { appId: m['appId'] as number, privateKeyFile: f.pem }; account = `${m['slug']}[bot]`;
+        app = { appId: m['appId'] as number, privateKeyFile: f.pem, ...(Number.isSafeInteger(m['botId']) && (m['botId'] as number) > 0 ? { botId: m['botId'] as number } : {}) };
+        account = `${m['slug']}[bot]`;
       } else problems.push(`${f.json} must hold the App's ID and slug: {"appId": a whole number, "slug": its name on GitHub}`);
     }
   }
@@ -167,7 +170,7 @@ export function loadConfig(file: string): Config {
   if (reported && reported.aud !== '' && reported.aud === config.access.aud) problems.push('reported.aud must not be access.aud: POST /api/reported has its own Access application');
   // cloudflared serves its metrics on this machine only: plain http to a loopback name, never a page from elsewhere that could say "connected".
   const metrics = new URL(config.cloudflaredMetrics);
-  if (metrics.protocol !== 'http:' || !LOOPBACK.includes(metrics.hostname)) problems.push('cloudflaredMetrics must be an http URL on this machine: localhost or a loopback address');
+  if (metrics.protocol !== 'http:' || !LOOPBACK_HOSTS.includes(metrics.hostname)) problems.push('cloudflaredMetrics must be an http URL on this machine: localhost or a loopback address');
   const pages = raw['termsPages'];
   if (pages !== undefined) {
     if (Array.isArray(pages) && pages.every((p) => typeof p === 'string' && URL.canParse(p))) config.termsPages = pages as string[];

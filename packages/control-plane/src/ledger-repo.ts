@@ -72,12 +72,14 @@ function put(root: Dir, path: string, item: Item): void {
 }
 
 // Who the commits are by, from the identity: never a GitHub login guessed from the agent's name, which could be a stranger's.
-// Path A: the App's bot, at GitHub's own address for it (account is <slug>[bot]). Before the App: the agent's name at a reserved domain,
-// which can be no one's. Path B: the machine account.
+// Path A: the App's bot, at GitHub's own address for it (account is <slug>[bot]): its bot user's ID, a +, and the login; the login alone when
+// setup could not read the ID, as no person can hold a [bot] login. Before the App: the agent's name at a reserved domain, which can be no
+// one's. Path B: the machine account.
 function authorOf(config: Config): { name: string; email: string } {
   const { identity, account, app } = config.github;
   if (identity === 'account') return { name: config.agentName, email: `${account}@users.noreply.github.com` };
-  if (app) return { name: account, email: `${[app.appId, account].join('+')}@users.noreply.github.com` }; // joined: a force-push scan refuses "+" then "${"
+  // joined: a force-push scan refuses "+" then "${"
+  if (app) return { name: account, email: `${app.botId === undefined ? account : [app.botId, account].join('+')}@users.noreply.github.com` };
   return { name: config.agentName, email: `${config.agentName.toLowerCase().replace(/[^a-z0-9-]/g, '') || 'agent'}@noreply.invalid` };
 }
 

@@ -1,5 +1,6 @@
 import type { Agent, AgentState, ChangeKind, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
   TaskSummary, TaskType } from '@dulystaff/contract';
+import { cut as cutTo } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, LOGIN_WARN_MS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX,
@@ -101,7 +102,7 @@ const LABEL: Record<StepName, string> = { plan: 'The plan', coder: 'The coder', 
   designer_review: 'The designer\'s review', designer_directions: 'The designer\'s directions' };
 const TOOL_NAME = new RegExp(`^[A-Za-z0-9_.:-]{1,${TOOL_NAME_MAX}}$`); // a tool name the hook denied: letters, digits and a few separators, nothing that reads as a sentence
 const isSha = (v: unknown): v is Sha => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
-const cut = (s: string, n = RUNNER_TEXT_MAX) => { const r = s.slice(0, n); return /[\uD800-\uDBFF]$/.test(r) ? r.slice(0, -1) : r; }; // never half a character
+const cut = (s: string, n = RUNNER_TEXT_MAX) => cutTo(s, n); // the runner's texts default to RUNNER_TEXT_MAX
 const STOP_INSTRUCTION = 'Stop the task. The branch is kept.';
 
 // Tasks and their steps: the fixed steps per type, the session cap, pacing, questions and their defaults, the attempt and CI caps, and

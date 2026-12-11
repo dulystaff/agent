@@ -70,8 +70,10 @@ test('finish trades the code once, writes the key only to a 0600 file, never log
   for (const p of [files.pem, files.json]) assert.deepEqual([lstatSync(p).mode & 0o777, lstatSync(p).nlink], [0o600, 1], p);
   const pem = readFileSync(fake.appKeyFile, 'utf8'); // the fake answers with its App's own key
   assert.equal(readFileSync(files.pem, 'utf8'), pem);
-  assert.deepEqual(JSON.parse(readFileSync(files.json, 'utf8')), { appId: fake.appId, slug: fake.appSlug });
+  assert.deepEqual(JSON.parse(readFileSync(files.json, 'utf8')), { appId: fake.appId, slug: fake.appSlug, botId: fake.state.otto.id });
   assert.deepEqual(conversions().map((c) => [c.method, c.path, c.credential, c.auth]), [['POST', `/app-manifests/${code}/conversions`, 'none', '']], 'once, with no credential');
+  assert.deepEqual(fake.calls.filter((c) => c.path.startsWith('/users/')).map((c) => [c.method, decodeURIComponent(c.path), c.credential, c.auth]),
+    [['GET', `/users/${fake.appSlug}[bot]`, 'none', '']], "the bot user's ID is read once, with no credential");
   assert.equal(restarts, 1);
   assert.match(logged(), new RegExp(`"msg":"github app made","appId":${fake.appId},"slug":"${fake.appSlug}","owner":"alex"`));
   const lines = pem.split('\n').filter((l) => l !== '' && !l.startsWith('-----'));
@@ -81,7 +83,7 @@ test('finish trades the code once, writes the key only to a 0600 file, never log
   }
   // The key passes the checks the next start makes: the config takes the App, and the client signs with the key it opens.
   const next = loadConfig(cfgFile);
-  assert.deepEqual([next.github.app, next.github.account], [{ appId: fake.appId, privateKeyFile: files.pem }, `${fake.appSlug}[bot]`]);
+  assert.deepEqual([next.github.app, next.github.account], [{ appId: fake.appId, privateKeyFile: files.pem, botId: fake.state.otto.id }, `${fake.appSlug}[bot]`]);
   fake.oneApp = true; fake.addRepo('alex/site', { installation: 7 });
   const gh = createGitHub({ config: next, clock, guard: { allows: () => true }, log: createLog(null, () => []), onRevoked: async () => {}, onAppSuspended: () => {} });
   assert.deepEqual((await gh.installations()).map((i) => i.id), [7]);
@@ -221,6 +223,17 @@ test('an App that may do the same or less than the form asked is saved: metadata
     assert.equal((await setup.finish({ code: 'c0de', state: setup.form(null).state })).slug, 'otto', JSON.stringify(body).slice(-120));
   }
   assert.equal(restarts, like.length);
+});
+
+test("when the bot user's ID cannot be read, the App is still made, with no ID: the commits' address falls back to the bot's login", async () => {
+  for (const answer of [{ status: 404, body: { message: 'Not Found' } }, { status: 200, body: { id: 'x', login: `${fake.appSlug}[bot]` } }, { status: 200, body: { id: 9, login: 'mallory' } },
+    { status: 302, headers: { location: `${fake.url}/users/mallory` } }] as FakeResponse[]) {
+    fake.route('GET', '/users/:login', () => answer);
+    const s = make(config);
+    await s.finish({ code: fake.manifestCode().code, state: s.form(null).state });
+    assert.deepEqual(JSON.parse(readFileSync(appFiles(config.stateDir).json, 'utf8')), { appId: fake.appId, slug: fake.appSlug }, JSON.stringify(answer));
+    for (const f of Object.values(appFiles(config.stateDir))) fs.rmSync(f, { force: true });
+  }
 });
 
 test('a refusal from GitHub keeps its status, even when its body is not JSON', async () => {

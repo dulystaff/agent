@@ -5,15 +5,15 @@ export const REDACTED = '[redacted]';
 // A value whose name holds a secret word. The pieces are bounded, so a lookbehind made of them costs the same at every position.
 // shortcut: a name more than 64 characters past its secret word (32 in a flag), or more than 8 spaces on a side of its = or :, keeps its
 // value; widen the bounds if one shows up.
-const WORD = String.raw`(?:token|secret|passw(?:or)?d|passphrase|api[_-]?key|private[_-]?key|access[_-]?key|credential|\bpwd_)`; // PWD_ starts a name
+const WORD = String.raw`(?:token|secret|passw(?:or)?d|passphrase|api[_-]?key|private[_-]?key|access[_-]?key|credential|(?:\b|_)pwd_)`; // PWD_ starts a name or sits inside one
 const ENDING = String.raw`_(?:auth|pass|pwd)`; // a name that ends in one of these, such as NPM_AUTH or DB_PASS
 // A setting: the name, then = or :, as in `DB_PASSWORD=` or `"api_key": `.
 const SETTING = String.raw`(?:${WORD}[\w-]{0,64}|${ENDING})["']?[ \t]{0,8}[=:][ \t]{0,8}`;
 // A name, then spaces: a flag (`--with-token `), a set (`aws configure set aws_secret_access_key `), a .netrc line (`login alex password `),
-// or the flag --auth (`netlify deploy --auth `).
+// or the flag --auth (`netlify deploy --auth `) or --pass (curl's key passphrase, openssl's -pass).
 const SPACED = String.raw`(?:(?:(?:^|\s)--?|\bset[ \t]{1,8}|\blogin[ \t]{1,8}\S{1,100}[ \t]{1,8})[\w.-]{0,32}(?:${WORD}[\w.-]{0,32}|${ENDING})[ \t]{1,8}`
-  + String.raw`|(?:^|\s)--?auth(?:[ \t]{1,8}|=))`;
-const COOKIE_FLAG = String.raw`(?:^|\s)(?:-b|--cookie)(?:[ \t]{1,8}|=)`; // curl's cookie flags
+  + String.raw`|(?:^|\s)--?(?:auth|pass)(?:[ \t]{1,8}|=))`;
+const COOKIE_FLAG = String.raw`(?:^|\s)(?:-b(?:[ \t]{0,8}|=)|--cookie(?:[ \t]{1,8}|=))`; // curl's cookie flags; -b may have its data attached
 const NAMED = `(?:${SETTING}|${SPACED})`;
 // A quoted value after a name, whole up to 256 characters (an escaped quote does not end it).
 const QUOTED = (name: string, start = '') =>
@@ -55,13 +55,17 @@ const PATTERNS = [
   new RegExp(String.raw`(?![\s"'])(?<="${AUTHORIZATION})(?!${SCHEME}[ \t])(?:[^"\\\r\n]|\\.)+`, 'gi'),
   new RegExp(String.raw`(?![\s"'])(?<='${AUTHORIZATION})(?!${SCHEME}[ \t])(?:[^'\\\r\n]|\\.)+`, 'gi'),
   new RegExp(String.raw`(?=[^\s"'])(?<=(?:^|[^\w"'])${AUTHORIZATION})(?!${SCHEME}[ \t])[^\s"'][^\r\n]*`, 'gi'),
+  // JSON inside a quoted string, its quotes escaped (\"Authorization\": \"Bearer abc\"): the value up to its own escaped quote.
+  new RegExp(String.raw`(?![\s"'\\])(?<=\\["']authorization\\["'][ \t]{0,8}:[ \t]{0,8}\\["'](?:${SCHEME}[ \t]{1,8})?)(?!${SCHEME}[ \t])(?:[^"\\\r\n]|\\[^"])+`, 'gi'),
   /(?<=\bbearer[ \t]{1,8})[\w.~+/-]{20,}=*/gi, // a bearer token anywhere else
   /(?<=:\/\/)[^\s/@:]+:[^\s/@]+(?=@)/g, // a URL's user:password; before the email pattern, which would take password@host
   // a secret value in a URL query, signed S3 and Cloud Storage URLs included
-  /(?<=[?&](?:key|sig|signature|auth|access_token|token|secret|password|x-amz-signature|x-goog-signature)=)[^&#\s'"]+/gi,
+  /(?<=[?&](?:key|sig|signature|auth|authorization|access_token|token|secret|password|x-amz-signature|x-goog-signature)=)[^&#\s'"]+/gi,
   /(?<=\bcookie["']?[ \t]{0,8}:[ \t]{0,8}["']?)[^\s"'][^\r\n"']*/gi, // the whole value of a Cookie or Set-Cookie header, to the end of its line
-  // the password of curl's -u user:password, also attached as -ualex:pw
-  /(?<=(?:^|\s)(?:-u[ \t]{0,8}|--user(?:[ \t]{1,8}|=))["']?[^\s:'"]{1,100}:)[^\s'"]+/g,
+  // the password of curl's -u user:password, also attached as -ualex:pw, or with no user as -u :pw
+  // shortcut: a user alone (-u abc, which may be a token) is kept here, as git push -u origin looks the same and a check for curl
+  // before it is not linear time; the reporter's short form knows the tool and hides it. Add a check here if one reaches a log.
+  /(?<=(?:^|\s)(?:-u[ \t]{0,8}|--user(?:[ \t]{1,8}|=))["']?[^\s:'"]{0,100}:)[^\s'"]+/g,
   // A named value; the name stays. A quoted one first; a longer one is hidden to its first space below.
   new RegExp(QUOTED(NAMED), 'gi'),
   // curl -b or --cookie with cookie data: quoted, a value with an = in it, whatever its first name; unquoted, one that starts with
@@ -88,3 +92,8 @@ export function redact(text: string, secrets: string[] = []): string {
   }
   return out;
 }
+
+// Cut to n UTF-16 units, as the contract's limits count, and never in half a character.
+export const cut = (s: string, n: number): string => { const r = s.slice(0, n); return /[\uD800-\uDBFF]$/.test(r) ? r.slice(0, -1) : r; };
+// A free text kept on the record: redact, then the cut, as [redacted] can be longer than what it hides.
+export const redactAndCut = (s: string, n: number): string => cut(redact(s), n);

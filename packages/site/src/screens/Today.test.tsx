@@ -1,4 +1,4 @@
-import { OWN_SESSION_GONE_MS, type ReceiptView, type StartTaskRequest, type Today as TodayData } from '@dulystaff/contract';
+import { OWN_SESSION_GONE_MS, paths, type ReceiptView, type StartTaskRequest, type Today as TodayData } from '@dulystaff/contract';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ApiError, type SiteEvent } from '../api';
@@ -624,6 +624,15 @@ it('no repos: says the account cannot write to any, and has no console', async (
   expect(document.querySelector('form')).toBeNull();
   expect(screen.queryByLabelText('What should Otto do?')).toBeNull();
 });
+it('before the App is made, no repos: says the agent has no GitHub identity yet, and links to the page that makes it', async () => {
+  const notice = { ...fixtures.today.state.notices[0]!, id: 9, kind: 'github_missing', text: 'Otto has no GitHub identity yet. Set it up.', link: `https://otto.example.com${paths.githubApp}` };
+  renderWithApp(<Today />, { api: fakeApi({ repos: async () => [], today: async () => ({ ...fixtures.today, state: { ...fixtures.today.state, notices: [notice] } }) }) });
+  const link = await screen.findByRole('link', { name: "Make Otto's GitHub App" });
+  expect(link.getAttribute('href')).toBe(paths.githubApp);
+  expect(link.closest('p')!.textContent).toBe("Otto has no GitHub identity yet. Make Otto's GitHub App.");
+  expect(screen.queryByText(/GitHub account cannot write/)).toBeNull();
+  expect(document.querySelector('form')).toBeNull();
+});
 it('repos that fail to load say so, and can be loaded again', async () => {
   let n = 0;
   const repos = vi.fn(() => (n++ === 0 ? Promise.reject(new ApiError('down', 0)) : Promise.resolve(fixtures.repos)));
@@ -744,7 +753,7 @@ it('says so when there are no receipts today, and counts one in the singular', a
 });
 it('a receipt on the tape has its Undo, and pressing it asks for that receipt to be undone', async () => {
   const { api } = renderWithApp(<Today />);
-  const row = (await screen.findByText('Merged PR #11 into main alex/larch-site')).closest('.t-row') as HTMLElement;
+  const row = (await screen.findByText('Merged PR #11 into main · alex/larch-site')).closest('.t-row') as HTMLElement;
   fireEvent.click(within(row).getByRole('button', { name: 'Undo' }));
   await waitFor(() => expect(api.calls.find((c) => c.name === 'undo')?.args).toEqual([2321]));
 });

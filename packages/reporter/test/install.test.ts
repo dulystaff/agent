@@ -13,7 +13,8 @@ import { REPORTED_DEVICE_MAX } from '@dulystaff/contract';
 import { KEYCHAIN_SERVICE } from '../src/constants.ts';
 import { atLeast, HOOK_EVENTS, hookCommand, install, isMain, mergeHooks, options, stableNode, writeNew, writeWhole } from '../src/install.ts';
 import { readSecret } from '../src/keychain.ts';
-import { readConfig } from '../src/spool.ts';
+import { checkConfig, readConfig } from '../src/spool.ts';
+import { parseOptions } from '@dulystaff/control-plane/src/install.ts';
 import { fakeSecurity, readAllFiles, standIn, tempHome } from './helpers.ts';
 
 const CLIENT_ID = 'a1b2c3d4e5.access';
@@ -287,9 +288,9 @@ test('a url the sender would refuse stops the install before anything changes', 
   }
 });
 
-test('a client ID that is not visible ASCII, or holds a space, stops the install before anything changes', async () => {
-  for (const clientId of ['', 'abc\nx.access', 'abc x.access', 'abcé.access', 'abc\tx']) {
-    await refusedBeforeAnything(install({ ...o, clientId }), /clientId must be visible ASCII/);
+test('a client ID that is not as Cloudflare makes it, or holds a space, stops the install before anything changes', async () => {
+  for (const clientId of ['', 'abc\nx.access', 'abc x.access', 'abcé.access', 'abc\tx', 'abc+x.access']) {
+    await refusedBeforeAnything(install({ ...o, clientId }), /clientId must be letters, digits, dots, hyphens and underscores/);
   }
 });
 
@@ -397,4 +398,10 @@ test("the script reads its settings file from CLAUDE_CONFIG_DIR, else ~/.claude,
     () => assert.fail('scutil runs only without --device')), { url, clientId: CLIENT_ID, device: DEVICE, settingsFile: '/cfg/settings.json' });
   assert.throws(() => options(['--client-id', CLIENT_ID], { HOME: '/home/alex' }, scutil), /--url/);
   assert.throws(() => options(['--url', url], { HOME: '/home/alex' }, scutil), /--client-id/);
+});
+
+test("the Mac and the agent's machine take the same Client IDs: one pattern, from the contract", () => {
+  const mac = (id: string) => { try { checkConfig({ url: 'https://agent.example.com', clientId: id, device: DEVICE }); return true; } catch { return false; } };
+  const agentMachine = (id: string) => { try { parseOptions(['--reported-client-id', id]); return true; } catch { return false; } };
+  for (const id of [CLIENT_ID, 'a+b', 'a"b', 'a b', '', 'x'.repeat(201)]) assert.equal(mac(id), agentMachine(id), JSON.stringify(id));
 });

@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { parse } from 'yaml';
+import { parse, stringify } from 'yaml';
 import { paths } from '@dulystaff/contract';
 import { hasIdentity, loadConfig } from '../src/config.ts';
 import { APP_DIR, REBUILD_PUB, SOCKET, STATE_DIR, asUser, atLeast, inspect, install, installSteps, parseOptions, pickFreeId, readHidden, readSmall, resolveOptions, tunnelToken, writeFileSafe,
@@ -425,6 +425,27 @@ test('a re-run keeps what it is not told to change: the reported section, the Ch
   m.forget();
   await install({}, m.deps); // no flag at all: nothing to change
   assert.deepEqual(m.changes, []); assert.deepEqual(m.writes, []);
+});
+
+test('a re-run keeps the github block and every key it does not write: owners set by hand stay, and a path B config stays path B', async () => {
+  const m = machine();
+  await install(O, m.deps);
+  const first = parse(m.files.get(CONFIG)!) as Record<string, unknown>;
+  m.files.set(CONFIG, stringify({ ...first, github: { identity: 'app', owners: ['larch-org'] }, cloudflaredMetrics: 'http://localhost:20242/metrics' }));
+  m.forget();
+  await install({ reportedAud: REPORTED_AUD, reportedClientId: CLIENT_ID }, m.deps);
+  const cfg = parse(m.files.get(CONFIG)!) as Record<string, unknown>;
+  assert.deepEqual(cfg['github'], { identity: 'app', owners: ['larch-org'] });
+  assert.equal(cfg['cloudflaredMetrics'], 'http://localhost:20242/metrics');
+  assert.deepEqual(cfg['reported'], { aud: REPORTED_AUD, clientId: CLIENT_ID });
+  m.forget();
+  await install({}, m.deps); // the text it wrote is what it would write again
+  assert.deepEqual(m.writes, []);
+  const pathB = { identity: 'account', account: 'otto-bot', tokens: [{ owner: 'alex', kind: 'classic', file: `${STATE_DIR}/token-alex` }], app: { appId: 7, privateKeyFile: `${STATE_DIR}/check-app.pem` } };
+  m.files.set(CONFIG, stringify({ ...cfg, github: pathB }));
+  m.forget();
+  await install({ teamDomain: 'other.cloudflareaccess.com' }, m.deps);
+  assert.deepEqual((parse(m.files.get(CONFIG)!) as Record<string, unknown>)['github'], pathB);
 });
 
 test('a re-run that names another owner leaves the owner as it is, says so and how to change it, and keeps the name in the config', async () => {

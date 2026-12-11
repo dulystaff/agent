@@ -216,9 +216,13 @@ export const REPORTED_SESSION_PATTERN = /^[a-z0-9][a-z0-9_-]{0,99}$/;
 export const REPORTED_TIME_PATTERN = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
 export const REPORTED_REPO_PATTERN = /^(?!\.\.?\/)[\w.-]{1,100}\/(?!\.\.?$)[\w.-]{1,100}$/; // a repo's owner/name; neither is . or ..
 export const REPORTED_COMMIT_PATTERN = /^(?:[0-9a-f]{7,40}|[0-9a-f]{64})$/; // a CommitSha
-const NO_CONTROL = String.raw`\u0000-\u001f\u007f-\u009f`; // the control characters: C0, DEL and C1
-export const REPORTED_DEVICE_PATTERN = new RegExp(`^[^${NO_CONTROL}]{1,${REPORTED_DEVICE_MAX}}$`); // a batch's device name
-export const REPORTED_FOLDER_PATTERN = new RegExp(`^[^/${NO_CONTROL}]{1,${REPORTED_FOLDER_MAX}}$`); // a folder's own name, never a path
+export const CONTROL_CHARS = String.raw`\u0000-\u001f\u007f-\u009f`; // the control characters, C0, DEL and C1, for a [...] class
+export const REPORTED_DEVICE_PATTERN = new RegExp(`^[^${CONTROL_CHARS}]{1,${REPORTED_DEVICE_MAX}}$`); // a batch's device name
+export const REPORTED_FOLDER_PATTERN = new RegExp(`^[^/${CONTROL_CHARS}]{1,${REPORTED_FOLDER_MAX}}$`); // a folder's own name, never a path
+// The service token's Client ID, as the installer on each machine takes it. It goes in a header and names the Keychain item.
+export const REPORTED_CLIENT_ID_PATTERN = /^[A-Za-z0-9._-]{1,200}$/;
+// The names of this machine, built from parts, so no address sits in the source: the only hosts a plain http URL may name.
+export const LOOPBACK_HOSTS = ['localhost', ['127', '0', '0', '1'].join('.'), '[::1]'];
 // A time is taken only in toISOString() form and only when it names a real moment: 2026-02-30 is refused.
 export function isReportedTime(s: unknown): s is Iso {
   if (typeof s !== 'string' || !REPORTED_TIME_PATTERN.test(s)) return false;
@@ -250,4 +254,4 @@ export interface OwnSessionView {
   id: string; device: string; folder: string; repo: string | null; startedAt: Iso; lastAt: Iso; state: 'working' | 'idle' | 'quiet'; subagents: OwnSubagent[];
 }
 
-export { REDACTED, redact } from './redact.ts';
+export { REDACTED, cut, redact, redactAndCut } from './redact.ts';

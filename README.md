@@ -10,9 +10,9 @@
 <p align="center">An open-source agent workspace for anyone who builds with AI agents.<br>The agents will work in parallel on a machine of their own, and you will start, follow and approve their work from your phone.<br>The rules and the record will be built in, and code will enforce them, not instructions to a model.</p>
 
 > [!IMPORTANT]
-> **Status: nothing to install yet. Feedback wanted.**
+> **Status: the runner is not built yet. Feedback wanted.**
 >
-> The control plane and the site it serves are built, and on `main` since [PR #9](https://github.com/dulystaff/agent/pull/9). Also built: the reports from your own Claude Code sessions (a hook on your Mac, and the sessions running now on Today) and an installer for the agent's machine, without the runner. Both installers are in [Setup](docs/setup.md): [the agent's machine](docs/setup.md#the-installer-for-the-agents-machine) and [your Mac's reports](docs/setup.md#your-macs-reports). The runner, which runs the agents' sessions, waits on the sandbox spikes, [S2](spikes/S2.md) and [S3](spikes/S3.md). Neither has passed yet, and their next versions are planned. The full installer comes after the runner. Until the runner is built, no agent does work for you, and feedback on the design is the most useful thing you can give. Sentences about the runner, the full installer or the agents at work describe the plan.
+> The control plane and the site it serves are built, and on `main` since [PR #9](https://github.com/dulystaff/agent/pull/9). Also built: the reports from your own Claude Code sessions (a hook on your Mac, and the sessions running now on Today) and an installer for the agent's machine, without the runner. Both installers are in [Setup](docs/setup.md): [the agent's machine](docs/setup.md#the-installer-for-the-agents-machine) and [your Mac's reports](docs/setup.md#your-macs-reports). The runner, which runs the agents' sessions, waits on the sandbox spikes, [S2](spikes/S2.md) and [S3](spikes/S3.md) ([where they stand](docs/security.md#what-the-sandbox-spikes-found)). The full installer comes after the runner. Until the runner is built, no agent does work for you, and feedback on the design is the most useful thing you can give. Sentences about the runner, the full installer or the agents at work describe the plan.
 
 ## Vision and mission
 

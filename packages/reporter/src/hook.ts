@@ -7,8 +7,10 @@ import { closeSync, openSync, readFileSync, readSync, realpathSync } from 'node:
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { REPORTED_COMMIT_PATTERN, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_TEXT_MAX, redact, type OwnSubagent } from '@dulystaff/contract';
-import { classifyBash, classifyMcp, classifyWrite, countOf, cut, repoFromRemote, segments, type Outward } from './classify.ts';
+import {
+  CONTROL_CHARS, REPORTED_COMMIT_PATTERN, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_TEXT_MAX, redact, redactAndCut as text, type OwnSubagent,
+} from '@dulystaff/contract';
+import { classifyBash, classifyMcp, classifyWrite, countOf, repoFromRemote, segments, type Outward } from './classify.ts';
 import { CLAUDE_DIR, COMMAND_MAX, GIT_TIMEOUT_MS, START_LINE_MAX } from './constants.ts';
 import { appendLine, journalFile, lockHolder, sessionKey, supportDir, UNNAMED, writeItem, type JournalLine } from './spool.ts';
 
@@ -17,12 +19,11 @@ export interface HookEnv { dir: string; home: string; now(): number; git(cwd: st
 const EVENTS = new Map<unknown, JournalLine['ev']>([['SessionStart', 'start'], ['UserPromptSubmit', 'prompt'], ['PostToolUse', 'tool'], ['Stop', 'stop'],
   ['SubagentStart', 'sub_start'], ['SubagentStop', 'sub_stop'], ['SessionEnd', 'end']]);
 const GIT_VALUE_OPTIONS = new Set(['-c', '--git-dir', '--work-tree', '--namespace']); // git's options that take the next word, besides -C
-const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
+const CONTROL = new RegExp(`[${CONTROL_CHARS}]`, 'g');
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
 const str = (v: unknown) => (typeof v === 'string' && v !== '' ? v : null);
-const text = (s: string, max: number) => cut(redact(s), max); // a free text the hook keeps: redact, then the cut, as [redacted] can be longer
 const parse = (s: string): unknown => { try { return JSON.parse(s); } catch { return null; } };
 
 export function runHook(stdin: string, env: HookEnv): void {

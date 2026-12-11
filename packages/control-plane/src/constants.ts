@@ -110,6 +110,7 @@ export const STEPS: Record<TaskType, PlanStepName[]> = { change: ['plan', ...FRO
 export const BASE_BRANCH = 'main'; // shortcut: every PR goes into main; use the repo's default branch, from GitHub, when a repo has another
 
 // Task 13: the heartbeat (ledger-repo/heartbeat-check.mjs keeps its own copies of HEARTBEAT_STALE_MS and TUNNEL_DOWN_ALERT_MS; a test holds them equal)
+export const METRICS_ADDRESS = 'localhost:20241'; // where cloudflared serves its metrics: the installer's --metrics, and the config's default
 export const METRICS_FETCH_TIMEOUT_MS = 5_000; // one read of cloudflared's metrics gives up after this, and the tunnel is unknown
 export const METRICS_MAX_BYTES = 1024 * 1024; // the most bytes of cloudflared's metrics page read; a longer page gives unknown
 export const GIT_TIMEOUT_MS = 2 * 60_000; // a git call on the ledger repo is killed after this, so a hung push cannot hold the one-at-a-time queue

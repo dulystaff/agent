@@ -1,11 +1,12 @@
 // POST /api/reported: a batch from the owner's Mac (docs/design.md, "Your own sessions on the record"). Each action and summary becomes one
 // reported receipt, once by its ID; a session snapshot updates own_sessions when it is newer. The control plane did not see any of it
 // happen: it records what the Mac sent, held to the contract's rules, redacted again, and limited in rate. server.ts checks the service
-// token and the body's size first. Nothing here looks at Pause or Lock down: a reported receipt writes nothing outside the machine.
+// token and the body's size first. Nothing here looks at Pause or Lock down: a reported receipt makes no call as the agent. Like every
+// entry, the ledger copy carries it to the ledger repo.
 import {
   OWN_SESSION_GONE_MS, OWN_SESSION_QUIET_MS, REPORTED_BATCH_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_DEVICE_MAX, REPORTED_DEVICE_PATTERN, REPORTED_FILES_MAX,
   REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_FOLDER_PATTERN, REPORTED_ID_PATTERN, REPORTED_KINDS, REPORTED_REPO_PATTERN, REPORTED_SESSION_PATTERN, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, STATUS,
-  isReportedCount, isReportedTime, redact,
+  isReportedCount, isReportedTime, redact, redactAndCut as text,
   type ErrorCode, type OwnSessionView, type OwnSubagent, type ReportedAction, type ReportedAnswer, type ReportedItem, type ReportedKind, type ReportedSession, type ReportedSummary,
 } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
@@ -67,11 +68,7 @@ function fault(i: unknown, latest: number): string | null {
   return null;
 }
 
-// Cut to `max` UTF-16 units, as the contract's limits count, and one fewer when the cut would split a character in two.
-const cut = (s: string, max: number) => (s.length <= max ? s : s.slice(0, /[\uD800-\uDBFF]/.test(s[max - 1]!) ? max - 1 : max));
-// A free text, through the one redact again (the hook removed what it knew; this machine removes it once more), then cut to its limit,
-// as [redacted] can be longer than what it hides.
-const text = (s: string, max: number) => cut(redact(s), max);
+// A free text goes through the one redact again (the hook removed what it knew; this machine removes it once more), then the cut: `text`.
 // The item as it is written: built from its known fields only, so a field it does not know is never read, however deep it goes.
 // The free texts are redacted; the ID, session, repo, times and commits keep their checked form.
 function clean(i: ReportedItem): ReportedItem {

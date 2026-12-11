@@ -1,7 +1,7 @@
 // Which tool calls reach outside the working copy, and the short form of each that goes into the record (docs/design.md, "Your own
 // sessions on the record"). Pure: it reads no file, no environment and no clock.
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { REPORTED_FILE_PATH_MAX, REPORTED_REPO_PATTERN, REPORTED_TEXT_MAX, redact, type ReportedKind } from '@dulystaff/contract';
+import { REPORTED_FILE_PATH_MAX, REPORTED_REPO_PATTERN, REPORTED_TEXT_MAX, cut, redactAndCut, type ReportedKind } from '@dulystaff/contract';
 import {
   CLAUDE_DIR, COMMAND_MAX, MCP_NAME_MAX, OUTWARD_PER_COMMAND_MAX, READ_BUDGET, SHORT_FORM_SCAN_MAX, SUBSTITUTION_DEPTH_MAX, TEMP_DIRS,
 } from './constants.ts';
@@ -342,13 +342,13 @@ function shown(words: string[]): string {
 }
 
 // A curl word as shown: cookie data (a value with an =; one without is a cookie file, which stays) and a Cookie or Set-Cookie header
-// become [cookie], a user:password of -u or -U [credentials], and data [text], whatever their length or quoting, so they never reach
+// become [cookie], the value of -u or -U [credentials], and data [text], whatever their length or quoting, so they never reach
 // redact. Short options may be grouped (-sSb).
 function curlShown(prev: string, w: string): string | null {
   const p = curlShort(prev);
   const option = p !== null ? (p.value === null ? `-${p.flag}` : null) : prev.startsWith('--') ? prev : null;
   const value = (o: string | null, v: string) => (o === '-b' || o === '--cookie' ? (v.includes('=') ? COOKIE : null)
-    : o === '-u' || o === '--user' || o === '-U' || o === '--proxy-user' ? (v.includes(':') ? CREDENTIALS : null) // a user alone is asked for its password
+    : o === '-u' || o === '--user' || o === '-U' || o === '--proxy-user' ? CREDENTIALS // a user alone too: it may be a token
     : o === '-H' || o === '--header' ? (COOKIE_HEADER.test(v) ? COOKIE : null)
     : o === '-d' || o === '-F' || (o !== null && CURL_DATA.test(o)) ? TEXT : null);
   const asValue = value(option, w);
@@ -387,9 +387,8 @@ function quoted(w: string): string {
   return `${name}${q}${escaped}${q}`;
 }
 
-export const cut = (s: string, n: number) => { const r = s.slice(0, n); return /[\uD800-\uDBFF]$/.test(r) ? r.slice(0, -1) : r; }; // never half a character
 // New lines become spaces, as redact's quoted patterns stop at one; then redact, then the cut to n.
-const short = (text: string, n: number) => cut(redact(text.replace(/[\r\n]+/g, ' ')), n);
+const short = (text: string, n: number) => redactAndCut(text.replace(/[\r\n]+/g, ' '), n);
 
 // A Write or Edit, as the hook sees it.
 export interface WriteCall {

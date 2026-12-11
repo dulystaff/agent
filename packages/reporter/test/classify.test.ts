@@ -11,7 +11,7 @@ const SECRET = ['s3', 'cr', 'et', 'Pw', '42'].join('');
 const GH_TOKEN = ['gh', 'p_', 'Zq8'.repeat(12)].join('');
 const at = '@'; // from parts too, so no address sits in the source
 const home = ['', 'Users', 'alex'].join('/'); // and no home folder
-const root = `${home}/code/larch-site`, scratch = '/private/tmp/claude-501/abc/scratchpad';
+const root = `${home}/code/larch-site`, scratch = '/private/tmp/scratch';
 const write = (filePath: string, o: Partial<Parameters<typeof classifyWrite>[0]> = {}) =>
   classifyWrite({ tool: 'Write', filePath, cwd: root, root, skip: [scratch], home, configDir: null, ...o });
 
@@ -387,8 +387,18 @@ test("curl's -u and -U credentials are hidden, like cookies, whatever their quot
   assert.equal(classifyBash(`curl -X POST -su "alex:it's ${SECRET} x" u`)[0]!.command, 'curl -X POST -su [credentials] u');
   assert.equal(classifyBash(`curl -X POST --user=alex:${SECRET} -ualex:${SECRET} -U p:${SECRET} u`)[0]!.command,
     'curl -X POST --user=[credentials] -u[credentials] -U [credentials] u');
-  assert.equal(classifyBash('curl -X POST -u alex u')[0]!.command, 'curl -X POST -u alex u', 'a user alone, whose password curl asks for, stays');
+  // a user alone may be a token (final review, S1), so it is hidden too
+  assert.equal(classifyBash(`curl -X POST -u ${SECRET} u`)[0]!.command, 'curl -X POST -u [credentials] u');
+  assert.equal(classifyBash(`curl -X POST --user=${SECRET} -U ${SECRET} u`)[0]!.command, 'curl -X POST --user=[credentials] -U [credentials] u');
   assert.ok(!classifyBash(`ssh host "curl -X POST -u 'alex:a ${SECRET}' u"`)[0]!.command.includes(SECRET));
+});
+test('the leak forms the final review found never reach the short form', () => {
+  for (const c of [`curl -X POST "https://x.example/y?authorization=${SECRET}&a=1"`, `git push --push-option='{\\"Authorization\\": \\"Bearer ${SECRET}\\"}'`,
+    `git push --push-option='{\\"authorization\\":\\"${SECRET}\\"}'`, `curl -X POST -u :${SECRET} u`, `curl -X POST -bsid=${SECRET} u`, `terraform apply -var DB_PWD_PROD=${SECRET}`,
+    `curl -X POST --pass ${SECRET} --cert c.pem u`, `curl -X POST --pass=${SECRET} u`, `curl -X POST -u ${SECRET} u`, `ssh host "curl -X POST --pass ${SECRET} u"`]) {
+    const [o] = classifyBash(c);
+    assert.ok(o !== undefined && !o.command.includes(SECRET), `${c} -> ${o?.command}`);
+  }
 });
 test("curl's combined short flags: -sb is cookie data, -sSd and -sSX POST send", () => {
   const C = ['sess', 'Val', '9x'].join('');

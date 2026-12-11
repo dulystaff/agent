@@ -18,7 +18,8 @@
 //   GET /app names the App's owner, `fake.state.app.owner` ('alex' unless a test changes it), with that account's ID.
 //   POST /app-manifests/{code}/conversions takes no credential, as GitHub's does: a code from fake.manifestCode() answers once with the
 //   fake's own App (its ID, slug, key and owner, and the permissions and events the site's manifest asks for), and any other code, or one
-//   used before, gets 404.
+//   used before, gets 404. GET /users/{login} takes no credential either: the App's bot ('<appSlug>[bot]', with Otto's user ID) or Otto's
+//   account; any other login gets 404.
 // What it sends: ETag (a matching If-None-Match gets 304), x-ratelimit-* (they never count down: set them with setRateLimit),
 //   and github-authentication-token-expiration for Otto's token once setTokenEnd has been called. Paged routes (per_page, page) send a
 //   Link header with rel="next", "last", "prev" and "first" when there is more than one page; a client must follow rel="next".
@@ -305,6 +306,12 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     tokens.set(token, { credential: 'installation', owner: null, installation: i.id, valid: true, expiresAt });
     return { status: 201, body: { token, expires_at: iso(expiresAt), permissions: { checks: 'write', metadata: 'read' } } };
   });
+  // A user, public: no credential. The App's bot is Otto's user, as `user` shows it on path A.
+  add('GET', '/users/:login', undefined, (req) => {
+    const login = lower(req.params['login']!);
+    if (login === lower(`${appSlug}[bot]`)) return { status: 200, body: { id: state.otto.id, login: `${appSlug}[bot]`, type: 'Bot' } };
+    return login === lower(state.otto.login) ? { status: 200, body: { id: state.otto.id, login: state.otto.login, type: 'User' } } : fail(404, 'Not Found');
+  });
   // The manifest flow's last step: the code alone, no credential.
   const manifestCodes = new Map<string, { used: boolean; secrets: string[] }>();
   add('POST', '/app-manifests/:code/conversions', undefined, (req) => {
@@ -574,7 +581,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
       send(q.status, q.body ?? { message: 'Server Error' }, q.headers); return;
     }
     try {
-      const open = method === 'POST' && /^\/app-manifests\/[^/]+\/conversions$/.test(u.pathname); // GitHub asks no credential there
+      const open = (method === 'POST' && /^\/app-manifests\/[^/]+\/conversions$/.test(u.pathname)) || (method === 'GET' && /^\/users\/[^/]+$/.test(u.pathname)); // GitHub asks no credential there
       const who = open ? { credential: 'none' as const, owner: null, installation: null } : authenticate(token);
       const query = Object.fromEntries(u.searchParams);
       const route = [...customRoutes, ...stockRoutes].find((r) => r.method === method && r.re.test(u.pathname));

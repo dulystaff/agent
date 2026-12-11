@@ -16,10 +16,10 @@ import { closeSync, constants, fchmodSync, fchownSync, fstatSync, fsyncSync, lst
 import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { parse, stringify } from 'yaml';
-import { paths } from '@dulystaff/contract';
+import { REPORTED_CLIENT_ID_PATTERN, paths } from '@dulystaff/contract';
 import { COMMIT_ID, OWNER_EMAIL, OWNER_ID, PUBLIC_KEY, runCommand } from './admin.ts';
-import { BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_MS, INSTALL_FAIL_CHARS, INSTALL_FETCH_TIMEOUT_MS, INSTALL_READ_MAX, LAUNCHD_LABELS, LOG_DIR, MIN_CLOUDFLARED, SYSTEM_ID_END,
-  SYSTEM_ID_FIRST, TUNNEL_TOKEN_PATTERN } from './constants.ts';
+import { BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_MS, INSTALL_FAIL_CHARS, INSTALL_FETCH_TIMEOUT_MS, INSTALL_READ_MAX, LAUNCHD_LABELS, LOG_DIR, METRICS_ADDRESS, MIN_CLOUDFLARED,
+  SYSTEM_ID_END, SYSTEM_ID_FIRST, TUNNEL_TOKEN_PATTERN } from './constants.ts';
 import { dbFile } from './db.ts';
 import { writableAbove } from './folders.ts';
 import { redact } from './log.ts';
@@ -158,7 +158,7 @@ export function writeFileSafe(path: string, text: string, mode: number, owner: {
 interface Field { key: keyof InstallOptions; flag: string; test(v: string): boolean; what: string; clean?(v: string): string; owner?: true; optional?: true }
 const REPO = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/(?!\.+$)[A-Za-z0-9._-]{1,100}$/; // owner/name
 const HOST = /^(?=.{1,253}$)[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/;
-const TAG = /^[A-Za-z0-9._-]{1,200}$/; // an Access audience tag, a service token's Client ID
+const TAG = /^[A-Za-z0-9._-]{1,200}$/; // an Access audience tag
 const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$/;
 const isOrigin = (v: string) => URL.canParse(v) && new URL(v).protocol === 'https:' && new URL(v).origin === v;
 const filled = (v: string) => v.trim() !== '';
@@ -177,7 +177,7 @@ const FIELDS: Field[] = [
   { key: 'signingKeyFile', flag: 'signing-key', test: filled, what: 'a public key file', owner: true },
   { key: 'trustedCharter', flag: 'trusted-charter', test: (v) => COMMIT_ID.test(v), what: 'a full 40 character commit ID', owner: true },
   { key: 'reportedAud', flag: 'reported-aud', test: (v) => TAG.test(v), what: "the second Access application's audience tag", optional: true },
-  { key: 'reportedClientId', flag: 'reported-client-id', test: (v) => TAG.test(v), what: "the service token's Client ID", optional: true },
+  { key: 'reportedClientId', flag: 'reported-client-id', test: (v) => REPORTED_CLIENT_ID_PATTERN.test(v), what: "the service token's Client ID", optional: true },
 ];
 const USAGE = `usage: sudo node install.ts ${FIELDS.filter((f) => !f.optional).map((f) => `--${f.flag} <value>`).join(' ')} [--charter-branch main] [--reported-aud <tag> --reported-client-id <id> | --no-reported]
        sudo node install.ts tunnel-token
@@ -254,15 +254,24 @@ function optionsOf(text: string | null): Partial<InstallOptions> {
 // ---- what to write
 
 // No secret: the paths of the deploy keys, and the names and tags Cloudflare shows. The GitHub App is made later, from the site.
-const configText = (o: InstallOptions): string => stringify({
-  stateDir: STATE_DIR, siteSocket: SOCKET, siteDist: `${CURRENT}/packages/site/dist`, origin: o.origin, agentName: o.agentName, ownerName: o.ownerName,
-  access: { teamDomain: o.teamDomain, aud: o.aud },
-  ...(o.reportedAud !== undefined && o.reportedClientId !== undefined ? { reported: { aud: o.reportedAud, clientId: o.reportedClientId } } : {}),
-  github: { identity: 'app' },
-  ledgerRepo: { fullName: o.ledgerRepo, url: `${SSH_HOST}:${o.ledgerRepo}.git`, deployKeyFile: KEYS.ledger },
-  charterRepo: { url: `${SSH_HOST}:${o.charterRepo}.git`, deployKeyFile: KEYS.charter, branch: o.charterBranch },
-  knownHostsFile: KNOWN_HOSTS,
-});
+// What the installer does not write is kept from the config there (`before`): the github block set by hand (owners, or path B), and any other key.
+const OWNED = ['stateDir', 'siteSocket', 'siteDist', 'origin', 'agentName', 'ownerName', 'access', 'reported', 'github', 'ledgerRepo', 'charterRepo', 'knownHostsFile'];
+const configText = (o: InstallOptions, before: string | null | undefined): string => {
+  let c: unknown = null;
+  try { c = parse(before ?? ''); } catch { /* a config that does not load keeps nothing */ }
+  const prior = typeof c === 'object' && c !== null && !Array.isArray(c) ? (c as Record<string, unknown>) : {};
+  const github = typeof prior['github'] === 'object' && prior['github'] !== null && !Array.isArray(prior['github']) ? prior['github'] : { identity: 'app' };
+  return stringify({
+    stateDir: STATE_DIR, siteSocket: SOCKET, siteDist: `${CURRENT}/packages/site/dist`, origin: o.origin, agentName: o.agentName, ownerName: o.ownerName,
+    access: { teamDomain: o.teamDomain, aud: o.aud },
+    ...(o.reportedAud !== undefined && o.reportedClientId !== undefined ? { reported: { aud: o.reportedAud, clientId: o.reportedClientId } } : {}),
+    github,
+    ledgerRepo: { fullName: o.ledgerRepo, url: `${SSH_HOST}:${o.ledgerRepo}.git`, deployKeyFile: KEYS.ledger },
+    charterRepo: { url: `${SSH_HOST}:${o.charterRepo}.git`, deployKeyFile: KEYS.charter, branch: o.charterBranch },
+    knownHostsFile: KNOWN_HOSTS,
+    ...Object.fromEntries(Object.entries(prior).filter(([k]) => !OWNED.includes(k))),
+  });
+};
 
 type PlistValue = string | boolean | PlistValue[] | { [key: string]: PlistValue };
 const esc = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -332,7 +341,7 @@ export function installSteps(o: InstallOptions, have: Have): Step[] {
   folder(LOG_DIR, '0755', 'root', 'wheel', 0, 0);
   for (const log of [LOGS.cp, LOGS.cf]) if (!logOk(log)) run(T.install, '-m', '0600', '-o', USER, '-g', USER, '/dev/null', log);
 
-  const cfg = configText(o);
+  const cfg = configText(o, have.files[CONFIG]);
   const configChanged = have.files[CONFIG] !== cfg;
   file(CONFIG, 0o600, USER, cfg);
   for (const [repo, path, write] of [[o.ledgerRepo, KEYS.ledger, true], [o.charterRepo, KEYS.charter, false]] as const) {
@@ -357,7 +366,7 @@ export function installSteps(o: InstallOptions, have: Have): Step[] {
   }
 
   const cpPlist = job(CP, [have.node, `${CURRENT}/packages/control-plane/src/main.ts`, CONFIG], have.node, LOGS.cp, { RunAtLoad: true, KeepAlive: true });
-  const cfPlist = job(CF, [have.cloudflared, 'tunnel', '--metrics', 'localhost:20241', 'run', '--token-file', TOKEN_FILE], have.node, LOGS.cf,
+  const cfPlist = job(CF, [have.cloudflared, 'tunnel', '--metrics', METRICS_ADDRESS, 'run', '--token-file', TOKEN_FILE], have.node, LOGS.cf,
     { RunAtLoad: false, KeepAlive: { PathState: { [TOKEN_FILE]: true } } });
   const cpLoaded = have.loaded.includes(CP);
   const cpPlistNew = have.files[plistFile(CP)] !== cpPlist;
