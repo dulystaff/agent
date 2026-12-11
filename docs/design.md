@@ -182,7 +182,7 @@ Outside, there is one identity: Otto on GitHub ([below](#its-identity-on-github)
 
 ## Its identity on GitHub
 
-Otto works on GitHub in one of two ways, and setup asks which one you want. Neither is the default. Both are planned to be built and tested, and the trade-offs sit side by side:
+Otto works on GitHub in one of two ways. Path A, a GitHub App, is the default: setup offers it first. Path B, a machine user account, stays as the other choice. Both are planned to be built and tested, and the trade-offs sit side by side:
 
 | | Path A: a GitHub App | Path B: a machine user account |
 |---|---|---|
