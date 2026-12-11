@@ -333,6 +333,66 @@ test('a view carries the receipt fields of the contract, and not the body data',
   });
 });
 
+// ---- reported entries: what the owner's Mac reports
+
+const reported = (o: Over = {}) => entry({ kind: 'reported', status: 'done', undo: 'Revert: open a revert of PR #43', agent: null, decidedBy: 'owner',
+  reported: { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' }, ...o });
+
+test('a reported entry is never undoable, even when its undo line starts with Revert:', () => {
+  const { ledger } = setup();
+  assert.equal(ledger.toView(ledger.get(ledger.append(reported()))!).undoable, false);
+});
+
+test('a reported entry carries its device and session to the view; every other entry has null', () => {
+  const { ledger } = setup();
+  assert.deepEqual(ledger.toView(ledger.get(ledger.append(reported()))!).reported, { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' });
+  assert.equal(ledger.toView(ledger.get(ledger.append(entry()))!).reported, null);
+});
+
+test('only the kind decides: a reported field on any other kind shows as null, and a reported entry without one shows null', () => {
+  const { ledger } = setup();
+  const stray = { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' };
+  assert.equal(ledger.toView(ledger.get(ledger.append(entry({ reported: stray })))!).reported, null);
+  const bare = reported(); delete bare.body.reported; // canonical JSON refuses undefined, so the field is removed, not set to it
+  assert.equal(ledger.toView(ledger.get(ledger.append(bare))!).reported, null);
+});
+
+test('source=reported lists only reported entries; source=agent and agent=none leave them out', () => {
+  const { ledger } = setup();
+  const a = ledger.append(entry({ agent: null })); const r = ledger.append(reported());
+  assert.deepEqual(ledger.page({ source: 'reported' }).map((x) => x.seq), [r]);
+  assert.deepEqual(ledger.page({ source: 'agent' }).map((x) => x.seq), [a]);
+  assert.deepEqual(ledger.page({ agent: 'none' }).map((x) => x.seq), [a]);
+});
+
+test('the source filter combines with the other filters and the cursor', () => {
+  const { ledger } = setup();
+  const r1 = ledger.append(reported({ repo: 'alex/site' })); const a = ledger.append(entry({ repo: 'alex/site', agent: 'coder' }));
+  const r2 = ledger.append(reported({ repo: 'alex/shop' })); const r3 = ledger.append(reported({ repo: 'alex/site' }));
+  assert.deepEqual(ledger.page({ source: 'reported', repo: 'alex/site' }).map((x) => x.seq), [r3, r1]);
+  assert.deepEqual(ledger.page({ source: 'reported', before: r3 }).map((x) => x.seq), [r2, r1]);
+  assert.deepEqual(ledger.page({ source: 'agent', agent: 'coder' }).map((x) => x.seq), [a]);
+  assert.deepEqual(ledger.page({ source: 'reported', agent: 'coder' }).map((x) => x.seq), []); // a reported entry has no agent
+});
+
+test('reported entries chain like any other, and the whole chain verifies', () => {
+  const { db, ledger } = setup();
+  ledger.append(entry()); const r = ledger.append(reported()); ledger.append(entry());
+  assert.deepEqual(ledger.verify(), { ok: true });
+  allowEdits(db); // the device and session are inside the hash: a swapped device breaks the chain at that entry
+  db.prepare('UPDATE receipts SET body = ? WHERE seq = ?').run(ledger.get(r)!.body.replace("Alex's Mac", "Sam's Mac"), r);
+  assert.deepEqual(ledger.verify(), { ok: false, seq: r });
+});
+
+test('the schema has the own_sessions and reported_ids tables, and a reported id points at its receipt', () => {
+  const { db } = setup();
+  const cols = (t: string) => db.prepare(`pragma table_info(${t})`).all().map((c) => [c['name'], c['type'], c['notnull'], c['pk']]);
+  assert.deepEqual(cols('own_sessions'), [['id', 'TEXT', 0, 1], ['device', 'TEXT', 1, 0], ['folder', 'TEXT', 1, 0], ['repo', 'TEXT', 0, 0],
+    ['started_at', 'TEXT', 1, 0], ['last_at', 'TEXT', 1, 0], ['state', 'TEXT', 1, 0], ['subagents', 'TEXT', 1, 0]]);
+  assert.deepEqual(cols('reported_ids'), [['id', 'TEXT', 0, 1], ['seq', 'INTEGER', 1, 0]]);
+  assert.deepEqual(db.prepare('pragma foreign_key_list(reported_ids)').all().map((f) => [f['table'], f['from']]), [['receipts', 'seq']]);
+});
+
 // ---- the stream
 
 test('append publishes a receipt event', () => {

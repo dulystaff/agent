@@ -500,6 +500,24 @@ test('the ledger route passes its filters and cursor', async () => {
     assert.deepEqual(pick(await call('GET', `/api/ledger?${bad}`, { session: cookie })), { status: 400, error: 'bad_request' }, bad);
 });
 
+test('the ledger route passes source, and refuses any other value with 400', async () => {
+  const agent = entry('The agent merged', { agent: 'coder' });
+  const plain = entry('A system line');
+  const mac = ledger.append({ task: null, kind: 'reported', status: 'done', settles: null,
+    body: body('Merged PR #43', { decidedBy: 'owner', undo: 'Revert: open a revert of PR #43', reported: { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' } }) });
+  const page = async (qs: string) => (await call('GET', `/api/ledger?${qs}`, { session: cookie })).json as LedgerPage;
+  const reportedPage = await page('source=reported');
+  assert.deepEqual(reportedPage.receipts.map((r) => [r.seq, r.undoable, r.reported]), [[mac, false, { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' }]]);
+  const seqs = async (qs: string) => (await page(qs)).receipts.map((r) => r.seq); // the ledger may hold earlier entries: check who is in and who is out
+  const whole = await seqs('');
+  assert.deepEqual(await seqs('source=agent'), whole.filter((s) => s !== mac));
+  assert.ok((await seqs('source=agent')).includes(agent) && (await seqs('source=agent')).includes(plain));
+  assert.ok(whole.includes(mac) && !(await seqs('agent=none')).includes(mac), 'agent=none does not list the Mac');
+  assert.ok((await seqs('agent=none')).includes(plain) && !(await seqs('agent=none')).includes(agent));
+  for (const bad of ['source=mac', 'source=', 'source=Reported'])
+    assert.deepEqual(pick(await call('GET', `/api/ledger?${bad}`, { session: cookie })), { status: 400, error: 'bad_request' }, bad);
+});
+
 // ---- cards and Face ID
 
 test('an answer with a stale nonce gets 409', async () => {

@@ -138,7 +138,7 @@ function ledgerPage(d: SiteDeps, q: URLSearchParams): LedgerPage {
     return (v ?? undefined) as T | undefined;
   };
   const query: LedgerQuery = { before: whole('before', Number.MAX_SAFE_INTEGER), limit: whole('limit', LEDGER_PAGE_MAX), repo: q.get('repo') ?? undefined,
-    agent: oneOf('agent', AGENTS), decidedBy: oneOf('decidedBy', DECIDED_BY) };
+    agent: oneOf('agent', AGENTS), decidedBy: oneOf('decidedBy', DECIDED_BY), source: oneOf('source', ['agent', 'reported'] as const) };
   const rows = d.ledger.page(query);
   const last = rows.at(-1);
   const more = last !== undefined && d.ledger.page({ ...query, before: last.seq, limit: 1 }).length > 0;
