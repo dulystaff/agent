@@ -1,8 +1,8 @@
-import type { Agent, AgentState, PlanStepName, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
+import type { Agent, AgentState, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
   TaskSummary, TaskType } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
-import { CAP_QUESTION_DEADLINE_MS, LOGIN_WARN_MS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, TASK_TITLE_MAX,
+import { CAP_QUESTION_DEADLINE_MS, LOGIN_WARN_MS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX,
   TOOL_NAME_MAX, UI_CHECK_FILES_MAX } from './constants.ts';
 import type { Control } from './control.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
@@ -14,10 +14,6 @@ import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, Effect
 import { buildPrompt, quote, type Answer } from './prompt.ts';
 import { matches, pathTooLong } from './repo-file.ts';
 import { cutBytes, parseReport, type ChangeReport, type DirectionsReport, type PlanReport, type Question, type Report } from './reports.ts';
-
-// Code fixes the steps of each task type; a plan's text cannot add or skip one. pr, ci, merge and watch are the merge gate's.
-const FROM_CODER: PlanStepName[] = ['coder', 'code_checks', 'verifier_1', 'verifier_2', 'designer_review', 'pr', 'ci', 'merge', 'watch'];
-export const STEPS: Record<TaskType, PlanStepName[]> = { change: ['plan', ...FROM_CODER], new_design: ['plan', 'designer_directions', ...FROM_CODER], revert: ['ci', 'merge'] };
 
 export interface QueueSettings { maxSessions: number; attempts: number; ciReruns: number; weeklyShare: number; budget(step: StepName): { maxPlanShare: number; maxMinutes: number } }
 export interface NewTask { repo: string; source: TaskSource; mode: TaskMode; text: string; type?: TaskType; issue?: number; issueAuthor?: number; requestId?: string; pr?: number; revertsMerge?: number }

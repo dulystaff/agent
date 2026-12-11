@@ -1,17 +1,17 @@
 // Policy: do, ask or never for every effect (docs/design.md, "Autonomy and approvals"). Pure: no I/O, no clock and no randomness, so the
 // facts passed in are the whole input. Every ask is an approval, and every approval is Face ID (PROOF in decisions.ts). An action the
-// policy does not know asks; an error denies. The Charter can only make a row stricter, never looser.
-import type { PlanView, Sha, TaskType } from '@dulystaff/contract';
+// policy does not know asks; a malformed one, or an error, denies. The Charter can only make a row stricter, never looser.
+import type { PlanStepName, PlanView, Sha, TaskType } from '@dulystaff/contract';
 import type { AgentHeader, Charter, Level, Rules } from './charter.ts';
+import { BASE_BRANCH, STEPS } from './constants.ts';
 import type { Effect, MergeFacts } from './ports.ts';
-import { STEPS } from './queue.ts';
 import type { Classification, RiskField } from './repo-file.ts';
 
 export type { Level } from './charter.ts';
 export interface PolicyFacts {
   charter: Charter; repoMode: 'do' | 'ask'; ledgerRepo: string; merge?: MergeFacts;
-  task: { repo: string; issue: number | null; pr: number | null; head: Sha | null } | null; // the task the effect is for, if any
-  ownMerge?: boolean; // for a revert: the PR it names is a merge the agent made
+  task: { repo: string; issue: number | null; pr: number | null; head: Sha | null; branch: string | null } | null; // the task the effect is for, if any
+  ownMerge?: { repo: string; pr: number }; // for a revert: the merge the agent made that it names
 }
 export interface PolicyAnswer { level: Level; rule: string; nearest: string | null }
 
@@ -19,16 +19,33 @@ const ORDER: readonly Level[] = ['do', 'ask', 'never'];
 const rank = (l: Level): number => { const i = ORDER.indexOf(l); if (i < 0) throw new Error(`${String(l)} is not a level`); return i; };
 export const stricter = (a: Level, b: Level): Level => ORDER[Math.max(rank(a), rank(b))]!;
 
-// refs/heads/agent/ and then names of letters, digits, _ and -, joined by single dots or slashes: no .., no empty name, no refspec.
-const AGENT_REF = /^refs\/heads\/agent\/[\w-]+(?:[./][\w-]+)*$/;
+// The fields of each effect and their types. An effect that misses one, or holds the wrong type, is never. Every binding below compares
+// with === against a field checked here, so a fact of another type (a PR number as text, a head that is no SHA) never matches.
+type Field = 'text' | 'number' | 'sha' | 'boolean';
+const SHAPE: Record<Effect['kind'], Record<string, Field>> = {
+  open_issue: { repo: 'text', title: 'text', body: 'text' }, comment: { repo: 'text', issue: 'number', body: 'text' }, close_issue: { repo: 'text', issue: 'number' },
+  open_pr: { repo: 'text', branch: 'text', base: 'text', title: 'text', body: 'text' }, update_pr: { repo: 'text', pr: 'number', body: 'text' },
+  check_run: { repo: 'text', head: 'sha', name: 'text', conclusion: 'text', summary: 'text' }, update_branch: { repo: 'text', pr: 'number', expectedHead: 'sha' },
+  merge: { repo: 'text', pr: 'number', sha: 'sha' }, revert: { repo: 'text', pr: 'number' }, push_branch: { repo: 'text', ref: 'text', force: 'boolean' },
+};
+const FITS: Record<Field, (v: unknown) => boolean> = {
+  text: (v) => typeof v === 'string', number: (v) => Number.isSafeInteger(v) && (v as number) > 0,
+  sha: (v) => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v), boolean: (v) => typeof v === 'boolean',
+};
+// Effects that change a repo's code. In the ledger repo they are never: the agent never edits its ledger (security.md, "What it never does").
+const CHANGES_CODE = new Set<Effect['kind']>(['push_branch', 'open_pr', 'update_pr', 'update_branch', 'merge', 'revert']);
+// An agent branch: agent/ and then names of letters, digits, _ and -, joined by single dots or slashes, and no name that ends in .lock,
+// which git refuses. So no .., no empty name, no @{, no refspec and no letter outside ASCII.
+const agentBranch = (b: unknown): b is string => typeof b === 'string' && /^agent\/[\w-]+(?:[./][\w-]+)*$/.test(b) && !/\.lock(?:\/|$)/.test(b);
 const FIX = 'fix the failing signal; the gate looks again';
-const UNKNOWN: PolicyAnswer = { level: 'ask', rule: 'The policy does not know this action', nearest: null };
+const unknown = (): PolicyAnswer => ({ level: 'ask', rule: 'The policy does not know this action', nearest: null });
 const done = (rule: string): PolicyAnswer => ({ level: 'do', rule, nearest: null });
 const never = (rule: string, nearest: string): PolicyAnswer => ({ level: 'never', rule, nearest });
 
 // The merge row for evidence that passes: the stricter of every rule that applies, and the rules that made it ask. A fact that is not
 // exactly false or do counts as asking. The irreversible set asks whatever it holds: it is checked for being empty, never for its kinds.
-function mergeLevel(m: MergeFacts, repoMode: 'do' | 'ask', firstMerge: Level): { level: Level; why: string[] } {
+type MergeRules = Pick<MergeFacts, 'irreversible' | 'testsWeakened' | 'firstMerge' | 'askingAfterRevert' | 'mergeMode' | 'cleanRevert'>;
+function mergeLevel(m: MergeRules, repoMode: Level, firstMerge: Level): { level: Level; why: string[] } {
   const rows: [Level, string][] = [];
   const add = (on: boolean, level: Level, why: string) => { if (on) rows.push([level, why]); };
   if (m.cleanRevert !== true) { // a clean revert with passing CI merges at once (design: "Merge on evidence"); it removes the tests its PR added
@@ -40,12 +57,19 @@ function mergeLevel(m: MergeFacts, repoMode: 'do' | 'ask', firstMerge: Level): {
   add(m.irreversible.length > 0, 'ask', `a PR that touches the irreversible set asks: ${m.irreversible.join(', ')}`);
   return { level: rows.reduce<Level>((l, [r]) => stricter(l, r), 'do'), why: rows.map(([, w]) => w) };
 }
+// The repo's merge mode: the stricter of the mode passed in and the repo's file in the Charter. A repo with no file there asks.
+const repoMode = (c: Charter, repo: string, mode: 'do' | 'ask'): Level => stricter(mode, c.repos.get(repo)?.merge ?? 'ask');
 
 export function decide(e: Effect, f: PolicyFacts): PolicyAnswer {
   try {
     const auto = f.charter.rules.autonomy; // read first: without a Charter every effect is never
+    if (typeof e !== 'object' || e === null) return never('Rule: an action must be well formed', 'send the action again with every field set');
+    if (!Object.hasOwn(SHAPE, e.kind)) return unknown();
+    if (!Object.entries(SHAPE[e.kind]).every(([k, type]) => FITS[type]((e as unknown as Record<string, unknown>)[k])))
+      return never(`Rule: a ${e.kind} must have every field, each of the right type`, 'send the action again with every field set');
+    if (e.repo === f.ledgerRepo && CHANGES_CODE.has(e.kind)) return never('Rule: never change the ledger repo', 'open an issue in the ledger repo');
     const t = f.task !== null && f.task.repo === e.repo ? f.task : null; // the task, when the effect is in its repo
-    const ledger = e.repo === f.ledgerRepo;
+    const own = t !== null && agentBranch(t.branch) ? t.branch : null; // the task's own branch, when it is an agent/ branch
     const charter = (key: keyof Rules['autonomy']): PolicyAnswer => {
       const level = stricter(auto[key], 'do');
       return { level, rule: `Rule: ${key} is ${level} in rules.yaml`, nearest: level === 'never' ? 'do it yourself on GitHub' : null };
@@ -53,30 +77,33 @@ export function decide(e: Effect, f: PolicyFacts): PolicyAnswer {
     switch (e.kind) {
       case 'push_branch':
         if (e.force !== false) return never('Rule: never force-push', 'push a new commit without force');
-        if (!AGENT_REF.test(e.ref)) return never('Rule: push only to agent/ branches', 'push to an agent/ branch and open a PR');
-        return t ? charter('commit_in_own_worktree') : UNKNOWN;
-      case 'open_pr': return t && t.pr === null && AGENT_REF.test(`refs/heads/${e.branch}`) ? charter('commit_in_own_worktree') : UNKNOWN;
-      case 'update_pr': return t && e.pr === t.pr ? charter('commit_in_own_worktree') : UNKNOWN;
+        if (own === null || e.ref !== `refs/heads/${own}`) return never('Rule: push only to the task\'s own agent/ branch', 'push to the task\'s own branch');
+        return charter('commit_in_own_worktree');
+      case 'open_pr':
+        if (e.base !== BASE_BRANCH) return never(`Rule: a PR goes only into ${BASE_BRANCH}`, `open the PR into ${BASE_BRANCH}`);
+        if (own === null || e.branch !== own) return never('Rule: a PR comes only from the task\'s own agent/ branch', 'open the PR from the task\'s own branch');
+        return t?.pr === null ? charter('commit_in_own_worktree') : unknown();
+      case 'update_pr': return t && e.pr === t.pr ? charter('commit_in_own_worktree') : unknown();
       case 'open_issue':
-        if (ledger) return done('Rule: issues in your ledger repo');
-        return t && t.issue === null ? done('Rule: an issue for your site task when its work starts') : UNKNOWN;
+        if (e.repo === f.ledgerRepo) return done('Rule: issues in your ledger repo');
+        return t?.issue === null ? done('Rule: an issue for your site task when its work starts') : unknown();
       case 'comment':
-        if (ledger) return done('Rule: issues in your ledger repo');
-        return t && e.issue === t.pr ? charter('comment_on_own_prs') : t && e.issue === t.issue ? charter('comment_on_issues_you_labelled') : UNKNOWN;
-      case 'close_issue': return ledger ? done('Rule: issues in your ledger repo') : UNKNOWN;
-      case 'check_run': return t && e.head === t.head ? done('Rule: a check run on the task\'s own head') : UNKNOWN;
-      case 'update_branch': return t && e.pr === t.pr ? done('Rule: bring the task\'s own PR up to date with its base') : UNKNOWN;
-      case 'revert': return f.ownMerge === true ? done('Rule: a revert of its own merge') : UNKNOWN;
+        if (e.repo === f.ledgerRepo) return done('Rule: issues in your ledger repo');
+        return t && e.issue === t.pr ? charter('comment_on_own_prs') : t && e.issue === t.issue ? charter('comment_on_issues_you_labelled') : unknown();
+      case 'close_issue': return e.repo === f.ledgerRepo ? done('Rule: issues in your ledger repo') : unknown();
+      case 'check_run': return t && e.head === t.head ? done('Rule: a check run on the task\'s own head') : unknown();
+      case 'update_branch': return t && e.pr === t.pr ? done('Rule: bring the task\'s own PR up to date with its base') : unknown();
+      case 'revert': return f.ownMerge?.repo === e.repo && f.ownMerge.pr === e.pr ? done('Rule: a revert of its own merge') : unknown();
       case 'merge': {
         const m = f.merge;
-        const notPassing = m === undefined ? ['no evidence'] : !t || e.pr !== t.pr || e.sha !== t.head ? ['the evidence is for another PR or head']
-          : m.evidencePass === true ? [] : m.failing.length > 0 ? m.failing : ['the evidence pack'];
-        if (notPassing.length > 0 || m === undefined) return never(`Rule: merge on evidence. Not passing: ${notPassing.join(', ')}`, FIX);
-        const { level, why } = mergeLevel(m, f.repoMode, auto.first_merge_in_a_repo);
-        const rule = why.length > 0 ? why.join('; ') : m.cleanRevert ? 'a clean revert with passing CI merges at once' : 'merge on evidence';
+        const notPassing = m === undefined ? ['no evidence'] : !t || e.pr !== t.pr || e.sha !== t.head || m.head !== e.sha ? ['the evidence is for another PR or head']
+          : m.failing.length > 0 ? m.failing : m.evidencePass === true ? [] : ['the evidence pack']; // any failing signal wins over evidencePass
+        if (m === undefined || notPassing.length > 0) return never(`Rule: merge on evidence. Not passing: ${notPassing.join(', ')}`, FIX);
+        const { level, why } = mergeLevel(m, repoMode(f.charter, e.repo, f.repoMode), auto.first_merge_in_a_repo);
+        const rule = why.length > 0 ? why.join('; ') : m.cleanRevert === true ? 'a clean revert with passing CI merges at once' : 'merge on evidence';
         return { level, rule: `Rule: ${rule}`, nearest: level === 'never' ? 'merge it yourself on GitHub' : null };
       }
-      default: return UNKNOWN;
+      default: return unknown();
     }
   } catch (err) {
     return never(`Policy error: ${err instanceof Error ? err.message : String(err)}`, 'try again once the error is fixed');
@@ -91,14 +118,17 @@ export function irreversibleFor(c: Classification, rules: Rules): string[] {
   return [...new Set<string>([...c.irreversible, ...added])];
 }
 
-// Before the diff there is no kind, so the steps are every step of the task type (queue.ts). Each can be undone: up to the PR the work
-// is on the agent's own branch, a merge has its revert, and CI and the watch change nothing themselves. A step needs you when its level
-// is ask, or when it waits for your answer (the designer's directions).
-export function planView(type: TaskType, f: { mergeMode: 'do' | 'ask'; firstMerge: boolean; askingAfterRevert: boolean; budgets: AgentHeader['budget'][] }):
-  Pick<PlanView, 'steps' | 'firstNeedsYou' | 'costEstimate'> {
-  const merge = mergeLevel({ evidencePass: true, failing: [], irreversible: [], testsWeakened: false, firstMerge: f.firstMerge, askingAfterRevert: f.askingAfterRevert,
-    mergeMode: f.mergeMode, cleanRevert: type === 'revert' }, f.mergeMode, 'ask').level;
-  const steps = STEPS[type].map((name) => ({ name, undoable: true, needsYou: name === 'designer_directions' || (name === 'merge' && merge !== 'do') }));
+// Before the diff there is no kind, so the steps are every step of the task type (STEPS). Each can be undone: up to the PR the work is
+// on the agent's own branch, a merge has its revert, and CI and the watch change nothing themselves. A step needs you when its level is
+// not do, or when it waits for your answer (the designer's directions). The plan's own outward step is posting the plan on the issue.
+export function planView(type: TaskType, f: { charter: Charter; repo: string; mergeMode: 'do' | 'ask'; firstMerge: boolean; askingAfterRevert: boolean;
+  budgets: AgentHeader['budget'][] }): Pick<PlanView, 'steps' | 'firstNeedsYou' | 'costEstimate'> {
+  const auto = f.charter.rules.autonomy;
+  const merge = mergeLevel({ irreversible: [], testsWeakened: false, firstMerge: f.firstMerge, askingAfterRevert: f.askingAfterRevert, mergeMode: f.mergeMode,
+    cleanRevert: type === 'revert' }, repoMode(f.charter, f.repo, f.mergeMode), auto.first_merge_in_a_repo).level;
+  const level: Partial<Record<PlanStepName, Level>> = { plan: stricter(auto.comment_on_issues_you_labelled, 'do'), designer_directions: 'ask',
+    pr: stricter(auto.commit_in_own_worktree, 'do'), merge };
+  const steps = STEPS[type].map((name) => ({ name, undoable: true, needsYou: (level[name] ?? 'do') !== 'do' }));
   const share = f.budgets.reduce((s, b) => s + b.maxPlanShare, 0);
   return { steps, firstNeedsYou: steps.find((s) => s.needsYou)?.name ?? null,
     costEstimate: f.budgets.length > 0 ? `up to ${Math.max(1, Math.round(share * 100))}% of plan week` : null };
