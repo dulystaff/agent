@@ -16,6 +16,8 @@ import type { Notices } from './notices.ts';
 import type { Clock } from './ports.ts';
 
 const FILE = 'ledger.jsonl';
+// The ledger_broken notice, key 'chain'. Main raises the same one when the chain fails at start, so there is never a second.
+export const LEDGER_BROKEN = (seq: number): string => `The ledger on this machine no longer verifies, from entry ${seq}.`;
 type Bad = { seq: number; why: string };
 export type CopyCheck = { ok: true } | { ok: false; seq: number; why: string };
 export interface LedgerCopy {
@@ -102,7 +104,7 @@ export function createLedgerCopy(deps: { ledger: Ledger; repo: LedgerRepo; notic
       notices.clear('ledger_copy_differs', 'copy');
       const v = ledger.verify();
       if (!v.ok) {
-        notices.raise('ledger_broken', 'chain', `The ledger on this machine no longer verifies, from entry ${v.seq}.`);
+        notices.raise('ledger_broken', 'chain', LEDGER_BROKEN(v.seq));
         return { ok: false, seq: v.seq, why: 'the chain does not verify' };
       }
       notices.clear('ledger_broken', 'chain');

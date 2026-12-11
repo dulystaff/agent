@@ -1,0 +1,569 @@
+import { after, afterEach, before, beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { connect } from 'node:net';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import type { Sha, StepName } from '@dulystaff/contract';
+import { admin } from '../src/admin.ts';
+import { createBus } from '../src/bus.ts';
+import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_MS, REPOS_REFRESH_MS,
+  SETTLE_SINCE_SLACK_MS } from '../src/constants.ts';
+import { dbFile, openDb, setState, type Db } from '../src/db.ts';
+import { createDecisions } from '../src/decisions.ts';
+import { git } from '../src/git.ts';
+import { createLedger, type Entry } from '../src/ledger.ts';
+import { start, type StartOptions } from '../src/main.ts';
+import { newSetupLink } from '../src/passkeys.ts';
+import type { BranchPublisher } from '../src/ports.ts';
+import { accessSigner, type AccessSigner } from './helpers/access.ts';
+import { ORIGIN, RP_ID, softAuthenticator, tokenOf, type SoftAuthenticator } from './helpers/authenticator.ts';
+import { fakeClock, type FakeClock } from './helpers/clock.ts';
+import { ALEX_EMAIL } from './helpers/config.ts';
+import { insertTask } from './helpers/db.ts';
+import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
+import { fakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
+import { bareRemote, charterRemote, sshKeyPair } from './helpers/git-fixtures.ts';
+import { tempDir } from './helpers/tmp.ts';
+
+const R = 'alex/site';
+const LEDGER = 'alex/otto-ledger';
+const ALEX = 1001; // Alex's GitHub account ID
+const sha = (s: string) => createHash('sha1').update(s).digest('hex') as Sha;
+const H1 = sha('the coder\'s commit');
+const REPO_FILE = 'test: npm test\npaths:\n  tests: ["test/**"]\n  docs: ["docs/**"]\n  ui: ["web/**"]\n  manifests: ["package.json"]\n  lockfiles: ["package-lock.json"]\n  migrations: ["migrations/**"]\n  auth: ["src/auth/**"]\n';
+const planReport = () => ({ kind: 'plan', title: 'Fix the footer', approach: 'Change the footer link.', acceptance: ['The footer links to /about.'], refactor: false, questions: [] });
+const changeReport = () => ({ kind: 'change', summary: 'Changed the footer link.', testing: 'A new test checks the link.', owed: [], questions: [] });
+const pass = () => ({ kind: 'verdict', verdict: 'pass', checked: ['src/footer.ts'], findings: [] });
+const MAIN_TS = fileURLToPath(new URL('../src/main.ts', import.meta.url));
+
+const keyDir = tempDir('keys');
+const alexKey = sshKeyPair(keyDir); // once: the Charter is signed with it in every test
+
+// Timers the test fires by hand: each `every` is kept by its interval, and fire(ms) runs those of that interval in order, awaiting each.
+interface Scheduler { every(ms: number, fn: () => Promise<void>): () => void; fire(ms: number): Promise<void>; readonly size: number }
+function scheduler(): Scheduler {
+  const timers = new Set<{ ms: number; fn: () => Promise<void> }>();
+  return {
+    every(ms, fn) { const t = { ms, fn }; timers.add(t); return () => { timers.delete(t); }; },
+    async fire(ms) { for (const t of [...timers]) if (t.ms === ms && timers.has(t)) await t.fn(); },
+    get size() { return timers.size; },
+  };
+}
+
+let signer: AccessSigner;
+before(async () => { signer = await accessSigner(); });
+after(async () => { await signer.close(); });
+
+let fake: FakeGitHub, clock: FakeClock, sched: Scheduler, runner: FakeRunner, auth: SoftAuthenticator;
+let dir: string, cfgFile: string, cfg: Record<string, unknown> & { stateDir: string; siteSocket: string; siteDist: string };
+let tokenFile: string, ledgerRemote: { dir: string; url: string }, charterUrl: { dir: string };
+let exits: number[], cookie: string, cp: { server: http.Server; stop(): Promise<void> } | null;
+
+// The runner link's push: GitHub's branch moves to the commit the coder made.
+const publisher: BranchPublisher = { async publish(_taskId, branch) { fake.state.repos[R]!.branches[branch] = { sha: H1 }; return { head: H1 }; } };
+
+beforeEach(async () => {
+  clock = fakeClock(); sched = scheduler(); runner = fakeRunner(); exits = []; cookie = ''; cp = null;
+  auth = softAuthenticator({ origin: ORIGIN, rpId: RP_ID });
+  fake = await startFakeGitHub({ clock });
+  fake.addRepo(R, { installation: 7, requiredChecks: [{ context: 'test' }] });
+  fake.addRepo(LEDGER, { private: true }); // where the alert issues go
+  // Every commit has the repo file and an empty tree; the coder's commit changes one file against main.
+  fake.route('GET', '/repos/:o/:r/contents/*path', (req) => ({ status: 200,
+    body: { type: 'file', path: req.params['path'], encoding: 'base64', content: Buffer.from(REPO_FILE).toString('base64') } }));
+  fake.route('GET', '/repos/:o/:r/git/trees/:sha', (req) => ({ status: 200, body: { sha: req.params['sha'], truncated: false, tree: [] } }));
+  fake.route('GET', '/repos/:o/:r/compare/*basehead', (req) => {
+    const [base, head] = req.params['basehead']!.split('...') as [string, string];
+    return head !== H1 ? { status: 404, body: { message: 'Not Found' } } : { status: 200, body: { status: 'ahead', ahead_by: 1, behind_by: 0, total_commits: 1,
+      merge_base_commit: { sha: base }, commits: [{ sha: H1 }], files: [{ filename: 'src/footer.ts', status: 'modified' }] } };
+  });
+
+  dir = tempDir('main');
+  const stateDir = join(dir, 'state');
+  const secret = (name: string, text: string) => { const p = join(dir, name); writeFileSync(p, text); chmodSync(p, 0o600); return p; };
+  tokenFile = secret('alex.token', `${fake.ottoToken('alex')}\n`);
+  const charter = await charterRemote(alexKey.file);
+  charterUrl = charter;
+  ledgerRemote = await bareRemote();
+  const siteDist = join(dir, 'site-dist');
+  mkdirSync(siteDist, { mode: 0o755 });
+  writeFileSync(join(siteDist, 'index.html'), '<!doctype html><title>Otto</title>');
+  cfg = {
+    stateDir, siteSocket: join(stateDir, 'site', 'site.sock'), siteDist, origin: ORIGIN, agentName: 'Otto', ownerName: 'Alex',
+    access: { teamDomain: signer.teamDomain, aud: signer.aud },
+    github: { apiUrl: fake.url, account: 'otto-agent', tokens: [{ owner: 'alex', kind: 'classic', file: tokenFile }], app: { appId: fake.appId, privateKeyFile: fake.appKeyFile } },
+    ledgerRepo: { fullName: LEDGER, url: ledgerRemote.url, deployKeyFile: secret('ledger.key', 'not used: the remote is a file URL\n') },
+    charterRepo: { url: charter.url, deployKeyFile: secret('charter.key', 'not used: the remote is a file URL\n'), branch: 'main' },
+    knownHostsFile: secret('known_hosts', 'not used: the remotes are file URLs\n'),
+    cloudflaredMetrics: 'http://localhost:9/metrics', // nothing listens there: the tunnel's state is unknown
+  };
+  cfgFile = join(dir, 'config.json');
+  writeFileSync(cfgFile, JSON.stringify(cfg));
+  await admin(['init', '--config', cfgFile, '--owner-github-id', String(ALEX), '--owner-access-email', ALEX_EMAIL, '--owner-name', 'Alex',
+    '--signing-key', `${alexKey.file}.pub`, '--trusted-charter', charter.head]);
+});
+afterEach(async () => {
+  await cp?.stop();
+  await fake.close();
+});
+
+const launch = async (o: StartOptions = {}) => {
+  cp = await start(cfgFile, { runner, publisher, clock, fetch: signer.fetch, every: sched.every, exit: (code) => { exits.push(code); }, ...o });
+  return cp;
+};
+const poll = () => sched.fire(POLL_MS);
+const tick = () => sched.fire(ACTIVE_TICK_MS);
+const flushCopy = () => sched.fire(LEDGER_PUSH_DEBOUNCE_MS);
+
+// ---- reading what happened
+
+// A second connection to the control plane's database, as another process would open it.
+function peek<T>(fn: (db: Db) => T): T {
+  const db = openDb(dbFile(cfg.stateDir));
+  try { return fn(db); } finally { db.close(); }
+}
+const unsettled = () => peek((db) => createLedger(db, createBus(), clock).unsettled().length);
+const allSeqs = () => peek((db) => db.prepare('SELECT seq FROM receipts ORDER BY seq').all().map((r) => Number(r['seq'])));
+const ledgerVerify = () => peek((db) => createLedger(db, createBus(), clock).verify());
+const remoteFile = async (ref: string, path: string) => git(['show', `${ref}:${path}`], { cwd: ledgerRemote.dir }).catch(() => null);
+const remoteSeqs = async () => ((await remoteFile('main', 'ledger.jsonl')) ?? '').split('\n').filter(Boolean).map((l) => (JSON.parse(l) as { seq: number }).seq);
+const calls = (method: string, path: RegExp) => fake.calls.filter((c) => c.method === method && path.test(c.path.split('?')[0]!));
+const mergeCalls = () => calls('PUT', /\/pulls\/\d+\/merge$/);
+const alertIssues = () => calls('POST', new RegExp(`^/repos/${LEDGER}/issues$`));
+const lastComment = (repo: string, issue: number) => fake.state.repos[repo]!.comments.filter((c) => c.issue === issue).at(-1)?.body ?? '';
+const started = (step: StepName) => runner.started.filter((s) => s.step === step).at(-1)!.stepId;
+const stepStates = () => peek((db) => db.prepare('SELECT step, state FROM steps ORDER BY id').all().map((r) => `${String(r['step'])}:${String(r['state'])}`));
+const whats = () => peek((db) => db.prepare('SELECT body FROM receipts ORDER BY seq').all().map((r) => (JSON.parse(String(r['body'])) as { what: string }).what));
+// Waits for something a request set going without a timer the test fires (Resume's reconcile). Never longer than `ms`.
+async function until(ok: () => boolean, what: string, ms = 3_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+// ---- the site, over its socket
+
+interface Res { status: number; headers: http.IncomingHttpHeaders; json: any } // eslint-disable-line @typescript-eslint/no-explicit-any
+function api(method: string, path: string, body?: unknown): Promise<Res> {
+  const headers: Record<string, string> = { 'cf-access-jwt-assertion': signer.sign(signer.claims(clock.now(), ALEX_EMAIL)) };
+  if (cookie) headers['cookie'] = cookie;
+  if (method !== 'GET') headers['origin'] = ORIGIN;
+  const data = body === undefined ? undefined : JSON.stringify(body);
+  if (data !== undefined) headers['content-type'] = 'application/json';
+  return new Promise((resolve, reject) => {
+    const req = http.request({ socketPath: cfg.siteSocket, method, path, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c: Buffer) => chunks.push(c));
+      res.on('end', () => {
+        let json: unknown;
+        try { json = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { json = undefined; }
+        resolve({ status: res.statusCode ?? 0, headers: res.headers, json });
+      });
+    });
+    req.on('error', reject);
+    req.end(data);
+  });
+}
+// The first passkey from a setup link, as dulystaff-admin setup-link makes one, then a Face ID sign-in.
+async function signIn(): Promise<void> {
+  const setupToken = tokenOf(peek((db) => newSetupLink(db, ORIGIN, clock)));
+  const options = await api('POST', '/api/passkeys/options', { setupToken });
+  assert.equal(options.status, 200);
+  assert.equal((await api('POST', '/api/passkeys', { name: 'Alex\'s phone', setupToken, response: auth.register(options.json) })).status, 200);
+  const signInOptions = await api('POST', '/api/session/options');
+  const r = await api('POST', '/api/session', { response: auth.sign(signInOptions.json) });
+  assert.equal(r.status, 200);
+  cookie = String(r.headers['set-cookie']![0]).split(';')[0]!;
+}
+async function faceId(id: number): Promise<Res> {
+  const options = await api('POST', `/api/decisions/${id}/challenge`);
+  assert.equal(options.status, 200);
+  return api('POST', `/api/decisions/${id}/approve`, { response: auth.sign(options.json) });
+}
+const today = async () => (await api('GET', '/api/today')).json as { state: { paused: boolean; lockedDown: boolean; pauseReason: string | null; notices: { kind: string; text: string }[] };
+  waiting: { id: number; kind: string; proof: string }[] };
+const noticeKinds = async () => (await today()).state.notices.map((n) => n.kind);
+// The event stream, as the site opens it. Its text so far, for the names of the events it carried.
+function openStream(): Promise<{ text(): string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ socketPath: cfg.siteSocket, method: 'GET', path: '/api/events',
+      headers: { 'cf-access-jwt-assertion': signer.sign(signer.claims(clock.now(), ALEX_EMAIL)), cookie } }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (c: string) => { text += c; });
+      res.on('error', () => {});
+      resolve({ text: () => text });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+const eventNames = (text: string) => new Set([...text.matchAll(/^event: (\w+)$/gm)].map((m) => m[1]));
+
+// ---- seeding the database before a start, as a crash would leave it
+
+function seed(entries: Entry[], more: (db: Db) => void = () => {}): number[] {
+  return peek((db) => { const ledger = createLedger(db, createBus(), clock); more(db); return entries.map((e) => ledger.append(e)); });
+}
+const intended = (effect: object, what: string): Entry => ({ task: null, kind: 'effect', status: 'intended', settles: null, body: { what, whoDecided: 'A rule', decidedBy: 'rule',
+  repo: R, agent: null, evidence: [], cost: null, undo: 'Nothing to undo', model: null, charter: null, base: null, head: null,
+  data: { hash: sha(what), effect, approval: null, decision: null } } });
+// PR #5, merged by Otto at H1, and the intended receipt of that merge with no settling entry: the process stopped before it wrote one.
+function mergedBeforeTheCrash(): void {
+  fake.addPull(R, { number: 5, head: H1, branch: 'agent/task-9' });
+  Object.assign(fake.state.repos[R]!.pulls[5]!, { merged: true, state: 'closed', mergeCommit: sha('merge of 5'), mergedAt: '2026-12-10T13:59:00Z' });
+  seed([intended({ kind: 'merge', repo: R, pr: 5, sha: H1 }, 'Merge PR #5 into main')]);
+}
+// A task whose plan step waits to start.
+const queuedPlan = (db: Db) => {
+  const id = insertTask(db, { repo: R, issue: null, state: 'planning' });
+  db.prepare("INSERT INTO steps (task, step, state, result) VALUES (?, 'plan', 'queued', ?)").run(id, JSON.stringify({ findings: [] }));
+};
+
+// ---- the end to end run
+
+const STREAMED = { timeout: 30_000 }; // a stop that leaves a stream open hangs; this fails it instead
+
+test('end to end: your label becomes a merged PR with receipts and a copy off the machine', STREAMED, async () => {
+  await launch();
+  await signIn();
+  const stream = await openStream();
+  await poll(); // the first poll after setup only marks where the events start
+  fake.addIssue(R, { number: 1, authorId: ALEX, title: 'Fix the footer', body: 'The footer links to /home.' });
+  fake.label(R, 1, ALEX, 'otto');
+  await poll(); await tick();
+  assert.equal(runner.started[0]?.step, 'plan', 'your own label on your own issue plans at once');
+  const taskId = runner.started[0]!.taskId;
+  runner.end(started('plan'), 'done', planReport());
+  await until(() => runner.started.some((s) => s.step === 'coder'), 'the coder to start: a runner message runs a queue tick, with no timer');
+  assert.match(lastComment(R, 1), /Approach:\nChange the footer link\./, 'the plan is on the issue before the work starts');
+  runner.end(started('coder'), 'done', changeReport(), H1); await tick();
+  assert.equal(runner.checks.at(-1)?.head, H1, 'the code checks run on the coder\'s commit');
+  runner.checksEnded(taskId, H1, true); await tick();
+  runner.end(started('verifier_1'), 'done', pass()); runner.end(started('verifier_2'), 'done', pass()); await tick();
+  const pr = fake.state.repos[R]!.pulls[2]!;
+  assert.equal(pr.head, H1, 'the PR is open at the pushed head');
+
+  fake.checkRun(R, H1, 'test', 'success'); await poll();
+  const card = (await today()).waiting[0]!;
+  assert.deepEqual([card.kind, card.proof], ['merge_approval', 'face_id'], 'the first merge in a repo asks');
+  assert.equal(mergeCalls().length, 0, 'nothing merges before you approve');
+  assert.equal((await faceId(card.id)).status, 200);
+  await poll();
+
+  assert.equal(mergeCalls().length, 1);
+  const body = mergeCalls()[0]!.body as Record<string, unknown>;
+  assert.equal(body['sha'], H1);
+  assert.equal(body['merge_method'], 'squash');
+  assert.equal(body['commit_title'], `Merge PR #${pr.number}`);
+  const receipt = /^Merged by the control plane on passing evidence\. Receipt (\d+)\.$/.exec(String(body['commit_message']));
+  assert.ok(receipt, `the fixed commit message, not ${String(body['commit_message'])}`);
+  assert.equal(peek((db) => db.prepare('SELECT status FROM receipts WHERE seq = ?').get(Number(receipt[1]))?.['status']), 'intended', 'it names the merge\'s own receipt');
+  assert.equal(peek((db) => db.prepare('SELECT state FROM tasks WHERE id = ?').get(taskId)?.['state']), 'done');
+  assert.ok(alertIssues().length > 0, 'the card that asked went out as an alert issue in the ledger repo');
+
+  await flushCopy();
+  assert.deepEqual(await remoteSeqs(), allSeqs(), 'every receipt is in the copy off the machine');
+  assert.deepEqual(ledgerVerify(), { ok: true });
+  const names = eventNames(stream.text());
+  for (const name of ['task', 'step', 'decision', 'receipt']) assert.ok(names.has(name), `the site's stream carried ${name} events from the one bus`);
+  await cp!.stop();
+});
+
+// ---- settling unfinished receipts first
+
+test('after a crash, unfinished receipts are settled before any step starts', async () => {
+  mergedBeforeTheCrash();
+  seed([], queuedPlan);
+  let release!: () => void, reached!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  const atRead = new Promise<void>((r) => { reached = r; });
+  // Settling reads PR #5 back from GitHub; the read waits until the test lets it go.
+  fake.route('GET', '/repos/:o/:r/pulls/5', async () => {
+    reached(); await held;
+    return { status: 200, body: { number: 5, merged: true, merge_commit_sha: sha('merge of 5'), head: { sha: H1 }, merged_by: { login: 'otto-agent' } } };
+  });
+  const seen: number[] = [];
+  runner.onStart = () => { seen.push(unsettled()); };
+  const starting = launch();
+  await atRead;
+  await tick(); await tick();
+  assert.deepEqual(runner.started, [], 'no step starts while a receipt is being settled');
+  release();
+  await starting;
+  await tick();
+  assert.equal(runner.started.length, 1);
+  assert.deepEqual(seen, [0], 'the merge was settled before the first step started');
+  assert.equal(peek((db) => db.prepare("SELECT status FROM receipts WHERE settles IS NOT NULL").get()?.['status']), 'done');
+});
+
+test('a receipt GitHub shows nothing of yet does not hold the work, and is settled on a later poll', async () => {
+  fake.addIssue(R, { number: 1, authorId: ALEX, title: 'Fix the footer', body: 'b' });
+  const [seq] = seed([intended({ kind: 'comment', repo: R, issue: 1 }, 'Post the plan on issue #1')], queuedPlan);
+  await launch();
+  await tick();
+  assert.equal(runner.started.length, 1, 'work starts once only receipts that wait for GitHub are left');
+  assert.equal(unsettled(), 1);
+  clock.advance(SETTLE_SINCE_SLACK_MS);
+  await poll();
+  assert.equal(unsettled(), 0, 'settling goes on every poll for as long as the process runs');
+  assert.equal(peek((db) => db.prepare('SELECT status FROM receipts WHERE settles = ?').get(seq!)?.['status']), 'failed');
+});
+
+test('a control plane that starts locked down stays locked down, and settles only after release', async () => {
+  mergedBeforeTheCrash();
+  peek((db) => { setState(db, 'paused', true); setState(db, 'pause_reason', 'owner'); setState(db, 'locked_down', true); });
+  let asked = 0;
+  const status = runner.status;
+  runner.status = () => { asked++; return status(); };
+  fake.calls.length = 0;
+  await launch();
+  await poll(); await tick();
+  assert.deepEqual(fake.calls, [], 'no GitHub call at all while locked down');
+  assert.equal(unsettled(), 1);
+  assert.equal(asked, 0, 'nothing past the wait for release: not even the runner\'s running steps');
+  await signIn();
+  assert.equal((await today()).state.lockedDown, true);
+  const release = await api('POST', '/api/release');
+  assert.equal(release.status, 200);
+  assert.equal((await faceId(release.json.decisionId)).status, 200);
+  assert.deepEqual([(await today()).state.lockedDown, (await today()).state.paused], [false, true], 'release leaves Pause on');
+  assert.deepEqual(fake.calls, []);
+  await poll();
+  assert.equal(unsettled(), 0, 'settled once released, while still paused');
+  assert.ok(calls('GET', /\/pulls\/5$/).length > 0);
+  assert.equal(asked, 1, 'then the runner\'s running steps');
+});
+
+test('locked down with nothing to settle, nothing past the wait for release runs', async () => {
+  peek((db) => { setState(db, 'paused', true); setState(db, 'pause_reason', 'owner'); setState(db, 'locked_down', true); });
+  let asked = 0;
+  const status = runner.status;
+  runner.status = () => { asked++; return status(); };
+  fake.calls.length = 0;
+  await launch();
+  await poll(); await tick();
+  assert.deepEqual([asked, fake.calls.length], [0, 0], 'no repo list, no settling, no running steps asked for');
+});
+
+test('a broken local chain pauses, raises one notice, and starts nothing that writes', async () => {
+  seed([intended({ kind: 'comment', repo: R, issue: 1 }, 'first'), intended({ kind: 'comment', repo: R, issue: 1 }, 'second')]);
+  peek((db) => { db.exec('DROP TRIGGER receipts_no_update'); db.prepare("UPDATE receipts SET body = replace(body, 'first', 'changed') WHERE seq = 1").run(); });
+  fake.calls.length = 0;
+  await launch();
+  await poll(); await tick(); await flushCopy();
+  await signIn();
+  const t = await today();
+  assert.equal(t.state.paused, true);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'ledger_broken').map((n) => n.text), ['The ledger on this machine no longer verifies, from entry 1.']);
+  assert.deepEqual(fake.calls, [], 'no poll, no settling, no write');
+  assert.equal(await remoteFile('main', 'ledger.jsonl'), null, 'the copy off the machine is left as it was');
+  assert.match((await remoteFile('heartbeat', 'heartbeat.json')) ?? '', /"paused": true/, 'the heartbeat still goes out, and says paused');
+});
+
+// ---- Pause, a revoked token and Resume
+
+test('a revoked token pauses with its reason, a new token does not resume, and Resume is a tap', STREAMED, async () => {
+  await launch();
+  await signIn();
+  const stream = await openStream();
+  fake.revokeOtto('alex');
+  await poll(); await poll();
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
+  assert.ok(t.state.notices.some((n) => n.kind === 'token_revoked'));
+  assert.equal(whats().filter((w) => w === 'Paused: Otto\'s GitHub access was revoked').length, 1, 'the pause is made once, however often GitHub refuses');
+  assert.match(stream.text(), /event: state\ndata: [^\n]*"pauseReason":"token_revoked"/, 'the site heard it on the one bus');
+
+  writeFileSync(tokenFile, `${fake.issueOttoToken('alex')}\n`);
+  await poll();
+  assert.equal((await today()).state.paused, true, 'a new token does not resume');
+  assert.ok((await noticeKinds()).includes('token_revoked'), 'and does not clear the notice');
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  assert.equal((await today()).state.paused, false);
+  assert.ok(!(await noticeKinds()).includes('token_revoked'), 'Resume clears it');
+});
+
+test('alerts are reconciled right after Resume, with no timer', async () => {
+  await launch();
+  await signIn();
+  assert.equal((await api('POST', '/api/pause')).status, 200);
+  await poll();
+  const before = alertIssues().length;
+  peek((db) => { db.prepare("INSERT INTO notices (kind, key, text, at) VALUES ('example', 'k', 'Something needs you.', ?)").run(new Date(clock.now()).toISOString()); });
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  await until(() => alertIssues().length > before, 'the alert issue after Resume');
+});
+
+// ---- no runner
+
+test('with no runner, steps wait and a notice says so', async () => {
+  await launch({ runner: undefined });
+  await signIn();
+  assert.deepEqual((await today()).state.notices.filter((n) => n.kind === 'runner_missing').map((n) => n.text), ['The runner is not connected.']);
+  await poll();
+  fake.addIssue(R, { number: 1, authorId: ALEX, title: 'Fix the footer', body: 'b' });
+  fake.label(R, 1, ALEX, 'otto');
+  await poll(); await tick(); await tick();
+  assert.deepEqual(stepStates(), ['plan:queued'], 'the plan waits for a runner');
+});
+
+// ---- stopping
+
+test('stop closes the socket and every timer', async () => {
+  await launch();
+  assert.ok(sched.size > 0);
+  await cp!.stop();
+  await cp!.stop(); // a second stop is a no-op
+  assert.equal(sched.size, 0, 'every timer is cleared');
+  assert.equal(existsSync(cfg.siteSocket), false, 'the socket is gone');
+  await assert.rejects(new Promise((resolve, reject) => { const s = connect(cfg.siteSocket); s.on('connect', resolve); s.on('error', reject); }));
+});
+
+test('stop leaves no open handle: a process that starts and stops the control plane exits by itself', async () => {
+  const script = join(tempDir('child'), 'run.mjs');
+  writeFileSync(script, `import { start } from ${JSON.stringify(MAIN_TS)};\nconst cp = await start(process.argv[2]);\nawait cp.stop();\nprocess.stdout.write('stopped\\n');\n`);
+  const out = await new Promise<{ code: number | null; stdout: string; killed: boolean }>((resolve) => {
+    const child = execFile(process.execPath, [script, cfgFile], { timeout: 30_000 }, (e, stdout) => resolve({ code: child.exitCode, stdout, killed: e?.killed === true }));
+  });
+  assert.deepEqual(out, { code: 0, stdout: 'stopped\n', killed: false }, 'it exited on its own after stop, with nothing left open');
+});
+
+// ---- the database
+
+test('a database that a failed ROLLBACK closed is fatal: the process exits with code 1, so launchd starts it again', async () => {
+  const status = runner.status;
+  runner.status = async () => { throw Object.assign(new Error('Invalid state: the stream is closed'), { code: 'ERR_INVALID_STATE' }); };
+  await launch();
+  assert.deepEqual(exits, [], 'the same code from a closed stream is not the database: logged, and tried again');
+  runner.status = status;
+  await poll(); // the work starts now
+  rmSync(charterUrl.dir, { recursive: true, force: true }); // an ordinary failure: the Charter cannot be fetched
+  await sched.fire(CHARTER_REFRESH_MS); await tick();
+  assert.deepEqual(exits, [], 'an ordinary failure is logged and the loops go on');
+  const exec = DatabaseSync.prototype.exec;
+  // COMMIT fails, then ROLLBACK fails with the transaction still open: db.ts closes the database, as it does on SQLite's own errors.
+  DatabaseSync.prototype.exec = function (this: DatabaseSync, sql: string) {
+    if (sql === 'COMMIT' || sql === 'ROLLBACK') throw Object.assign(new Error('disk I/O error'), { errcode: 10 });
+    return exec.call(this, sql);
+  };
+  try { await tick(); } finally { DatabaseSync.prototype.exec = exec; }
+  assert.deepEqual(exits, [1], 'exit code 1 at the tick that found it');
+  await tick();
+  assert.deepEqual(exits, [1], 'once');
+});
+
+// ---- folders
+
+test('the site socket lives in a private folder of the state folder, made 0700 before it listens', async () => {
+  mkdirSync(dirname(cfg.siteSocket), { recursive: true, mode: 0o755 });
+  chmodSync(dirname(cfg.siteSocket), 0o755);
+  await launch();
+  assert.equal(statSync(dirname(cfg.siteSocket)).mode & 0o777, 0o700);
+  assert.equal(statSync(cfg.siteSocket).mode & 0o777, 0o600);
+});
+
+test('a site socket outside the state folder is refused, and nothing is left open', async () => {
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, siteSocket: join(dir, 'site.sock') }));
+  await assert.rejects(launch(), /siteSocket must be in a folder inside stateDir/);
+  assert.equal(existsSync(join(dir, 'site.sock')), false);
+  assert.equal(sched.size, 0);
+});
+
+test('a site folder another user could write to is refused', async () => {
+  mkdirSync(join(cfg.siteDist, 'assets'));
+  chmodSync(join(cfg.siteDist, 'assets'), 0o777);
+  await assert.rejects(launch(), /siteDist/);
+});
+
+test('the ledger copy and the heartbeat each have their own ledger repo folder, swept of leftovers at start', async () => {
+  const leftovers = [join(cfg.stateDir, 'ledger-repo', 'git-left'), join(cfg.stateDir, 'heartbeat-repo', 'ls-left')];
+  for (const d of leftovers) mkdirSync(d, { recursive: true });
+  writeFileSync(join(cfg.stateDir, 'ledger-repo', 'kept.txt'), 'not a leftover of a call\n');
+  await launch();
+  for (const d of leftovers) assert.equal(existsSync(d), false, `${d} was swept`);
+  assert.equal(readFileSync(join(cfg.stateDir, 'ledger-repo', 'kept.txt'), 'utf8'), 'not a leftover of a call\n');
+  assert.deepEqual(await remoteSeqs(), allSeqs(), 'the copy is on main');
+  assert.match((await remoteFile('heartbeat', 'heartbeat.json')) ?? '', /"agent": "Otto"/, 'the heartbeat is on its own branch');
+  assert.equal(await remoteFile('main', 'heartbeat.json'), null);
+});
+
+test('a copy that cannot be pushed raises a notice once it is behind for long, and a check that cannot read it says so', STREAMED, async () => {
+  rmSync(ledgerRemote.dir, { recursive: true, force: true });
+  await launch();
+  await signIn();
+  assert.ok((await noticeKinds()).includes('ledger_check_failed'), 'a check that cannot read the copy is "cannot tell", never fine');
+  const stream = await openStream();
+  await poll();
+  assert.ok(!(await noticeKinds()).includes('ledger_copy_behind'));
+  clock.advance(LEDGER_BEHIND_NOTICE_MS);
+  await poll();
+  assert.ok((await noticeKinds()).includes('ledger_copy_behind'));
+  assert.match(stream.text(), /event: state\ndata: [^\n]*"kind":"ledger_copy_behind"/, 'a notice that opens publishes the state to the site');
+});
+
+test('a runner that cannot clean up a failed task is logged, not lost', async () => {
+  runner.cleanup = async () => { throw new Error('the worktree is busy'); };
+  await launch();
+  await signIn();
+  assert.equal((await api('POST', '/api/tasks', { repo: R, text: 'Fix the footer', mode: 'start', requestId: 'r1' })).status, 200);
+  fake.failNext('GET', `/repos/${R}/branches/main`, 500); // the task fails: its base cannot be read
+  await tick();
+  assert.equal(peek((db) => db.prepare('SELECT state FROM tasks').get()?.['state']), 'failed');
+  await until(() => readFileSync(join(cfg.stateDir, 'control-plane.log'), 'utf8').includes('the runner did not clean up a task'), 'the log line');
+});
+
+// ---- alerts on the debounce timer, the daily jobs, and a card whose PR moved
+
+test('a card or a notice that changes sends the alerts round on the debounce timer', async () => {
+  await launch();
+  await signIn();
+  await poll();
+  const before = alertIssues().length;
+  fake.suspendApp(7);
+  await sched.fire(REPOS_REFRESH_MS); // the repo refresh reads the App's installations, and finds it suspended
+  const t = await today();
+  assert.ok(t.state.notices.some((n) => n.kind === 'check_runs_stopped'), 'a suspended App raises its notice');
+  assert.equal(t.state.paused, false, 'and pauses nothing');
+  await sched.fire(ALERTS_DEBOUNCE_MS);
+  assert.equal(alertIssues().length, before + 1, 'the notice went out as an alert');
+  const options = await api('POST', '/api/passkeys/options', {});
+  const added = await api('POST', '/api/passkeys', { name: 'Alex\'s laptop', response: auth.register(options.json) });
+  assert.equal(typeof added.json.decisionId, 'number', 'a new passkey waits on a Face ID card');
+  await sched.fire(ALERTS_DEBOUNCE_MS);
+  assert.equal(alertIssues().length, before + 2, 'the card went out as an alert');
+  await sched.fire(ALERTS_DEBOUNCE_MS);
+  assert.equal(alertIssues().length, before + 2, 'nothing changed since: no round');
+});
+
+test('the terms watch and the chain check run on the wall clock, while paused too', async () => {
+  await launch();
+  await signIn();
+  assert.equal((await api('POST', '/api/pause')).status, 200);
+  rmSync(ledgerRemote.dir, { recursive: true, force: true });
+  await sched.fire(DAY_MS);
+  const kinds = await noticeKinds();
+  assert.ok(kinds.includes('terms_fetch_failed'), 'the terms pages were fetched (and here, refused)');
+  assert.ok(kinds.includes('ledger_check_failed'), 'the copy was checked again');
+});
+
+test('a merge card is approved only at the PR head GitHub has now', async () => {
+  await launch();
+  await signIn();
+  const H2 = sha('a later push');
+  fake.addPull(R, { number: 5, head: H2, branch: 'agent/task-9' });
+  const id = peek((db) => createDecisions(db, createLedger(db, createBus(), clock), createBus(), clock, 'Alex', () => 0).open({ kind: 'merge_approval', taskId: null, head: H1,
+    action: { kind: 'merge', repo: R, pr: 5, sha: H1 }, shows: { title: 'Merge PR #5', why: 'The first merge in a repo asks.', options: [], evidence: [], risk: [], cost: null,
+      undo: 'Revert: PR #5', links: [], githubReviewNeeded: false, repo: R, pr: 5, passkeyChange: null } }));
+  const r = await faceId(id);
+  assert.deepEqual([r.status, r.json.error], [409, 'stale'], 'the PR moved since the card opened');
+  assert.ok((await today()).waiting.some((c) => c.id === id), 'the card is back');
+  assert.equal(peek((db) => db.prepare('SELECT head FROM decisions WHERE id = ?').get(id)?.['head']), H2, 'for the new head');
+});

@@ -145,3 +145,6 @@ export const ACCESS_CERTS_TIMEOUT_MS = 10_000; // one fetch of Cloudflare Access
 export const STREAM_SESSION_CHECK_MS = 60_000; // how often open event streams are checked for a session that expired; one that ended closes at once
 export const ACCESS_CLOCK_SKEW_S = 60; // an Access token's exp and nbf may be off from this machine's clock by this much
 export const ACCESS_KEYS_MAX_AGE_MS = 60 * 60_000; // kept Access certs older than this are fetched again on their next use
+
+// Task 23: the main process
+export const ALERTS_DEBOUNCE_MS = 2_000; // proposed: a card or notice that changed sends the alerts round at most this long after it, so a burst of changes is one round

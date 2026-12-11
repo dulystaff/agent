@@ -1,0 +1,324 @@
+#!/usr/bin/env node
+// The control plane's process. launchd runs it: `node packages/control-plane/src/main.ts <stateDir>/config.json`. It wires every module to
+// one database, one bus and one clock, and runs them in this order (docs/design.md, "Operations"):
+//   1. the config, the database and the log, which redacts every secret the GitHub client holds;
+//   2. the local hash chain: a broken one pauses, raises ledger_broken, and nothing that writes starts (not even the ledger copy);
+//   3. every module and its decision handlers, then the site's socket, in a private 0700 folder of the state folder;
+//   4. the heartbeat and the ledger copy, whatever the state, then the copy's check;
+//   5. locked down: nothing more until release ("After a crash": it settles after you release it);
+//   6. the repo list, then unfinished receipts settled against GitHub, until only those GitHub may still show are left;
+//   7. the Charter, and the runner's running steps;
+//   8. the loops of the work.
+// Settling goes on every POLL_MS for as long as the process runs, so a write in doubt never holds the queue until a restart. A database
+// that is closed or failed exits the process with code 1, so launchd starts a new one: it is never caught and ignored.
+import { chmodSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import type http from 'node:http';
+import { dirname, join, resolve, sep } from 'node:path';
+import type { AgentState, Sha, StepName } from '@dulystaff/contract';
+import { createAccess } from './access.ts';
+import { createAlerts } from './alerts.ts';
+import { createBus } from './bus.ts';
+import { createCharterLoader } from './charter.ts';
+import { loadConfig } from './config.ts';
+import {
+  ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, BASE_BRANCH, CHARTER_REFRESH_MS, DAY_MS, HEARTBEAT_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_MS,
+  REPOS_REFRESH_MS, WATCH_POLL_MS,
+} from './constants.ts';
+import { createControl, type Control } from './control.ts';
+import { dbFile, getState, openDb } from './db.ts';
+import { createDecisions, type DecisionRow, type Shows } from './decisions.ts';
+import { createEffects } from './effects.ts';
+import { createGate } from './gate.ts';
+import { createGitHub, type GitHub } from './github.ts';
+import { createHeartbeat, HEARTBEAT_BRANCH } from './heartbeat.ts';
+import { createLedger } from './ledger.ts';
+import { createLedgerCopy, LEDGER_BROKEN } from './ledger-copy.ts';
+import { createLedgerRepo } from './ledger-repo.ts';
+import { createLog, redact } from './log.ts';
+import { createNotices } from './notices.ts';
+import { createPasskeys } from './passkeys.ts';
+import { createPoller } from './poller.ts';
+import type { BranchPublisher, Clock, RunnerEvents, RunnerPort } from './ports.ts';
+import { createQueue, paceNow, type Queue, type QueueSettings } from './queue.ts';
+import { readRepoFile } from './repo-file.ts';
+import { close, createSiteServer, listenOnSocket } from './server.ts';
+import { createSessions } from './sessions.ts';
+import { createStepUp } from './stepup.ts';
+import { createTermsWatch } from './terms.ts';
+import { createWatch } from './watch.ts';
+
+export interface StartOptions {
+  runner?: RunnerPort & { attach(events: RunnerEvents): void; close?(): Promise<void> }; // the runner link; without one, a runner that starts nothing
+  publisher?: BranchPublisher; // the runner link's push from a verified bundle
+  clock?: Clock;
+  fetch?: typeof fetch; // for Cloudflare Access's certs and the terms pages
+  every?: (ms: number, fn: () => Promise<void>) => () => void; // a repeating timer, and what clears it
+  exit?: (code: number) => void;
+}
+
+interface Owner { githubId: number; accessEmail: string; name: string } // what dulystaff-admin init saved
+const RUNNER_MISSING = 'The runner is not connected.';
+const TOKEN_REVOKED = (agent: string, owner: string) => `GitHub refused ${agent}'s token for ${owner}, so ${agent} is paused. Put a new token in its file on the machine, then resume with a tap.`;
+const APP_SUSPENDED = (agent: string) => `The check-run App is suspended on GitHub, so ${agent}'s verdicts no longer show as check runs. Nothing is paused. Unsuspend the App in its GitHub settings.`;
+const COPY_BEHIND = (since: string) => `The ledger copy in your ledger repo has been behind since ${since}: pushes to it fail. Check the network and the ledger repo's deploy key. Pushes keep trying.`;
+const CHECK_FAILED = 'The ledger copy in your ledger repo could not be read, so the ledger on this machine was not checked against it. The check runs again tomorrow.';
+// The Charter's agent whose budget a step runs on. code_checks is not a session and has none.
+const AGENT_OF: Record<StepName, string> = { plan: 'coder', coder: 'coder', code_checks: 'coder', verifier_1: 'verifier', verifier_2: 'verifier',
+  designer_review: 'designer', designer_directions: 'designer' };
+const NO_BUDGET = { maxPlanShare: 0, maxMinutes: 0 };
+const isSha = (v: unknown): v is Sha => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
+
+// Without a runner link: no step starts (a start throws, so the queue keeps the step queued) and nothing runs to stop.
+const nullRunner: NonNullable<StartOptions['runner']> = {
+  startStep: () => Promise.reject(new Error(RUNNER_MISSING)), runChecks: () => Promise.reject(new Error(RUNNER_MISSING)),
+  stopStep: async () => {}, stopAll: async () => {}, cleanup: async () => {}, status: async () => ({ running: [], signedIn: null }), attach() {},
+};
+const nullPublisher: BranchPublisher = { publish: () => Promise.reject(new Error(RUNNER_MISSING)) };
+const interval = (ms: number, fn: () => Promise<void>) => { const t = setInterval(() => { void fn(); }, ms); return () => clearInterval(t); };
+
+// Static reads follow symlinks, so the built site must belong to this user and be writable by it alone: a link or a file another user
+// put there would be served.
+function checkSiteDist(dir: string): void {
+  const uid = process.getuid?.();
+  for (const p of [dir, ...readdirSync(dir, { recursive: true, encoding: 'utf8' }).map((f) => join(dir, f))]) {
+    const st = lstatSync(p);
+    if ((uid !== undefined && st.uid !== uid) || (!st.isSymbolicLink() && (st.mode & 0o022) !== 0)) throw new Error(`siteDist: ${p} must belong to the control plane's user and be writable by it alone`);
+  }
+}
+// What a LedgerRepo call left when the process stopped during it: its own folders, which nothing uses again. Anything else stays.
+function sweep(dir: string): void {
+  let names: string[] = [];
+  try { names = readdirSync(dir); } catch { return; }
+  for (const n of names) if (/^(?:ls|git)-/.test(n)) rmSync(join(dir, n), { recursive: true, force: true });
+}
+
+export async function start(configFile: string, o: StartOptions = {}): Promise<{ server: http.Server; stop(): Promise<void> }> {
+  // 1. The config, the database and the log.
+  const config = loadConfig(configFile);
+  const socketDir = dirname(resolve(config.siteSocket));
+  if (!socketDir.startsWith(resolve(config.stateDir) + sep)) throw new Error('siteSocket must be in a folder inside stateDir, which the control plane makes private (0700)');
+  checkSiteDist(config.siteDist);
+  const clock = o.clock ?? { now: Date.now };
+  const every = o.every ?? interval;
+  const exit = o.exit ?? ((code: number) => process.exit(code));
+  const runner = o.runner ?? nullRunner;
+  mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
+  const db = openDb(dbFile(config.stateDir));
+  let gh: GitHub | undefined;
+  const log = createLog(join(config.stateDir, 'control-plane.log'), () => gh?.secrets() ?? []);
+
+  const timers: (() => void)[] = [];
+  const inflight = new Map<string, Promise<void>>();
+  let server: http.Server | null = null;
+  let stopping = false, fatalSeen = false, stopped: Promise<void> | null = null;
+  const stop = () => (stopped ??= (async () => {
+    stopping = true;
+    for (const clear of timers.splice(0)) clear();
+    if (server) {
+      const s = server;
+      close(s); // the event streams, then every connection
+      await new Promise<void>((done) => { s.close(() => done()); });
+    }
+    await runner.close?.();
+    await Promise.allSettled(inflight.values()); // a run half way through finishes before its database goes
+    if (db.isOpen) db.close();
+  })());
+
+  // node:sqlite throws ERR_INVALID_STATE only once the database is closed (a failed ROLLBACK closes it). Web streams use the same code,
+  // so the database itself is asked: an error with that code from a fetch body is not fatal.
+  const dead = () => !db.isOpen;
+  const fatal = (e: unknown) => {
+    if (stopping || fatalSeen) return;
+    fatalSeen = true;
+    log.error('main: the database is closed or failed, so the process exits for launchd to start it again', { error: e });
+    exit(1);
+  };
+  // One run of a job at a time: a call while it runs shares it. A failure is logged and the job runs again at its next turn.
+  const run = (name: string, fn: () => unknown): Promise<void> => {
+    if (stopping) return Promise.resolve();
+    const busy = inflight.get(name);
+    if (busy) return busy;
+    const p = (async () => {
+      try { await fn(); } catch (e) {
+        if (dead()) fatal(e);
+        else log.error(`main: ${name} failed`, { error: e });
+      }
+    })().finally(() => { inflight.delete(name); });
+    inflight.set(name, p);
+    return p;
+  };
+  const loop = (ms: number, name: string, fn: () => unknown) => { if (!stopping) timers.push(every(ms, () => run(name, fn))); };
+
+  try {
+    const owner = () => getState<Owner>(db, 'owner');
+    if (!owner()) throw new Error('not set up: run dulystaff-admin init first');
+
+    // 2. The local chain, checked before anything writes to it.
+    const verified = createLedger(db, createBus(), clock).verify();
+    const broken = !verified.ok;
+
+    // 3. Every module, on one bus. Notices publish the state through control.publishState, which waits for the commit.
+    const bus = createBus();
+    const ledger = createLedger(db, bus, clock);
+    let control: Control; // the closures below run only once it is made
+    let queue: Queue;
+    let alertsDue = false, copyDue = false, ready = false;
+    const notices = createNotices(db, () => { control.publishState(); alertsDue = true; }, clock);
+    const decisions = createDecisions(db, ledger, bus, clock, config.ownerName, () => control.activeNow());
+    // From the trusted Charter. Without one no session starts, so nothing runs on a default nobody wrote.
+    const settings = (): QueueSettings => {
+      const c = charter.current();
+      if (!c) return { maxSessions: 0, attempts: 1, ciReruns: 1, weeklyShare: 0, budget: () => NO_BUDGET };
+      return { maxSessions: c.rules.claudePlan.maxParallelSessions, attempts: c.rules.taskCaps.attempts, ciReruns: c.rules.taskCaps.ciReruns,
+        weeklyShare: c.rules.claudePlan.weeklyShare, budget: (step) => c.agents.get(AGENT_OF[step])?.budget ?? NO_BUDGET };
+    };
+    // The queue swallows a runner that cannot let a task go (a worktree is left), so it is logged here.
+    const logged = <T>(what: string, task: number, p: Promise<T>) => p.catch((e: unknown) => { log.warn(`main: the runner did not ${what}`, { task, error: e }); throw e; });
+    const link: RunnerPort = {
+      startStep: (m) => runner.startStep(m), runChecks: (m) => runner.runChecks(m), stopAll: (why) => runner.stopAll(why), status: () => runner.status(),
+      stopStep: (id, why) => logged('stop a step', id, runner.stopStep(id, why)), cleanup: (id) => logged('clean up a task', id, runner.cleanup(id)),
+    };
+    control = createControl({ db, decisions, ledger, notices, bus, clock, agentName: config.agentName, ownerName: config.ownerName, runner: link,
+      pace: () => paceNow(getState(db, 'plan_usage'), settings().weeklyShare, clock.now()), sessionsRunning: () => queue.running().length,
+      sessionCap: () => settings().maxSessions });
+    const charter = createCharterLoader({ db, config, decisions, notices, ledger, guard: control, log });
+    gh = createGitHub({ config, clock, guard: control, log,
+      // Idempotent: the client calls it again until it works once. A new token does not resume: Resume, a tap, clears the notice.
+      onRevoked: async (who) => { await control.pause('token_revoked'); notices.raise('token_revoked', who.toLowerCase(), TOKEN_REVOKED(config.agentName, who)); },
+      onAppSuspended: () => { notices.raise('check_runs_stopped', 'app', APP_SUSPENDED(config.agentName)); } });
+    const github = gh;
+    const effects = createEffects({ db, gh: github, ledger, decisions, guard: control, notices, clock, config, charter: () => charter.current(),
+      publisher: o.publisher ?? nullPublisher });
+    queue = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner: link, publisher: effects.publisher, settings, clock, ownerName: config.ownerName,
+      baseOf: async (repo) => { // main's head: every PR goes into BASE_BRANCH, so the work starts from it
+        const head = (await github.request<{ commit?: { sha?: unknown } }>('GET', `/repos/${repo}/branches/${BASE_BRANCH}`, { repo })).data.commit?.sha;
+        if (!isSha(head)) throw new Error(`GitHub gave no head for ${BASE_BRANCH} of ${repo}`);
+        return head;
+      },
+      repoFile: (repo, base) => readRepoFile(github, repo, base) });
+    const gate = createGate({ db, gh: github, effects, decisions, queue, notices, control, charter: () => charter.current(), clock, appId: config.github.app.appId,
+      ledgerRepo: config.ledgerRepo.fullName, account: config.github.account });
+    const watch = createWatch({ db, gh: github, gate, effects, queue, decisions, control, ledger, notices, charter: () => charter.current(), clock, account: config.github.account });
+    const poller = createPoller({ db, gh: github, queue, decisions, guard: control, notices, clock, gate, onRevoked: () => control.pause('token_revoked'), // a lost repo: the poller raises its own notice
+      label: () => charter.current()?.rules.issueLabel ?? null, ownerId: () => owner()?.githubId ?? 0 });
+    const alerts = createAlerts({ db, effects, decisions, notices, config, clock, secrets: () => github.secrets() });
+    const passkeys = createPasskeys({ db, config, decisions, ledger, clock, notices, log, bus });
+    const sessions = createSessions({ db, config, passkeys, clock });
+    // Only a merge card is bound to a PR head that GitHub can move; any other card's head is its own (a Charter commit, say).
+    const liveHead = async (d: DecisionRow): Promise<Sha | null> => {
+      if (d.kind !== 'merge_approval') return d.head;
+      const s = JSON.parse(d.shows) as Shows;
+      if (s.repo === null || s.pr === null) return null;
+      try { return await gate.liveHead(s.repo, s.pr); } catch (e) { if (dead()) throw e; return null; }
+    };
+    const stepUp = createStepUp({ db, config, decisions, passkeys, clock, liveHead });
+    const access = createAccess({ config, ownerEmail: () => owner()?.accessEmail ?? '', clock, fetch: o.fetch });
+    const repoDir = (name: string) => join(config.stateDir, name);
+    sweep(repoDir('ledger-repo')); sweep(repoDir('heartbeat-repo'));
+    const copy = createLedgerCopy({ ledger, repo: createLedgerRepo({ config, guard: control, log, dir: repoDir('ledger-repo') }), notices, clock });
+    const heartbeat = createHeartbeat({ db, config, repo: createLedgerRepo({ config, guard: control, log, dir: repoDir('heartbeat-repo'), branch: HEARTBEAT_BRANCH }),
+      control, clock, notices });
+    const terms = createTermsWatch({ db, config, notices, guard: control, fetch: o.fetch, log });
+
+    // The runner's messages go to the queue, and each one runs a queue tick once the work has started.
+    const events = queue.events as unknown as Record<string, (...a: unknown[]) => void>;
+    runner.attach(Object.fromEntries(Object.keys(events).map((k) => [k, (...a: unknown[]) => {
+      events[k]!(...a);
+      if (ready) void run('queue-event', () => queue.tick());
+    }])) as unknown as RunnerEvents);
+    if (o.runner) notices.clear('runner_missing', 'runner'); else notices.raise('runner_missing', 'runner', RUNNER_MISSING);
+
+    let wasPaused = control.state().paused;
+    bus.subscribe((e) => {
+      if (e.name === 'receipt') copyDue = true;
+      if (e.name === 'decision') alertsDue = true;
+      if (e.name !== 'state') return;
+      const was = wasPaused;
+      wasPaused = (e.data as AgentState).paused;
+      if (!was || wasPaused) return;
+      // Resumed. A new token never cleared token_revoked: this does. Alerts go out at once.
+      for (const t of config.github.tokens) notices.clear('token_revoked', t.owner.toLowerCase());
+      if (ready) void run('alerts-resume', () => alerts.reconcile());
+    });
+
+    if (!verified.ok) {
+      notices.raise('ledger_broken', 'chain', LEDGER_BROKEN(verified.seq)); // ledgerCopy.check raises the same kind and key: one notice
+      await control.pause('owner');
+    }
+
+    server = createSiteServer({ config, db, bus, log, clock, access, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch,
+      charter: () => charter.current(), budget: (step) => settings().budget(step) });
+    mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+    chmodSync(socketDir, 0o700); // a folder made before keeps the mode it had: the socket has the umask's mode until listen's chmod
+    await listenOnSocket(server, config.siteSocket);
+
+    // 4. The heartbeat and the ledger copy run whatever the state; the check reads the copy at start and once a day (wall clock).
+    const checkCopy = async () => {
+      try { await copy.check(); notices.clear('ledger_check_failed', 'copy'); } catch (e) { // cannot tell: never counted as fine
+        if (dead()) throw e;
+        log.warn('main: the ledger copy could not be checked', { error: e });
+        notices.raise('ledger_check_failed', 'copy', CHECK_FAILED);
+      }
+    };
+    const retryCopy = async () => {
+      if (copy.behindSince() !== null) await copy.push();
+      const since = copy.behindSince();
+      if (since === null) notices.clear('ledger_copy_behind', 'copy');
+      else if (clock.now() - Date.parse(since) >= LEDGER_BEHIND_NOTICE_MS) notices.raise('ledger_copy_behind', 'copy', COPY_BEHIND(since));
+    };
+    // 5 to 7. Locked down, nothing reads GitHub. Then the repos, and settling; the work starts once only receipts GitHub may still show
+    // are left (they hold only their own action), after the Charter and the runner's running steps. Settling then goes on every POLL_MS.
+    const settle = async () => {
+      if (!control.allows('github_read')) return;
+      if (!ready) await poller.refreshRepos();
+      const r = await effects.settleUnfinished();
+      if (ready || r.pending !== r.waiting) return;
+      try { await charter.refresh(); } catch (e) { if (dead()) throw e; log.warn('main: the Charter did not refresh at start', { error: e }); }
+      await queue.recover();
+      ready = true;
+      // 8. The work.
+      loop(ACTIVE_TICK_MS, 'queue', () => queue.tick());
+      loop(POLL_MS, 'poll', () => poller.pollOnce());
+      loop(POLL_MS, 'alerts', () => alerts.reconcile());
+      loop(ALERTS_DEBOUNCE_MS, 'alerts-due', async () => { if (alertsDue) { alertsDue = false; await alerts.reconcile(); } });
+      loop(WATCH_POLL_MS, 'watch', () => watch.tick());
+      loop(CHARTER_REFRESH_MS, 'charter', () => charter.refresh());
+      loop(REPOS_REFRESH_MS, 'repos', () => poller.refreshRepos());
+    };
+
+    loop(ACTIVE_TICK_MS, 'control', () => { control.tick(); passkeys.sweep(); }); // also the first to find a database that closed
+    loop(HEARTBEAT_MS, 'heartbeat', () => heartbeat.beat());
+    loop(DAY_MS, 'terms', () => terms.run());
+    loop(DAY_MS, 'ledger-check', checkCopy);
+    if (!broken) { // a broken chain starts nothing that writes: the copy keeps what it holds, and nothing settles or works
+      loop(LEDGER_PUSH_DEBOUNCE_MS, 'copy', async () => { if (copyDue) { copyDue = false; await copy.push(); } });
+      loop(POLL_MS, 'copy-retry', retryCopy);
+      loop(POLL_MS, 'settle', settle);
+    }
+    await Promise.all([
+      run('heartbeat', () => heartbeat.beat()),
+      run('copy-start', async () => { if (!broken) await copy.push(); await checkCopy(); }),
+      broken ? undefined : run('settle', settle),
+    ]);
+    return { server, stop };
+  } catch (e) {
+    await stop();
+    throw e;
+  }
+}
+
+if (import.meta.main) {
+  const file = process.argv[2];
+  if (!file) {
+    process.stderr.write('usage: node main.ts <config file>\n');
+    process.exit(2);
+  }
+  start(file).then((cp) => {
+    const end = () => { cp.stop().then(() => process.exit(0), () => process.exit(1)); };
+    process.once('SIGTERM', end);
+    process.once('SIGINT', end);
+  }, (e: unknown) => {
+    process.stderr.write(`control plane: did not start: ${redact(e instanceof Error ? e.message : String(e), [])}\n`);
+    process.exit(1);
+  });
+}
