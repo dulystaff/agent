@@ -126,6 +126,9 @@ const hostile: [string, string, 'whole'?][] = [
   // Fix round 4: every lookbehind that ends in spaces ran at each position of a whitespace run.
   ['1 MB of spaces', ' '.repeat(1_000_000)],
   ['1 MB of tabs', '\t'.repeat(1_000_000)],
+  // Fix round 5: quoted cookie data is found by an = up to 256 characters on, and an sk- run with an uppercase letter is taken whole.
+  ['repeated quoted cookie flags with no = in 256 characters', (' -b "' + 'a'.repeat(255)).repeat(4_000)],
+  ['sk- and a 1 MB run with an uppercase letter', 'sk-A' + 'a-'.repeat(500_000), 'whole'],
 ];
 for (const [name, text, whole] of hostile) {
   test(`redact stays fast on ${name}`, () => {
