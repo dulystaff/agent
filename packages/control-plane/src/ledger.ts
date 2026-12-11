@@ -90,11 +90,14 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
     },
     verifyAfter(mark) {
       let at: Mark = mark ?? { seq: 0, hash: ZEROS }; // a deleted entry shows as the next one's prev_hash not matching; the seq is inside the hash
+      const good = (r: ReceiptRow, prev: string) => { try { return r.prev_hash === prev && r.hash === hashOf(r, JSON.parse(r.body)); } catch { return false; } }; // a body that is not JSON
+      if (at.seq > 0) { // the marked entry itself: still there, still the hash the mark holds, still its own hash (a cut below it removes it)
+        const m = byseq.get(at.seq) as ReceiptRow | undefined;
+        if (!m || m.hash !== at.hash || !good(m, m.prev_hash)) return { ok: false, seq: at.seq };
+      }
       for (const raw of after.iterate(at.seq)) {
         const r = raw as unknown as ReceiptRow;
-        try {
-          if (r.prev_hash !== at.hash || r.hash !== hashOf(r, JSON.parse(r.body))) return { ok: false, seq: r.seq };
-        } catch { return { ok: false, seq: r.seq }; } // a body that is not JSON
+        if (!good(r, at.hash)) return { ok: false, seq: r.seq };
         at = { seq: r.seq, hash: r.hash };
       }
       return { ok: true, mark: at };

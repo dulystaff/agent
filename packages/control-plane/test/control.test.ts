@@ -162,6 +162,47 @@ test('checkRecord checks the whole chain: a good one changes nothing, a broken o
   assert.deepEqual([c.state().paused, c.state().pauseReason], [true, 'ledger_broken']);
 });
 
+test('a broken record found with the runner down still pauses for it: Resume answers the refusal, and checkRecord does not throw', async () => {
+  await c.pause('owner');
+  db.exec('DROP TRIGGER receipts_no_update');
+  db.prepare("UPDATE receipts SET body = replace(body, 'Paused', 'Stopped') WHERE seq = 1").run();
+  runner.fail = true;
+  await assert.rejects(c.resume(), refused, 'the refusal, not the runner\'s error');
+  assert.deepEqual([c.state().pauseReason, c.recordBroken()], ['ledger_broken', true]);
+  c = make(); // a restart, the runner still down
+  assert.deepEqual(await c.checkRecord(), { ok: false, seq: 1 });
+  assert.equal(c.state().pauseReason, 'ledger_broken');
+});
+
+test('a broken record stays broken in this process: checkRecord answers so after a repair, and raises the notice again', async () => {
+  await c.pause('owner');
+  db.exec('DROP TRIGGER receipts_no_update');
+  db.prepare("UPDATE receipts SET body = replace(body, 'Paused', 'Stopped') WHERE seq = 1").run();
+  await assert.rejects(c.resume(), refused);
+  db.prepare("UPDATE receipts SET body = replace(body, 'Stopped', 'Paused') WHERE seq = 1").run();
+  notices.clear('ledger_broken', 'chain');
+  assert.deepEqual(await c.checkRecord(), { ok: false, seq: 1 });
+  assert.deepEqual(notices.open().map((n) => n.kind), ['ledger_broken']);
+});
+
+test('Resume finds a rewrite of the entry the last check ended on', async () => {
+  await c.pause('owner'); await c.resume(); // the check at Resume ends on entry 1
+  await c.pause('owner');
+  db.exec('DROP TRIGGER receipts_no_update');
+  db.prepare("UPDATE receipts SET body = replace(body, 'Paused', 'Stopped') WHERE seq = 1").run();
+  await assert.rejects(c.resume(), refused);
+  assert.equal(c.state().pauseReason, 'ledger_broken');
+});
+
+test('Resume finds the record cut below the entry the last check ended on', async () => {
+  await c.pause('owner'); await c.resume(); await c.pause('owner'); await c.resume(); // the check ends on entry 3
+  await c.pause('owner');
+  db.exec('DROP TRIGGER receipts_no_delete');
+  db.prepare('DELETE FROM receipts WHERE seq >= 3').run();
+  await assert.rejects(c.resume(), refused);
+  assert.equal(c.state().pauseReason, 'ledger_broken');
+});
+
 test('with no runner attached, the active clock stands still, as when the process is down', () => {
   c = createControl({ ...deps, runner: null });
   const before = c.activeNow();

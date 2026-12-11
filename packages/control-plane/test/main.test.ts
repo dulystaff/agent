@@ -423,6 +423,23 @@ test('a record repaired in place is still refused at Resume: only a restart clea
   assert.deepEqual(fake.calls, [], 'nothing runs');
 });
 
+test('a record repaired in place keeps its notice at the daily check: it stays broken until a restart', async () => {
+  seed([intended({ kind: 'comment', repo: R, issue: 1 }, 'first'), intended({ kind: 'comment', repo: R, issue: 1 }, 'second')]);
+  breakChain();
+  await launch();
+  breakChain(1, true);
+  await sched.fire(DAY_MS);
+  assert.ok(openNotice('ledger_broken'));
+});
+
+test('a broken record with the runner out of reach still starts, paused for the record, so launchd does not restart it in a loop', async () => {
+  seed([intended({ kind: 'comment', repo: R, issue: 1 }, 'first'), intended({ kind: 'comment', repo: R, issue: 1 }, 'second')]);
+  breakChain();
+  runner.stopAll = async () => { throw new Error('the runner does not answer'); };
+  await launch();
+  assert.deepEqual(peek((db) => [getState(db, 'paused'), getState(db, 'pause_reason')]), [true, 'ledger_broken']);
+});
+
 test('a record that breaks while paused is found at Resume, which pauses for it and says why', async () => {
   await launch();
   await signIn();
@@ -672,9 +689,11 @@ test('a site folder another user could write to is refused', async () => {
   await assert.rejects(launch(), /siteDist/);
 });
 
-test('a site folder that is a symlink is refused', async () => {
+test('a site folder that is a symlink is refused, written with a trailing slash too', async () => {
   renameSync(cfg.siteDist, `${cfg.siteDist}-real`);
   symlinkSync(`${cfg.siteDist}-real`, cfg.siteDist);
+  await assert.rejects(launch(), /siteDist/);
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, siteDist: `${cfg.siteDist}//` })); // lstat of "link/" follows the link
   await assert.rejects(launch(), /siteDist/);
 });
 

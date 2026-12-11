@@ -83,8 +83,9 @@ const interval = (ms: number, fn: () => Promise<void>) => { const t = setInterva
 
 // Static reads follow symlinks, so the built site must belong to this user and be writable by it alone: a link or a file another user
 // put there would be served. Returns its real path, which the site is served from.
-function checkSiteDist(given: string): string {
+function checkSiteDist(written: string): string {
   const uid = process.getuid?.();
+  const given = written.replace(/(?<=.)\/+$/, ''); // lstat of "link/" follows the link: without the slash it sees the link itself
   if (!lstatSync(given).isDirectory()) throw new Error(`siteDist: ${given} must be a folder, not a link to one`);
   const dir = realpathSync(given);
   // A folder above it that others can write to could swap the site for another: above the path as written (a link in it could be pointed
@@ -193,7 +194,7 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       startStep: (m) => runner.startStep(m), runChecks: (m) => runner.runChecks(m), stopAll: (why) => runner.stopAll(why), status: () => runner.status(),
       stopStep: (id, why) => logged('stop a step', id, runner.stopStep(id, why)), cleanup: (id) => logged('clean up a task', id, runner.cleanup(id)),
     };
-    control = createControl({ db, decisions, ledger, notices, bus, clock, agentName: config.agentName, ownerName: config.ownerName, runner: o.runner ? link : null,
+    control = createControl({ db, decisions, ledger, notices, bus, clock, log, agentName: config.agentName, ownerName: config.ownerName, runner: o.runner ? link : null,
       pace: () => paceNow(getState(db, 'plan_usage'), settings().weeklyShare, clock.now()), sessionsRunning: () => queue.running().length,
       sessionCap: () => settings().maxSessions });
     const charter = createCharterLoader({ db, config, decisions, notices, ledger, guard: control, log });
