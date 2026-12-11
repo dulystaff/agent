@@ -6,7 +6,7 @@ import css from '../app.css?raw';
 import { resetPrompting } from '../components/ApprovalSheet';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
-import { grabApp, renderWithApp } from '../test/render';
+import { expectBusyKeepsFocus, grabApp, renderWithApp } from '../test/render';
 import { Today } from './Today';
 
 beforeEach(() => { // times are relative to today, so today is fixed
@@ -165,7 +165,7 @@ it('says Nothing is running. when nothing runs', async () => {
   renderWithApp(<Today />, { api: withToday({ running: [] }) });
   expect(await screen.findByText('Nothing is running.')).toBeTruthy();
 });
-it('paused: nothing runs, and New task adds to the queue', async () => {
+it('paused: nothing runs, and the console adds to the queue', async () => {
   renderWithApp(<Today />, { api: withToday({ running: [], state: fixtures.statePaused }) });
   expect(await screen.findByText('Nothing runs while paused. Each session stopped at its last commit.')).toBeTruthy();
   expect(await screen.findByRole('button', { name: 'Add to queue' })).toBeTruthy();
@@ -186,7 +186,7 @@ it('the prompt asks what Otto should do, in a text area with a visible label, th
   renderWithApp(<Today />);
   const box = await textBox();
   expect(box.tagName).toBe('TEXTAREA');
-  expect(box.getAttribute('rows')).toBe('3');
+  expect(box.getAttribute('rows')).toBe('4');
   expect(box.closest('form.console')).toBe(consoleForm());
   expect(document.querySelector('form.console label .vh')).toBeNull(); // the label is seen, not only heard
   for (const name of ['Repo', 'Plan first, ask me before starting']) expect(within(consoleForm()).getByLabelText(name)).toBeTruthy();
@@ -201,6 +201,13 @@ it('cards that wait sit above the prompt, and Running below it', async () => {
   expect(w.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(f.compareDocumentPosition(r) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(r.querySelector('h2')!.textContent).toMatch(/^Running/);
+});
+it('the console keeps the reminder of what Start does', async () => {
+  renderWithApp(<Today />);
+  await textBox();
+  const line = within(consoleForm()).getByText('Without "Plan first", work starts at once and runs until the first step that needs you. Stop is on the task page.');
+  expect(line.matches('p.fine')).toBe(true);
+  expect(start().compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy(); // after Start, which it explains
 });
 it('the plan week line sits under the prompt, above Running', async () => {
   renderWithApp(<Today />);
@@ -249,20 +256,25 @@ it('a public repo says the text becomes a public issue', async () => {
   fireEvent.change(await screen.findByLabelText('Repo'), { target: { value: 'alex/larch-site' } });
   const note = screen.getByText('alex/larch-site is public. What you write here becomes a public issue.');
   expect(screen.getByLabelText('Repo').getAttribute('aria-describedby')).toBe(note.id); // read out with the menu
+  const box = screen.getByLabelText('What should Otto do?');
+  expect(box.getAttribute('aria-describedby')).toBe(note.id); // and with the text area, where the words are written
+  expect(box.closest('label')!.nextElementSibling).toBe(note); // drawn right under it
   fireEvent.change(screen.getByLabelText('Repo'), { target: { value: 'alex/larch-shop' } });
   expect(screen.queryByText(/is public/)).toBeNull(); // a private repo says nothing
   expect(screen.getByLabelText('Repo').getAttribute('aria-describedby')).toBeNull();
+  expect(box.getAttribute('aria-describedby')).toBeNull();
 });
-it('Start is disabled while it sends, and a retry reuses the request ID', async () => {
+it('Start keeps focus while it sends, and a retry reuses the request ID', async () => {
   let n = 0;
   const createTask = vi.fn((_body: StartTaskRequest) => (n++ === 0 ? Promise.reject(new ApiError('down', 0)) : Promise.resolve(fixtures.task15.task)));
   renderWithApp(<Today />, { api: fakeApi({ createTask }) });
   fireEvent.change(await textBox(), { target: { value: 'Fix it' } });
+  start().focus();
   fireEvent.click(start());
-  expect(start().hasAttribute('disabled')).toBe(true);
+  expectBusyKeepsFocus(start()); // aria-disabled, not disabled: a disabled button drops keyboard focus
   const line = await screen.findByText('Otto did not answer. Try again; the task will not start twice.');
   expect(line.getAttribute('role')).toBe('alert');
-  expect(start().hasAttribute('disabled')).toBe(false);
+  expect(start().getAttribute('aria-disabled')).toBeNull();
   fireEvent.click(start());
   await waitFor(() => expect(createTask).toHaveBeenCalledTimes(2));
   expect(createTask.mock.calls[1]![0].requestId).toBe(createTask.mock.calls[0]![0].requestId);
@@ -275,11 +287,57 @@ it('a second tap while it sends sends nothing more', async () => {
   const createTask = vi.fn((_body: StartTaskRequest) => new Promise<typeof fixtures.task15.task>((r) => (finish = () => r(fixtures.task15.task))));
   renderWithApp(<Today />, { api: fakeApi({ createTask }) });
   fireEvent.change(await textBox(), { target: { value: 'Fix it' } });
-  fireEvent.submit(consoleForm());
-  fireEvent.submit(consoleForm()); // a second submit, as a keyboard can send
+  fireEvent.click(start());
+  fireEvent.click(start()); // Start keeps focus while busy, so it can be tapped again
+  fireEvent.submit(consoleForm()); // and Enter in the box submits too
   finish();
   await waitFor(() => expect(location.pathname).toBe('/tasks/15'));
   expect(createTask).toHaveBeenCalledTimes(1);
+});
+it.each([
+  ['Enter', {}], ['Cmd+Enter', { metaKey: true }], ['Ctrl+Enter', { ctrlKey: true }], ['Shift+Cmd+Enter', { shiftKey: true, metaKey: true }],
+] as const)('%s in the box sends', async (_keys, mods) => {
+  const { api } = renderWithApp(<Today />);
+  const box = await textBox();
+  fireEvent.change(box, { target: { value: 'Fix it' } });
+  expect(fireEvent.keyDown(box, { key: 'Enter', ...mods })).toBe(false); // no new line
+  await waitFor(() => expect(createCalls(api)[0]).toMatchObject({ repo: 'alex/larch-site', text: 'Fix it', mode: 'start' }));
+  await waitFor(() => expect(location.pathname).toBe('/tasks/15'));
+});
+it.each([
+  ['Shift+Enter, which adds a line', { shiftKey: true }],
+  ['Enter while an input method is composing', { isComposing: true }],
+  ['Enter that ends a composition in Safari', { keyCode: 229 }],
+  ['another key', { key: 'a' }],
+] as const)('%s sends nothing', async (_what, init) => {
+  const { api } = renderWithApp(<Today />);
+  const box = await textBox();
+  fireEvent.change(box, { target: { value: 'Fix it' } });
+  expect(fireEvent.keyDown(box, { key: 'Enter', ...init })).toBe(true); // the key does what it always does
+  await act(async () => {});
+  expect(createCalls(api)).toHaveLength(0);
+  expect(location.pathname).toBe('/');
+});
+it('Enter keeps the rules of Start: blank sends nothing, a second Enter while it sends sends nothing more, a retry reuses the request ID', async () => {
+  let n = 0;
+  let finish!: () => void;
+  const createTask = vi.fn((_body: StartTaskRequest) => (n++ === 0 ? Promise.reject(new ApiError('down', 0)) : new Promise<typeof fixtures.task15.task>((r) => (finish = () => r(fixtures.task15.task)))));
+  renderWithApp(<Today />, { api: fakeApi({ createTask }) });
+  const box = await textBox();
+  fireEvent.change(box, { target: { value: '   ' } });
+  fireEvent.keyDown(box, { key: 'Enter' });
+  expect((await screen.findByRole('alert')).textContent).toBe('Say what Otto should do.');
+  expect(createTask).not.toHaveBeenCalled();
+  fireEvent.change(box, { target: { value: 'Fix it' } });
+  fireEvent.keyDown(box, { key: 'Enter' });
+  await screen.findByText('Otto did not answer. Try again; the task will not start twice.');
+  fireEvent.keyDown(box, { key: 'Enter' });
+  fireEvent.keyDown(box, { key: 'Enter' }); // still sending
+  await waitFor(() => expect(createTask).toHaveBeenCalledTimes(2));
+  finish();
+  await waitFor(() => expect(location.pathname).toBe('/tasks/15'));
+  expect(createTask).toHaveBeenCalledTimes(2);
+  expect(createTask.mock.calls[1]![0].requestId).toBe(createTask.mock.calls[0]![0].requestId);
 });
 it('the next task after a success has a new request ID, even with the same words', async () => {
   const createTask = vi.fn((_body: StartTaskRequest) => Promise.resolve(fixtures.task15.task));
@@ -547,6 +605,16 @@ it('goes read-only the moment a state event says locked down', async () => {
 // ---- the stylesheet ----
 it('has no display:contents, which Safari can use to drop the role of a live region', () => {
   expect(css).not.toContain('display:contents');
+});
+
+// ---- the console's type ----
+it('the prompt is large, and nothing in the console is under 16 px, so a phone does not zoom in on it', () => {
+  expect(css).toMatch(/\.console>\.c-ask\{[^}]*font:700 22px\//);
+  expect(css).toMatch(/\.console textarea\{[^}]*font:400 17px\//);
+  expect(css).toMatch(/\.console select\{[^}]*font-size:16px/);
+  const desk = css.slice(css.indexOf('.console{'));
+  expect(desk).toMatch(/@media \(min-width:900px\)\{[^@]*\.console>\.c-ask\{font-size:26px\}/);
+  expect(desk).toMatch(/@media \(min-width:900px\)\{[^@]*\.console textarea\{font-size:18px\}/);
 });
 
 // ---- targets the size of a thumb on a phone ----

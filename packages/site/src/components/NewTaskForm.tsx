@@ -1,5 +1,5 @@
 import type { RepoView } from '@dulystaff/contract';
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { ApiError } from '../api';
 import { percent } from '../format';
 import { href, navigate } from '../routes';
@@ -66,12 +66,21 @@ export function NewTaskForm() {
     setBusy(false);
   }
 
+  // Enter sends, as in a chat; Shift+Enter adds a line. An input method's Enter picks a word and never sends: Safari reports
+  // that Enter with isComposing false, so its keyCode 229 counts too. It submits the form, so Start's rules hold for it.
+  function enter(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229 || (e.shiftKey && !e.metaKey && !e.ctrlKey)) return;
+    e.preventDefault();
+    e.currentTarget.form!.requestSubmit();
+  }
+
   return (
     <form className="console" onSubmit={(e) => void submit(e)}>
       <label className="c-ask">
         {ask}
-        <textarea name="text" rows={3} required value={text} onChange={(e) => setText(e.target.value)} />
+        <textarea name="text" rows={4} required value={text} onChange={(e) => setText(e.target.value)} onKeyDown={enter} aria-describedby={isPublic ? noteId : undefined} />
       </label>
+      {isPublic && <p className="fine" id={noteId}>{`${chosen} is public. What you write here becomes a public issue.`}</p>}
       <label className="c-repo">
         <span className="lbl">Repo</span>
         <select name="repo" value={chosen} onChange={(e) => setRepo(e.target.value)} aria-describedby={isPublic ? noteId : undefined}>
@@ -79,8 +88,9 @@ export function NewTaskForm() {
         </select>
       </label>
       <label className="check"><input type="checkbox" checked={planFirst} onChange={(e) => setPlanFirst(e.target.checked)} />Plan first, ask me before starting</label>
-      <button type="submit" className="btn pri" disabled={busy}>{paused ? 'Add to queue' : 'Start'}</button>
-      {isPublic && <p className="fine" id={noteId}>{`${chosen} is public. What you write here becomes a public issue.`}</p>}
+      {/* aria-disabled, not disabled: a disabled button drops keyboard focus. submit ignores a press while busy. */}
+      <button type="submit" className="btn pri" aria-disabled={busy || undefined}>{paused ? 'Add to queue' : 'Start'}</button>
+      <p className="fine">Without "Plan first", work starts at once and runs until the first step that needs you. Stop is on the task page.</p>
       {paused && <p className="fine">Paused. A new task waits in the queue and starts when you resume.</p>}
       {problem && <p className="note" role="alert">{problem}</p>}
       {week && <p className="fine">{`Runs on your Claude plan. This week: ${percent(week.used)} used, pace ${percent(week.pace)}.`}</p>}

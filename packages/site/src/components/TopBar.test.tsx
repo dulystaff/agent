@@ -28,6 +28,7 @@ it('the top bar has Today and Ledger only, and the phone gets the same two in a 
   expect(navs.map((n) => n.className)).toEqual(['nav', 'tabs']);
   for (const nav of navs) {
     expect([...nav.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual(['/', '/ledger']);
+    expect(within(nav).getByRole('link', { name: 'Ledger' }).getAttribute('aria-current')).toBe('page'); // in both navs
     expect(within(nav).queryByRole('link', { name: 'New task' })).toBeNull();
   }
 });
