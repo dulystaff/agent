@@ -110,39 +110,36 @@
          <video class="stage" autoplay muted loop playsinline poster="assets/clips/loop.jpg" src="assets/clips/loop.mp4" aria-label="(the same label)"></video>
          delete the Pause control in the figcaption, and add media-src 'self' to the Content-Security-Policy meta tag. -->
     <figure class="clip" id="clip-loop">
-      <div class="stage" role="img" aria-label="The site on Alex's phone, and a work panel. On the New task screen Alex picks the repo larch/shop, writes that the shop crashes when the config file is empty, and taps Start. The other button is Plan first. The Today screen then shows one card waiting on Alex, a migration in PR #46 that needs Face ID, and the agents that are running: a coder on another task, then a coder and two verifier runs on this one. In the work panel, Otto's plan has five steps, costs about 2% of the plan week and needs nothing from Alex. A coder writes the fix in its own worktree, and two verifier runs check it. PR #42 passes its checks and is merged by code at 10:49. A receipt records what was done, who decided, the evidence, the cost and the undo: Revert, PR #43. Done today on the phone shows the merge, with Undo.">
+      <div class="stage" role="img" aria-label="The site on Alex's phone, and a work panel. The phone opens on Today, and its top bar has Today, Ledger, Pause and Lock down. At the top, one card waits on Alex: a migration in PR #46 that needs Face ID. Under it is the prompt: What should Otto do? Alex picks the repo larch/shop, writes that the shop crashes when the config file is empty, and taps Start. The other button is Plan first. Under the prompt, Running lists the sessions: a coder on another task, then a coder and two verifier runs on this one, each with Stop. The last row is Alex's own Claude Code session on Alex's Mac, working in larch/site with its subagents. It has no Stop. In the work panel, Otto's plan has five steps, costs about 2% of the plan week and needs nothing from Alex. A coder writes the fix in its own worktree, and two verifier runs check it. PR #42 passes its checks and is merged by code at 10:49. A receipt records what was done, who decided, the evidence, the cost and the undo: Revert, PR #43. Done today on the phone shows the merge, with Undo.">
         <div class="scene s-loop">
           <div class="col">
             <div class="cap">Alex's phone</div>
             <div class="ph">
               <div class="ph-top"><span class="ph-id"><svg viewBox="0 0 64 64"><use href="#sw-mark"/></svg>Otto<small>works for Alex</small></span><span>10:05</span></div>
-              <div class="ph-stat swap">
-                <div class="row k u13"><span>Today</span><b>New task</b><span>Ledger</span><span>Pause</span></div>
-                <div class="row k t13"><b>Today</b><span>New task</span><span>Ledger</span><span>Pause</span></div>
-              </div>
+              <div class="ph-stat"><div class="row"><b>Today</b><span>Ledger</span><span>Pause</span><span>Lock down</span></div></div>
               <div class="ph-body">
-                <div class="col fold tall k u13">
-                  <div class="lbl">New task</div>
-                  <div class="line"><span>Repo</span><span>larch/shop</span></div>
-                  <div class="msg you k t03"><b>What to do</b>The shop crashes when the config file is empty. Fix it.</div>
-                  <div class="row"><span class="btn sm pri">Start<i class="tap k t10 u13"></i></span><span class="btn sm">Plan first</span></div>
-                </div>
                 <div class="swap">
-                  <b class="k t13 u27">One thing needs you. One agent is working.</b>
+                  <b class="k u27">One thing needs you. One agent is working.</b>
                   <b class="k t27 u41">One thing needs you. Two agents are working.</b>
                   <b class="k t41 u52">One thing needs you. Three agents are working.</b>
                   <b class="k t52">One thing needs you. One agent is working.</b>
                 </div>
-                <div class="lbl row k t13"><span>Waiting on you</span><span>1</span></div>
-                <div class="card k t13"><div><span class="flag">Sign here</span></div><b>PR #46 adds a migration</b><span>A revert does not undo it, so the merge waits for you.</span><span class="btn sm pri"><svg viewBox="0 0 16 16"><use href="#i-face"/></svg>Face ID</span></div>
-                <div class="lbl k t13">Running</div>
-                <div class="line k t13"><span>coder, #57 Delivery slots</span><span class="quiet">Stop</span></div>
+                <div class="lbl row"><span>Waiting on you</span><span>1</span></div>
+                <div class="card"><div><span class="flag">Sign here</span></div><b>PR #46 adds a migration</b><span>A revert does not undo it, so the merge waits for you.</span><span class="btn sm pri"><svg viewBox="0 0 16 16"><use href="#i-face"/></svg>Face ID</span></div>
+                <div class="ask">
+                  <b>What should Otto do?</b>
+                  <div class="you fold k t03 u13">The shop crashes when the config file is empty. Fix it.</div>
+                  <div class="row"><span class="chip">larch/shop</span><span class="btn sm">Plan first</span><span class="btn sm pri">Start<i class="tap k t10 u13"></i></span></div>
+                </div>
+                <div class="lbl">Running</div>
+                <div class="line"><span>coder, #57 Delivery slots</span><span class="quiet">Stop</span></div>
                 <div class="line fold k t27 u41"><span>coder, #41 Empty config</span><span class="quiet">Stop</span></div>
                 <div class="line fold k t41 u50"><span>verifier 1, #41 Empty config</span><span class="quiet">Stop</span></div>
                 <div class="line fold k t41 u52"><span>verifier 2, #41 Empty config</span><span class="quiet">Stop</span></div>
-                <div class="lbl k t13">Done today</div>
+                <div class="line own"><span class="you">Alex's Mac, larch/site</span><span class="m">working</span><small class="swap"><span class="k u36">Claude Code, 1 subagent</span><span class="k t36 u74">Claude Code, 2 subagents</span><span class="k t74">Claude Code, 1 subagent</span></small></div>
+                <div class="lbl">Done today</div>
                 <div class="line fold k t62"><span>#41 merged on evidence</span><span class="btn sm">Undo</span></div>
-                <div class="line k t13"><span>#38 merged on evidence</span><span class="btn sm">Undo</span></div>
+                <div class="line"><span>#38 merged on evidence</span><span class="btn sm">Undo</span></div>
               </div>
             </div>
           </div>
@@ -207,7 +204,7 @@
           </div>
         </div>
       </div>
-      <figcaption><span>Otto works for Alex at Larch Studio. Alex starts a task at 10:05 and follows it from the phone. The fix merges at 10:49, with its receipt. One other change waits for Alex's Face ID.</span><label class="pause"><input type="checkbox">Pause</label></figcaption>
+      <figcaption><span>Otto works for Alex at Larch Studio. Alex starts a task at 10:05 and follows it from the phone. The fix merges at 10:49, with its receipt. One other change waits for Alex's Face ID. Alex's own Claude Code session is on the same screen.</span><label class="pause"><input type="checkbox">Pause</label></figcaption>
     </figure>
   </div>
 </section>
@@ -608,7 +605,7 @@
           <p>A reverted entry is never removed. It stays, struck through.</p>
           <p>Your approvals and your answers are entries too. So the record holds the work and the decisions about it.</p>
           <p>Filter by source, by agent, or by who decided. You do not review code. You review receipts.</p>
-          <p class="say">One record, two sources: the work Otto does at its own desk, and the work your own Claude Code sessions do as you.</p>
+          <p class="say">One record, two sources: the work Otto does at its own desk, and the work your own Claude Code sessions do as you. While they run, both are live on Today.</p>
         </div>
       </div>
       <div class="book">
@@ -686,6 +683,7 @@
         <div class="prose">
           <p>You already run Claude Code yourself. Those sessions work as you, with your accounts. Dulystaff puts what they do on the same record as Otto's work.</p>
           <p>A small hook in your Claude Code settings sees each tool call after it runs. It sends the ones that reach outside your working copy to Dulystaff, on the agent's machine. It never blocks or slows a session.</p>
+          <p>Today shows the sessions running now, under Otto's agents: your Mac, the repo, whether a session is working, waiting for you or quiet, and its subagents. Yours have no Stop. Dulystaff shows them and does not run them.</p>
           <p>Each of those receipts is marked "reported by your Mac", and "who decided" names your session. Dulystaff did not see or do the action. It records what the hook sent.</p>
           <p>Each one carries its undo line where one is known. You act on it yourself. Dulystaff holds no credential for your accounts, so it does not undo these for you.</p>
           <p class="say">Your sessions are recorded, not gated. The checks apply to the work Otto does.</p>
@@ -722,15 +720,15 @@
     <ul class="cases">
       <li>
         <h3>What gets a receipt</h3>
-        <p>Each action that reaches outside the working copy: a push, a pull request opened, merged or commented on, an issue or a comment written, a deploy, a message sent, a file written outside the repo. And one summary when a session ends: its cost, the files it changed and its commits. Reading, edits inside the repo and test runs get no receipt of their own. The summary counts them.</p>
+        <p>Each action that reaches outside the working copy: a push, a pull request opened, merged or commented on, an issue or a comment written, a deploy, a message sent, a file written outside the repo. And one summary when a session ends: its time and its tool calls, the files it changed and its commits. Reading, edits inside the repo and test runs get no receipt of their own. The summary counts them.</p>
       </li>
       <li>
         <h3>What the hook sends</h3>
-        <p>A short form of each command, never its output. It removes known token patterns first, and Dulystaff removes them again before it writes the receipt. What it cannot send, it keeps on your Mac and sends later.</p>
+        <p>A short form of each command, never its output. It never reads your prompts, Claude's answers or file content. It removes known token patterns first, and Dulystaff removes them again before it writes the receipt. While a session runs, it also sends its state: when it started, its last activity and its subagents. What it cannot send, it keeps on your Mac and sends later.</p>
       </li>
       <li>
         <h3>What its key is for</h3>
-        <p>One job: adding reported receipts. It is not accepted for reading the record, answering a question or changing a setting. It sits in your Mac's Keychain. You make it at setup, and you can revoke it.</p>
+        <p>One job: adding reported receipts and the state of your sessions. It is not accepted for reading the record, answering a question or changing a setting. It sits in your Mac's Keychain. You make it at setup, and you can revoke it.</p>
       </li>
     </ul>
   </div>
@@ -930,7 +928,8 @@
       <details>
         <summary><h3>Does it record everything my own sessions do?</h3></summary>
         <p>No. It records each action that reaches outside your working copy, and one summary when a session ends. Reading, edits inside the repo and test runs are counted in the summary.</p>
-        <p>The hook sends a short form of each command, never its output. It does not block a session, and Dulystaff does not undo anything in your accounts. It holds no credential for them.</p>
+        <p>While a session runs, Today shows it live: the Mac, the repo, whether it is working, waiting for you or quiet, and its subagents.</p>
+        <p>The hook never reads your prompts, Claude's answers or file content. It sends a short form of each command, never its output. It does not block a session, and Dulystaff does not undo anything in your accounts. It holds no credential for them.</p>
       </details>
       <details>
         <summary><h3>Can a team share one?</h3></summary>
