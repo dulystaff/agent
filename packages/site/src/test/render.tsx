@@ -1,4 +1,5 @@
 import { render, type RenderResult } from '@testing-library/react';
+import { expect } from 'vitest';
 import type { ReactElement } from 'react';
 import type { Api } from '../api';
 import { AppProvider, useApp, type AppValue } from '../store';
@@ -25,4 +26,12 @@ export function renderWithApp(ui: ReactElement, opts: { api?: Api; route?: strin
 export function grabApp(): AppValue {
   if (!probed) throw new Error('grabApp: nothing has rendered yet');
   return probed;
+}
+
+// A button whose call is on its way says so with aria-disabled and stays enabled and focused: a disabled button drops keyboard
+// focus in the browser (jsdom does not, so the attribute is what a unit test can see).
+export function expectBusyKeepsFocus(button: HTMLElement) {
+  expect(button.getAttribute('aria-disabled')).toBe('true');
+  expect((button as HTMLButtonElement).disabled).toBe(false);
+  expect(document.activeElement).toBe(button);
 }

@@ -166,6 +166,7 @@ export function Passkeys() {
 
   // Today that could not be loaded may be hiding the card, so it is loaded again first; the sheet then shows the card as it is.
   async function review(id: number) {
+    if (busy) return;
     setBusy(true);
     setSaid(undefined);
     if (error && (await reloadToday())) { setBusy(false); setSaid(REVIEW_DOWN); return; }
@@ -240,7 +241,7 @@ export function Passkeys() {
           {/* The sheet shows this line as the live one while it is open; announcing it twice would read it twice. */}
           <p className="note" role={card ? undefined : 'status'}>{keyCodeLine(waiting.keyCode)}</p>
           <p className="fine">{WAITING_HERE}</p>
-          <div className="acts"><button type="button" className="btn" disabled={busy} onClick={() => void review(waiting.id)}>Review the card</button></div>
+          <div className="acts"><button type="button" className="btn" aria-disabled={busy || undefined} onClick={() => void review(waiting.id)}>Review the card</button></div>
         </>
       )}
       {left && <p className="fine">{LEFT_ON_DEVICE}</p>}

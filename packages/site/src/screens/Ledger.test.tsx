@@ -6,7 +6,7 @@ import { ApiError } from '../api';
 import { useRoute } from '../routes';
 import { fakeApi, type FakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
-import { grabApp, renderWithApp } from '../test/render';
+import { expectBusyKeepsFocus, grabApp, renderWithApp } from '../test/render';
 import { Ledger } from './Ledger';
 
 const { receipts: all } = fixtures.ledgerPage;
@@ -118,7 +118,7 @@ it('Older receipts loads the next page below, with the same filters', async () =
   renderWithApp(<Ledger />, { api });
   fireEvent.change(await screen.findByLabelText('Agent'), { target: { value: 'coder' } });
   // The filter's reload is on its way, and the button is off until its page lands: the button of the page before it can show first.
-  await waitFor(() => expect((screen.getByRole('button', { name: 'Older receipts' }) as HTMLButtonElement).disabled).toBe(false));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Older receipts' }).getAttribute('aria-disabled')).toBeNull());
   fireEvent.click(screen.getByRole('button', { name: 'Older receipts' }));
   await waitFor(() => expect(lastQuery(api)).toEqual({ agent: 'coder', before: 2319 }));
   await waitFor(() => expect([...document.querySelectorAll('details')].map((d) => d.id)).toEqual(['r2321', 'r2320', 'r2319', 'r2318']));
@@ -133,11 +133,11 @@ it('while a filter reloads, Older receipts is off, so the old cursor is never se
   const older = (await screen.findByRole('button', { name: 'Older receipts' })) as HTMLButtonElement; // the page before the filter
   fireEvent.change(screen.getByLabelText('Agent'), { target: { value: 'coder' } });
   expect(gates).toHaveLength(1); // the filter's reload is in flight
-  expect(older.disabled).toBe(true);
+  expect(older.getAttribute('aria-disabled')).toBe('true');
   fireEvent.click(older);
   expect(ledgerCalls(api)).toEqual([{}, { agent: 'coder' }]); // nothing with before: 2319
   await act(async () => { gates[0]!(structuredClone(first)); });
-  expect(older.disabled).toBe(false);
+  expect(older.getAttribute('aria-disabled')).toBeNull();
 });
 it('Older receipts sends the page cursor, and is pressed once at a time', async () => {
   let resolve!: (p: LedgerPage) => void;
@@ -146,7 +146,9 @@ it('Older receipts sends the page cursor, and is pressed once at a time', async 
   });
   renderWithApp(<Ledger />, { api });
   const older = await screen.findByRole('button', { name: 'Older receipts' });
+  older.focus();
   fireEvent.click(older);
+  expectBusyKeepsFocus(older);
   fireEvent.click(older);
   expect(ledgerCalls(api)).toEqual([{}, { before: fixtures.ledgerPage.nextBefore }]);
   await act(async () => { resolve(page([], null)); });

@@ -146,6 +146,11 @@ export const EVENT_NAMES = ['task', 'step', 'progress', 'decision', 'receipt', '
 // 422: Face ID was not accepted (or a tap was sent for a Face ID card). 423: locked down.
 export const STATUS = { badRequest: 400, session: 401, access: 403, notFound: 404, stale: 409, tooLarge: 413, proof: 422, lockedDown: 423 } as const;
 
+// The site's content security policy, the one place it is written. The control plane's site API (its Task 22) is to send it as a header
+// with "; frame-ancestors 'none'" added (a meta tag cannot carry that); the site's index.html repeats it word for word in its meta tag (the
+// site's build test checks), and the end-to-end stub sends it as that header.
+export const SITE_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'";
+
 // The site's own pages. Alert issues in the ledger repo link to `${origin}${paths.decision(id)}` for a card,
 // and to `${origin}${paths.today}` for a notice. The server answers every path outside /api/ with the site.
 export const paths = { today: '/', decision: (id: number) => `/decisions/${id}`, task: (id: number) => `/tasks/${id}`, setup: '/setup' } as const;

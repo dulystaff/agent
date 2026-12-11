@@ -1,4 +1,5 @@
 // The page the browser gets is the built one, so the policy and the deep links are checked there.
+import { SITE_CSP } from '@dulystaff/contract';
 import { build } from 'vite';
 import { expect, it } from 'vitest';
 
@@ -19,7 +20,8 @@ it('the built page loads only /assets/ files by absolute path, so /tasks/13 work
   }
   expect([...page.matchAll(/<script\b[^>]*>/g)].every((m) => /\ssrc="/.test(m[0]))).toBe(true);
   expect(page).not.toMatch(/<style|\sstyle=/);
-  expect(page).toContain(`content="default-src 'none'; script-src 'self'; style-src 'self';`);
+  // One policy in one place: the stub and the control plane send SITE_CSP as the header, so the meta tag must be the same words.
+  expect(/http-equiv="Content-Security-Policy" content="([^"]+)"/.exec(page)?.[1]).toBe(SITE_CSP);
   const css = text(links.find((l) => l.endsWith('.css'))!.slice(1));
   expect([...css.matchAll(/url\(([^)]*)\)/g)].map((m) => m[1]).every((u) => u!.startsWith('/assets/'))).toBe(true); // no data: URLs
 }, 30_000);

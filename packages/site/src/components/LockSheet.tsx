@@ -12,6 +12,7 @@ export function LockSheet({ onClose }: { onClose(): void }) {
   const [problem, setProblem] = useState<string>();
 
   async function lock() {
+    if (busy) return;
     setBusy(true);
     setProblem(undefined);
     try {
@@ -33,7 +34,7 @@ export function LockSheet({ onClose }: { onClose(): void }) {
         <>
           {problem && <p className="note" role="alert">{problem}</p>}
           <div className="acts">
-            <button className="btn danger" disabled={busy} onClick={lock}><Icon name="lock" />Lock down</button>
+            <button className="btn danger" aria-disabled={busy || undefined} onClick={lock}><Icon name="lock" />Lock down</button>
             <button className="btn quiet" onClick={onClose}>Cancel</button>
           </div>
         </>

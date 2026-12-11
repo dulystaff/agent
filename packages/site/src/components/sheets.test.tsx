@@ -7,7 +7,7 @@ import { approveWithPasskey, type PasskeyOutcome } from '../passkey';
 import * as store from '../store';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
-import { grabApp, renderWithApp } from '../test/render';
+import { expectBusyKeepsFocus, grabApp, renderWithApp } from '../test/render';
 import { ApprovalSheet, resetPrompting } from './ApprovalSheet';
 import { LockSheet } from './LockSheet';
 import { StopSheet } from './StopSheet';
@@ -19,6 +19,7 @@ beforeEach(() => { // braces: a function returned from a hook is run as its tear
 });
 
 const approveButton = () => screen.getByRole('button', { name: /^Approve with/ });
+const busy = (button: HTMLElement) => button.getAttribute('aria-disabled') === 'true';
 const todayCalls = (api: { calls: { name: string }[] }) => api.calls.filter((c) => c.name === 'today').length;
 const card = fixtures.approval12;
 const open = (props: Partial<Parameters<typeof ApprovalSheet>[0]> = {}) =>
@@ -188,7 +189,7 @@ describe('approving with Face ID', () => {
     const said = await screen.findByText('Your passkey was cancelled. Nothing was approved.');
     expect(said.getAttribute('role')).toBe('status');
     expect(screen.queryByRole('alert')).toBeNull();
-    expect(approveButton().hasAttribute('disabled')).toBe(false);
+    expect(busy(approveButton())).toBe(false);
     expect(onClose).not.toHaveBeenCalled();
     expect(onApproved).not.toHaveBeenCalled();
     vi.mocked(approveWithPasskey).mockResolvedValue('done');
@@ -216,7 +217,7 @@ describe('approving with Face ID', () => {
     await waitFor(() => expect(todayCalls(api)).toBe(2));
     expect(onApproved).not.toHaveBeenCalled();
     expect(vi.mocked(approveWithPasskey)).toHaveBeenCalledTimes(1);
-    expect(approveButton().hasAttribute('disabled')).toBe(false);
+    expect(busy(approveButton())).toBe(false);
   });
   it('a browser without passkeys is told where to go', async () => {
     vi.mocked(approveWithPasskey).mockResolvedValue('unsupported');
@@ -224,16 +225,17 @@ describe('approving with Face ID', () => {
     fireEvent.click(approveButton());
     expect(await screen.findByText('This browser cannot use passkeys. Open the site in Safari or Chrome on your phone.')).toBeTruthy();
   });
-  it('disables the button while the prompt is open, so a second tap starts no second ceremony', async () => {
+  it('the button says it is busy while the prompt is open, keeps focus, and a second tap starts no second ceremony', async () => {
     let finish!: (outcome: PasskeyOutcome) => void;
     vi.mocked(approveWithPasskey).mockReturnValue(new Promise<PasskeyOutcome>((resolve) => { finish = resolve; }));
     open();
+    approveButton().focus();
     fireEvent.click(approveButton());
-    await waitFor(() => expect(approveButton().hasAttribute('disabled')).toBe(true));
+    await waitFor(() => expectBusyKeepsFocus(approveButton()));
     fireEvent.click(approveButton());
     expect(vi.mocked(approveWithPasskey)).toHaveBeenCalledTimes(1);
     finish('cancelled');
-    await waitFor(() => expect(approveButton().hasAttribute('disabled')).toBe(false));
+    await waitFor(() => expect(busy(approveButton())).toBe(false));
     expect(vi.mocked(approveWithPasskey)).toHaveBeenCalledTimes(1);
   });
   it('reloads Today when the approval is done, so the card does not depend on the caller', async () => {
@@ -270,7 +272,7 @@ describe('approving with Face ID', () => {
     await waitFor(() => expect(todayCalls(api)).toBe(2)); // Today still reloads: the card was approved
     expect(onApproved).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Open the card again' })); // and once Today has reloaded the card is free again
-    await waitFor(() => expect(approveButton().hasAttribute('disabled')).toBe(false));
+    await waitFor(() => expect(busy(approveButton())).toBe(false));
   });
   it('Escape stays live while the prompt is open too', async () => {
     const finish = promptOpen();
@@ -280,29 +282,29 @@ describe('approving with Face ID', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
     finish('cancelled');
     fireEvent.click(screen.getByRole('button', { name: 'Open the card again' }));
-    await waitFor(() => expect(approveButton().hasAttribute('disabled')).toBe(false));
+    await waitFor(() => expect(busy(approveButton())).toBe(false));
   });
-  it('a second sheet for the same card, opened while the first prompt is open, has its button disabled', async () => {
+  it('a second sheet for the same card, opened while the first prompt is open, has its button busy', async () => {
     const finish = promptOpen();
     renderWithApp(<Host />);
     fireEvent.click(approveButton());
     fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
     fireEvent.click(screen.getByRole('button', { name: 'Open the card again' }));
-    expect(approveButton().hasAttribute('disabled')).toBe(true);
+    expect(busy(approveButton())).toBe(true);
     fireEvent.click(approveButton());
     expect(vi.mocked(approveWithPasskey)).toHaveBeenCalledTimes(1);
     finish('cancelled');
-    await waitFor(() => expect(approveButton().hasAttribute('disabled')).toBe(false));
+    await waitFor(() => expect(busy(approveButton())).toBe(false));
   });
-  it('a prompt for one card does not disable the button of another card', async () => {
+  it('a prompt for one card does not make the button of another card busy', async () => {
     const finish = promptOpen();
     renderWithApp(<Host decisions={[card, { ...card, id: 99 }]} />);
     const [first, second] = screen.getAllByRole('button', { name: /^Approve with/ });
     fireEvent.click(first!);
-    expect(first!.hasAttribute('disabled')).toBe(true);
-    expect(second!.hasAttribute('disabled')).toBe(false);
+    expect(busy(first!)).toBe(true);
+    expect(busy(second!)).toBe(false);
     finish('cancelled');
-    await waitFor(() => expect(first!.hasAttribute('disabled')).toBe(false));
+    await waitFor(() => expect(busy(first!)).toBe(false));
   });
   it('a reload that fails still frees the card, so a later sheet can approve it again', async () => {
     vi.mocked(approveWithPasskey).mockResolvedValue('done');
@@ -317,18 +319,18 @@ describe('approving with Face ID', () => {
       expect(reloadToday).toHaveBeenCalledTimes(1);
       fireEvent.click(screen.getByRole('button', { name: 'Not now' }));
       fireEvent.click(screen.getByRole('button', { name: 'Open the card again' }));
-      await waitFor(() => expect(approveButton().hasAttribute('disabled')).toBe(false)); // the flag cleared although the reload rejected
+      await waitFor(() => expect(busy(approveButton())).toBe(false)); // the flag cleared although the reload rejected
     } finally {
       spy.mockRestore();
     }
   });
-  it('stays disabled after approval, while the card closes', async () => {
+  it('stays busy after approval, while the card closes', async () => {
     vi.mocked(approveWithPasskey).mockResolvedValue('done');
     const onApproved = vi.fn();
     open({ onApproved });
     fireEvent.click(approveButton());
     await waitFor(() => expect(onApproved).toHaveBeenCalled());
-    expect(approveButton().hasAttribute('disabled')).toBe(true);
+    expect(busy(approveButton())).toBe(true);
   });
   it('says it when the site is locked down, and reloads', async () => {
     vi.mocked(approveWithPasskey).mockRejectedValue(new ApiError('refused', 423));
@@ -336,7 +338,7 @@ describe('approving with Face ID', () => {
     fireEvent.click(approveButton());
     expect((await screen.findByRole('alert')).textContent).toBe('The site is locked down. Nothing was approved.');
     await waitFor(() => expect(todayCalls(api)).toBe(2));
-    expect(approveButton().hasAttribute('disabled')).toBe(false);
+    expect(busy(approveButton())).toBe(false);
   });
   it('says it when the passkey was not accepted', async () => {
     vi.mocked(approveWithPasskey).mockRejectedValue(new ApiError('refused', 422));
@@ -353,7 +355,7 @@ describe('approving with Face ID', () => {
       fireEvent.click(approveButton());
       const line = await screen.findByRole('alert');
       expect(line.textContent).toBe(LATE);
-      expect(approveButton().hasAttribute('disabled')).toBe(false);
+      expect(busy(approveButton())).toBe(false);
     });
     it('a card the server closed (409) says the same, and not that a push moved it', async () => {
       vi.mocked(approveWithPasskey).mockResolvedValue('stale');
@@ -438,7 +440,7 @@ describe('approving with Face ID', () => {
     open();
     fireEvent.click(approveButton());
     expect((await screen.findByRole('alert')).textContent).toBe('Something went wrong. Check Today before you try again.');
-    expect(approveButton().hasAttribute('disabled')).toBe(false);
+    expect(busy(approveButton())).toBe(false);
   });
   it('does not claim nothing was approved for a server error', async () => {
     vi.mocked(approveWithPasskey).mockRejectedValue(new ApiError('server', 500));
@@ -549,7 +551,20 @@ describe('Stop', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Stop the task' }));
     expect((await screen.findByRole('alert')).textContent).toBe('The machine does not answer. Check Today before you try again.');
     expect(onClose).not.toHaveBeenCalled();
-    expect(screen.getByRole('button', { name: 'Stop the task' }).hasAttribute('disabled')).toBe(false);
+    expect(screen.getByRole('button', { name: 'Stop the task' }).getAttribute('aria-disabled')).toBeNull();
+  });
+  it('Stop the task says it is busy while it sends, keeps focus, and goes once', async () => {
+    let finish!: () => void;
+    const onClose = vi.fn();
+    const { api } = renderWithApp(<StopSheet taskId={13} title="Low-stock badge" onClose={onClose} />, { api: fakeApi({ stopTask: () => new Promise((r) => { finish = () => r(fixtures.task13.task); }) }) });
+    const stop = screen.getByRole('button', { name: 'Stop the task' });
+    stop.focus();
+    fireEvent.click(stop);
+    expectBusyKeepsFocus(stop);
+    fireEvent.click(stop);
+    await act(async () => finish());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(api.calls.filter((c) => c.name === 'stopTask')).toHaveLength(1);
   });
   it('says the task was not stopped when the server refused', async () => {
     const api = fakeApi({ stopTask: () => Promise.reject(new ApiError('refused', 423)) });
@@ -607,7 +622,20 @@ describe('Lock down', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Lock down' }));
     expect((await screen.findByRole('alert')).textContent).toBe('The machine does not answer. Check Today before you try again.');
     expect(onClose).not.toHaveBeenCalled();
-    expect(screen.getByRole('button', { name: 'Lock down' }).hasAttribute('disabled')).toBe(false);
+    expect(screen.getByRole('button', { name: 'Lock down' }).getAttribute('aria-disabled')).toBeNull();
+  });
+  it('Lock down says it is busy while it sends, keeps focus, and goes once', async () => {
+    let finish!: () => void;
+    const onClose = vi.fn();
+    const { api } = renderWithApp(<LockSheet onClose={onClose} />, { api: fakeApi({ lockdown: () => new Promise<void>((r) => { finish = r; }) }) });
+    const lock = screen.getByRole('button', { name: 'Lock down' });
+    lock.focus();
+    fireEvent.click(lock);
+    expectBusyKeepsFocus(lock);
+    fireEvent.click(lock);
+    await act(async () => finish());
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(api.calls.filter((c) => c.name === 'lockdown')).toHaveLength(1);
   });
   it('says lock down did not happen when the server refused', async () => {
     const api = fakeApi({ lockdown: () => Promise.reject(new ApiError('refused', 400)) });
