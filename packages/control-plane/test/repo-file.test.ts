@@ -138,6 +138,8 @@ test('repo-file globs follow a small grammar, so one match costs a bounded time;
     // a class lists characters and ranges, with no nesting
     ['src/[[:alpha:]]', /class/], ['src/[]x', /class/], ['src/[ab', /\[ with no \]/], ['src/ab]', /\] with no \[/],
     ['x[{a]*b*,z[}]', /class/], ['x[{a]*b*c*,z[}]', /class/], ['src/[!]', /class/], ['src/[^]x', /class/], // round 5: braces across classes; a class of nothing
+    ['src/[z-a]x', /out of order/], ['src/[!z-a]', /out of order/], ['src/[a-cz-b]*', /out of order/], // a range out of order takes nothing
+    ['migrations/{v,!}(README.md)', /extglob/], ['{a,@}(x)', /extglob/], ['x{?,y}(z)', /extglob/], ['{+,a}(b)/**', /extglob/], // braces that build an extglob
     ['src\\auth/**', /backslash/], ['migrations//x', /empty segment/], ['migrations/', /empty segment/],
     ['*a*b*', /stars/], ['x/*a*a*/y', /stars/], ['***', /stars/],
   ];
@@ -145,7 +147,7 @@ test('repo-file globs follow a small grammar, so one match costs a bounded time;
     assert.throws(() => parseRepoFile(withMigrations(g)), (e: unknown) => e instanceof RepoFileError && /paths\.migrations/.test(e.message) && why.test(e.message), g);
   }
   assert.ok(Date.now() - t < 1_000); // refused without matching
-  const kept = ['{a,b}/x', 'docs/{intro,guide?}.md', 'a{,.local}', '[!.]x/**', 'src/[a-z_]*.ts', '**', '**/a**', '*,x', 'a(b)/**', '#x', '!x'];
+  const kept = ['{a,b}/x', 'docs/{intro,guide?}.md', 'a{,.local}', '[!.]x/**', 'src/[a-z_]*.ts', '**', '**/a**', '*,x', 'a(b)/**', '#x', '!x', '[a-a]x', '{a,b}(c)'];
   for (const g of kept) assert.deepEqual(parseRepoFile(withMigrations(g)).paths.migrations, [g], g);
   for (const g of Object.values(BUILT_IN_IRREVERSIBLE).flat()) parseRepoFile(withMigrations(g)); // the built-ins fit the grammar too
 });

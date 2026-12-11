@@ -81,14 +81,14 @@ const expand = (g: string): string[] => g.split(/(\{[^{}]*\})/).reduce<string[]>
 }, ['']);
 
 // The glob grammar of a repo file. A glob outside it is refused, naming the rule; a glob inside it means the same to the matcher
-// below as to path.matchesGlob, except that wildcards take a leading dot.
+// below in strict mode as to path.matchesGlob, and wide mode also lets wildcards take a leading dot.
 //   glob    = segment *("/" segment)        from the repo root: no leading /, and no empty, . or .. segment (GitHub lists none)
 //   segment = "**" | 1*part                 at most REPO_GLOB_MAX_STARS "*" in a segment, counted after the braces expand
 //   part    = literal | "?" | "*" | class | braces
-//   class   = "[" ["!" | "^"] 1*(char | char "-" char) "]"   closed in its segment; no "[", "{" or "}" inside
+//   class   = "[" ["!" | "^"] 1*(char | char "-" char) "]"   closed in its segment; no "[", "{" or "}" inside; a range low to high
 //   braces  = "{" alt *("," alt) "}"        closed in its segment; an alternative is text and "?" only: no "/", "*", class or braces;
 //                                           a group with no comma, or right after $, is text, as brace expansion leaves it
-//   literal = any character but \ * ? [ ] { }      ("(" right after @ ? * + ! is refused too: it would be an extglob)
+//   literal = any character but \ * ? [ ] { }      ("(" right after @ ? * + ! is refused too, also when braces build it: an extglob)
 // The caps: REPO_GLOB_MAX_CHARS characters, REPO_GLOB_MAX_BRACES groups, REPO_GLOB_MAX_EXPANSIONS patterns, and REPO_FILE_MAX_PATTERNS
 // for the whole file. A brace range (..) is refused: brace expansion would count it out, and the matcher does not.
 function segmentProblem(s: string): string | null {
@@ -102,6 +102,7 @@ function segmentProblem(s: string): string | null {
     if (end < 0) return c === '[' ? 'has a [ with no ] to close it in its segment' : 'has a { with no } to close it in its segment: a brace alternative may not hold a /';
     const body = s.slice(i + 1, end);
     if (c === '[' && (/^[!^]?$/.test(body) || /[[{}]/.test(body))) return 'has a class [...] that is empty or holds [, { or }: a class lists characters and ranges, with no nesting';
+    if (c === '[' && [...body.replace(/^[!^]/, '').matchAll(/(.)-(.)/g)].some((r) => r[1]! > r[2]!)) return 'has a class range out of order, such as z-a, which takes nothing: write it low to high';
     if (c === '{' && /[*[\]{]/.test(body)) return 'has a brace alternative holding *, a class or braces: an alternative is only text and ?';
     i = end;
   }
@@ -112,10 +113,10 @@ function globProblem(g: string): string | null {
   if (g.length > REPO_GLOB_MAX_CHARS) return `is longer than ${REPO_GLOB_MAX_CHARS} characters`;
   if (g.includes('\\')) return 'has a backslash: write / between folders';
   if (/\{[^}]*\.\./.test(g)) return 'has a range (..) in braces, which can expand to any number of patterns';
-  if (/[@?*+!]\(/.test(g)) return 'has an extglob, @( ), ?( ), *( ), +( ) or !( ), which the matcher does not take';
   for (const s of g.split('/')) { const why = segmentProblem(s); if (why !== null) return why; }
   if (count(g, /\{/g) > REPO_GLOB_MAX_BRACES) return `has more than ${REPO_GLOB_MAX_BRACES} brace groups`;
   if (expansions(g) > REPO_GLOB_MAX_EXPANSIONS) return `expands to more than ${REPO_GLOB_MAX_EXPANSIONS} patterns`;
+  if (expand(g).some((p) => /[@?*+!]\(/.test(p))) return 'has an extglob, @( ), ?( ), *( ), +( ) or !( ), as written or once its braces expand, which the matcher does not take';
   if (expand(g).some((p) => p.split('/').some((s) => s !== '**' && count(s, /\*/g) > REPO_GLOB_MAX_STARS))) return `has more than ${REPO_GLOB_MAX_STARS} stars in one segment`;
   return null;
 }
