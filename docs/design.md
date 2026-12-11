@@ -1,6 +1,6 @@
 # Design
 
-How v0.1 is designed to work. The control plane and the site it serves are built, on `main`. The runner and the installer are not built yet, so what this page says about them, and about the agents at work, is the plan. What ships when is in [ROADMAP.md](../ROADMAP.md). Example names: the owner is **Alex** (they/them), the agent is **Otto**.
+How v0.1 is designed to work. The control plane and the site it serves are built, on `main`. The runner and the full installer are not built yet (a first installer, for the control plane alone, is), so what this page says about them, and about the agents at work, is the plan. What ships when is in [ROADMAP.md](../ROADMAP.md). Example names: the owner is **Alex** (they/them), the agent is **Otto**.
 
 ## The idea
 
@@ -337,9 +337,11 @@ JSON over HTTP, on the site's socket. Every request that changes something must 
 | `POST /api/release` | Session | Opens a Face ID decision, approved through the two routes above |
 | `GET /api/passkeys` | Session | Lists your passkeys: names, when added, last use |
 | `POST /api/passkeys/options`, `POST /api/passkeys`, `DELETE /api/passkeys/{id}` | Face ID, or a one-time setup link to add one | Adds or removes a passkey |
+| `GET /api/setup/github-app` | Session | Path A: the App's manifest form for GitHub, for your account or an `org`, and a one-time state. Refused once Otto has a GitHub identity |
+| `POST /api/setup/github-app` | Session | Takes the `code` and `state` GitHub sends back, trades the code for the App's key on the machine, and answers with the App, its owner and the install link. The App may do no more than the form asked. An owner entry in the ledger records it. Then the control plane restarts with the App |
 | `POST /api/reported` | The service token from your Mac, for this path only | Adds a batch from your Mac: reported receipts and the state of your sessions ([how](#your-own-sessions-on-the-record)) |
 
-The session list on Today, the ledger's source filter and `POST /api/reported` are planned.
+The session list on Today, the ledger's source filter, `POST /api/reported` and the two GitHub App setup routes are planned.
 
 A stale nonce or a moved head gets `409`, and the site reloads the card. An action refused for another reason, such as Resume while the record does not verify, gets `409` with the error `refused`: nothing happened. A failure on the machine gets `500` with the error `server`. While locked down, every route that changes something gets `423`, except sign-in, sign-out, `POST /api/release`, the two Face ID routes for the release decision, `POST /api/reported`, and adding a passkey with a one-time setup link, which also ends every site session. No response, event or log line carries a token or the Claude account's email.
 

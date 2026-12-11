@@ -38,8 +38,8 @@ const LOOPBACK = ['localhost', ['127', '0', '0', '1'].join('.'), '[::1]']; // th
 const DEFAULT_TERMS = ['https://www.anthropic.com/legal/consumer-terms', 'https://www.anthropic.com/legal/aup', 'https://code.claude.com/docs/en/changelog'];
 
 const isMap = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-const APP_SLUG = /^[a-z0-9][a-z0-9-]{0,99}$/; // GitHub makes an App's slug from its name: lowercase letters, digits and hyphens
-const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/; // a GitHub account's login
+export const APP_SLUG = /^[a-z0-9][a-z0-9-]{0,99}$/; // GitHub makes an App's slug from its name: lowercase letters, digits and hyphens
+export const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/; // a GitHub account's login
 
 // Path A: the App's ID and slug, and its private key, in the state folder, as setup writes them (each mode 0600).
 export const appFiles = (stateDir: string) => ({ json: join(stateDir, 'github-app.json'), pem: join(stateDir, 'github-app.pem') });

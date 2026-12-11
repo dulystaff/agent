@@ -165,3 +165,20 @@ export const REPORTED_SESSIONS_PER_HOUR = 100;
 export const OWN_SESSIONS_MAX = 200; // own_sessions rows kept at most; a new session past it is dropped. Rows go after OWN_SESSION_GONE_MS with no activity
 export const REPORTED_FUTURE_SKEW_MS = 10 * 60_000; // an item's at or startedAt may be this far ahead of this machine's clock, for the Mac's drift
 export const REPORTED_EARLIEST = '2026-01-01T00:00:00.000Z'; // an item's at or startedAt is never before this: nothing was reported earlier
+
+// Own sessions, Task 16: the installer on the agent's machine, and the check that says what is not ready
+export const MIN_CLOUDFLARED = '2025.4.0'; // the first cloudflared with --token-file, which keeps the tunnel token off its command line
+export const SYSTEM_ID_FIRST = 401; // _dulystaff's user and group ID: the first free one from here, below SYSTEM_ID_END (IDs under 500 are for system users)
+export const SYSTEM_ID_END = 500;
+export const TUNNEL_TOKEN_PATTERN = /^[A-Za-z0-9+/=_-]{40,4096}$/; // a Cloudflare tunnel token is base64 text of about 180 characters
+export const INSTALL_FETCH_TIMEOUT_MS = 30_000; // the read of GitHub's published host keys
+export const INSTALL_READ_MAX = 64 * 1024; // a file the installer reads for its text is at most this big; a bigger one only counts as there (the database)
+export const INSTALL_FAIL_CHARS = 600; // the end of a failed command's output, shown with its name
+export const BOOTSTRAP_TRIES = 5; // a job just booted out may not be gone yet, so its bootstrap is tried again, this many times in all
+export const BOOTSTRAP_WAIT_MS = 1_000; // between two tries
+export const COMMAND_OUTPUT_MAX = 16 * 1024 * 1024; // the most bytes of output one command of the installer or the check may give; more fails that command
+export const CHECK_FETCH_TIMEOUT_MS = 15_000; // the check's one request to the site's public name
+// The launchd labels the installer writes and the check reads.
+export const LAUNCHD_LABELS = { controlPlane: 'com.dulystaff.control-plane', cloudflared: 'com.dulystaff.cloudflared' } as const;
+// Where the two jobs' errors go: a folder of root's, so the control plane's user can write the two files in it and cannot swap one for a link.
+export const LOG_DIR = '/Library/Logs/Dulystaff';

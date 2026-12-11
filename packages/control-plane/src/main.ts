@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The control plane's process. launchd runs it: `node packages/control-plane/src/main.ts <stateDir>/config.json`. It wires every module to
+// The control plane's process. launchd runs it: `node packages/control-plane/src/main.ts <stateDir>/config.yaml`. It wires every module to
 // one database, one bus and one clock, and runs them in this order (docs/design.md, "Operations"):
 //   1. the config, the database and the log, which redacts every secret the GitHub client holds;
 //   2. the local hash chain, checked whole (control.checkRecord): a broken one pauses with the reason ledger_broken, raises its notice, and
@@ -14,7 +14,7 @@
 //   8. the loops of the work.
 // Settling goes on every POLL_MS for as long as the process runs, so a write in doubt never holds the queue until a restart. A database
 // that is closed or failed exits the process with code 1, so launchd starts a new one: it is never caught and ignored. SIGTERM and SIGINT
-// stop it, from the very start, and it exits with code 0.
+// stop it, from the very start, and it exits with code 0. So does making the GitHub App on the site, so launchd starts it with the App.
 import { chmodSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import type http from 'node:http';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -22,6 +22,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { paths, type AgentState, type Sha, type StepName } from '@dulystaff/contract';
 import { createAccess } from './access.ts';
 import { createAlerts } from './alerts.ts';
+import { createAppSetup } from './app-setup.ts';
 import { createBus } from './bus.ts';
 import { createCharterLoader } from './charter.ts';
 import { hasIdentity, loadConfig } from './config.ts';
@@ -33,6 +34,7 @@ import { createControl, type Control } from './control.ts';
 import { dbFile, getState, openDb, setState } from './db.ts';
 import { createDecisions, type DecisionRow, type Shows } from './decisions.ts';
 import { createEffects } from './effects.ts';
+import { writableAbove } from './folders.ts';
 import { createGate } from './gate.ts';
 import { createGitHub, GitHubError, idleGitHub, NO_IDENTITY, type CutCause, type GitHub, type KnownInstallation } from './github.ts';
 import { createHeartbeat, HEARTBEAT_BRANCH } from './heartbeat.ts';
@@ -89,25 +91,27 @@ const nullRunner: NonNullable<StartOptions['runner']> = {
 const nullPublisher: BranchPublisher = { publish: () => Promise.reject(new Error(RUNNER_MISSING)) };
 const interval = (ms: number, fn: () => Promise<void>) => { const t = setInterval(() => { void fn(); }, ms); return () => clearInterval(t); };
 
-// Static reads follow symlinks, so the built site must belong to this user and be writable by it alone: a link or a file another user
-// put there would be served. Returns its real path, which the site is served from.
-function checkSiteDist(written: string): string {
-  const uid = process.getuid?.();
+// Static reads follow symlinks, so the built site must belong to this user or to root (the installer's copy is root's, read-only) and be
+// writable by no one else: a link or a file another user put there would be served. Returns its real path, which the site is served from.
+export function checkSiteDist(written: string, uid = process.getuid?.()): string {
   const given = written.replace(/(?<=.)\/+$/, ''); // lstat of "link/" follows the link: without the slash it sees the link itself
   if (!lstatSync(given).isDirectory()) throw new Error(`siteDist: ${given} must be a folder, not a link to one`);
   const dir = realpathSync(given);
   // A folder above it that others can write to could swap the site for another: above the path as written (a link in it could be pointed
   // elsewhere) and above its real path. A sticky one (/tmp) lets them add, never swap.
   for (const start of [dirname(resolve(given)), dirname(dir)]) {
-    for (let p = start; ; p = dirname(p)) {
-      const mode = statSync(p).mode;
-      if ((mode & 0o022) !== 0 && (mode & 0o1000) === 0) throw new Error(`siteDist: ${p}, a folder above it, may not be writable by other users`);
-      if (p === dirname(p)) break;
-    }
+    const open = writableAbove(start);
+    if (open !== null) throw new Error(`siteDist: ${open}, a folder above it, may not be writable by other users`);
   }
   for (const p of [dir, ...readdirSync(dir, { recursive: true, encoding: 'utf8' }).map((f) => join(dir, f))]) {
     const st = lstatSync(p);
-    if ((uid !== undefined && st.uid !== uid) || (!st.isSymbolicLink() && (st.mode & 0o022) !== 0)) throw new Error(`siteDist: ${p} must belong to the control plane's user and be writable by it alone`);
+    if (st.isSymbolicLink()) { // a link inside leads out of the folder only if its real path does: the static server would read what it points to
+      let to: string;
+      try { to = realpathSync(p); } catch { throw new Error(`siteDist: ${p} is a link that leads nowhere`); }
+      if (to !== dir && !to.startsWith(dir + sep)) throw new Error(`siteDist: ${p} is a link that leaves the site folder`);
+    }
+    // Root's too: the installer leaves the app folder to root, read-only, so the control plane's user cannot change what it serves.
+    if ((uid !== undefined && st.uid !== uid && st.uid !== 0) || (!st.isSymbolicLink() && (st.mode & 0o022) !== 0)) throw new Error(`siteDist: ${p} must belong to the control plane's user or to root, and be writable by no one else`);
   }
   return dir;
 }
@@ -302,8 +306,11 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     const unlessBroken = (fn: () => unknown) => () => (control.recordBroken() ? undefined : fn());
 
     const reported = createReported({ db, ledger, bus, clock, log, control });
+    // Making the App ends in a restart, as nothing switches to it while the process runs. The stop waits for the next turn of the loop, by
+    // when the server has written the setup's answer; launchd then starts the process again.
+    const appSetup = createAppSetup({ db, config, clock, log, ledger, restart: () => { setImmediate(onAbort); } });
     server = createSiteServer({ config: { ...config, siteDist }, db, bus, log, clock, access, reported, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch,
-      charter: () => charter.current(), budget: (step) => settings().budget(step), ready: () => ready });
+      appSetup, charter: () => charter.current(), budget: (step) => settings().budget(step), ready: () => ready });
     mkdirSync(socketDir, { recursive: true, mode: 0o700 });
     chmodSync(socketDir, 0o700); // a folder made before keeps the mode it had: the socket has the umask's mode until listen's chmod
     await listenOnSocket(server, config.siteSocket);

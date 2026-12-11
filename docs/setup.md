@@ -43,6 +43,24 @@ Setup offers path A, a GitHub App, by default. Path B, a machine user account, s
 - **Its token,** made while signed in as Otto, from a prefilled form, with a 90-day expiry, and given to the installer. Fine-grained and scoped to the chosen repos in an organization; classic, with only the `repo` scope, in a personal account ([why](design.md#its-identity-on-github)).
 - **The organization approves the token,** as an owner, where it requires that for fine-grained tokens. You renew the token before it expires.
 
+## The control plane's first installer
+
+A first installer is built, for the control plane alone. There is no runner yet, so a task still waits. It runs as root, on the agent's machine, from a checkout of this repo that is clean (nothing uncommitted), has had `npm ci --ignore-scripts` and a site build, with Node at the version in `.node-version` or newer, where every user can run it (not under a home folder), and `cloudflared` 2025.4.0 or later. The folders above `/usr/local/lib/dulystaff` must not be writable by a group or by others.
+
+1. **Install.** `sudo node packages/control-plane/src/install.ts` with `--origin`, `--team-domain`, `--aud`, `--agent-name`, `--owner-name`, `--ledger-repo`, `--charter-repo`, `--owner-github-id`, `--owner-access-email`, `--signing-key` (a public key file), `--trusted-charter` and, if the Charter is not on `main`, `--charter-branch`. It prints the site's socket path first, for the tunnel's public name. It stops before any change if anything above is not right. Then it:
+   - closes the home folder of the administrator who ran it (`chmod go-rwx`), so the agent's users cannot read their files or their keychain, and says so;
+   - makes the user `_dulystaff` (no login shell), and makes it whole again if an earlier run stopped half way, keeping its ID;
+   - makes a read-only copy of this commit in `/usr/local/lib/dulystaff`, and refuses a copy that holds a link leading out of it;
+   - makes the state folder `/var/db/dulystaff`, the config, two deploy keys and GitHub's host keys, and saves the owner;
+   - makes the jobs' error files in `/Library/Logs/Dulystaff`, a folder of root's, which `_dulystaff` can write into the two files and cannot swap for a link;
+   - starts the control plane's launchd job.
+   It shows the public half of each deploy key with its repo's deploy key page, and again in the list of what is left. The private halves never leave the machine.
+2. **Start the tunnel.** `sudo node /usr/local/lib/dulystaff/current/packages/control-plane/src/install.ts tunnel-token`, then paste the tunnel token at the prompt, which shows nothing. The token goes to a file that only `_dulystaff` can read, never to a command line. The tunnel's job runs while that file is there.
+3. **Passkey and GitHub identity.** The admin command `setup-link` prints the one-time link for your first passkey. The agent has no GitHub identity until you make its App from the site's GitHub page.
+4. **Check.** The admin command `check` lists what is not ready, in plain words, and any home folder under `/Users` that other users can read. It only looks: it opens the database read-only and makes nothing. Every admin command refuses to run as root, because what root makes the control plane's user could not open, so run it as that user, the way the installer prints it: `sudo -u _dulystaff <node> /usr/local/lib/dulystaff/current/packages/control-plane/src/admin.ts check --config /var/db/dulystaff/config.yaml`.
+
+Run the installer again, and a flag you leave out keeps its value from the config: to turn on your Mac's reports, give only `--reported-aud` and `--reported-client-id`. It changes the config and restarts the control plane, and nothing else. To turn them off, give only `--no-reported`: it takes the reported section out of the config and restarts the control plane, and a later run leaves it out. The owner is set once. A flag that names another owner is not applied, and the installer says so. Changing the owner means a new database, which loses this machine's record of what the agent did, so it is yours to decide: stop the control plane, move `/var/db/dulystaff/control-plane.db` aside, and run the installer again. A run that stopped part way is finished by the next one. The full installer, with the runner, updates and rollback, is not built: it waits on spike S7.
+
 ## Monthly cost
 
 Dulystaff is free. On top of your Claude plan, expect about **$1 to $14 a month**: the domain, extra power if a Mac now stays on, and GitHub Pro if your code repos are private (estimate). No figure here is a measurement. When the project publishes one, it will come with the command to reproduce it.

@@ -289,7 +289,7 @@ it('loads Today again when the page comes back into view, the watch for a stream
 
 // ---- the page ----
 it('the page runs under the one strict policy, and has nothing inline for it to refuse', () => {
-  expect(page).toContain(`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'">`);
+  expect(page).toContain(`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self' https://github.com">`);
   const scripts = [...page.matchAll(/<script\b[^>]*>/gi)].map((m) => m[0]);
   expect(scripts).toEqual(['<script type="module" src="./src/main.tsx">']);
   expect(page).not.toMatch(/<style|\sstyle=|\son[a-z]+=|javascript:/i);
