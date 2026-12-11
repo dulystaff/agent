@@ -29,11 +29,11 @@ import {
   REPOS_REFRESH_MS, WATCH_POLL_MS,
 } from './constants.ts';
 import { createControl, type Control } from './control.ts';
-import { dbFile, getState, openDb } from './db.ts';
+import { dbFile, getState, openDb, setState } from './db.ts';
 import { createDecisions, type DecisionRow, type Shows } from './decisions.ts';
 import { createEffects } from './effects.ts';
 import { createGate } from './gate.ts';
-import { createGitHub, GitHubError, type GitHub } from './github.ts';
+import { createGitHub, GitHubError, type CutCause, type GitHub, type KnownInstallation } from './github.ts';
 import { createHeartbeat, HEARTBEAT_BRANCH } from './heartbeat.ts';
 import { createLedger } from './ledger.ts';
 import { createLedgerCopy } from './ledger-copy.ts';
@@ -63,9 +63,12 @@ export interface StartOptions {
 
 interface Owner { githubId: number; accessEmail: string; name: string } // what dulystaff-admin init saved
 const RUNNER_MISSING = 'The runner is not connected.';
-// Path B's words: a token. Path A's: the App, which is uninstalled from the owner or suspended there.
-const TOKEN_REVOKED = (agent: string, owner: string) => `GitHub refused ${agent}'s token for ${owner}, so ${agent} is paused. Put a new token in its file on the machine, then resume with a tap.`;
-const APP_REVOKED = (agent: string, owner: string) => `GitHub no longer lets ${agent} work on ${owner}: the App was uninstalled there or suspended, so ${agent} is paused. Install the App again or unsuspend it, then resume with a tap.`;
+// The words of a token_revoked notice, by why Otto was cut off: path B's token; path A's App on an owner; path A's App itself.
+const REVOKED: Record<CutCause, (agent: string, owner: string) => string> = {
+  token: (agent, owner) => `GitHub refused ${agent}'s token for ${owner}, so ${agent} is paused. Put a new token in its file on the machine, then resume with a tap.`,
+  app: (agent, owner) => `GitHub no longer lets ${agent} work on ${owner}: the App was uninstalled there or suspended, so ${agent} is paused. Install the App again or unsuspend it, then resume with a tap.`,
+  app_gone: (agent) => `GitHub no longer accepts ${agent}'s App: the App was deleted or its key no longer works, so ${agent} is paused. Check the App in your GitHub settings, then resume with a tap.`,
+};
 const APP_SUSPENDED = (agent: string) => `The check-run App is suspended on GitHub, so ${agent}'s verdicts no longer show as check runs. Nothing is paused. Unsuspend the App in its GitHub settings.`;
 const COPY_BEHIND = (since: string) => `The ledger copy in your ledger repo has been behind since ${since}: pushes to it fail. Check the network and the ledger repo's deploy key. Pushes keep trying.`;
 const CHECK_FAILED = 'The ledger copy in your ledger repo could not be read, so the ledger on this machine was not checked against it. The check runs again tomorrow.';
@@ -203,11 +206,9 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     const charter = createCharterLoader({ db, config, decisions, notices, ledger, guard: control, log });
     gh = createGitHub({ config, clock, guard: control, log,
       // Idempotent: the client calls it again until it works once. A new token does not resume: Resume, a tap, clears the notice.
-      onRevoked: async (who) => {
-        notices.raise('token_revoked', who.toLowerCase(), (config.github.identity === 'app' ? APP_REVOKED : TOKEN_REVOKED)(config.agentName, who));
-        await control.pause('token_revoked');
-      },
-      onAppSuspended: () => { notices.raise('check_runs_stopped', 'app', APP_SUSPENDED(config.agentName)); } });
+      onRevoked: async (who, cause) => { notices.raise('token_revoked', who.toLowerCase(), REVOKED[cause](config.agentName, who)); await control.pause('token_revoked'); },
+      onAppSuspended: () => { notices.raise('check_runs_stopped', 'app', APP_SUSPENDED(config.agentName)); },
+      known: { load: () => getState<KnownInstallation[]>(db, 'github_installations') ?? [], save: (list) => setState(db, 'github_installations', list) } });
     const github = gh;
     // main's head: every PR goes into BASE_BRANCH, so the work starts from it.
     const readMain = async (repo: string): Promise<Sha> => {
@@ -243,7 +244,8 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     const watch = createWatch({ db, gh: github, gate, effects: sent, queue, decisions, control, ledger, notices, charter: () => charter.current(), clock, account: config.github.account });
     const poller = createPoller({ db, gh: github, queue, decisions, guard: control, notices, clock, gate,
       onLost: (repo, why) => control.pause('repo_lost', repo, why), // the poller raises the repo's notice itself
-      label: () => charter.current()?.rules.issueLabel ?? null, ownerId: () => owner()?.githubId ?? 0, ledgerRepo: config.ledgerRepo.fullName });
+      label: () => charter.current()?.rules.issueLabel ?? null, ownerId: () => owner()?.githubId ?? 0, ledgerRepo: config.ledgerRepo.fullName,
+      identity: config.github.identity });
     const alerts = createAlerts({ db, effects: sent, decisions, notices, config, clock, secrets: () => github.secrets() });
     const passkeys = createPasskeys({ db, config, decisions, ledger, clock, notices, log, bus });
     const sessions = createSessions({ db, config, passkeys, clock });
@@ -280,8 +282,10 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       wasPaused = (e.data as AgentState).paused;
       if (!was || wasPaused) return;
       // Resumed. A new token or a new install never cleared token_revoked: this does, for every owner it names. Alerts go out at once.
-      for (const r of db.prepare("SELECT key FROM notices WHERE kind = 'token_revoked' AND cleared_at IS NULL").all()) notices.clear('token_revoked', String(r['key']));
-      github.rearm(); // a token still refused pauses again at its next use, and raises the notice again
+      notices.clearKind('token_revoked');
+      // A token still refused pauses again at its next use, and raises the notice again. An App uninstalled from an owner (path A) is
+      // forgotten: the Resume takes it as meant, so that owner's repos are lost with no new pause.
+      for (const gone of github.rearm()) poller.drop(gone);
       if (ready) void run('alerts-resume', () => alerts.reconcile());
     });
 

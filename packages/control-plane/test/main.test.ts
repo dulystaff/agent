@@ -724,18 +724,23 @@ test('a revoked token pauses with its reason, a new token does not resume, and R
   assert.ok(!(await noticeKinds()).includes('token_revoked'), 'Resume clears it');
 });
 
-test('path A: an App suspended on GitHub pauses with token_revoked in its own words, unsuspending does not resume, and Resume is a tap', async () => {
-  writeAppFiles(cfg.stateDir, { appId: fake.appId, slug: 'otto-larch', pem: readFileSync(fake.appKeyFile, 'utf8') });
-  writeFileSync(cfgFile, JSON.stringify({ ...cfg, github: { apiUrl: fake.url } })); // identity app is the default
+// Path A: Otto is the fake's App, which alex owns, and larch-org is listed as an owner too. The ledger repo is in alex's installation.
+function asApp(): void {
+  writeAppFiles(cfg.stateDir, { appId: fake.appId, slug: fake.appSlug, pem: readFileSync(fake.appKeyFile, 'utf8') });
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, github: { apiUrl: fake.url, owners: ['larch-org'] } })); // identity app is the default
   fake.oneApp = true; fake.installApp(LEDGER, 7);
+}
+const APP_WORDS = (owner: string) => `GitHub no longer lets Otto work on ${owner}: the App was uninstalled there or suspended, so Otto is paused. Install the App again or unsuspend it, then resume with a tap.`;
+
+test('path A: an App suspended on GitHub pauses with token_revoked in its own words, unsuspending does not resume, and Resume is a tap', async () => {
+  asApp();
   await launch();
   await signIn();
   fake.suspendApp(7);
   await sched.fire(REPOS_REFRESH_MS); await poll();
   const t = await today();
   assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
-  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'token_revoked').map((n) => n.text),
-    ['GitHub no longer lets Otto work on alex: the App was uninstalled there or suspended, so Otto is paused. Install the App again or unsuspend it, then resume with a tap.']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'token_revoked').map((n) => n.text), [APP_WORDS('alex')]);
   assert.ok(!t.state.notices.some((n) => n.kind === 'repo_access_lost' || n.kind === 'check_runs_stopped'), 'no repo is lost, and the pause says it all');
   fake.unsuspendApp(7);
   await sched.fire(REPOS_REFRESH_MS); await poll();
@@ -744,6 +749,48 @@ test('path A: an App suspended on GitHub pauses with token_revoked in its own wo
   const after = await today();
   assert.equal(after.state.paused, false);
   assert.ok(!after.state.notices.some((n) => n.kind === 'token_revoked'), 'Resume clears it');
+});
+
+test('path A: an App uninstalled from an owner on purpose pauses once; Resume forgets it, its repos are lost with no new pause, and Otto runs', async () => {
+  fake.addRepo('larch-org/shop', { installation: 8 }); asApp();
+  await launch();
+  await signIn();
+  fake.uninstallApp(8);
+  await sched.fire(REPOS_REFRESH_MS);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'token_revoked').map((n) => n.text), [APP_WORDS('larch-org')]);
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  await sched.fire(REPOS_REFRESH_MS); await poll(); await sched.fire(REPOS_REFRESH_MS);
+  const after = await today();
+  assert.deepEqual([after.state.paused, after.state.notices.filter((n) => n.kind === 'repo_access_lost').map((n) => n.text.includes('larch-org/shop'))], [false, [true]]);
+  assert.equal(whats().filter((w) => w.startsWith('Paused')).length, 1, 'one pause, for the uninstall');
+});
+
+test('path A: an App uninstalled while the control plane was down pauses once at start, in the App\'s words', async () => {
+  fake.addRepo('larch-org/shop', { installation: 8 }); asApp();
+  await launch(); await cp!.stop(); cp = null;
+  fake.uninstallApp(8);
+  await launch();
+  await signIn();
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'token_revoked').map((n) => n.text), [APP_WORDS('larch-org')]);
+  assert.ok(!t.state.notices.some((n) => n.kind === 'repo_access_lost'), 'its repo is not lost, one by one');
+  await sched.fire(REPOS_REFRESH_MS);
+  assert.equal(whats().filter((w) => w.startsWith('Paused')).length, 1, 'once');
+});
+
+test('path A: a deleted App pauses in its own words', async () => {
+  asApp();
+  await launch();
+  await signIn();
+  fake.deleteApp();
+  await sched.fire(REPOS_REFRESH_MS);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'token_revoked').map((n) => n.text),
+    ['GitHub no longer accepts Otto\'s App: the App was deleted or its key no longer works, so Otto is paused. Check the App in your GitHub settings, then resume with a tap.']);
 });
 
 test('a repo Otto lost pauses with repo_lost, and its receipt names the repo, not a revoked token', async () => {

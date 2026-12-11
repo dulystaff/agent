@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { Sha, TaskSummary } from '@dulystaff/contract';
 import { createBus } from '../src/bus.ts';
 import { loadConfig } from '../src/config.ts';
@@ -16,7 +17,7 @@ import { createPoller, type Poller, type PollerDeps } from '../src/poller.ts';
 import type { GuardAction } from '../src/ports.ts';
 import { createQueue, paceNow, type NewTask, type Queue } from '../src/queue.ts';
 import { fakeClock, runActive, type FakeClock } from './helpers/clock.ts';
-import { configFixture, writeAppFiles } from './helpers/config.ts';
+import { appConfig, configFixture } from './helpers/config.ts';
 import { approveFaceId, question, tempDb } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub, type FakeRequest } from './helpers/fake-github.ts';
 import { fakeEffects, fakePublisher, fakeRunner } from './helpers/fake-runner.ts';
@@ -64,7 +65,8 @@ beforeEach(async () => {
   // The real queue, watched: `created` holds each task it made, `headMoved` each head it was told of.
   const queue = { create: (n: NewTask) => { const t = q.create(n); if (t) created.push(t); return t; }, headMoved: (id: number, h: Sha) => { headMoved.push([id, h]); q.headMoved(id, h); } };
   sameDeps = { db, gh, queue, decisions, guard, notices, clock, onLost: async (repo, why) => { revokedOwners.push(repo.split('/')[0]!); lostRepos.push([repo, why]); },
-    gate: { tick: async (repo) => { gateTicks.push(repo); }, owes: (repo) => owed.has(repo) }, label: () => 'otto', ownerId: () => ALEX, ledgerRepo: config.ledgerRepo.fullName };
+    gate: { tick: async (repo) => { gateTicks.push(repo); }, owes: (repo) => owed.has(repo) }, label: () => 'otto', ownerId: () => ALEX, ledgerRepo: config.ledgerRepo.fullName,
+    identity: 'account' };
   poller = createPoller(sameDeps);
   await poller.refreshRepos(); // the repos the owner allowed: what Otto can push to
   fake.calls.length = 0;
@@ -106,12 +108,9 @@ const setMerges = (name: string, n: number) => db.prepare('UPDATE repos SET merg
 const whats = (taskId: number) => ledger.page({ limit: 200 }).filter((r) => r.task === taskId).map((r) => (JSON.parse(r.body) as { what: string }).what);
 // Path A: the same poller with Otto as the App (its files in the state folder), and the repos listed again through it.
 async function asApp(): Promise<void> {
-  const f = configFixture();
-  writeAppFiles(f.valid.stateDir, { appId: fake.appId, slug: 'otto-larch', pem: readFileSync(fake.appKeyFile, 'utf8') });
-  fake.oneApp = true;
-  const config = loadConfig(f.write({ ...f.valid, github: { apiUrl: fake.url } })); // identity app is the default
-  gh = createGitHub({ config, clock, guard, log: createLog(`${f.dir}/agent.log`, () => gh.secrets()), onRevoked: async (o) => { tokenRevoked.push(o); }, onAppSuspended: () => {} });
-  sameDeps = { ...sameDeps, gh }; poller = createPoller(sameDeps);
+  const config = appConfig(fake);
+  gh = createGitHub({ config, clock, guard, log: createLog(`${dirname(config.stateDir)}/agent.log`, () => gh.secrets()), onRevoked: async (o) => { tokenRevoked.push(o); }, onAppSuspended: () => {} });
+  sameDeps = { ...sameDeps, gh, identity: 'app' }; poller = createPoller(sameDeps);
   await poller.refreshRepos(); fake.calls.length = 0;
 }
 // Polls over POLL_FAIL_NOTICE_MS of active time, as the timer would.
@@ -701,6 +700,26 @@ for (const how of ['suspended', 'uninstalled'] as const) {
     assert.deepEqual([R, 'alex/web'].map((n) => repoRow(n)!['lost_at']), [null, null]);
   });
 }
+
+test('app: a repo taken out of the App\'s installation pauses as lost, in words about the App, not a token or an account', async () => {
+  await asApp(); fake.state.repos[R]!.installation = null; // taken out of the App's repos on GitHub
+  await poller.refreshRepos();
+  assert.deepEqual([lostRepos, tokenRevoked], [[[R, 'lost']], []]);
+  assert.deepEqual(openOf('repo_access_lost').map((n) => n.text), [`The App no longer reaches ${R}. It was taken out of the App's repos on GitHub, or the repo was deleted, or it moved to an owner the App is not installed on. Work is paused. Add the repo to the App's repos again, then resume with a tap. This notice clears when the repo is listed again.`]);
+});
+
+test('app: after Resume forgets an owner the App was uninstalled from, its repos are lost with their notice, and nothing pauses again', async () => {
+  fake.addRepo('alex/web', { installation: 7 }); await asApp();
+  fake.uninstallApp(7); await poller.refreshRepos();
+  assert.deepEqual([tokenRevoked, lostRepos], [['alex'], []], 'the uninstall pauses once, with token_revoked');
+  for (const owner of gh.rearm()) poller.drop(owner.toUpperCase()); // Resume, as main does it; an owner is matched whatever its case
+  assert.ok(repoRow(R)!['lost_at'] && repoRow('alex/web')!['lost_at']);
+  assert.equal(openOf('repo_access_lost').length, 2);
+  await poller.refreshRepos(); fake.calls.length = 0; await poller.pollOnce();
+  assert.deepEqual([lostRepos, tokenRevoked, fake.calls.length], [[], ['alex'], 0], 'no pause again, and its repos are not polled');
+  fake.installApp(R, 9); await poller.refreshRepos(); // installed again: listed again
+  assert.equal(repoRow(R)!['lost_at'], null); assert.deepEqual(lostRepos, []);
+});
 
 test('each way a repo is lost pauses for that repo, with why: gone from the list, caught in a conflict, or its name now another repo\'s', async () => {
   await poller.refreshRepos(); fake.removeCollaborator(R); await poller.refreshRepos();

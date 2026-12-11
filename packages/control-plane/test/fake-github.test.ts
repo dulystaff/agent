@@ -85,6 +85,28 @@ test('with one App for both jobs (path A), its installation token does Otto\'s w
   assert.deepEqual(fake.calls.filter((c) => c.path.startsWith('/repos/')).map((c) => c.installation), [7, 7, 7]);
 });
 
+test('with one App for both jobs, what Otto makes shows as the App\'s bot, as GitHub shows a write made with an installation token', async () => {
+  fake.oneApp = true;
+  const inst = await installationToken(7);
+  const made = await call('POST', `/repos/${R}/issues`, { token: inst, body: { title: 't' } });
+  assert.deepEqual([made.body.user.login, made.body.user.type], [`${fake.appSlug}[bot]`, 'Bot']);
+  fake.addPull(R, { number: 9, head: H1, branch: 'agent/task-1' });
+  assert.equal((await call('PUT', `/repos/${R}/pulls/9/merge`, { token: inst, body: { sha: H1 } })).status, 200);
+  const pr = (await call('GET', `/repos/${R}/pulls/9`, { token: inst })).body;
+  assert.deepEqual([pr.user.login, pr.merged_by.login], [`${fake.appSlug}[bot]`, `${fake.appSlug}[bot]`]);
+});
+
+test('GET /app names the App and its owner\'s account; a deleted App\'s JWT and installation tokens get 401', async () => {
+  const inst = await installationToken(7);
+  const app = (await call('GET', '/app', { token: jwt({}) })).body;
+  assert.deepEqual([app.id, app.slug, app.owner.login], [fake.appId, fake.appSlug, 'alex']);
+  const listed = (await call('GET', '/app/installations', { token: jwt({}) })).body as { account: { login: string; id: number } }[];
+  assert.equal(listed.find((i) => i.account.login === 'alex')!.account.id, app.owner.id, 'the same account ID');
+  fake.deleteApp();
+  assert.equal((await call('GET', '/app', { token: jwt({}) })).status, 401);
+  assert.equal((await call('GET', '/installation/repositories', { token: inst })).status, 401);
+});
+
 test('an uninstalled App\'s tokens get 401 and it makes no more; installing it again makes a new installation', async () => {
   fake.oneApp = true;
   const inst = await installationToken(7);

@@ -1,7 +1,8 @@
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { stringify } from 'yaml';
-import { appFiles } from '../../src/config.ts';
+import { appFiles, loadConfig, type Config } from '../../src/config.ts';
+import type { FakeGitHub } from './fake-github.ts';
 import { email, sshUrl } from './example.ts';
 import { tempDir } from './tmp.ts';
 
@@ -60,4 +61,13 @@ export function writeAppFiles(stateDir: string, app: { appId: number; slug: stri
   writeFileSync(f.pem, app.pem); writeFileSync(f.json, JSON.stringify({ appId: app.appId, slug: app.slug }));
   chmodSync(f.pem, 0o600); chmodSync(f.json, 0o600);
   return f;
+}
+
+// Path A against the fake: a valid config with Otto as the fake's one App (its two files in the state folder, and `github` added to the
+// config's github section), and the fake set so the App's installation tokens do Otto's work.
+export function appConfig(fake: FakeGitHub, github: Record<string, unknown> = {}): Config {
+  const f = configFixture();
+  writeAppFiles(f.valid.stateDir, { appId: fake.appId, slug: fake.appSlug, pem: readFileSync(fake.appKeyFile, 'utf8') });
+  fake.oneApp = true;
+  return loadConfig(f.write({ ...f.valid, github: { apiUrl: fake.url, ...github } })); // identity app is the default
 }

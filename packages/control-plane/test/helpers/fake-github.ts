@@ -12,8 +12,10 @@
 //   token the fake issued (one hour), or one of Otto's tokens (one per owner; an owner's token reaches only that owner's repos).
 //   Anything else is 401. A route answers 403 to the wrong kind of credential, as GitHub does: the JWT works on /app routes only,
 //   an installation token only for check runs and /installation routes, Otto's token for everything else. With `fake.oneApp` (path A,
-//   one App for Otto's work and the check runs) an installation token also takes Otto's routes, for its installation's repos only.
-//   An installation's tokens stop working (401) once it is uninstalled (uninstallApp).
+//   one App for Otto's work and the check runs) an installation token also takes Otto's routes, for its installation's repos only, and
+//   Otto is the App's bot: what Otto made shows as { login: '<appSlug>[bot]', type: 'Bot' }. An installation's tokens stop working (401)
+//   once it is uninstalled (uninstallApp); the JWT and every installation token do once the App is deleted (deleteApp).
+//   GET /app names the App's owner, `fake.state.app.owner` ('alex' unless a test changes it), with that account's ID.
 // What it sends: ETag (a matching If-None-Match gets 304), x-ratelimit-* (they never count down: set them with setRateLimit),
 //   and github-authentication-token-expiration for Otto's token once setTokenEnd has been called. Paged routes (per_page, page) send a
 //   Link header with rel="next", "last", "prev" and "first" when there is more than one page; a client must follow rel="next".
@@ -90,7 +92,9 @@ export interface FakeRepo {
 }
 export interface FakeState {
   repos: Record<string, FakeRepo>; // by full name, as given to addRepo
-  installations: Record<number, { id: number; account: string; suspended: boolean }>; // made by addRepo
+  // made by addRepo. accountId: the account's ID, which stays the same when the account is renamed (made from the first name when left out)
+  installations: Record<number, { id: number; account: string; accountId?: number; suspended: boolean }>;
+  app: { owner: string; deleted: boolean }; // the App's owner account (GET /app), and whether the App was deleted
   otto: { id: number; login: string }; // the account behind Otto's tokens
   rate: { remaining: number; limit: number; reset: number }; // reset: epoch seconds
 }
@@ -100,7 +104,7 @@ export interface AddRepoOptions {
 }
 
 export interface FakeGitHub {
-  url: string; appId: number; appKeyFile: string;
+  url: string; appId: number; appKeyFile: string; appSlug: string;
   ottoToken(owner: string): string; issueOttoToken(owner: string): string; setTokenEnd(owner: string, iso: string | null): void;
   // Accepts `token` as the GITHUB_TOKEN that GitHub Actions gives a workflow run, with the credential 'actions'. No stock route takes
   // it (each names the credential it takes, and the check-run route wants the App's installation): it passes only the routes a test
@@ -126,6 +130,7 @@ export interface FakeGitHub {
   suspendApp(installation?: number): void; unsuspendApp(installation?: number): void; // one installation, or all of them when none is named
   uninstallApp(installation: number): void; // the installation and its tokens are gone, and its repos have none
   installApp(repo: string, installation: number): void; // the repo joins the installation, made for the repo's owner when it is new
+  deleteApp(): void; // its JWT and installation tokens get 401 from now on
   oneApp: boolean; // path A: the App is Otto too, so its installation tokens also take Otto's routes (see above)
   failNext(method: string, pathPrefix: string, status: number | 'network', body?: unknown, headers?: Record<string, string>): void;
   revertConflicts: boolean; // true: revertPullRequest answers with a conflict error
@@ -160,11 +165,11 @@ const lower = (s: string) => s.toLowerCase();
 
 export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}): Promise<FakeGitHub> {
   const now = () => (opts.clock ?? Date).now();
-  const appId = 424242;
+  const appId = 424242; const appSlug = 'otto-larch';
   const keyFile = join(tempDir('app-key'), 'app.pem');
   writeFileSync(keyFile, appKey().privatePem, { mode: 0o600 });
 
-  const state: FakeState = { repos: {}, installations: {}, otto: { id: 4242, login: 'otto-agent' }, rate: { remaining: 4_990, limit: 5_000, reset: Math.floor(now() / 1000) + 3_600 } };
+  const state: FakeState = { repos: {}, installations: {}, app: { owner: 'alex', deleted: false }, otto: { id: 4242, login: 'otto-agent' }, rate: { remaining: 4_990, limit: 5_000, reset: Math.floor(now() / 1000) + 3_600 } };
   const calls: FakeCall[] = [];
   let counter = 0;
   const newId = () => ++counter;
@@ -185,7 +190,9 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
 
   const findRepo = (fullName: string) => Object.values(state.repos).find((r) => lower(r.fullName) === lower(fullName));
   const needRepo = (fullName: string): FakeRepo => findRepo(fullName) ?? fail(404, `the fake has no repo ${fullName}: call addRepo first`);
-  const user = (id: number) => ({ id, login: id === state.otto.id ? state.otto.login : `user-${id}`, type: 'User' });
+  const user = (id: number) => (id === state.otto.id && fake.oneApp ? { id, login: `${appSlug}[bot]`, type: 'Bot' } // path A: Otto is the App's bot
+    : { id, login: id === state.otto.id ? state.otto.login : `user-${id}`, type: 'User' });
+  const accountId = (login: string) => createHash('sha1').update(`account ${lower(login)}`).digest().readUInt32BE(0) % 1_000_000 + 10_000;
   const url = () => `http://${LOOPBACK}:${(server.address() as { port: number }).port}`;
   const web = (r: FakeRepo, tail: string) => `https://github.com/${r.fullName}/${tail}`;
   // One page of `list` (per_page and page from the query), with the Link header GitHub sends when there is more than one page.
@@ -240,7 +247,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   const commentJson = (r: FakeRepo, c: FakeComment) => ({ id: c.id, body: c.body, user: user(c.userId), created_at: c.at, html_url: web(r, `issues/${c.issue}#issuecomment-${c.id}`), issue_url: `${url()}/repos/${r.fullName}/issues/${c.issue}` });
   const checkRunJson = (r: FakeRepo, c: FakeCheckRun) => ({
     id: c.id, name: c.name, head_sha: c.head, status: c.conclusion === null ? 'in_progress' : 'completed', conclusion: c.conclusion,
-    app: { id: c.appId, slug: c.appId === appId ? 'dulystaff-checks' : `app-${c.appId}` }, started_at: c.at, completed_at: c.conclusion === null ? null : c.at,
+    app: { id: c.appId, slug: c.appId === appId ? appSlug : `app-${c.appId}` }, started_at: c.at, completed_at: c.conclusion === null ? null : c.at,
     output: c.output ?? { title: null, summary: null }, html_url: web(r, `runs/${c.id}`), external_id: c.externalId ?? null,
   });
 
@@ -252,7 +259,9 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     rules: [], branches: { main: { sha: newSha() } }, issues: {}, pulls: {}, events: [], comments: [], checkRuns: [], statuses: [], contents: {}, compares: {}, trees: {}, next: 1,
   });
   const claim = (r: FakeRepo, n: number) => { r.next = Math.max(r.next, n + 1); };
-  const install = (r: FakeRepo, id: number) => { r.installation = id; state.installations[id] ??= { id, account: ownerOf(r.fullName), suspended: false }; };
+  const install = (r: FakeRepo, id: number) => {
+    r.installation = id; state.installations[id] ??= { id, account: ownerOf(r.fullName), accountId: accountId(ownerOf(r.fullName)), suspended: false };
+  };
   const addRepo: FakeGitHub['addRepo'] = (fullName, o = {}) => {
     const r = state.repos[fullName] = newRepoState(fullName, o);
     if (r.installation !== null) install(r, r.installation);
@@ -278,7 +287,9 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   const customRoutes: Route[] = [];
 
   // --- the App: JWT routes ---
-  const installationJson = (i: FakeState['installations'][number]) => ({ id: i.id, app_id: appId, account: { login: i.account, type: 'Organization' }, suspended_at: i.suspended ? iso(now()) : null });
+  const installationJson = (i: FakeState['installations'][number]) => ({ id: i.id, app_id: appId, account: { login: i.account, id: i.accountId ?? accountId(i.account), type: 'Organization' },
+    suspended_at: i.suspended ? iso(now()) : null });
+  add('GET', '/app', 'jwt', () => ({ status: 200, body: { id: appId, slug: appSlug, owner: { login: state.app.owner, id: accountId(state.app.owner), type: 'User' } } }));
   const installationFor = (req: FakeRequest) => state.installations[Number(req.params['id'])] ?? fail(404, 'Not Found');
   add('GET', '/app/installations', 'jwt', (req) => paged(req, Object.values(state.installations).map(installationJson)));
   add('GET', '/app/installations/:id', 'jwt', (req) => ({ status: 200, body: installationJson(installationFor(req)) }));
@@ -493,6 +504,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     if (token === '') return fail(401, 'Requires authentication');
     const { credential, info } = classify(token);
     if (credential === 'jwt') {
+      if (state.app.deleted) return fail(401, 'Integration not found');
       const [h, p, s] = token.split('.') as [string, string, string];
       const header = JSON.parse(Buffer.from(h, 'base64url').toString()) as { alg?: string };
       const claims = JSON.parse(Buffer.from(p, 'base64url').toString()) as { iss?: number | string; iat?: number; exp?: number };
@@ -507,7 +519,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     if (!info || !info.valid) return fail(401, 'Bad credentials');
     if (info.credential === 'installation') {
       const i = state.installations[info.installation!];
-      if (!i || now() >= info.expiresAt) return fail(401, 'Bad credentials'); // expired, or its installation is gone
+      if (!i || now() >= info.expiresAt || state.app.deleted) return fail(401, 'Bad credentials'); // expired, or its installation or the App is gone
       if (i.suspended) return fail(403, 'This installation has been suspended');
     }
     return { credential: info.credential, owner: info.owner, installation: info.installation };
@@ -568,7 +580,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   await new Promise<void>((resolve) => server.listen(0, LOOPBACK, resolve));
 
   const fake: FakeGitHub = {
-    url: url(), appId, appKeyFile: keyFile,
+    url: url(), appId, appKeyFile: keyFile, appSlug,
     ottoToken: (owner) => currentOtto.get(lower(owner)) ?? issueOtto(owner),
     issueOttoToken: issueOtto,
     setTokenEnd: (owner, at) => { if (at === null) ends.delete(lower(owner)); else ends.set(lower(owner), at); },
@@ -599,6 +611,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     unsuspendApp(id) { for (const i of Object.values(state.installations)) if (id === undefined || i.id === id) i.suspended = false; },
     uninstallApp(id) { delete state.installations[id]; for (const r of Object.values(state.repos)) if (r.installation === id) r.installation = null; },
     installApp(repo, id) { install(needRepo(repo), id); },
+    deleteApp() { state.app.deleted = true; },
     oneApp: false,
     failNext(method, prefix, status, body, headers = {}) { queue.push({ method, prefix, status, body, headers }); },
     revertConflicts: false,

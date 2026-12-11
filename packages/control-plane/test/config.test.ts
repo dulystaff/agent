@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { hasIdentity, loadConfig } from '../src/config.ts';
 import { configFixture, writeAppFiles } from './helpers/config.ts';
 import { email } from './helpers/example.ts';
@@ -143,6 +143,24 @@ test('on identity app, the App and its account come from its two files in the st
     rmSync(f.json);
     assert.equal(loadConfig(write(appOnly())).github.app, null, 'the key alone: the App is not made yet');
   } finally { rmSync(valid.stateDir, { recursive: true, force: true }); }
+});
+
+test('the App key must be a file of its own, not a link, on both paths', () => {
+  const f = writeAppFiles(valid.stateDir, { appId: 4242, slug: 'otto-larch', pem: 'fake app key\n' });
+  try {
+    rmSync(f.pem); symlinkSync(keyFile, f.pem); // keyFile is 0600 and the user's: only the link is wrong
+    assert.throws(() => loadConfig(write(appOnly())), /github-app\.pem is a link/);
+    assert.throws(() => loadConfig(write({ ...valid, github: { ...valid.github, app: { ...valid.github.app, privateKeyFile: f.pem } } })), /privateKeyFile: .* is a link/);
+  } finally { rmSync(valid.stateDir, { recursive: true, force: true }); }
+});
+
+test('on identity app, github.owners lists the other owners the App may work for; it is for identity app only', () => {
+  assert.deepEqual(loadConfig(write(appOnly())).github.owners, []);
+  assert.deepEqual(loadConfig(write(appOnly({ owners: ['larch-org', 'Larch-Shop'] }))).github.owners, ['larch-org', 'Larch-Shop']);
+  for (const bad of ['larch-org', [7], ['larch/org'], ['']]) {
+    assert.throws(() => loadConfig(write(appOnly({ owners: bad }))), /github\.owners must be a list of GitHub logins/, JSON.stringify(bad));
+  }
+  assert.throws(() => loadConfig(write({ ...valid, github: { ...valid.github, owners: ['larch-org'] } })), /github\.owners is for identity app only/);
 });
 
 test('identity account needs its tokens, its account and the check-run App, as before, and has an identity', () => {

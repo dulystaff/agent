@@ -6,6 +6,7 @@ export interface Notices {
   // Opens a notice. Null when one of that kind and key is already open.
   raise(kind: string, key: string, text: string, link?: string): number | null;
   clear(kind: string, key: string): void;
+  clearKind(kind: string): void; // every open notice of this kind, whatever its key
   dismiss(id: number): void;
   open(): Notice[];
 }
@@ -24,6 +25,9 @@ export function createNotices(db: Db, onChange: () => void, clock: Clock = { now
     },
     clear(kind, key) {
       changed(db.prepare('UPDATE notices SET cleared_at = ? WHERE kind = ? AND key = ? AND cleared_at IS NULL').run(iso(), kind, key).changes);
+    },
+    clearKind(kind) {
+      changed(db.prepare('UPDATE notices SET cleared_at = ? WHERE kind = ? AND cleared_at IS NULL').run(iso(), kind).changes);
     },
     dismiss(id) {
       changed(db.prepare('UPDATE notices SET cleared_at = ? WHERE id = ? AND cleared_at IS NULL').run(iso(), id).changes);
