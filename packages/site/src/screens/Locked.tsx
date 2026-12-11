@@ -6,13 +6,13 @@ import { ApprovalSheet } from '../components/ApprovalSheet';
 import { Icon, Mark } from '../components/Icons';
 import { failed } from '../components/Sheet';
 import { Slip } from '../components/Slip';
-import { passkeyLabel } from '../format';
+import { agentName, passkeyLabel } from '../format';
 import { useApp } from '../store';
 import { Today } from './Today';
 
 export function Locked() {
   const { api, today, reloadToday } = useApp();
-  const name = today?.state.agentName ?? 'Otto';
+  const name = agentName(today);
   const label = passkeyLabel(navigator.userAgent, navigator.maxTouchPoints);
   const titleId = useId();
   const [busy, setBusy] = useState(false); // the release card is being opened

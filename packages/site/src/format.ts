@@ -1,3 +1,8 @@
+import type { Today } from '@dulystaff/contract';
+
+// The agent's name is the config's, which arrives with Today. Before Today loads there is no name to show, so a sentence says "the agent".
+export const agentName = (today?: Today): string => today?.state.agentName ?? 'the agent';
+
 // Times show in the browser's time zone, 24-hour, in English (en-GB).
 const parts = (d: Date, o: Intl.DateTimeFormatOptions) =>
   Object.fromEntries(new Intl.DateTimeFormat('en-GB', { hourCycle: 'h23', ...o }).formatToParts(d).map((p) => [p.type, p.value])) as Record<string, string>;

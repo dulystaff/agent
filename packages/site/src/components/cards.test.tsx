@@ -233,7 +233,8 @@ it('read-only: no button, no link, no flag, but the card and its deadline line',
     expect(screen.queryByText('Sign here')).toBeNull();
     expect(container.textContent).toContain(d.title);
     expect(container.querySelector('.slip.wait')).toBeTruthy(); // the same card
-    expect(container.textContent).toContain(d.kind === 'question' ? 'If you do not answer, Otto uses A at 18:00.' : 'No deadline.');
+    // The agent's name comes with Today, so the question's line waits for it.
+    await waitFor(() => expect(container.textContent).toContain(d.kind === 'question' ? `If you do not answer, ${fixtures.today.state.agentName} uses A at 18:00.` : 'No deadline.'));
     if (d.kind === 'question') expect(container.querySelector('dl.opts')!.textContent).toContain(d.options[1]!.label);
     unmount();
   }

@@ -1,5 +1,12 @@
 import { expect, it } from 'vitest';
-import { clock, httpsOnly, longDay, minutesAgo, passkeyLabel, percent, timeOfDay } from './format';
+import { agentName, clock, httpsOnly, longDay, minutesAgo, passkeyLabel, percent, timeOfDay } from './format';
+import { fixtures } from './test/fixtures';
+
+it("agentName: the config's name once Today has loaded, 'the agent' before", () => {
+  expect(agentName(undefined)).toBe('the agent');
+  expect(agentName(fixtures.today)).toBe(fixtures.today.state.agentName);
+  expect(agentName({ ...fixtures.today, state: { ...fixtures.today.state, agentName: 'Tilly' } })).toBe('Tilly');
+});
 
 // The test script sets TZ=UTC.
 const now = new Date('2026-12-10T09:12:00Z');

@@ -299,6 +299,17 @@ async function toPR(): Promise<number> {
   return taskId;
 }
 
+test('a fresh start shows an empty Today: no card, no session, no receipt', async () => {
+  await launch();
+  assert.deepEqual(allSeqs(), [], 'the start itself writes nothing to the record');
+  await signIn(); // the one receipt below is this sign-in's own: the first passkey
+  const t = (await api('GET', '/api/today')).json as { headline: string; waiting: unknown[]; running: unknown[]; ownSessions: unknown[]; doneToday: { what: string }[] };
+  assert.equal(t.headline, 'Nothing needs you. No agents are working.');
+  assert.deepEqual([t.waiting, t.running, t.ownSessions], [[], [], []]);
+  assert.deepEqual(t.doneToday.map((r) => r.what), ['Passkey added: Alex\'s phone']);
+  assert.equal(((await api('GET', '/api/ledger')).json as { receipts: unknown[] }).receipts.length, 1);
+});
+
 test('end to end: your label becomes a merged PR with receipts and a copy off the machine', STREAMED, async () => {
   await launch();
   await signIn();

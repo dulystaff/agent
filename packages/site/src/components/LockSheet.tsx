@@ -1,4 +1,5 @@
 import { useId, useState } from 'react';
+import { agentName } from '../format';
 import { useApp } from '../store';
 import { Icon } from './Icons';
 import { failed, Sheet } from './Sheet';
@@ -6,7 +7,7 @@ import { failed, Sheet } from './Sheet';
 // Locking is one tap after this confirm. Release is Face ID, so the copy says what each side of that costs.
 export function LockSheet({ onClose }: { onClose(): void }) {
   const { api, today, reloadToday } = useApp();
-  const name = today?.state.agentName ?? 'Otto';
+  const name = agentName(today);
   const titleId = useId();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();

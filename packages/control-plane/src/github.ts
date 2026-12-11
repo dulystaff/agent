@@ -23,7 +23,7 @@ import type { Clock, Guard, GuardAction } from './ports.ts';
 // Path B: the owner's token was revoked. Path A: the App was uninstalled from the owner, or suspended there.
 export class TokenRevoked extends Error {
   owner: string;
-  constructor(owner: string) { super(`Otto's GitHub access for ${owner} was revoked`); this.name = new.target.name; this.owner = owner; }
+  constructor(owner: string) { super(`GitHub access for ${owner} was revoked`); this.name = new.target.name; this.owner = owner; }
 }
 export class NoToken extends Error {
   owner: string | null;
@@ -501,7 +501,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
       try { seen = m?.[2] === undefined ? null : decodeURIComponent(m[2]); }
       catch { throw new WrongCredential(`GitHub ${verb} ${route}: not a path the token of ${owner} may call`); }
       if (m?.[1] === 'repositories') throw new WrongCredential(`GitHub ${verb} ${route}: a repo named by id has no owner to check`);
-      if (m?.[1] === 'users' && verb !== 'GET') throw new WrongCredential(`GitHub ${verb} ${route}: Otto's token only reads under /users`);
+      if (m?.[1] === 'users' && verb !== 'GET') throw new WrongCredential(`GitHub ${verb} ${route}: ${config.agentName}'s token only reads under /users`);
       if (owner !== null && seen !== null && (m?.[1] === 'repos' || m?.[1] === 'orgs') && seen.toLowerCase() !== owner.toLowerCase()) {
         throw new WrongCredential(`the token for ${owner} may not call ${verb} ${route}`);
       }

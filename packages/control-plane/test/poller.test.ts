@@ -61,7 +61,7 @@ beforeEach(async () => {
   control = createControl({ db, decisions, ledger, notices, bus, clock, agentName: 'Otto', ownerName: 'Alex', runner,
     pace: () => paceNow(getState(db, 'plan_usage'), settings.weeklyShare, clock.now()), sessionsRunning: () => 0 });
   q = createQueue({ db, bus, ledger, decisions, control, notices, effects: fakeEffects(), runner, publisher: fakePublisher(H1), settings: () => settings, clock,
-    ownerName: 'Alex', charterCommit: () => null, baseOf: async () => H1, repoFile: async () => { throw new Error('not used'); } });
+    agentName: 'Otto', ownerName: 'Alex', charterCommit: () => null, baseOf: async () => H1, repoFile: async () => { throw new Error('not used'); } });
   // The real queue, watched: `created` holds each task it made, `headMoved` each head it was told of.
   const queue = { create: (n: NewTask) => { const t = q.create(n); if (t) created.push(t); return t; }, headMoved: (id: number, h: Sha) => { headMoved.push([id, h]); q.headMoved(id, h); } };
   sameDeps = { db, gh, queue, decisions, guard, notices, clock, onLost: async (repo, why) => { revokedOwners.push(repo.split('/')[0]!); lostRepos.push([repo, why]); },

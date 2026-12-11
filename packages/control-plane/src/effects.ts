@@ -32,7 +32,7 @@ export async function performApproved(fx: Effects, decisions: Pick<Decisions, 'u
 
 export interface EffectsDeps {
   db: Db; gh: GitHub; ledger: Ledger; decisions: Decisions; guard: Guard; notices: Notices; clock: Clock;
-  config: Pick<Config, 'ownerName' | 'github' | 'ledgerRepo'>; // the owner's name, Otto's login, the App's id, the ledger repo
+  config: Pick<Config, 'agentName' | 'ownerName' | 'github' | 'ledgerRepo'>; // the agent's and the owner's names, the agent's login, the App's id, the ledger repo
   charter: () => Charter | null; // the trusted Charter, read once per effect
   publisher: BranchPublisher; // the runner link's push from a verified bundle: the call a push_branch effect makes
 }
@@ -288,7 +288,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
         const p = await get<Item>(`/repos/${r}/pulls/${e.pr}`, r);
         if (p.merged !== true) return null;
         return typeof p.merge_commit_sha === 'string' && p.head?.sha === e.sha && String(p.merged_by?.login).toLowerCase() === otto
-          ? { status: 'done', data: { sha: p.merge_commit_sha } } : { status: 'unknown', error: 'the PR was merged, but not at this head or not by Otto' };
+          ? { status: 'done', data: { sha: p.merge_commit_sha } } : { status: 'unknown', error: `the PR was merged, but not at this head or not by ${config.agentName}` };
       }
       case 'update_branch': { const p = await get<Item>(`/repos/${r}/pulls/${e.pr}`, r); return p.head?.sha !== e.expectedHead ? { status: 'done', data: {} } : null; }
       case 'push_branch': {
@@ -305,7 +305,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
   async function attempt(e: Effect, row: ReceiptRow, ctx: EffectContext): Promise<Outcome> {
     try { return { status: 'done', data: await call(e, row.seq, ctx) }; } catch (err) {
       if (err instanceof AppNotInstalled) { // the gate reads the steps, not these check runs, so it is not stopped by this
-        notices.raise('app_not_installed', err.repo.toLowerCase(), `The check-run App is not installed on ${err.repo}, so Otto's verdicts are not shown there as check runs. Install the App on the repo to see them.`);
+        notices.raise('app_not_installed', err.repo.toLowerCase(), `The check-run App is not installed on ${err.repo}, so ${config.agentName}'s verdicts are not shown there as check runs. Install the App on the repo to see them.`);
         return { status: 'failed', error: err.message, why: 'app_not_installed' };
       }
       if (err instanceof GuardRefused) return { status: 'failed', error: err.message, held: true }; // paused or locked down on the way

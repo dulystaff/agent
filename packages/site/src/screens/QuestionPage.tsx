@@ -8,7 +8,7 @@ import { DeadlineLines, DecisionCard, foldedLine, readOnlyNote, ref } from '../c
 import { Link } from '../components/Link';
 import { failed } from '../components/Sheet';
 import { Slip } from '../components/Slip';
-import { clock, httpsOnly } from '../format';
+import { agentName, clock, httpsOnly } from '../format';
 import { href } from '../routes';
 import { useApp } from '../store';
 
@@ -16,7 +16,7 @@ import { useApp } from '../store';
 // so an unedited answer sends no instruction and the server uses the option's. The state lives here, so lock down and release keep your edit.
 function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDecided(line: string): void }) {
   const { api, today, reloadToday } = useApp();
-  const name = today?.state.agentName ?? 'Otto';
+  const name = agentName(today);
   const [pick, setPick] = useState<string>();
   const [note, setNote] = useState<string>();
   const [busy, setBusy] = useState(false);

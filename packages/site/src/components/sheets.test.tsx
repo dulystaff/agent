@@ -597,10 +597,15 @@ describe('Lock down', () => {
     await waitFor(() => expect(todayCalls(api)).toBe(2));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
   });
-  it('says the same words as the design', () => {
+  it('says the same words as the design', async () => {
     renderWithApp(<LockSheet onClose={vi.fn()} />);
-    expect(screen.getByText('Every session stops. Otto stops polling GitHub and uses no token except the key for the ledger copy. Every browser signed in to this site is signed out, this one too.')).toBeTruthy();
+    expect(await screen.findByText('Every session stops. Otto stops polling GitHub and uses no token except the key for the ledger copy. Every browser signed in to this site is signed out, this one too.')).toBeTruthy();
     expect(screen.getByText('Locking is one tap. Release needs Face ID, and leaves Otto paused.')).toBeTruthy();
+  });
+  it('names no agent before Today has loaded', () => {
+    renderWithApp(<LockSheet onClose={vi.fn()} />, { api: fakeApi({ today: () => new Promise(() => {}) }) });
+    expect(screen.getByText('Locking is one tap. Release needs Face ID, and leaves the agent paused.')).toBeTruthy();
+    expect(screen.queryByText(/Otto/)).toBeNull();
   });
   it('uses the agent name from Today', async () => {
     const renamed = { ...fixtures.today, state: { ...fixtures.today.state, agentName: 'Larch' } };

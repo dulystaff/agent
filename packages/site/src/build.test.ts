@@ -2,15 +2,33 @@
 import { SITE_CSP } from '@dulystaff/contract';
 import { build } from 'vite';
 import { expect, it } from 'vitest';
+import { fixtures } from './test/fixtures.ts';
 
-it('the built page loads only /assets/ files by absolute path, so /tasks/13 works, and has nothing inline for the policy to refuse', async () => {
-  const out = await build({ root: `${import.meta.dirname}/..`, logLevel: 'silent', build: { write: false } }); // jsdom's URL cannot resolve a file: URL
+// One build for both tests. jsdom's URL cannot resolve a file: URL, so the root is a path.
+let built: ReturnType<typeof build> | undefined;
+async function builtFiles() {
+  const out = await (built ??= build({ root: `${import.meta.dirname}/..`, logLevel: 'silent', build: { write: false } }));
   const files = (Array.isArray(out) ? out : [out]).flatMap((o) => ('output' in o ? o.output : []));
   const text = (name: string) => {
     const f = files.find((x) => x.fileName === name);
     if (!f) throw new Error(`the build has no ${name}`);
     return f.type === 'asset' ? String(f.source) : f.code;
   };
+  return { files, text };
+}
+
+it('the built site holds no fixture value', async () => {
+  const { files, text } = await builtFiles();
+  const all = files.map((f) => text(f.fileName)).join('\n');
+  expect(all).toContain('/assets/'); // the scan reads the real output
+  const examples = [fixtures.today.headline, ...fixtures.repos.map((r) => r.fullName), ...fixtures.today.state.notices.map((n) => n.text)];
+  expect(examples.length).toBeGreaterThanOrEqual(3); // a headline, repos and notices: an empty fixture would pass the scan for nothing
+  for (const s of examples) expect(s.length).toBeGreaterThan(8);
+  for (const s of examples) expect(all.includes(s), `the built site holds "${s}"`).toBe(false);
+}, 30_000);
+
+it('the built page loads only /assets/ files by absolute path, so /tasks/13 works, and has nothing inline for the policy to refuse', async () => {
+  const { text } = await builtFiles();
   const page = text('index.html');
   const links = [...page.matchAll(/\s(?:src|href)="([^"]*)"/g)].map((m) => m[1]!);
   expect(links).toHaveLength(4); // the icon, the touch icon, the script and the stylesheet

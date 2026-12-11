@@ -132,8 +132,8 @@ export function loadConfig(file: string): Config {
     account = gh.str('account'); app = { appId: appId as number, privateKeyFile: a.secret('privateKeyFile', true) };
     if (gh.m['owners'] !== undefined) problems.push('github.owners is for identity app only: on identity account, each token names its owner');
   } else if (identity === 'app') {
-    // Each would be ignored here, so each is refused: Otto is the App that setup made, in the state folder.
-    for (const k of ['tokens', 'account', 'app']) if (gh.m[k] !== undefined) problems.push(`github.${k} is for identity account only: on identity app, Otto is the App in the state folder`);
+    // Each would be ignored here, so each is refused: the agent is the App that setup made, in the state folder.
+    for (const k of ['tokens', 'account', 'app']) if (gh.m[k] !== undefined) problems.push(`github.${k} is for identity account only: on identity app, ${agentName || 'the agent'} is the App in the state folder`);
     const o = gh.m['owners'] ?? [];
     if (Array.isArray(o) && o.every((x) => typeof x === 'string' && LOGIN.test(x))) owners.push(...(o as string[]));
     else problems.push('github.owners must be a list of GitHub logins: the owners besides the App\'s own that it may work for');

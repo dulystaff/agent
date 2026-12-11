@@ -1,7 +1,7 @@
 import type { RepoView } from '@dulystaff/contract';
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { ApiError } from '../api';
-import { percent } from '../format';
+import { agentName, percent } from '../format';
 import { href, navigate } from '../routes';
 import { useApp } from '../store';
 import { failed } from './Sheet';
@@ -9,7 +9,7 @@ import { failed } from './Sheet';
 // The console on Today, where the owner starts work: what to do, in which repo, and Start or Plan first. The task page takes over from there.
 export function NewTaskForm() {
   const { api, today, reloadToday } = useApp();
-  const name = today?.state.agentName ?? 'Otto';
+  const name = agentName(today);
   const paused = today?.state.paused;
   const week = today?.state.planWeek;
   const [repos, setRepos] = useState<RepoView[]>();
