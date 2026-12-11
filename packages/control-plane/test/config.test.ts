@@ -48,6 +48,24 @@ test('every missing field is named in one error', () => {
   assert.throws(() => loadConfig(write(both)), (e: Error) => /access\.aud/.test(e.message) && /ownerName/.test(e.message));
 });
 
+test('reported needs both aud and clientId, or neither', () => {
+  assert.deepEqual(loadConfig(write(valid)).reported, { aud: valid.reported.aud, clientId: valid.reported.clientId });
+  assert.equal(loadConfig(write(without('reported'))).reported, null, 'no reported section: the service token is refused everywhere');
+  assert.throws(() => loadConfig(write(without('reported.clientId'))), /reported\.clientId/);
+  assert.throws(() => loadConfig(write(without('reported.aud'))), /reported\.aud/);
+  assert.throws(() => loadConfig(write({ ...valid, reported: {} })), (e: Error) => /reported\.aud/.test(e.message) && /reported\.clientId/.test(e.message));
+  for (const notMap of ['aud-reported', ['aud-reported', 'f3a1c0de.access']]) {
+    assert.throws(() => loadConfig(write({ ...valid, reported: notMap })), (e: Error) =>
+      /reported must be a mapping with aud and clientId, or left out/.test(e.message) && !/reported\.(aud|clientId)/.test(e.message), String(notMap));
+  }
+  assert.throws(() => loadConfig(write({ ...valid, reported: { ...valid.reported, clientId: 7 } })), /reported\.clientId/);
+});
+
+test("reported.aud must not be the site's audience: the service token gets its own Access application", () => {
+  assert.throws(() => loadConfig(write({ ...valid, reported: { ...valid.reported, aud: valid.access.aud } })),
+    /reported\.aud must not be access\.aud: POST \/api\/reported has its own Access application/);
+});
+
 test('a field of the wrong type is named', () => {
   assert.throws(() => loadConfig(write({ ...valid, github: { ...valid.github, app: { ...valid.github.app, appId: 'abc' } } })), /github\.app\.appId/);
   assert.throws(() => loadConfig(write({ ...valid, agentName: 7 })), /agentName/);

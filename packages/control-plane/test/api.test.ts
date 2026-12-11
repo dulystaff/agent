@@ -245,7 +245,7 @@ test('a request without a valid Access token gets 403, even straight on the sock
   assert.equal((await call('POST', '/api/pause', { access: false, session: cookie })).status, 403);
   assert.equal(control.state().paused, false);
   // An Access check that throws is a 403, and says nothing of why.
-  deps.access = { check: async () => { throw new Error('the certs exploded'); } };
+  deps.access = { ...deps.access, check: async () => { throw new Error('the certs exploded'); } };
   const r = await call('GET', '/api/today', { session: cookie });
   assert.deepEqual(pick(r), { status: 403, error: 'access' });
   assert.ok(!r.text.includes('exploded'));
@@ -751,7 +751,7 @@ test('a client that hangs up while the Access check waits leaves no stream behin
   const counting: Bus = { ...bus, subscribe(fn) { subscribed++; const off = bus.subscribe(fn); return () => { subscribed--; off(); }; } };
   let pass!: () => void;
   const waiting = new Promise<void>((resolve) => { pass = resolve; });
-  const slow = createSiteServer({ ...deps, bus: counting, access: { check: async (token) => { await waiting; return deps.access.check(token); } } });
+  const slow = createSiteServer({ ...deps, bus: counting, access: { ...deps.access, check: async (token) => { await waiting; return deps.access.check(token); } } });
   t.after(() => { close(slow); slow.close(); });
   const socket = join(tempDir(), 'slow.sock');
   await listenOnSocket(slow, socket);
