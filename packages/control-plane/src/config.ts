@@ -44,7 +44,7 @@ const LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/; // a GitHub account's login
 // Path A: the App's ID and slug, and its private key, in the state folder, as setup writes them (each mode 0600).
 export const appFiles = (stateDir: string) => ({ json: join(stateDir, 'github-app.json'), pem: join(stateDir, 'github-app.pem') });
 // Otto can work on GitHub: path B always (its tokens and App are required), path A once the App is made.
-export const hasIdentity = (config: Config): boolean => config.github.app !== null;
+export const hasIdentity = (config: Pick<Config, 'github'>): boolean => config.github.app !== null;
 
 // What is wrong with a secret file, or null: it must be a file only its owner can read (mode 0600). The App's key must also be this
 // user's own and not a link, so nothing but the control plane reads what it signs with. `st` is from lstat or fstat.

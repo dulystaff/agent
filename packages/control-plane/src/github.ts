@@ -587,3 +587,15 @@ export function createGitHub(deps: GitHubDeps): GitHub {
 
   return { request, graphql, installations, repos, pollAllowed, tokenEnds, secrets, rearm, appSuspended: () => suspended.size > 0 };
 }
+
+// Path A before the App is made (hasIdentity is false): the control plane still starts, and serves the site.
+export class NoIdentity extends Error {
+  constructor() { super('there is no GitHub identity yet: set up the GitHub App on the site'); this.name = new.target.name; }
+}
+export const NO_IDENTITY = (agent: string) => `${agent} has no GitHub identity yet. Set it up.`; // the notice on Today, and a new task's refusal
+// The client until then: every call is refused before anything is sent, and it holds no secret.
+export function idleGitHub(): GitHub {
+  const refuse = () => Promise.reject(new NoIdentity());
+  return { request: refuse, graphql: refuse, installations: refuse, repos: refuse, pollAllowed: () => false, tokenEnds: () => [], secrets: () => [],
+    rearm: () => [], appSuspended: () => false };
+}

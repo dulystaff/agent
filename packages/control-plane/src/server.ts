@@ -13,7 +13,7 @@ import { REPORTED_PATH, ROUTES, SITE_CSP, STATUS, type ApiError, type ErrorCode,
 import { routes, STREAMED, type SiteDeps } from './api.ts';
 import { BODY_LIMIT, STREAM_SESSION_CHECK_MS } from './constants.ts';
 import { BadRequestError, HttpError, LockedError } from './errors.ts';
-import { GitHubError, GuardRefused } from './github.ts';
+import { GitHubError, GuardRefused, NO_IDENTITY, NoIdentity } from './github.ts';
 import { createEventStream } from './sse.ts';
 
 const SECURITY = { 'content-security-policy': `${SITE_CSP}; frame-ancestors 'none'`, 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' };
@@ -168,6 +168,7 @@ export function createSiteServer(d: SiteDeps): http.Server {
       if (res.headersSent) { res.destroy(); return; }
       if (e instanceof HttpError) return refuse(res, e.status, e.code, e.message);
       if (e instanceof GuardRefused && d.control.state().lockedDown) return refuse(res, STATUS.lockedDown, 'locked_down', LOCKED); // a read that needs GitHub
+      if (e instanceof NoIdentity) return refuse(res, STATUS.refused, 'refused', NO_IDENTITY(d.config.agentName)); // a stop or an approval that needs it
       d.log.error('site api: a request failed', { route: route ?? 'site', error: e }); // the log redacts
       // Always 500: the site reads 502, 503, 504 and 520 to 530 as Cloudflare saying the machine is down. Fixed words only.
       refuse(res, STATUS.server, 'server', e instanceof GitHubError ? GITHUB_FAILED : FAILED);

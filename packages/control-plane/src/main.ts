@@ -8,7 +8,8 @@
 //   3. every module and its decision handlers, then the site's socket, in a private 0700 folder of the state folder;
 //   4. the heartbeat and the ledger copy, whatever the state, then the copy's check;
 //   5. locked down: nothing more until release ("After a crash": it settles after you release it);
-//   6. the repo list, then unfinished receipts settled against GitHub, until only those GitHub may still show are left;
+//   6. the repo list, then unfinished receipts settled against GitHub, until only those GitHub may still show are left. With no GitHub
+//      identity yet, nothing of 6 to 8 runs but the Charter: the site, the heartbeat, the ledger copy and your Mac's reports still do;
 //   7. the Charter, and the runner's running steps;
 //   8. the loops of the work.
 // Settling goes on every POLL_MS for as long as the process runs, so a write in doubt never holds the queue until a restart. A database
@@ -18,12 +19,12 @@ import { chmodSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, sta
 import type http from 'node:http';
 import { dirname, join, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import type { AgentState, Sha, StepName } from '@dulystaff/contract';
+import { paths, type AgentState, type Sha, type StepName } from '@dulystaff/contract';
 import { createAccess } from './access.ts';
 import { createAlerts } from './alerts.ts';
 import { createBus } from './bus.ts';
 import { createCharterLoader } from './charter.ts';
-import { loadConfig } from './config.ts';
+import { hasIdentity, loadConfig } from './config.ts';
 import {
   ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, BASE_BRANCH, BASE_READ_WAITS_MS, CHARTER_REFRESH_MS, DAY_MS, HEARTBEAT_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_MS,
   REPOS_REFRESH_MS, WATCH_POLL_MS,
@@ -33,7 +34,7 @@ import { dbFile, getState, openDb, setState } from './db.ts';
 import { createDecisions, type DecisionRow, type Shows } from './decisions.ts';
 import { createEffects } from './effects.ts';
 import { createGate } from './gate.ts';
-import { createGitHub, GitHubError, type CutCause, type GitHub, type KnownInstallation } from './github.ts';
+import { createGitHub, GitHubError, idleGitHub, NO_IDENTITY, type CutCause, type GitHub, type KnownInstallation } from './github.ts';
 import { createHeartbeat, HEARTBEAT_BRANCH } from './heartbeat.ts';
 import { createLedger } from './ledger.ts';
 import { createLedgerCopy } from './ledger-copy.ts';
@@ -206,7 +207,9 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       pace: () => paceNow(getState(db, 'plan_usage'), settings().weeklyShare, clock.now()), sessionsRunning: () => queue.running().length,
       sessionCap: () => settings().maxSessions });
     const charter = createCharterLoader({ db, config, decisions, notices, ledger, guard: control, log });
-    gh = createGitHub({ config, clock, guard: control, log,
+    // No App made yet (path A): nothing goes to GitHub, and Today says so. Making the App restarts the process, which then has it.
+    const identity = hasIdentity(config);
+    gh = !identity ? idleGitHub() : createGitHub({ config, clock, guard: control, log,
       // Idempotent: the client calls it again until it works once. A new token does not resume: Resume, a tap, clears the notice.
       onRevoked: async (who, cause) => { notices.raise('token_revoked', who.toLowerCase(), REVOKED[cause](config.agentName, who)); await control.pause('token_revoked'); },
       onAppSuspended: () => { notices.raise('check_runs_stopped', 'app', APP_SUSPENDED(config.agentName)); },
@@ -274,6 +277,8 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       if (ready && !control.recordBroken()) void run('queue-event', () => queue.tick());
     }])) as unknown as RunnerEvents);
     if (o.runner) notices.clear('runner_missing', 'runner'); else notices.raise('runner_missing', 'runner', RUNNER_MISSING);
+    if (identity) notices.clear('github_missing', 'github');
+    else notices.raise('github_missing', 'github', NO_IDENTITY(config.agentName), `${config.origin}${paths.githubApp}`);
 
     let wasPaused = control.state().paused;
     bus.subscribe((e) => {
@@ -328,12 +333,16 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     };
     // 5 to 7. Locked down, nothing reads GitHub. Then the repos, and settling; the work starts once only receipts GitHub may still show
     // are left (they hold only their own action), after the Charter and the runner's running steps. Settling then goes on every POLL_MS.
+    // The Charter is a git fetch over its own deploy key, with no GitHub identity: with none, it still loads, so Today's day is in its zone.
+    const loadCharter = async () => {
+      try { await charter.refresh(); } catch (e) { if (dead()) throw e; log.warn('main: the Charter did not refresh at start', { error: e }); }
+    };
     const settle = async () => {
-      if (!control.allows('github_read')) return;
+      if (!identity || !control.allows('github_read')) return; // with no identity, the work never starts: a new task says why
       if (!ready) await poller.refreshRepos();
       const r = await effects.settleUnfinished();
       if (ready || stopping || r.pending !== r.waiting) return;
-      try { await charter.refresh(); } catch (e) { if (dead()) throw e; log.warn('main: the Charter did not refresh at start', { error: e }); }
+      await loadCharter();
       await queue.recover();
       ready = true;
       // 8. The work. Without a runner nothing can start, so the queue waits, and so does a question's default, as while the process is down.
@@ -355,12 +364,16 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     loop(POLL_MS, 'copy-retry', unlessBroken(retryCopy));
     loop(POLL_MS, 'settle', unlessBroken(settle));
     void run('terms', () => terms.run()); // once at start (the guard decides), then daily; not waited for: the pages may be slow
+    // With an identity, settling loads the Charter, then starts the work. With none, only the Charter loads.
+    const startWork = () => (identity ? run('settle', settle) : run('charter', loadCharter));
+    // Broken, nothing settles or works, but the steps left running are marked interrupted, so none shows as working.
+    const recoverOnly = () => run('recover', () => queue.recover());
     await Promise.all([
       run('heartbeat', () => heartbeat.beat()),
       run('copy-start', async () => { if (chain.ok) await run('copy-push', pushCopy); await checkCopy(chain); }),
-      // Broken, nothing settles or works, but the steps left running are marked interrupted, so none shows as working.
-      chain.ok ? run('settle', settle) : run('recover', () => queue.recover()),
+      chain.ok ? startWork() : recoverOnly(),
     ]);
+    if (!identity) loop(CHARTER_REFRESH_MS, 'charter', unlessBroken(() => charter.refresh())); // with an identity, settling starts it
     return { server, stop };
   } catch (e) {
     await stop();
