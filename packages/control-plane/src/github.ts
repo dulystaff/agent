@@ -1,7 +1,10 @@
-// Every call to GitHub goes through here. Two credentials only:
-//   Otto's token, one per owner (an organization's fine-grained token, a personal account's classic token): every read and write.
-//   The check-run App, for check runs and for finding its own installations (docs/design.md, "Its identity on GitHub"): the App's JWT,
-//   and the installation tokens it buys with it. A fine-grained token cannot call the Checks API, which is why the App stays.
+// Every call to GitHub goes through here (docs/design.md, "Its identity on GitHub"). Otto works in one of two ways:
+//   Path A, the default: Otto is a GitHub App. Every call as Otto for an owner carries the installation token of the App's installation
+//   on that owner, bought with the App's JWT and renewed before it ends. The same App makes the check runs. Uninstalling or suspending it
+//   on an owner cuts Otto off there, as revoking a token does on path B.
+//   Path B: Otto's token, one per owner (an organization's fine-grained token, a personal account's classic token), for every read and
+//   write; and a check-run App, for check runs and for finding its own installations. A fine-grained token cannot call the Checks API,
+//   which is why the App stays.
 // Nothing here logs a token or a JWT, and an error names the route, never the header. The guard is asked before every HTTP request
 // (not once per operation), so a lock down stops a refresh half way, a retry and the next page alike.
 import { createPrivateKey, sign } from 'node:crypto';
@@ -15,9 +18,10 @@ import {
 import type { Log } from './log.ts';
 import type { Clock, Guard, GuardAction } from './ports.ts';
 
+// Path B: the owner's token was revoked. Path A: the App was uninstalled from the owner, or suspended there.
 export class TokenRevoked extends Error {
   owner: string;
-  constructor(owner: string) { super(`Otto's GitHub token for ${owner} was revoked`); this.name = new.target.name; this.owner = owner; }
+  constructor(owner: string) { super(`Otto's GitHub access for ${owner} was revoked`); this.name = new.target.name; this.owner = owner; }
 }
 export class NoToken extends Error {
   owner: string | null;
@@ -63,10 +67,12 @@ export interface RepoListing { id: number; fullName: string; private: boolean; i
 export interface GitHub {
   request<T>(method: string, path: string, o?: RequestOptions): Promise<GitHubResponse<T>>;
   graphql<T>(query: string, variables: Record<string, unknown>, repo: string): Promise<T>;
-  installations(): Promise<Installation[]>; // where the check-run App is installed (the App's JWT); also refreshes what check runs know
-  repos(): Promise<RepoListing[]>; // what Otto's tokens can push to, each with the App's installation or null (see RepoListing)
+  installations(): Promise<Installation[]>; // where the App is installed (the App's JWT); also refreshes what check runs know
+  // Path B: what Otto's tokens can push to, each with the App's installation or null (see RepoListing). Path A: every repo of every
+  // active installation; while the App is cut off on an owner it throws TokenRevoked instead, so no repo of that owner counts as lost.
+  repos(): Promise<RepoListing[]>;
   pollAllowed(): boolean;
-  tokenEnds(): { owner: string; at: Iso | null }[];
+  tokenEnds(): { owner: string; at: Iso | null }[]; // path B's tokens; [] on path A, whose tokens the client renews itself
   secrets(): string[]; // for the log's redaction
   rearm(): void; // after Resume: a token still known revoked calls onRevoked again at its next use, so the agent pauses again
   appSuspended(): boolean; // an installation of the check-run App is known to be suspended
@@ -74,7 +80,7 @@ export interface GitHub {
 export interface GitHubDeps {
   config: Config; clock: Clock; guard: Guard; log: Log;
   onRevoked: (owner: string) => Promise<void>; // main pauses with token_revoked; called again by the next call when it failed
-  onAppSuspended: () => void; // a notice; the agent is not paused
+  onAppSuspended: () => void; // path B: a notice, and the agent is not paused. Path A calls onRevoked instead
 }
 
 const API_VERSION = '2022-11-28';
@@ -85,9 +91,11 @@ const APP_LOOKUP_PATH = /^\/(?:app|installation)(?:\/[\w.-]+)*\/?$/;
 const GRAPHQL_READ = /^[ \t\r\n]*(?:query\b|\{)/;
 
 interface Raw { status: number; headers: Headers; data: unknown }
+// Path B: one per owner's token. Path A: one per account the App was installed on, with no file and no token of its own.
 interface OttoToken { owner: string; file: string; token: string; revoked: boolean; notified: boolean; pending: Promise<void> | null; end: Iso | null }
 interface RateLimit { remaining: number; limit: number; resetMs: number; retryMs: number }
 interface AppInstallation { id: number; account: { login: string }; suspended_at: string | null }
+interface AppRepo { id: number; full_name: string; private: boolean }
 interface Page<T> { data: T[]; next: string | null }
 
 const num = (v: string | null) => (v === null || v.trim() === '' ? NaN : Number(v));
@@ -98,10 +106,16 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   const base = config.github.apiUrl.replace(/\/+$/, '');
   const baseUrl = new URL(base);
   const basePath = baseUrl.pathname.replace(/\/+$/, '');
-  const appId = config.github.app.appId;
+  const pathA = config.github.identity === 'app';
+  const app = config.github.app; // null only on path A, before the App is made
   let lastJwt = '';
 
   const ottos = new Map<string, OttoToken>(); // by lowercase owner
+  const accountOf = (login: string): OttoToken => { // path A
+    const k = login.toLowerCase(); let st = ottos.get(k);
+    if (!st) { st = { owner: login, file: '', token: '', revoked: false, notified: false, pending: null, end: null }; ottos.set(k, st); }
+    return st;
+  };
   for (const t of config.github.tokens) {
     ottos.set(t.owner.toLowerCase(), { owner: t.owner, file: t.file, token: readFileSync(t.file, 'utf8').trim(), revoked: false, notified: false, pending: null, end: null });
   }
@@ -183,6 +197,10 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     st.pending = p;
     return p;
   };
+  // Otto is cut off for this owner: no call goes out for it until a new token (path B) or a new install (path A) is seen.
+  const revoke = (st: OttoToken, why: string) => { if (!st.revoked) { st.revoked = true; log.warn(why, { owner: st.owner }); } };
+  const cut = async (st: OttoToken, why: string): Promise<never> => { revoke(st, why); await notifyRevoked(st); throw new TokenRevoked(st.owner); };
+  const APP_CUT = 'github App uninstalled or suspended';
 
   const rateLimited = (r: Raw) => r.status === 429 || (r.status === 403 && /rate limit/i.test(messageOf(r.data)));
   const note = (owner: string, r: Raw) => {
@@ -198,18 +216,15 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   };
 
   async function callOtto(method: string, path: string, owner: string | null, action: GuardAction, o: { body?: unknown; ifNoneMatch?: string }): Promise<Raw> {
+    if (pathA) return callApp(method, path, owner, action, o);
     const st = owner === null ? undefined : ottos.get(owner.toLowerCase());
     if (!st) throw new NoToken(owner);
-    if (st.revoked && !reread(st, st.token)) { await notifyRevoked(st); throw new TokenRevoked(st.owner); } // no request until the file holds another token
+    if (st.revoked && !reread(st, st.token)) return cut(st, 'github token revoked'); // no request until the file holds another token
     let used = st.token;
     let r = await http(method, path, used, action, o);
     if (r.status === 401) {
       if (reread(st, used)) { used = st.token; r = await http(method, path, used, action, o); } // a new token was put in the file: not a revocation
-      if (r.status === 401) {
-        if (!st.revoked) { st.revoked = true; log.warn('github token revoked', { owner: st.owner }); }
-        await notifyRevoked(st);
-        throw new TokenRevoked(st.owner);
-      }
+      if (r.status === 401) return cut(st, 'github token revoked');
     }
     note(st.owner.toLowerCase(), r);
     const end = Date.parse(r.headers.get('github-authentication-token-expiration') ?? '');
@@ -217,12 +232,40 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     return r;
   }
 
-  // --- the check-run App ---
+  // Path A: the owner's call goes with the token of the App's installation on that owner. No installation there: NoToken, and nothing
+  // is sent. The installation gone or suspended when its token is asked for: cut off. A 401, or a 403 that is not a rate limit, reads the
+  // installation again once: gone or suspended, cut off; still there after a 401, the call goes once more with a new token.
+  async function callApp(method: string, path: string, owner: string | null, action: GuardAction, o: { body?: unknown; ifNoneMatch?: string }): Promise<Raw> {
+    if (owner === null) throw new NoToken(null);
+    if (!installed) await refreshInstallations();
+    const st = ottos.get(owner.toLowerCase());
+    if (st?.revoked) return cut(st, APP_CUT); // no request until a list shows the App installed there again
+    const id = installed?.byAccount.get(owner.toLowerCase());
+    if (!st || id === undefined) throw new NoToken(owner);
+    // GitHub could not say: not a cut, and the call's own answer stands. A lock down still stops it.
+    const gone = () => cutOff(id).catch((e: unknown) => { if (e instanceof GuardRefused) throw e; return false; });
+    const send = async () => http(method, path, await installationToken(id), action, o);
+    let r: Raw;
+    try { r = await send(); } catch (e) {
+      if (e instanceof GitHubError && e.status >= 400 && await gone()) return cut(st, APP_CUT); // the token could not be made
+      throw e;
+    }
+    if (r.status === 401) installTokens.delete(id);
+    if (r.status === 401 || (r.status === 403 && !rateLimited(r))) {
+      if (await gone()) return cut(st, APP_CUT);
+      if (r.status === 401) r = await send();
+    }
+    note(owner.toLowerCase(), r);
+    return r;
+  }
+
+  // --- the App: Otto itself on path A, the check-run App on path B ---
   const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
   function makeJwt(): string {
+    if (app === null) throw new Error('there is no GitHub App yet: set one up on the site');
     const t = Math.floor(clock.now() / 1000);
-    const head = `${b64({ alg: 'RS256', typ: 'JWT' })}.${b64({ iat: t - APP_JWT_BACKDATE_S, exp: t + APP_JWT_LIFETIME_S, iss: appId })}`;
-    lastJwt = `${head}.${sign('sha256', Buffer.from(head), createPrivateKey(readFileSync(config.github.app.privateKeyFile))).toString('base64url')}`;
+    const head = `${b64({ alg: 'RS256', typ: 'JWT' })}.${b64({ iat: t - APP_JWT_BACKDATE_S, exp: t + APP_JWT_LIFETIME_S, iss: app.appId })}`;
+    lastJwt = `${head}.${sign('sha256', Buffer.from(head), createPrivateKey(readFileSync(app.privateKeyFile))).toString('base64url')}`;
     return lastJwt;
   }
   // A lookup or a token request with the App's JWT: a read as far as the guard is concerned.
@@ -244,16 +287,24 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   }
 
   // The installations known to be suspended. One notice when the set goes from empty to not empty, so a healthy installation beside a
-  // suspended one does not raise it again at every refresh.
+  // suspended one does not raise it again at every refresh. On path A a suspension cuts Otto off, and that pause says it.
   const suspended = new Set<number>();
   const setSuspended = (id: number, yes: boolean) => {
     if (!yes) { suspended.delete(id); return; }
     const was = suspended.size; suspended.add(id);
-    if (was === 0) { log.warn('github check-run App is suspended', { installation: id }); deps.onAppSuspended(); }
+    if (was === 0) { log.warn('github App is suspended', { installation: id }); if (!pathA) deps.onAppSuspended(); }
   };
   async function checkSuspended(id: number) {
     try { setSuspended(id, (await callJwt('GET', `/app/installations/${id}`).then((r) => r.data as AppInstallation)).suspended_at !== null); }
     catch (e) { log.warn('github suspension check failed', { error: e }); }
+  }
+  // Path A: true when the installation is gone (404) or suspended, so Otto is cut off there. Throws when GitHub could not say.
+  async function cutOff(id: number): Promise<boolean> {
+    let i: AppInstallation;
+    try { i = (await callJwt('GET', `/app/installations/${id}`)).data as AppInstallation; }
+    catch (e) { if (e instanceof GitHubError && e.status === 404) return true; throw e; }
+    setSuspended(id, i.suspended_at !== null);
+    return i.suspended_at !== null;
   }
   async function callInstallation(id: number, method: string, path: string, action: GuardAction, body?: unknown): Promise<Raw> {
     let r: Raw;
@@ -272,19 +323,30 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   // A repo missing from it has no installation, and the answer costs no call. The periodic repo refresh keeps it current.
   let installed: { byRepo: Map<string, number>; byAccount: Map<string, number> } | null = null;
   let loading: Promise<Installation[]> | null = null;
+  let appRepos: RepoListing[] = []; // path A: every repo of every active installation, from the last list
   async function loadInstallations(): Promise<Installation[]> {
     const found = await walk<AppInstallation>(`/app/installations?per_page=${GITHUB_PAGE_SIZE}`, async (p) => {
       const r = await callJwt('GET', appPage(p)); return { data: r.data as AppInstallation[], next: nextOf(r.headers) };
     });
-    const out: Installation[] = [];
+    const out: Installation[] = []; const listing: RepoListing[] = [];
     for (const i of found) {
       setSuspended(i.id, i.suspended_at !== null); // a suspended installation gives no token, so no repos
-      const repos = i.suspended_at !== null ? [] : await walk<{ full_name: string }>(`/installation/repositories?per_page=${GITHUB_PAGE_SIZE}`, async (p) => {
-        const r = okOrThrow('GET', p, await callInstallation(i.id, 'GET', appPage(p), 'github_read')); return { data: (r.data as { repositories: { full_name: string }[] }).repositories, next: nextOf(r.headers) };
+      const repos = i.suspended_at !== null ? [] : await walk<AppRepo>(`/installation/repositories?per_page=${GITHUB_PAGE_SIZE}`, async (p) => {
+        const r = okOrThrow('GET', p, await callInstallation(i.id, 'GET', appPage(p), 'github_read')); return { data: (r.data as { repositories: AppRepo[] }).repositories, next: nextOf(r.headers) };
       });
       out.push({ id: i.id, account: i.account.login, repos: repos.map((r) => r.full_name) });
+      listing.push(...repos.map((r) => ({ id: r.id, fullName: r.full_name, private: r.private, installation: i.id })));
     }
     for (const id of suspended) if (!found.some((i) => i.id === id)) suspended.delete(id); // an installation that is gone is not suspended
+    if (pathA) { // an owner whose installation is suspended, or gone since the last list, is cut off; one listed active again is not
+      const listed = new Set(found.map((i) => i.account.login.toLowerCase()));
+      for (const k of installed?.byAccount.keys() ?? []) if (!listed.has(k)) revoke(ottos.get(k)!, APP_CUT);
+      for (const i of found) {
+        const st = accountOf(i.account.login);
+        if (i.suspended_at !== null) revoke(st, APP_CUT); else { st.revoked = false; st.notified = false; } // a new install: calls work, and the pause stays
+      }
+    }
+    appRepos = listing;
     installed = {
       byRepo: new Map(out.flatMap((i) => i.repos.map((r): [string, number] => [r.toLowerCase(), i.id]))),
       byAccount: new Map(out.map((i): [string, number] => [i.account.toLowerCase(), i.id])),
@@ -394,6 +456,11 @@ export function createGitHub(deps: GitHubDeps): GitHub {
 
   async function repos(): Promise<RepoListing[]> {
     ask('github_read');
+    if (pathA) { // the App is Otto: a list that fails, or an owner cut off, gives no list at all
+      await refreshInstallations();
+      for (const st of ottos.values()) if (st.revoked) return cut(st, APP_CUT);
+      return [...appRepos];
+    }
     try { await refreshInstallations(); } catch (e) { // the App is for check runs only: a broken one never stops the repo list
       if (e instanceof GuardRefused) throw e;
       log.warn('github installations could not be read', { error: e });
@@ -412,7 +479,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   }
 
   const pollAllowed = () => [...limits.values()].every((l) => clock.now() >= l.retryMs && !(l.remaining < RATE_LIMIT_FLOOR * l.limit && clock.now() < l.resetMs));
-  const tokenEnds = () => [...ottos.values()].map((t) => ({ owner: t.owner, at: t.end }));
+  const tokenEnds = () => (pathA ? [] : [...ottos.values()].map((t) => ({ owner: t.owner, at: t.end })));
   const secrets = () => [...[...ottos.values()].map((t) => t.token), ...[...installTokens.values()].map((t) => t.token), lastJwt].filter((s) => s !== '');
 
   const rearm = () => { for (const t of ottos.values()) if (t.revoked) t.notified = false; };

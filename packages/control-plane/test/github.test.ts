@@ -12,7 +12,7 @@ import {
 import { createLog, type Log } from '../src/log.ts';
 import type { GuardAction } from '../src/ports.ts';
 import { fakeClock, type FakeClock } from './helpers/clock.ts';
-import { configFixture } from './helpers/config.ts';
+import { configFixture, writeAppFiles } from './helpers/config.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
 
 const HEAD = 'a'.repeat(40);
@@ -72,6 +72,12 @@ beforeEach(async () => {
 afterEach(async () => { await fake.close(); });
 
 const read = () => gh.request('GET', '/repos/alex/site', { repo: 'alex/site' });
+// Path A: Otto is the App, from its two files in the state folder, and the fake lets its installation tokens do Otto's work.
+const setupApp = () => setup((raw) => {
+  raw.github = { apiUrl: fake.url }; // identity app is the default: no tokens, no account and no App in the config
+  writeAppFiles((raw as unknown as { stateDir: string }).stateDir, { appId: fake.appId, slug: 'otto-larch', pem: readFileSync(fake.appKeyFile, 'utf8') });
+  fake.oneApp = true;
+});
 const checkRunOn = (repo: string) => gh.request('POST', `/repos/${repo}/check-runs`, {
   repo, as: 'app', write: true, body: { name: 'dulystaff', head_sha: HEAD, status: 'completed', conclusion: 'success' },
 });
@@ -152,7 +158,7 @@ test('the App JWT is RS256, names the App, and lives at most 10 minutes', async 
 });
 
 test('a JWT for another App is refused by the fake, so a wrong iss fails a test', async () => {
-  const other = structuredClone(config); other.github.app.appId = fake.appId + 1;
+  const other = structuredClone(config); other.github.app!.appId = fake.appId + 1;
   const wrong = createGitHub({ config: other, clock, guard, log: makeLog(logFile, () => []), onRevoked: async () => {}, onAppSuspended: () => {} });
   await assert.rejects(wrong.installations(), (e: unknown) => e instanceof GitHubError && e.status === 401);
 });
@@ -847,4 +853,87 @@ test('R10: a redirect is never followed: a renamed or moved repo is an error tha
   await assert.rejects(gh.request('PATCH', '/repos/alex/site/issues/1', { repo: 'alex/site', body: { title: 'x' } }), (e: unknown) => e instanceof GitHubError && e.status === 308);
   assert.equal(fake.calls.length, 3); assert.ok(!fake.calls.some((c) => c.path.startsWith('/repositories')));
   assert.equal((await read()).status, 200); // nothing else changed
+});
+
+// ---- path A: Otto is the App, which also makes the check runs
+
+test('path A: a write to alex/site uses the token of the App on alex, and never a personal token', async () => {
+  setupApp();
+  await gh.request('POST', '/repos/alex/site/issues', { repo: 'alex/site', body: { title: 't' } });
+  const used = fake.calls.at(-1)!.auth.replace('Bearer ', '');
+  await gh.request('GET', '/repos/larch-org/shop', { repo: 'larch-org/shop' });
+  assert.deepEqual(fake.calls.filter((c) => c.path.startsWith('/repos/')).map((c) => [c.method, c.credential, c.installation]),
+    [['POST', 'installation', 7], ['GET', 'installation', 8]]);
+  assert.ok(!fake.calls.some((c) => c.credential === 'otto'));
+  assert.equal(fake.state.repos['alex/site']!.issues[1]!.title, 't');
+  assert.ok(gh.secrets().includes(used), 'the log redacts it');
+  await assert.rejects(gh.request('GET', '/repos/larch-org/shop', { repo: 'alex/site' }), WrongCredential); // alex's token never goes to another owner's path
+});
+
+test('path A: repos() lists the repos of every active installation, with GitHub\'s IDs, and reads no personal list', async () => {
+  setupApp(); fake.addRepo('alex/web', { installation: 7, private: true });
+  const list = await gh.repos();
+  const want = (n: string) => [n, fake.state.repos[n]!.id, fake.state.repos[n]!.private, fake.state.repos[n]!.installation];
+  assert.deepEqual(list.map((r) => [r.fullName, r.id, r.private, r.installation]), ['alex/site', 'alex/web', 'larch-org/shop'].map(want));
+  assert.ok(!fake.calls.some((c) => c.path.startsWith('/user')));
+});
+
+for (const how of ['uninstalled', 'suspended'] as const) {
+  test(`path A: an App ${how} on an owner pauses with token_revoked once, the repo list says so, and a new install does not resume`, async () => {
+    setupApp(); await read();
+    if (how === 'uninstalled') fake.uninstallApp(7); else fake.suspendApp(7);
+    await assert.rejects(read(), (e: unknown) => e instanceof TokenRevoked && e.owner === 'alex'); // the token in hand fails: the installation is read again
+    const n = fake.calls.length;
+    await assert.rejects(read(), TokenRevoked); assert.equal(fake.calls.length, n, 'no request while the App is cut off there');
+    await assert.rejects(gh.repos(), TokenRevoked); // rather than a list without alex's repos, which would lose each of them
+    assert.deepEqual(revokedOwners, ['alex']); assert.equal(appSuspendedCalls, 0, 'on path A the pause says it all');
+    await gh.request('GET', '/repos/larch-org/shop', { repo: 'larch-org/shop' }); // the App on another owner still works
+    gh.rearm(); await assert.rejects(read(), TokenRevoked);
+    assert.deepEqual(revokedOwners, ['alex', 'alex'], 'Resume before the App is back pauses again at the next call');
+    const id = how === 'uninstalled' ? 9 : 7;
+    if (how === 'uninstalled') fake.installApp('alex/site', id); else fake.unsuspendApp(7);
+    assert.ok((await gh.repos()).some((r) => r.fullName === 'alex/site' && r.installation === id));
+    await read(); assert.equal(fake.calls.at(-1)!.installation, id);
+    assert.deepEqual(revokedOwners, ['alex', 'alex'], 'the new install calls nothing: the pause stays until Resume');
+  });
+}
+
+test('path A: a repo the App is not on gets NoToken, and no request goes out', async () => {
+  setupApp(); await gh.installations();
+  const n = fake.calls.length;
+  await assert.rejects(gh.request('GET', '/repos/stranger/app', { repo: 'stranger/app' }), (e: unknown) => e instanceof NoToken && e.owner === 'stranger');
+  await assert.rejects(gh.request('GET', '/user/repos'), (e: unknown) => e instanceof NoToken && e.owner === null);
+  assert.equal(fake.calls.length, n);
+});
+
+test('path A: no token end is reported', async () => {
+  setupApp(); await read();
+  assert.deepEqual(gh.tokenEnds(), []);
+});
+
+test('path A: a 401 reads the installation again once; still installed, the call goes again with a new token, and nothing pauses', async () => {
+  setupApp(); await read();
+  fake.failNext('GET', '/repos/alex/site', 401, { message: 'Bad credentials' });
+  await read();
+  assert.deepEqual(fake.calls.slice(-4).map((c) => [c.method, c.path.split('?')[0], c.credential]), [
+    ['GET', '/repos/alex/site', 'installation'], ['GET', '/app/installations/7', 'jwt'], ['POST', '/app/installations/7/access_tokens', 'jwt'],
+    ['GET', '/repos/alex/site', 'installation']]);
+  assert.deepEqual(revokedOwners, []);
+  fake.failNext('GET', '/repos/alex/site', 403, { message: 'Resource not accessible by integration' }); // a permission, not a cut
+  await assert.rejects(read(), (e: unknown) => e instanceof GitHubError && e.status === 403);
+  assert.deepEqual(revokedOwners, []);
+});
+
+test('path A: the guard is asked before the installation is read again: locked down after a 403, nothing more goes out', async () => {
+  setupApp(); await read();
+  fake.failNext('GET', '/repos/alex/site', 403, { message: 'Resource not accessible by integration' });
+  guard.lockAfterCalls = fake.calls.length + 1;
+  await assert.rejects(read(), GuardRefused);
+  assert.equal(fake.calls.length, guard.lockAfterCalls); assert.deepEqual(revokedOwners, []);
+});
+
+test('path A: check runs go with the same App, through the installation of the repo', async () => {
+  setupApp(); await checkRun();
+  assert.deepEqual(fake.state.repos['alex/site']!.checkRuns.map((c) => c.appId), [fake.appId]);
+  assert.deepEqual(fake.calls.filter((c) => c.path.endsWith('/check-runs')).map((c) => c.installation), [7]);
 });

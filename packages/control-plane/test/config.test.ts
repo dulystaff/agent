@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync } from 'node:fs';
-import { loadConfig } from '../src/config.ts';
-import { configFixture } from './helpers/config.ts';
+import { chmodSync, rmSync, writeFileSync } from 'node:fs';
+import { hasIdentity, loadConfig } from '../src/config.ts';
+import { configFixture, writeAppFiles } from './helpers/config.ts';
 import { email } from './helpers/example.ts';
 
 const { valid, write, without, keyFile, tokenFile, ledgerKeyFile, charterKeyFile } = configFixture();
@@ -109,6 +109,46 @@ test('there is one token per owner, and at least one', () => {
   const twice = { ...valid, github: { ...valid.github, tokens: [{ owner: 'alex', kind: 'classic', file: tokenFile }, { owner: 'alex', kind: 'classic', file: tokenFile }] } };
   assert.throws(() => loadConfig(write(twice)), /alex/);
   assert.throws(() => loadConfig(write({ ...valid, github: { ...valid.github, tokens: [] } })), /tokens/);
+});
+
+// Path A: the github section with only what identity app takes, and the App's files in the state folder or not.
+const appOnly = (github: Record<string, unknown> = {}) => ({ ...valid, github: { apiUrl: 'https://api.github.com', ...github } });
+
+test('identity app with tokens is refused; app is the default; before the App exists it loads with app null', () => {
+  assert.throws(() => loadConfig(write(without('github.identity'))), /github\.tokens is for identity account only/); // the default is app
+  for (const k of ['tokens', 'account', 'app'] as const) {
+    assert.throws(() => loadConfig(write(appOnly({ identity: 'app', [k]: valid.github[k] }))), new RegExp(`github\\.${k} is for identity account only`), k);
+  }
+  const c = loadConfig(write(appOnly()));
+  assert.deepEqual([c.github.identity, c.github.app, c.github.account, c.github.tokens], ['app', null, '', []]);
+  assert.equal(hasIdentity(c), false);
+  assert.throws(() => loadConfig(write(appOnly({ identity: 'user' }))), /github\.identity must be app .* or account/);
+});
+
+test('on identity app, the App and its account come from its two files in the state folder, each mode 0600', () => {
+  const f = writeAppFiles(valid.stateDir, { appId: 4242, slug: 'otto-larch', pem: 'fake app key\n' });
+  try {
+    const c = loadConfig(write(appOnly()));
+    assert.deepEqual([c.github.identity, c.github.app, c.github.account], ['app', { appId: 4242, privateKeyFile: f.pem }, 'otto-larch[bot]']);
+    assert.equal(hasIdentity(c), true);
+    for (const file of [f.json, f.pem]) {
+      chmodSync(file, 0o640);
+      assert.throws(() => loadConfig(write(appOnly())), new RegExp(`${file.split('/').pop()!.replace('.', '\\.')} must be mode 0600`));
+      chmodSync(file, 0o600);
+    }
+    for (const bad of ['{', JSON.stringify({ appId: 'x', slug: 'otto-larch' }), JSON.stringify({ appId: 4242, slug: '../otto' }), JSON.stringify({ appId: 0, slug: 'otto' })]) {
+      writeFileSync(f.json, bad);
+      assert.throws(() => loadConfig(write(appOnly())), /github-app\.json must hold the App's ID and slug/, bad);
+    }
+    rmSync(f.json);
+    assert.equal(loadConfig(write(appOnly())).github.app, null, 'the key alone: the App is not made yet');
+  } finally { rmSync(valid.stateDir, { recursive: true, force: true }); }
+});
+
+test('identity account needs its tokens, its account and the check-run App, as before, and has an identity', () => {
+  const c = loadConfig(write(valid));
+  assert.deepEqual([c.github.identity, c.github.account, c.github.app?.appId, hasIdentity(c)], ['account', 'otto-agent', 12345, true]);
+  for (const k of ['github.app', 'github.tokens', 'github.account']) assert.throws(() => loadConfig(write(without(k))), new RegExp(k.replace('.', '\\.')), k);
 });
 
 test('a missing config file is named, and a file that is not a mapping is refused', () => {

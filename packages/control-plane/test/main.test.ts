@@ -23,7 +23,7 @@ import type { BranchPublisher } from '../src/ports.ts';
 import { accessSigner, type AccessSigner } from './helpers/access.ts';
 import { ORIGIN, RP_ID, softAuthenticator, tokenOf, type SoftAuthenticator } from './helpers/authenticator.ts';
 import { fakeClock, type FakeClock } from './helpers/clock.ts';
-import { ALEX_EMAIL } from './helpers/config.ts';
+import { ALEX_EMAIL, writeAppFiles } from './helpers/config.ts';
 import { insertTask, question } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
@@ -96,7 +96,7 @@ beforeEach(async () => {
   cfg = {
     stateDir, siteSocket: join(stateDir, 'site', 'site.sock'), siteDist, origin: ORIGIN, agentName: 'Otto', ownerName: 'Alex',
     access: { teamDomain: signer.teamDomain, aud: signer.aud },
-    github: { apiUrl: fake.url, account: 'otto-agent', tokens: [{ owner: 'alex', kind: 'classic', file: tokenFile }], app: { appId: fake.appId, privateKeyFile: fake.appKeyFile } },
+    github: { apiUrl: fake.url, identity: 'account', account: 'otto-agent', tokens: [{ owner: 'alex', kind: 'classic', file: tokenFile }], app: { appId: fake.appId, privateKeyFile: fake.appKeyFile } },
     ledgerRepo: { fullName: LEDGER, url: ledgerRemote.url, deployKeyFile: secret('ledger.key', 'not used: the remote is a file URL\n') },
     charterRepo: { url: charter.url, deployKeyFile: secret('charter.key', 'not used: the remote is a file URL\n'), branch: 'main' },
     knownHostsFile: secret('known_hosts', 'not used: the remotes are file URLs\n'),
@@ -722,6 +722,28 @@ test('a revoked token pauses with its reason, a new token does not resume, and R
   assert.equal((await api('POST', '/api/resume')).status, 200);
   assert.equal((await today()).state.paused, false);
   assert.ok(!(await noticeKinds()).includes('token_revoked'), 'Resume clears it');
+});
+
+test('path A: an App suspended on GitHub pauses with token_revoked in its own words, unsuspending does not resume, and Resume is a tap', async () => {
+  writeAppFiles(cfg.stateDir, { appId: fake.appId, slug: 'otto-larch', pem: readFileSync(fake.appKeyFile, 'utf8') });
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, github: { apiUrl: fake.url } })); // identity app is the default
+  fake.oneApp = true; fake.installApp(LEDGER, 7);
+  await launch();
+  await signIn();
+  fake.suspendApp(7);
+  await sched.fire(REPOS_REFRESH_MS); await poll();
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'token_revoked').map((n) => n.text),
+    ['GitHub no longer lets Otto work on alex: the App was uninstalled there or suspended, so Otto is paused. Install the App again or unsuspend it, then resume with a tap.']);
+  assert.ok(!t.state.notices.some((n) => n.kind === 'repo_access_lost' || n.kind === 'check_runs_stopped'), 'no repo is lost, and the pause says it all');
+  fake.unsuspendApp(7);
+  await sched.fire(REPOS_REFRESH_MS); await poll();
+  assert.equal((await today()).state.paused, true, 'unsuspending does not resume');
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  const after = await today();
+  assert.equal(after.state.paused, false);
+  assert.ok(!after.state.notices.some((n) => n.kind === 'token_revoked'), 'Resume clears it');
 });
 
 test('a repo Otto lost pauses with repo_lost, and its receipt names the repo, not a revoked token', async () => {

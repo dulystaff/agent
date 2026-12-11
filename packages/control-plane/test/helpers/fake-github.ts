@@ -11,7 +11,9 @@
 //   Authorization: the App's JWT (RS256, signed with the fake's own test key, named for appId, at most 10 minutes long), an installation
 //   token the fake issued (one hour), or one of Otto's tokens (one per owner; an owner's token reaches only that owner's repos).
 //   Anything else is 401. A route answers 403 to the wrong kind of credential, as GitHub does: the JWT works on /app routes only,
-//   an installation token only for check runs and /installation routes, Otto's token for everything else.
+//   an installation token only for check runs and /installation routes, Otto's token for everything else. With `fake.oneApp` (path A,
+//   one App for Otto's work and the check runs) an installation token also takes Otto's routes, for its installation's repos only.
+//   An installation's tokens stop working (401) once it is uninstalled (uninstallApp).
 // What it sends: ETag (a matching If-None-Match gets 304), x-ratelimit-* (they never count down: set them with setRateLimit),
 //   and github-authentication-token-expiration for Otto's token once setTokenEnd has been called. Paged routes (per_page, page) send a
 //   Link header with rel="next", "last", "prev" and "first" when there is more than one page; a client must follow rel="next".
@@ -46,7 +48,8 @@ const LOOPBACK = ['127', '0', '0', '1'].join('.'); // built from parts, so no ad
 export const ACTIONS_APP_ID = 15368; // GitHub Actions' real app id: who authors a check run made with fake.checkRun() unless told otherwise
 
 export type Credential = 'otto' | 'installation' | 'jwt' | 'actions' | 'none';
-export interface FakeCall { method: string; path: string; body: unknown; auth: string; credential: Credential; headers: Record<string, string> }
+// installation: the installation whose token the call carried, or null for any other credential.
+export interface FakeCall { method: string; path: string; body: unknown; auth: string; credential: Credential; headers: Record<string, string>; installation: number | null }
 export interface FakeRequest {
   method: string; path: string; params: Record<string, string>; query: Record<string, string>; body: Record<string, unknown>;
   headers: Record<string, string>; credential: Credential; owner: string | null; installation: number | null;
@@ -121,6 +124,9 @@ export interface FakeGitHub {
   setRateLimit(remaining: number, limit: number, resetEpochSec: number): void;
   revokeOtto(owner: string): void; removeCollaborator(repo: string): void;
   suspendApp(installation?: number): void; unsuspendApp(installation?: number): void; // one installation, or all of them when none is named
+  uninstallApp(installation: number): void; // the installation and its tokens are gone, and its repos have none
+  installApp(repo: string, installation: number): void; // the repo joins the installation, made for the repo's owner when it is new
+  oneApp: boolean; // path A: the App is Otto too, so its installation tokens also take Otto's routes (see above)
   failNext(method: string, pathPrefix: string, status: number | 'network', body?: unknown, headers?: Record<string, string>): void;
   revertConflicts: boolean; // true: revertPullRequest answers with a conflict error
   route(method: string, pattern: string, handler: FakeHandler): void;
@@ -202,10 +208,13 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   };
   const branchSha = (r: FakeRepo, ref: string) => r.branches[ref]?.sha ?? ref; // a ref is a branch name or a SHA
 
-  // Otto reaches a repo only through its owner's token, and only while the account has access.
+  // Otto reaches a repo only through its owner's token, and only while the account has access; on path A, through the token of the
+  // App's installation that holds the repo.
+  const reaches = (req: FakeRequest, r: FakeRepo) => (req.credential === 'installation' ? r.installation === req.installation
+    : r.accessible && lower(ownerOf(r.fullName)) === lower(req.owner ?? ''));
   const repoFor = (req: FakeRequest): FakeRepo => {
     const r = findRepo(`${req.params['o']}/${req.params['r']}`);
-    if (!r || (req.credential === 'otto' && (!r.accessible || lower(ownerOf(r.fullName)) !== lower(req.owner ?? '')))) return fail(404, 'Not Found');
+    if (!r || ((req.credential === 'otto' || req.credential === 'installation') && !reaches(req, r))) return fail(404, 'Not Found');
     return r;
   };
   const numberOf = (req: FakeRequest) => Number(req.params['n']);
@@ -243,9 +252,10 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     rules: [], branches: { main: { sha: newSha() } }, issues: {}, pulls: {}, events: [], comments: [], checkRuns: [], statuses: [], contents: {}, compares: {}, trees: {}, next: 1,
   });
   const claim = (r: FakeRepo, n: number) => { r.next = Math.max(r.next, n + 1); };
+  const install = (r: FakeRepo, id: number) => { r.installation = id; state.installations[id] ??= { id, account: ownerOf(r.fullName), suspended: false }; };
   const addRepo: FakeGitHub['addRepo'] = (fullName, o = {}) => {
     const r = state.repos[fullName] = newRepoState(fullName, o);
-    if (r.installation !== null && !state.installations[r.installation]) state.installations[r.installation] = { id: r.installation, account: ownerOf(fullName), suspended: false };
+    if (r.installation !== null) install(r, r.installation);
     return r;
   };
   const setHead: FakeGitHub['setHead'] = (repo, pr, head) => {
@@ -444,7 +454,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     const query = req.body['query']; const variables = (req.body['variables'] ?? {}) as Record<string, unknown>;
     if (typeof query === 'string' && query.includes('userContentEdits')) { // the issue, its repo, author, body edits and title renames: the first 100 of each list
       const r = findRepo(`${String(variables['owner'])}/${String(variables['name'])}`);
-      if (!r || !r.accessible || lower(ownerOf(r.fullName)) !== lower(req.owner ?? '')) return { status: 200, body: { data: { repository: null }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a Repository' }] } };
+      if (!r || !reaches(req, r)) return { status: 200, body: { data: { repository: null }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a Repository' }] } };
       const i = r.issues[Number(variables['number'])];
       if (!i) return { status: 200, body: { data: { repository: { databaseId: r.id ?? repoId(r.fullName), issue: null } }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to an Issue' }] } };
       const who = (w: FakeWho) => (w === 'bot' ? {} : { databaseId: w }); // `... on User { databaseId }` gives nothing for a bot
@@ -455,7 +465,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     }
     if (typeof query !== 'string' || !query.includes('revertPullRequest')) return { status: 200, body: { errors: [{ message: 'the fake GitHub answers revertPullRequest only: add a route for POST /graphql' }] } };
     const ids = Object.values(variables);
-    const hit = Object.values(state.repos).filter((r) => r.accessible && lower(ownerOf(r.fullName)) === lower(req.owner ?? ''))
+    const hit = Object.values(state.repos).filter((r) => reaches(req, r))
       .flatMap((r) => Object.values(r.pulls).map((p) => ({ r, p }))).find(({ p }) => ids.includes(p.nodeId));
     if (!hit) return { status: 200, body: { data: { revertPullRequest: null }, errors: [{ type: 'NOT_FOUND', message: 'Could not resolve to a node with the global id' }] } };
     if (!hit.p.merged) return { status: 200, body: { data: { revertPullRequest: null }, errors: [{ type: 'UNPROCESSABLE', message: 'Pull request is not merged' }] } };
@@ -496,8 +506,9 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     }
     if (!info || !info.valid) return fail(401, 'Bad credentials');
     if (info.credential === 'installation') {
-      if (now() >= info.expiresAt) return fail(401, 'Bad credentials');
-      if (state.installations[info.installation!]?.suspended) return fail(403, 'This installation has been suspended');
+      const i = state.installations[info.installation!];
+      if (!i || now() >= info.expiresAt) return fail(401, 'Bad credentials'); // expired, or its installation is gone
+      if (i.suspended) return fail(403, 'This installation has been suspended');
     }
     return { credential: info.credential, owner: info.owner, installation: info.installation };
   }
@@ -509,7 +520,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     const headers = lowerHeaders(req.headers); const auth = headers['authorization'] ?? ''; const token = auth.replace(/^Bearer /, '');
     const method = req.method ?? 'GET'; const target = req.url ?? '/'; const u = new URL(target, 'http://fake');
     const { credential, info } = classify(token);
-    calls.push({ method, path: target, body, auth, credential, headers });
+    calls.push({ method, path: target, body, auth, credential, headers, installation: info?.credential === 'installation' ? info.installation : null });
 
     const send = (status: number, payload: unknown, extra: Record<string, string> = {}) => {
       const out: Record<string, string> = {
@@ -539,7 +550,8 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
       const query = Object.fromEntries(u.searchParams);
       const route = [...customRoutes, ...stockRoutes].find((r) => r.method === method && r.re.test(u.pathname));
       if (!route) { send(404, { message: 'Not Found', hint: `the fake GitHub has no route for ${method} ${u.pathname}: add one with fake.route()` }); return; }
-      if (route.who && route.who !== who.credential) fail(403, who.credential === 'otto' ? 'Resource not accessible by personal access token' : 'Resource not accessible by integration');
+      const asOtto = fake.oneApp && route.who === 'otto' && who.credential === 'installation' && !u.pathname.startsWith('/user/'); // no user behind an App
+      if (route.who && route.who !== who.credential && !asOtto) fail(403, who.credential === 'otto' ? 'Resource not accessible by personal access token' : 'Resource not accessible by integration');
       const m = route.re.exec(u.pathname)!;
       const params = Object.fromEntries(route.keys.map((k, i) => [k, decodeURIComponent(m[i + 1]!)]));
       const r = await route.handler({
@@ -585,6 +597,9 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     removeCollaborator(repo) { needRepo(repo).accessible = false; },
     suspendApp(id) { for (const i of Object.values(state.installations)) if (id === undefined || i.id === id) i.suspended = true; },
     unsuspendApp(id) { for (const i of Object.values(state.installations)) if (id === undefined || i.id === id) i.suspended = false; },
+    uninstallApp(id) { delete state.installations[id]; for (const r of Object.values(state.repos)) if (r.installation === id) r.installation = null; },
+    installApp(repo, id) { install(needRepo(repo), id); },
+    oneApp: false,
     failNext(method, prefix, status, body, headers = {}) { queue.push({ method, prefix, status, body, headers }); },
     revertConflicts: false,
     route(method, pattern, handler) { customRoutes.unshift({ method, ...compile(pattern), handler }); },

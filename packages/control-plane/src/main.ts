@@ -63,7 +63,9 @@ export interface StartOptions {
 
 interface Owner { githubId: number; accessEmail: string; name: string } // what dulystaff-admin init saved
 const RUNNER_MISSING = 'The runner is not connected.';
+// Path B's words: a token. Path A's: the App, which is uninstalled from the owner or suspended there.
 const TOKEN_REVOKED = (agent: string, owner: string) => `GitHub refused ${agent}'s token for ${owner}, so ${agent} is paused. Put a new token in its file on the machine, then resume with a tap.`;
+const APP_REVOKED = (agent: string, owner: string) => `GitHub no longer lets ${agent} work on ${owner}: the App was uninstalled there or suspended, so ${agent} is paused. Install the App again or unsuspend it, then resume with a tap.`;
 const APP_SUSPENDED = (agent: string) => `The check-run App is suspended on GitHub, so ${agent}'s verdicts no longer show as check runs. Nothing is paused. Unsuspend the App in its GitHub settings.`;
 const COPY_BEHIND = (since: string) => `The ledger copy in your ledger repo has been behind since ${since}: pushes to it fail. Check the network and the ledger repo's deploy key. Pushes keep trying.`;
 const CHECK_FAILED = 'The ledger copy in your ledger repo could not be read, so the ledger on this machine was not checked against it. The check runs again tomorrow.';
@@ -201,7 +203,10 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     const charter = createCharterLoader({ db, config, decisions, notices, ledger, guard: control, log });
     gh = createGitHub({ config, clock, guard: control, log,
       // Idempotent: the client calls it again until it works once. A new token does not resume: Resume, a tap, clears the notice.
-      onRevoked: async (who) => { notices.raise('token_revoked', who.toLowerCase(), TOKEN_REVOKED(config.agentName, who)); await control.pause('token_revoked'); },
+      onRevoked: async (who) => {
+        notices.raise('token_revoked', who.toLowerCase(), (config.github.identity === 'app' ? APP_REVOKED : TOKEN_REVOKED)(config.agentName, who));
+        await control.pause('token_revoked');
+      },
       onAppSuspended: () => { notices.raise('check_runs_stopped', 'app', APP_SUSPENDED(config.agentName)); } });
     const github = gh;
     // main's head: every PR goes into BASE_BRANCH, so the work starts from it.
@@ -232,7 +237,8 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
         return readMain(repo);
       },
       repoFile: (repo, base) => readRepoFile(github, repo, base) });
-    const gate = createGate({ db, gh: github, effects: sent, decisions, queue, notices, control, charter: () => charter.current(), clock, appId: config.github.app.appId,
+    // No App yet (path A before setup): 0 is no App's ID, so no check run counts as the agent's own.
+    const gate = createGate({ db, gh: github, effects: sent, decisions, queue, notices, control, charter: () => charter.current(), clock, appId: config.github.app?.appId ?? 0,
       ledgerRepo: config.ledgerRepo.fullName, account: config.github.account });
     const watch = createWatch({ db, gh: github, gate, effects: sent, queue, decisions, control, ledger, notices, charter: () => charter.current(), clock, account: config.github.account });
     const poller = createPoller({ db, gh: github, queue, decisions, guard: control, notices, clock, gate,
@@ -273,8 +279,8 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       const was = wasPaused;
       wasPaused = (e.data as AgentState).paused;
       if (!was || wasPaused) return;
-      // Resumed. A new token never cleared token_revoked: this does. Alerts go out at once.
-      for (const t of config.github.tokens) notices.clear('token_revoked', t.owner.toLowerCase());
+      // Resumed. A new token or a new install never cleared token_revoked: this does, for every owner it names. Alerts go out at once.
+      for (const r of db.prepare("SELECT key FROM notices WHERE kind = 'token_revoked' AND cleared_at IS NULL").all()) notices.clear('token_revoked', String(r['key']));
       github.rearm(); // a token still refused pauses again at its next use, and raises the notice again
       if (ready) void run('alerts-resume', () => alerts.reconcile());
     });

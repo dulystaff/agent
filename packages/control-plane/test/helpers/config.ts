@@ -1,6 +1,7 @@
-import { chmodSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { stringify } from 'yaml';
+import { appFiles } from '../../src/config.ts';
 import { email, sshUrl } from './example.ts';
 import { tempDir } from './tmp.ts';
 
@@ -28,6 +29,7 @@ export function configFixture() {
     access: { teamDomain: 'larch.cloudflareaccess.com', aud: 'aud-123' },
     reported: { aud: REPORTED_AUD, clientId: CLIENT_ID },
     github: {
+      identity: 'account', // path B: the tests written before path A keep it
       account: 'otto-agent',
       tokens: [
         { owner: 'larch-org', kind: 'fine_grained', file: tokenFile },
@@ -49,4 +51,13 @@ export function configFixture() {
     return copy;
   };
   return { dir, valid, write, without, keyFile, tokenFile, alexTokenFile, ledgerKeyFile, charterKeyFile };
+}
+
+// Path A: the App's two files in the state folder, as setup writes them, each mode 0600. Returns their paths.
+export function writeAppFiles(stateDir: string, app: { appId: number; slug: string; pem: string }) {
+  const f = appFiles(stateDir);
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  writeFileSync(f.pem, app.pem); writeFileSync(f.json, JSON.stringify({ appId: app.appId, slug: app.slug }));
+  chmodSync(f.pem, 0o600); chmodSync(f.json, 0o600);
+  return f;
 }
