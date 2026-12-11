@@ -2,10 +2,10 @@ import { after, afterEach, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { connect } from 'node:net';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { REPORTED_PATH, type ReportedAction, type ReportedBatch, type Sha, type StepName } from '@dulystaff/contract';
@@ -15,6 +15,7 @@ import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, HEARTBE
   REPOS_REFRESH_MS, SETTLE_SINCE_SLACK_MS, WATCH_POLL_MS } from '../src/constants.ts';
 import { HEARTBEAT_BRANCH } from '../src/heartbeat.ts';
 import { dbFile, getState, openDb, setState, type Db } from '../src/db.ts';
+import { writableAbove } from '../src/folders.ts';
 import { createDecisions } from '../src/decisions.ts';
 import { git } from '../src/git.ts';
 import { createLedger, type Entry } from '../src/ledger.ts';
@@ -1158,8 +1159,19 @@ test('a site folder another user could write to is refused', async () => {
   await assert.rejects(launch(), /siteDist/);
 });
 
+// A folder of root's that meets every other rule of checkSiteDist, so only the owner is judged: no link in it, nothing in it that is not
+// root's or that others can write, and no folder above it that others can write. Found at run time: macOS has /var/empty, and a Linux
+// runner may leave /usr/share writable by its group.
+const rootOnly = (p: string): boolean => {
+  try {
+    const real = realpathSync(p);
+    const all = [real, ...readdirSync(real, { recursive: true, encoding: 'utf8' }).map((f) => join(real, f))];
+    return lstatSync(p).isDirectory() && all.every((f) => { const st = lstatSync(f); return st.uid === 0 && !st.isSymbolicLink() && (st.mode & 0o022) === 0; })
+      && writableAbove(dirname(resolve(p))) === null && writableAbove(dirname(real)) === null;
+  } catch { return false; }
+};
 test('a site folder that root owns is served, as the installer leaves it, and one that a third user owns is not', () => {
-  const rootFolder = ['/var/empty', '/usr/share/zoneinfo', '/usr/share/misc'].find((p) => { try { return statSync(p).uid === 0; } catch { return false; } });
+  const rootFolder = ['/var/empty', '/usr/share/misc', '/etc/skel', '/etc/pam.d', '/etc/security', '/etc/ssh'].find(rootOnly);
   assert.ok(rootFolder, 'this machine has none of the root-owned folders the test knows: add one');
   assert.equal(checkSiteDist(rootFolder), realpathSync(rootFolder));
   // A folder of the process user's own is refused when the process is another user: not root's, not that user's.

@@ -228,9 +228,11 @@ test('the check command prints every line, and fails with them when something is
 // ---- fix round 1: root, the database, the homes
 
 test("runCommand ends the child's stdin, so a command that reads it gets the end of input and does not wait", async () => {
-  // read -t 2 gives up after two seconds when nothing comes, and at once at the end of input
+  // A reader that says "end" at the end of its input, and gives up with "waited" after two seconds, so a stdin left open fails the test
+  // rather than hanging it. Node, not the shell: dash, Linux's /bin/sh, has no read -t.
+  const reader = 'process.stdin.resume().on("end", () => { console.log("end"); process.exit(0); }); setTimeout(() => { console.log("waited"); process.exit(0); }, 2000);';
   const started = Date.now();
-  assert.deepEqual(await runCommand(['/bin/sh', '-c', 'read -t 2 line; echo $?']), { code: 0, out: '1\n' });
+  assert.deepEqual(await runCommand([process.execPath, '-e', reader]), { code: 0, out: 'end\n' });
   assert.ok(Date.now() - started < 1500, 'it did not wait for input');
 });
 
