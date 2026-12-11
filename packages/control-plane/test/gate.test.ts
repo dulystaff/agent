@@ -387,7 +387,7 @@ test('a revert GitHub refuses twice at one head fails with a notice and asks no 
 
 test('a refusal of a revert at another head does not count toward ending it', async () => {
   const t = revertTask(11, H2, H2);
-  const body = (data: object) => ({ what: 'Merge PR #11', whoDecided: 'rule', decidedBy: 'rule' as const, repo: R, agent: null, evidence: [], cost: null,
+  const body = (data: Record<string, unknown>) => ({ what: 'Merge PR #11', whoDecided: 'rule', decidedBy: 'rule' as const, repo: R, agent: null, evidence: [], cost: null,
     undo: 'Revert: PR #11', model: null, charter: null, base: null, head: H0, data });
   const at = ledger.append({ task: t, kind: 'effect', status: 'intended', settles: null, body: body({ effect: { kind: 'merge', repo: R, pr: 11, sha: H0 } }) });
   ledger.append({ task: t, kind: 'effect', status: 'failed', settles: at, body: body({ effect: { kind: 'merge', repo: R, pr: 11, sha: H0 }, error: 'refused', http: 405 }) });
