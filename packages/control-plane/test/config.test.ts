@@ -1,0 +1,100 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync } from 'node:fs';
+import { loadConfig } from '../src/config.ts';
+import { configFixture } from './helpers/config.ts';
+import { email } from './helpers/example.ts';
+
+const { valid, write, without, keyFile, tokenFile, ledgerKeyFile, charterKeyFile } = configFixture();
+
+test('a valid config loads and the rp ID comes from the origin', () => {
+  assert.equal(loadConfig(write(valid)).rpId, 'otto.example.com');
+});
+
+test('the defaults fill in the GitHub API URL, the tunnel metrics URL and the terms pages', () => {
+  const c = loadConfig(write(valid));
+  assert.equal(c.github.apiUrl, 'https://api.github.com');
+  assert.equal(c.cloudflaredMetrics, 'http://localhost:20241/metrics');
+  assert.deepEqual(c.termsPages, [
+    'https://www.anthropic.com/legal/consumer-terms',
+    'https://www.anthropic.com/legal/aup',
+    'https://code.claude.com/docs/en/changelog',
+  ]);
+});
+
+test('a default can be overridden', () => {
+  const c = loadConfig(write({ ...valid, cloudflaredMetrics: 'http://localhost:9999/metrics', termsPages: ['https://example.com/terms'],
+    github: { ...valid.github, apiUrl: 'https://github.example.com/api/v3' } }));
+  assert.equal(c.github.apiUrl, 'https://github.example.com/api/v3');
+  assert.equal(c.cloudflaredMetrics, 'http://localhost:9999/metrics');
+  assert.deepEqual(c.termsPages, ['https://example.com/terms']);
+});
+
+test('the tunnel metrics URL must be plain http on this machine: cloudflared serves it on a loopback address', () => {
+  for (const ok of ['http://localhost:9999/metrics', `http://${['127', '0', '0', '1'].join('.')}:20241/metrics`, 'http://[::1]:20241/metrics']) {
+    assert.equal(loadConfig(write({ ...valid, cloudflaredMetrics: ok })).cloudflaredMetrics, ok);
+  }
+  for (const bad of ['data:text/plain,cloudflared_tunnel_ha_connections 4', 'http://metrics.example.com/metrics', 'https://localhost:20241/metrics',
+    'file:///tmp/metrics', 'http://localhost.example.com/metrics', `http://${email('localhost')}/metrics`]) { // the last: localhost is only the user name
+    assert.throws(() => loadConfig(write({ ...valid, cloudflaredMetrics: bad })), /cloudflaredMetrics/, bad);
+  }
+});
+
+test('a missing field is named', () => assert.throws(() => loadConfig(write(without('github.app.appId'))), /github\.app\.appId/));
+
+test('every missing field is named in one error', () => {
+  const both = without('access.aud') as Record<string, unknown>;
+  delete both['ownerName'];
+  assert.throws(() => loadConfig(write(both)), (e: Error) => /access\.aud/.test(e.message) && /ownerName/.test(e.message));
+});
+
+test('a field of the wrong type is named', () => {
+  assert.throws(() => loadConfig(write({ ...valid, github: { ...valid.github, app: { ...valid.github.app, appId: 'abc' } } })), /github\.app\.appId/);
+  assert.throws(() => loadConfig(write({ ...valid, agentName: 7 })), /agentName/);
+});
+
+test('the origin must be an https origin with no path', () => {
+  assert.throws(() => loadConfig(write({ ...valid, origin: 'http://otto.example.com' })), /origin/);
+  assert.throws(() => loadConfig(write({ ...valid, origin: 'https://otto.example.com/site' })), /origin/);
+  assert.throws(() => loadConfig(write({ ...valid, origin: 'otto.example.com' })), /origin/);
+});
+
+test('a secret file other users can read is refused', () => {
+  chmodSync(keyFile, 0o644);
+  assert.throws(() => loadConfig(write(valid)), /privateKeyFile.*0600/);
+  chmodSync(keyFile, 0o600); chmodSync(tokenFile, 0o644);
+  assert.throws(() => loadConfig(write(valid)), /tokens\[0\]\.file.*0600/);
+  chmodSync(tokenFile, 0o600);
+  loadConfig(write(valid));
+});
+
+test('group access to a secret file is refused too, and so is each deploy key', () => {
+  for (const [file, name] of [[keyFile, 'privateKeyFile'], [ledgerKeyFile, 'ledgerRepo\\.deployKeyFile'], [charterKeyFile, 'charterRepo\\.deployKeyFile']] as const) {
+    chmodSync(file, 0o640);
+    assert.throws(() => loadConfig(write(valid)), new RegExp(`${name}.*0600`));
+    chmodSync(file, 0o600);
+  }
+});
+
+test('a secret file that does not exist is named', () => {
+  const gone = { ...valid, github: { ...valid.github, tokens: [{ owner: 'alex', kind: 'classic', file: '/nonexistent/alex.token' }] } };
+  assert.throws(() => loadConfig(write(gone)), /tokens\[0\]\.file.*(does not exist|not found)/);
+});
+
+test('tokens are read by owner and kind, and an unknown kind is refused', () => {
+  const c = loadConfig(write(valid));
+  assert.deepEqual(c.github.tokens.map((t) => [t.owner, t.kind]), [['larch-org', 'fine_grained'], ['alex', 'classic']]);
+  assert.throws(() => loadConfig(write({ ...valid, github: { ...valid.github, tokens: [{ owner: 'alex', kind: 'oauth', file: tokenFile }] } })), /kind/);
+});
+
+test('there is one token per owner, and at least one', () => {
+  const twice = { ...valid, github: { ...valid.github, tokens: [{ owner: 'alex', kind: 'classic', file: tokenFile }, { owner: 'alex', kind: 'classic', file: tokenFile }] } };
+  assert.throws(() => loadConfig(write(twice)), /alex/);
+  assert.throws(() => loadConfig(write({ ...valid, github: { ...valid.github, tokens: [] } })), /tokens/);
+});
+
+test('a missing config file is named, and a file that is not a mapping is refused', () => {
+  const file = write(valid);
+  assert.throws(() => loadConfig(file + '.missing'), /config\.yaml\.missing/);
+  assert.throws(() => loadConfig(write(['not', 'a', 'mapping'])), /mapping/);
+});

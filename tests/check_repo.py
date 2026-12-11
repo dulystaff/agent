@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parent.parent
-TEXT_EXT = {".md", ".html", ".css", ".yaml", ".yml", ".svg", ".txt"}
+TEXT_EXT = {".md", ".html", ".css", ".yaml", ".yml", ".svg", ".txt", ".ts", ".tsx"}
 
 # Owner rule, 2026-12-10: the landing page shows the end game, not work in progress.
 # Any version string (v0.1, v0.2, v1) also counts; see VERSION below.
@@ -129,6 +129,11 @@ def check_site(rel, text):
     return fails
 
 
+# The machine-down page is served on its own, away from the app, so the site rules cover it too.
+def check_down_page(rel, text):
+    return check_site(rel, text) if rel.startswith("packages/site/down/") and rel.endswith(".html") else []
+
+
 # d. The landing page shows the end game: no work-in-progress wording in visible text.
 def visible_text(page):
     """Text a visitor can see or hear, at its original line: text nodes plus alt, aria-label, title and meta content."""
@@ -187,11 +192,15 @@ def self_test(yaml):
     cases = [
         ("a. em dash", check_em_dash("x.md", "a \u2014 b"), 1),
         ("a. em dash, clean", check_em_dash("x.md", "a, b"), 0),
+        ("a. code is a text file", [e for e in (".ts", ".tsx") if e not in TEXT_EXT], 0),  # copy in components needs the em dash check
         ("b. links", links_bad, 4),
         ("c. site rules", check_site("x.html", site_bad), 5),
         ("c. site rules, clean", check_site("x.html", site_good), 0),
         ("c. site rules, css", check_site("x.css", css_bad), 4),
         ("c. site rules, css clean", check_site("x.css", css_good), 0),
+        ("c. site rules, the down page", check_down_page("packages/site/down/index.html", site_bad), 5),
+        ("c. site rules, the down page clean", check_down_page("packages/site/down/index.html", site_good), 0),
+        ("c. site rules, the app keeps its script", check_down_page("packages/site/index.html", site_bad), 0),
         ("d. end game", check_end_game("x.html", wip_bad), 3),
         ("d. end game, clean", check_end_game("x.html", wip_good), 0),
     ]
@@ -218,6 +227,7 @@ def main():
             fails += check_site(rel, text) + check_end_game(rel, text)
         if rel.startswith("site/") and path.suffix == ".css":
             fails += check_site(rel, text)
+        fails += check_down_page(rel, text)
         if yaml and path.suffix in (".yaml", ".yml"):
             fails += check_yaml(rel, text, yaml)
     print("\n".join(fails) if fails else "All checks pass.")
