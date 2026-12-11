@@ -781,6 +781,30 @@ test('path A: an App uninstalled while the control plane was down pauses once at
   assert.equal(whats().filter((w) => w.startsWith('Paused')).length, 1, 'once');
 });
 
+test('path A: a listed owner renamed on GitHub pauses once, in words that name github.owners', async () => {
+  fake.addRepo('larch-org/shop', { installation: 8 }); asApp();
+  await launch();
+  await signIn();
+  fake.state.installations[8]!.account = 'larch-new'; fake.renameRepo('larch-org/shop', 'larch-new/shop');
+  await sched.fire(REPOS_REFRESH_MS); await sched.fire(REPOS_REFRESH_MS);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'token_revoked').map((n) => n.text),
+    ['GitHub shows the owner larch-org under a new name, and github.owners in the config still names larch-org, so Otto is paused. Put the new name in github.owners on the machine, restart the control plane, then resume with a tap.']);
+  assert.equal(whats().filter((w) => w.startsWith('Paused')).length, 1);
+});
+
+test('path A: a state row for the known installations that is not a list reads as none, with one log line, and start goes on', async () => {
+  asApp();
+  peek((db) => setState(db, 'github_installations', { 7: 'alex' }));
+  await launch();
+  await signIn();
+  assert.equal((await today()).state.paused, false);
+  const lines = readFileSync(join(cfg.stateDir, 'control-plane.log'), 'utf8').split('\n').filter((l) => l.includes('github_installations'));
+  assert.equal(lines.length, 1);
+  assert.deepEqual(peek((db) => getState(db, 'github_installations')), [{ id: 7, login: 'alex', accountId: fake.state.installations[7]!.accountId }], 'written again as a list');
+});
+
 test('path A: a deleted App pauses in its own words', async () => {
   asApp();
   await launch();

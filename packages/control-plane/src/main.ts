@@ -67,6 +67,7 @@ const RUNNER_MISSING = 'The runner is not connected.';
 const REVOKED: Record<CutCause, (agent: string, owner: string) => string> = {
   token: (agent, owner) => `GitHub refused ${agent}'s token for ${owner}, so ${agent} is paused. Put a new token in its file on the machine, then resume with a tap.`,
   app: (agent, owner) => `GitHub no longer lets ${agent} work on ${owner}: the App was uninstalled there or suspended, so ${agent} is paused. Install the App again or unsuspend it, then resume with a tap.`,
+  owner_renamed: (agent, owner) => `GitHub shows the owner ${owner} under a new name, and github.owners in the config still names ${owner}, so ${agent} is paused. Put the new name in github.owners on the machine, restart the control plane, then resume with a tap.`,
   app_gone: (agent) => `GitHub no longer accepts ${agent}'s App: the App was deleted or its key no longer works, so ${agent} is paused. Check the App in your GitHub settings, then resume with a tap.`,
 };
 const APP_SUSPENDED = (agent: string) => `The check-run App is suspended on GitHub, so ${agent}'s verdicts no longer show as check runs. Nothing is paused. Unsuspend the App in its GitHub settings.`;

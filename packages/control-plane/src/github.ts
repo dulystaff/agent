@@ -77,15 +77,16 @@ export interface GitHub {
   tokenEnds(): { owner: string; at: Iso | null }[]; // path B's tokens; [] on path A, whose tokens the client renews itself
   secrets(): string[]; // for the log's redaction
   // After Resume: a token still known revoked calls onRevoked again at its next use, so the agent pauses again. Path A: an installation
-  // that is gone (uninstalled, not suspended) is forgotten instead, so Resume takes the uninstall as meant; the owners it forgot are
-  // returned, and their repos are lost with no new pause (Poller.drop).
+  // that is gone (uninstalled, not suspended), and whose pause was told, is forgotten instead, so Resume takes the uninstall as meant;
+  // the owners it forgot are returned, and their repos are lost with no new pause (Poller.drop).
   rearm(): string[];
   appSuspended(): boolean; // an installation of the check-run App is known to be suspended
 }
-// Why Otto was cut off: path B's token was refused; path A's App was uninstalled from the owner or suspended there; or the App itself
-// was deleted, or its key is refused (the owner is then the App's own login).
-export type CutCause = 'token' | 'app' | 'app_gone';
-export interface KnownInstallation { id: number; login: string }
+// Why Otto was cut off: path B's token was refused; path A's App was uninstalled from the owner or suspended there; an owner listed
+// in github.owners now has another login; or the App itself was deleted, or its key is refused (the owner is then the App's own login).
+export type CutCause = 'token' | 'app' | 'owner_renamed' | 'app_gone';
+// accountId: the owner's GitHub account ID, pinned the first time it is seen, so another account that takes the login later never counts.
+export interface KnownInstallation { id: number; login: string; accountId?: number }
 export interface GitHubDeps {
   config: Config; clock: Clock; guard: Guard; log: Log;
   onRevoked: (owner: string, cause: CutCause) => Promise<void>; // main pauses with token_revoked; called again by the next call when it failed
@@ -106,7 +107,7 @@ interface Raw { status: number; headers: Headers; data: unknown }
 // What can be cut off, and is told once to onRevoked: path B's token of an owner; path A's App as a whole (appGone).
 interface OttoToken { owner: string; file: string; token: string; revoked: boolean; notified: boolean; pending: Promise<void> | null; end: Iso | null; cause: CutCause }
 // Path A: an installation of the App, by ID. owner: its account's login now. gone: no longer listed (uninstalled), not suspended.
-type Known = OttoToken & { id: number; gone: boolean };
+type Known = OttoToken & { id: number; gone: boolean; accountId?: number };
 interface RateLimit { remaining: number; limit: number; resetMs: number; retryMs: number }
 interface AppInstallation { id: number; account: { login: string; id: number }; suspended_at: string | null }
 interface AppRepo { id: number; full_name: string; private: boolean }
@@ -132,8 +133,13 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   const ottos = new Map<string, OttoToken>(); // path B: by lowercase owner
   for (const t of config.github.tokens) ottos.set(t.owner.toLowerCase(), { ...blank(t.owner, 'token'), file: t.file, token: readFileSync(t.file, 'utf8').trim() });
   const known = new Map<number, Known>(); // path A: by installation ID
-  if (pathA) for (const k of deps.known?.load() ?? []) if (Number.isSafeInteger(k?.id) && typeof k?.login === 'string') known.set(k.id, { ...blank(k.login, 'app'), id: k.id, gone: false });
-  const remember = () => deps.known?.save([...known.values()].map((k) => ({ id: k.id, login: k.owner })));
+  const saved: unknown = pathA ? deps.known?.load() ?? [] : [];
+  if (!Array.isArray(saved)) log.warn('github: the state key github_installations is not a list, so no installation is known');
+  for (const k of (Array.isArray(saved) ? saved : []) as (Partial<KnownInstallation> | null)[]) { // our own row, still checked: a bad entry is left out
+    if (!Number.isSafeInteger(k?.id) || k!.id! <= 0 || typeof k?.login !== 'string') continue;
+    known.set(k.id!, { ...blank(k.login, 'app'), id: k.id!, gone: false, accountId: Number.isSafeInteger(k.accountId) ? k.accountId : undefined });
+  }
+  const remember = () => deps.known?.save([...known.values()].map((k) => ({ id: k.id, login: k.owner, accountId: k.accountId })));
   const appGone = blank(config.github.account, 'app_gone'); // path A: the App itself
   const owners = new Set(config.github.owners.map((o) => o.toLowerCase())); // path A: besides the App's own owner
   const limits = new Map<string, RateLimit>(); // by lowercase owner: GitHub counts the limit for each token
@@ -263,7 +269,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
       if (!k || id === undefined) throw new NoToken(owner);
       const r = await viaInstallation(id, method, path, action, o);
       if (r === 'suspended') return cut(k, APP_CUT);
-      if (r === 'gone') { if (again) { await refreshInstallations(); continue; } k.gone = true; return cut(k, APP_CUT); }
+      if (r === 'gone') { if (again) { await refreshInstallations(); continue; } return cut(k, APP_CUT); } // gone or not, the next list decides
       note(lower, r);
       return r;
     }
@@ -291,8 +297,9 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64url');
   function makeJwt(): string {
     if (app === null) throw new Error('there is no GitHub App yet: set one up on the site');
-    // The key is checked again each time it is read, on the file opened: a link is refused, not followed (secretProblem).
-    const fd = openSync(app.privateKeyFile, constants.O_RDONLY | constants.O_NOFOLLOW);
+    // The key is checked again each time it is read, on the file opened: a link is refused, not followed, and a pipe opens without
+    // waiting for a writer, so fstat refuses it as not a file (secretProblem).
+    const fd = openSync(app.privateKeyFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     let pem: Buffer;
     try {
       const wrong = secretProblem(fstatSync(fd), true);
@@ -374,10 +381,16 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   };
   // A JWT that GitHub refuses (401), or an App it does not find (404), seen again on GET /app: the App was deleted, or its key no longer works.
   const appRefused = () => callJwt('GET', '/app').then(() => false, (e: unknown) => { if (e instanceof GitHubError && (e.status === 401 || e.status === 404)) return true; throw e; });
+  // The App's owner counts by its account ID. An owner in github.owners counts by its login, while that login belongs to the account
+  // first seen under it (KnownInstallation.accountId).
   const counts = (i: AppInstallation) => {
-    if (i.account.id === appOwnerId || owners.has(i.account.login.toLowerCase())) return true;
-    if (!ignored.has(i.id)) { ignored.add(i.id); log.warn('github App installation ignored: its owner is not the App\'s owner or in github.owners', { installation: i.id, owner: i.account.login }); }
-    return false;
+    const login = i.account.login.toLowerCase();
+    const why = i.account.id === appOwnerId ? null
+      : !owners.has(login) ? 'its owner is not the App\'s owner or in github.owners'
+      : [...known.values()].some((k) => k.owner.toLowerCase() === login && k.accountId !== undefined && k.accountId !== i.account.id)
+        ? 'its owner\'s login now belongs to another account' : null;
+    if (why !== null && !ignored.has(i.id)) { ignored.add(i.id); log.warn(`github App installation ignored: ${why}`, { installation: i.id, owner: i.account.login }); }
+    return why === null;
   };
   async function loadInstallations(): Promise<Installation[]> {
     let listed: AppInstallation[];
@@ -411,22 +424,26 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     return out;
   }
   const refreshInstallations = () => (loading ??= loadInstallations().finally(() => { loading = null; }));
-  // Path A: the installations Otto knows, by ID, against a new list. A known ID under a new login is a rename, not a cut. A suspended
-  // one is cut off. A known one no longer listed is gone, and cut off, unless a new active installation on its owner took its place, or
-  // it is still listed but no longer counts (its owner left github.owners): then it is forgotten.
+  // Path A: the installations Otto knows, by ID, against a new list. A known ID under a new login that counts is a rename, not a cut;
+  // under a new login that no longer counts, it is an owner of github.owners renamed: cut off, and kept, until the config names it.
+  // A suspended one is cut off. A known one no longer listed is gone, and cut off, unless a new active installation on its owner took
+  // its place, or it is still listed under its login but no longer counts (its owner left github.owners): then it is forgotten.
   function track(listed: AppInstallation[], found: AppInstallation[]): void {
     let changed = false;
     for (const i of found) {
       let k = known.get(i.id);
       if (!k) { k = { ...blank(i.account.login, 'app'), id: i.id, gone: false }; known.set(i.id, k); changed = true; }
       else if (k.owner !== i.account.login) { log.info('github App owner renamed', { installation: i.id, owner: i.account.login }); k.owner = i.account.login; changed = true; }
-      k.gone = false;
+      if (k.accountId !== i.account.id) { k.accountId = i.account.id; changed = true; }
+      k.gone = false; k.cause = 'app';
       if (i.suspended_at !== null) revoke(k, APP_CUT); else { k.revoked = false; k.notified = false; } // installed or unsuspended: calls work, and the pause stays until Resume
     }
     for (const k of [...known.values()]) {
       if (found.some((i) => i.id === k.id)) continue;
+      const now = listed.find((i) => i.id === k.id);
+      if (now && now.account.login.toLowerCase() !== k.owner.toLowerCase()) { k.cause = 'owner_renamed'; revoke(k, 'github App owner renamed, and github.owners still names the old login'); continue; }
       const replaced = found.some((i) => i.suspended_at === null && i.account.login.toLowerCase() === k.owner.toLowerCase());
-      if (replaced || listed.some((i) => i.id === k.id)) { known.delete(k.id); changed = true; } else { k.gone = true; revoke(k, APP_CUT); }
+      if (replaced || now) { known.delete(k.id); changed = true; } else { k.gone = true; revoke(k, APP_CUT); }
     }
     if (changed) remember();
   }
@@ -561,11 +578,11 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     .filter((s) => s !== '');
 
   const rearm = (): string[] => {
+    const told = [...known.values()].filter((k) => k.gone && k.notified); // only an uninstall the owner was told of, then resumed past
+    for (const k of told) known.delete(k.id);
     for (const t of [...ottos.values(), appGone, ...known.values()]) if (t.revoked) t.notified = false;
-    const gone = [...known.values()].filter((k) => k.gone);
-    for (const k of gone) known.delete(k.id);
-    if (gone.length > 0) remember();
-    return gone.map((k) => k.owner);
+    if (told.length > 0) remember();
+    return told.map((k) => k.owner);
   };
 
   return { request, graphql, installations, repos, pollAllowed, tokenEnds, secrets, rearm, appSuspended: () => suspended.size > 0 };

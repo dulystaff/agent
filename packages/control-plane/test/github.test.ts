@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { loadConfig, type Config } from '../src/config.ts';
@@ -894,11 +895,16 @@ for (const how of ['uninstalled', 'suspended'] as const) {
     await assert.rejects(gh.repos(), TokenRevoked); // rather than a list without alex's repos, which would lose each of them
     assert.deepEqual(revokedOwners, ['alex']); assert.equal(appSuspendedCalls, 0, 'on path A the pause says it all');
     await gh.request('GET', '/repos/larch-org/shop', { repo: 'larch-org/shop' }); // the App on another owner still works
-    const id = how === 'uninstalled' ? 9 : 7; // Resume is in the tests below: it forgets an uninstalled App, and not a suspended one
+    if (how === 'suspended') { // Resume before it is unsuspended pauses again at the next call; an uninstall is forgotten instead (tests below)
+      assert.deepEqual(gh.rearm(), []); await assert.rejects(read(), TokenRevoked);
+    }
+    const pauses = how === 'suspended' ? ['alex', 'alex'] : ['alex'];
+    assert.deepEqual(revokedOwners, pauses);
+    const id = how === 'uninstalled' ? 9 : 7;
     if (how === 'uninstalled') fake.installApp('alex/site', id); else fake.unsuspendApp(7);
     assert.ok((await gh.repos()).some((r) => r.fullName === 'alex/site' && r.installation === id));
     await read(); assert.equal(fake.calls.at(-1)!.installation, id);
-    assert.deepEqual(revokedOwners, ['alex'], 'the new install calls nothing: the pause stays until Resume');
+    assert.deepEqual(revokedOwners, pauses, 'the new install calls nothing: the pause stays until Resume');
   });
 }
 
@@ -956,7 +962,8 @@ test('path A: an owner renamed on GitHub keeps its installation: nothing is cut,
 test('path A: the installations Otto knows are kept: one missing at a restart cuts its owner once, and Resume forgets it', async () => {
   const kept = memory();
   setupApp(undefined, kept); await gh.repos();
-  assert.deepEqual(kept.list, [{ id: 7, login: 'alex' }, { id: 8, login: 'larch-org' }]);
+  const pinned = (id: number, login: string) => ({ id, login, accountId: fake.state.installations[id]?.accountId }); // each owner's account ID is kept too
+  assert.deepEqual(kept.list, [pinned(7, 'alex'), pinned(8, 'larch-org')]);
   fake.uninstallApp(8); // while the control plane was down
   connect(kept);
   await assert.rejects(gh.repos(), (e: unknown) => e instanceof TokenRevoked && e.owner === 'larch-org');
@@ -965,7 +972,7 @@ test('path A: the installations Otto knows are kept: one missing at a restart cu
   assert.deepEqual(gh.rearm(), ['larch-org'], 'Resume forgets an installation that is gone');
   assert.deepEqual((await gh.repos()).map((r) => r.fullName), ['alex/site'], 'its repos go the way of any lost repo');
   await assert.rejects(gh.request('GET', '/repos/larch-org/shop', { repo: 'larch-org/shop' }), NoToken);
-  assert.deepEqual([revokedOwners, kept.list], [['larch-org'], [{ id: 7, login: 'alex' }]]);
+  assert.deepEqual([revokedOwners, kept.list], [['larch-org'], [pinned(7, 'alex')]]);
 });
 
 test('path A: a suspended installation stays known and keeps cutting until it is unsuspended, Resume or not', async () => {
@@ -1024,5 +1031,67 @@ test('the App key is checked again before each JWT: loosened, or a link, nothing
   chmodSync(key, 0o644);
   await assert.rejects(gh.installations(), /must be mode 0600/); assert.equal(fake.calls.length, 0);
   chmodSync(key, 0o600); rmSync(key); symlinkSync(fake.appKeyFile, key);
-  await assert.rejects(gh.installations()); assert.equal(fake.calls.length, 0);
+  await assert.rejects(gh.installations(), /ELOOP|link/); assert.equal(fake.calls.length, 0);
 });
+
+test('the App key swapped for a named pipe is refused at once, and nothing blocks', () => {
+  setupApp(); const key = config.github.app!.privateKeyFile;
+  rmSync(key); execFileSync('mkfifo', [key]);
+  // In a child process: an open that blocked would stop this process's own event loop, and a test timeout could never fire.
+  const script = `const { createGitHub } = await import(${JSON.stringify(new URL('../src/github.ts', import.meta.url).href)});
+    const gh = createGitHub({ config: ${JSON.stringify(config)}, clock: { now: Date.now }, guard: { allows: () => true }, log: { info() {}, warn() {}, error() {} },
+      onRevoked: async () => {}, onAppSuspended: () => {} });
+    await gh.installations().then(() => console.log('read it'), (e) => console.log(e.message));`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { timeout: 5_000, encoding: 'utf8' });
+  assert.equal(r.signal, null, 'it did not block'); assert.match(r.stdout, /is not a file/);
+});
+
+test('path A: a known list that is not a list reads as none, with one line that names it, and the client still works', async () => {
+  setupApp(undefined, { load: () => ({ 7: 'alex' }) as unknown as KnownInstallation[], save: () => {} });
+  assert.equal((await gh.repos()).length, 2);
+  assert.equal(logged.filter((l) => l.includes('github_installations')).length, 1);
+  setupApp(undefined, { load: () => [null, { id: 'x', login: 1 }, { id: 0, login: 'alex' }, { id: 7 }] as unknown as KnownInstallation[], save: () => {} });
+  assert.equal((await gh.repos()).length, 2, 'entries that are not installations are left out');
+});
+
+test('path A: a listed owner renamed on GitHub pauses once, and stays known: it is not forgotten without a word', async () => {
+  const kept = memory(); setupApp(undefined, kept); await gh.repos();
+  fake.state.installations[8]!.account = 'larch-new'; fake.renameRepo('larch-org/shop', 'larch-new/shop'); // github.owners still names larch-org
+  await assert.rejects(gh.repos(), (e: unknown) => e instanceof TokenRevoked && e.owner === 'larch-org');
+  await assert.rejects(gh.repos(), TokenRevoked);
+  assert.deepEqual([revokedOwners, causes], [['larch-org'], ['owner_renamed']]);
+  assert.deepEqual(gh.rearm(), [], 'Resume forgets nothing'); await assert.rejects(gh.repos(), TokenRevoked);
+  assert.deepEqual(kept.list.map((k) => [k.id, k.login]), [[7, 'alex'], [8, 'larch-org']]);
+  setupApp({ owners: ['larch-new'] }, kept); // the new name in github.owners, and a restart
+  assert.deepEqual((await gh.repos()).map((r) => r.fullName), ['alex/site', 'larch-new/shop']);
+});
+
+test('path A: a listed owner\'s login taken by another account is refused and logged, and its installation gets no token', async () => {
+  const kept = memory(); setupApp(undefined, kept); await gh.repos();
+  assert.deepEqual(kept.list.map((k) => k.accountId), [fake.state.installations[7]!.accountId, fake.state.installations[8]!.accountId], 'each account ID is kept');
+  fake.state.installations[8]!.account = 'larch-new'; fake.renameRepo('larch-org/shop', 'larch-new/shop');
+  fake.addRepo('larch-org/evil', { installation: 50 }); fake.state.installations[50]!.accountId = 999_999; // another account, under the old login
+  await assert.rejects(gh.repos(), TokenRevoked);
+  await assert.rejects(gh.request('GET', '/repos/larch-org/evil', { repo: 'larch-org/evil' }), TokenRevoked);
+  assert.ok(!fake.calls.some((c) => c.installation === 50 || c.path.startsWith('/app/installations/50')), 'no token for it');
+  assert.equal(logged.filter((l) => l.includes('github App installation ignored') && l.includes('another account')).length, 1);
+});
+
+test('path A: Resume forgets only an uninstall it was told of: one a list saw quietly pauses first', async () => {
+  setupApp(); await gh.repos();
+  fake.uninstallApp(8);
+  await gh.installations(); // a list that tells no one
+  assert.deepEqual([gh.rearm(), revokedOwners], [[], []], 'not forgotten: no one was told');
+  await assert.rejects(gh.repos(), TokenRevoked); assert.deepEqual(revokedOwners, ['larch-org']);
+  assert.deepEqual(gh.rearm(), ['larch-org'], 'now it was told, and Resume takes it as meant');
+});
+
+test('path A: an installation the call reads as gone twice pauses, but Resume does not forget it: the next list decides', async () => {
+  const kept = memory(); setupApp(undefined, kept); await read();
+  for (let i = 0; i < 2; i++) { fake.failNext('GET', '/repos/alex/site', 401, { message: 'Bad credentials' }); fake.failNext('GET', '/app/installations/7', 404, { message: 'Not Found' }); }
+  await assert.rejects(read(), TokenRevoked); assert.deepEqual(revokedOwners, ['alex']);
+  assert.deepEqual(gh.rearm(), []);
+  assert.deepEqual((await gh.repos()).map((r) => r.fullName), ['alex/site', 'larch-org/shop'], 'listed: it was never gone');
+  assert.deepEqual(kept.list.map((k) => k.id), [7, 8]);
+});
+
