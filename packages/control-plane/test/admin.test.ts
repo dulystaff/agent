@@ -1,13 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { admin, check, NotReady, type CheckDeps } from '../src/admin.ts';
+import { admin, check, listHomes, NotReady, runCommand, type CheckDeps } from '../src/admin.ts';
 import { dbFile, getState, openDb, setState } from '../src/db.ts';
 import { ALEX_EMAIL, configFixture } from './helpers/config.ts';
 import { email } from './helpers/example.ts';
+import { tempDir } from './helpers/tmp.ts';
 
 const PUBLIC_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOZFKxdrNBho9/VWJjvoAtzpoP+VDOmaUgr8+GTNwnOn';
 
@@ -104,6 +106,7 @@ test('the command line runs init, and a repeat exits 1 with the reason and no st
 
 // ---- check
 
+const USERS = '/Users'; // kept apart so the publish guard does not take these made-up folders for a real home
 const TEAM = 'larch.cloudflareaccess.com';
 const CP_JOB = 'system/com.dulystaff.control-plane'; const CF_JOB = 'system/com.dulystaff.cloudflared';
 const login = () => new Response(null, { status: 302, headers: { location: `https://${TEAM}/cdn-cgi/access/login/otto.example.com?kid=1` } });
@@ -123,6 +126,7 @@ async function ready() {
     run: async (args) => ({ code: 0, out: `${args.join(' ')}\n\tstate = running\n` }),
     fetch: (async (url: string, init?: RequestInit) => { requests.push({ url, init }); return login(); }) as typeof fetch,
     isSocket: () => true,
+    homes: () => [{ path: `${USERS}/sam`, mode: 0o40700 }],
   };
   return { ...s, deps, requests };
 }
@@ -174,7 +178,7 @@ test('check names the job that is not loaded or not running, a socket that is mi
   deps.isSocket = () => false;
   const down = db(); setState(down, 'tunnel_connected', false); down.close();
   assert.deepEqual(notReady(await check(deps)), [
-    "The control plane's job is loaded but not running (launchd says: waiting). Its errors are in control-plane.err in its state folder.",
+    "The control plane's job is loaded but not running (launchd says: waiting). Its errors are in /Library/Logs/Dulystaff/control-plane.err.",
     "cloudflared's job is not loaded. Run the installer's tunnel-token command to start it.",
     `The site's socket is not there: ${fx.valid.siteSocket}. The control plane is not serving.`,
     'The tunnel is not connected: cloudflared is not running, or its token is wrong.',
@@ -185,11 +189,12 @@ test('check names the job that is not loaded or not running, a socket that is mi
 
 test("check says when no owner is set, no passkey is made, or the Mac's reports are off, and what to run", async () => {
   const s = setup();
-  const deps: CheckDeps = { config: s.cfg, run: async () => ({ code: 0, out: 'state = running' }), fetch: (async () => login()) as typeof fetch, isSocket: () => true };
+  const deps: CheckDeps = { config: s.cfg, run: async () => ({ code: 0, out: 'state = running' }), fetch: (async () => login()) as typeof fetch, isSocket: () => true, homes: () => [] };
+  mkdirSync(s.fx.valid.stateDir); openDb(dbFile(s.fx.valid.stateDir)).close(); // the database is there, made by the control plane's first start, and nobody is set up in it
   assert.deepEqual(notReady(await check(deps)), [
-    'No owner is set yet. Run the installer, or dulystaff-admin init.',
+    'No owner is set yet. Run the installer.',
     "Nothing says yet whether the tunnel is connected: the heartbeat has not read cloudflared's metrics.",
-    `No passkey yet. Make one: dulystaff-admin setup-link --config ${s.cfg}`,
+    `No passkey yet. Make one: sudo -u _dulystaff ${process.execPath} ${process.argv[1]} setup-link --config ${s.cfg}`,
   ]);
   const { reported: _, ...noReported } = s.fx.valid; // the Mac's hook is not set up yet
   deps.config = s.fx.write(noReported);
@@ -198,7 +203,7 @@ test("check says when no owner is set, no passkey is made, or the Mac's reports 
 
 test('check on a config that does not load says so in one line, and does not throw', async () => {
   const { fx } = setup();
-  const deps: CheckDeps = { config: join(fx.dir, 'nope.yaml'), run: async () => ({ code: 0, out: '' }), fetch: (async () => login()) as typeof fetch, isSocket: () => true };
+  const deps: CheckDeps = { config: join(fx.dir, 'nope.yaml'), run: async () => ({ code: 0, out: '' }), fetch: (async () => login()) as typeof fetch, isSocket: () => true, homes: () => [] };
   const lines = await check(deps);
   assert.equal(lines.length, 1);
   assert.equal(lines[0]!.ok, false);
@@ -218,4 +223,85 @@ test('the check command prints every line, and fails with them when something is
     return true;
   });
   await assert.rejects(admin(['check'], good.deps), /missing --config/);
+});
+
+// ---- fix round 1: root, the database, the homes
+
+test("runCommand ends the child's stdin, so a command that reads it gets the end of input and does not wait", async () => {
+  // read -t 2 gives up after two seconds when nothing comes, and at once at the end of input
+  const started = Date.now();
+  assert.deepEqual(await runCommand(['/bin/sh', '-c', 'read -t 2 line; echo $?']), { code: 0, out: '1\n' });
+  assert.ok(Date.now() - started < 1500, 'it did not wait for input');
+});
+
+test('every admin command refuses to run as root, and names the form to use', async () => {
+  const { fx, args, cfg } = setup();
+  for (const a of [args, ['setup-link', '--config', cfg], ['check', '--config', cfg], ['owner', `--state-dir=${fx.valid.stateDir}`], ['frobnicate']]) {
+    await assert.rejects(admin(a, undefined, 0), (e: Error) => /must not run as root/.test(e.message) && /sudo -u _dulystaff \S+ \S*admin\.ts /.test(e.message), a[0]);
+  }
+  assert.equal(existsSync(fx.valid.stateDir), false, 'nothing was made');
+});
+
+test('setup-link refuses when the database is not there, and makes no folder or file', async () => {
+  const { fx, cfg, args } = setup();
+  await assert.rejects(admin(['setup-link', '--config', cfg]), /not set up yet.*installer/);
+  assert.equal(existsSync(fx.valid.stateDir), false);
+  await admin(args);
+  assert.match(await admin(['setup-link', '--config', cfg]), /setup#token=/);
+});
+
+test('owner prints what init saved and null where nothing is, makes nothing, and needs no config', async () => {
+  const { fx, args, db } = setup();
+  const ask = () => admin(['owner', '--state-dir', fx.valid.stateDir]);
+  assert.equal(await ask(), 'OWNER null');
+  assert.equal(existsSync(fx.valid.stateDir), false);
+  mkdirSync(fx.valid.stateDir); openDb(dbFile(fx.valid.stateDir)).close(); // a database that nobody is set up in
+  assert.equal(await ask(), 'OWNER null');
+  rmDb(fx.valid.stateDir);
+  await admin(args);
+  assert.deepEqual(JSON.parse((await ask()).replace(/^OWNER /, '')),
+    { githubId: 101, accessEmail: ALEX_EMAIL, name: 'Alex', signingKey: PUBLIC_KEY, trustedCharter: 'a'.repeat(40) });
+  assert.equal(getState<{ name: string }>(db(), 'owner')?.name, 'Alex');
+});
+const rmDb = (stateDir: string) => { for (const f of readdirSync(stateDir)) if (f.startsWith('control-plane.db')) rmSync(join(stateDir, f)); };
+
+test('check opens the database read-only: a missing one says not set up and is not made, and a present one is left as it was', async () => {
+  const s = setup();
+  const deps: CheckDeps = { config: s.cfg, run: async () => ({ code: 0, out: 'state = running' }), fetch: (async () => login()) as typeof fetch, isSocket: () => true, homes: () => [] };
+  assert.deepEqual(notReady(await check(deps)), ['The control plane is not set up yet: its database is not there. Run the installer.']);
+  assert.equal(existsSync(s.fx.valid.stateDir), false, 'no state folder, no database');
+  const good = await ready();
+  const file = dbFile(good.fx.valid.stateDir); const folder = good.fx.valid.stateDir;
+  const sha = () => createHash('sha256').update(readFileSync(file)).digest('hex');
+  const before = sha();
+  await check(good.deps);
+  assert.equal(sha(), before, 'the database file is as it was');
+  // a read-only connection to a WAL database leaves its two side files, which hold nothing of the database's own
+  assert.deepEqual(readdirSync(folder).filter((f) => !/^control-plane\.db(-wal|-shm)?$/.test(f)), [], 'no other file');
+  assert.equal(statSync(`${file}-wal`).size, 0);
+});
+
+test('check flags a home folder under /Users that others can read, and says how to close it', async () => {
+  const { deps } = await ready();
+  const [sam, kit, ali] = ['sam', 'kit', 'ali'].map((n) => `${USERS}/${n}`) as [string, string, string];
+  deps.homes = () => [{ path: sam, mode: 0o40755 }, { path: kit, mode: 0o40700 }, { path: ali, mode: 0o40750 }];
+  assert.deepEqual(notReady(await check(deps)), [`The home folders ${sam} and ${ali} are open to other users of this machine, so the agent's users could read them. Close each one, as an administrator: chmod go-rwx <folder>`]);
+  deps.homes = () => [{ path: sam, mode: 0o40705 }];
+  assert.deepEqual(notReady(await check(deps)), [`The home folder ${sam} is open to other users of this machine, so the agent's users could read it. Close it, as an administrator: chmod go-rwx ${sam}`]);
+  deps.homes = () => [{ path: kit, mode: 0o40700 }];
+  assert.ok((await check(deps)).some((l) => l.ok && l.line === 'No home folder under /Users is open to other users.'));
+});
+
+test('the homes are the folders of /Users but Shared, as their modes say, and a link or a file is no home', () => {
+  const root = tempDir('homes');
+  for (const [name, mode] of [['alex', 0o755], ['kit', 0o700], ['Shared', 0o1777], ['.hidden', 0o755]] as const) { mkdirSync(join(root, name)); chmodSync(join(root, name), mode); }
+  writeFileSync(join(root, '.localized'), ''); symlinkSync(join(root, 'kit'), join(root, 'link'));
+  assert.deepEqual(listHomes(root).map((h) => [h.path, h.mode & 0o777]).sort(), [[join(root, 'alex'), 0o755], [join(root, 'kit'), 0o700]]);
+  assert.deepEqual(listHomes(join(root, 'nowhere')), []);
+});
+
+test('check compares the team domain without regard to case', async () => {
+  const { fx, deps } = await ready();
+  deps.config = fx.write({ ...fx.valid, access: { teamDomain: 'Larch.CloudflareAccess.com', aud: 'aud-123' } });
+  assert.deepEqual(notReady(await check(deps)), []);
 });

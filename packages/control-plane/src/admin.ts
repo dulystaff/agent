@@ -1,17 +1,20 @@
 #!/usr/bin/env node
-// Admin commands, run on the agent's machine as the control plane's own user: `sudo -u _dulystaff dulystaff-admin <command>`.
+// Admin commands, run on the agent's machine as the control plane's own user: `sudo -u _dulystaff node <path to this file> <command>`. Run as
+// root they refuse: a database or a file root made is one the control plane could not open. check, owner and setup-link make no database.
 import { execFile } from 'node:child_process';
-import { lstatSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { paths } from '@dulystaff/contract';
 import { hasIdentity, loadConfig, type Config } from './config.ts';
-import { dbFile, getState, openDb, setState, tx, type Db } from './db.ts';
-import { CHECK_FETCH_TIMEOUT_MS, COMMAND_OUTPUT_MAX, LAUNCHD_LABELS, SETUP_LINK_MS } from './constants.ts';
+import { dbFile, getState, openDb, openDbReadOnly, setState, tx, type Db } from './db.ts';
+import { CHECK_FETCH_TIMEOUT_MS, COMMAND_OUTPUT_MAX, LAUNCHD_LABELS, LOG_DIR, SETUP_LINK_MS } from './constants.ts';
 import { newSetupLink } from './passkeys.ts';
 
 const USAGE = `usage: dulystaff-admin init --config <file> --owner-github-id <id> --owner-access-email <email> --owner-name <name> --signing-key <public key file> --trusted-charter <commit>
        dulystaff-admin setup-link --config <file>
-       dulystaff-admin check --config <file>`;
+       dulystaff-admin check --config <file>
+       dulystaff-admin owner --state-dir <folder>`;
 // What init checks, also checked by the installer before it makes anything.
 export const OWNER_ID = /^[1-9]\d*$/;
 export const OWNER_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -21,10 +24,20 @@ export const PUBLIC_KEY = /^((?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|5
 // A command, run with no shell. It never throws: a command that cannot start gives a non-zero code and its reason as the output.
 export function runCommand(args: string[]): Promise<{ code: number; out: string }> {
   return new Promise((done) => {
-    execFile(args[0]!, args.slice(1), { maxBuffer: COMMAND_OUTPUT_MAX, encoding: 'utf8' }, (err, stdout, stderr) => {
+    const child = execFile(args[0]!, args.slice(1), { maxBuffer: COMMAND_OUTPUT_MAX, encoding: 'utf8' }, (err, stdout, stderr) => {
       const code = err === null ? 0 : typeof (err as { code?: unknown }).code === 'number' ? (err as { code: number }).code : 1;
       done({ code, out: `${stdout}${stderr}${err !== null && stdout === '' && stderr === '' ? err.message : ''}` });
     });
+    child.stdin?.end(); // nothing is typed to a command: one that asks (ssh-keygen over a key that is there) gets the end of input, not a wait for ever
+  });
+}
+
+// The home folders of /Users, as the installer and the check see them: each folder but Shared, with its mode (a lstat: the folder is not entered).
+export function listHomes(root = '/Users'): { path: string; mode: number }[] {
+  let names: string[];
+  try { names = readdirSync(root); } catch { return []; }
+  return names.filter((n) => n !== 'Shared' && !n.startsWith('.')).flatMap((n) => {
+    try { const st = lstatSync(join(root, n)); return st.isDirectory() ? [{ path: join(root, n), mode: st.mode }] : []; } catch { return []; }
   });
 }
 
@@ -33,11 +46,16 @@ export interface CheckDeps {
   run(args: string[]): Promise<{ code: number; out: string }>;
   fetch: typeof fetch;
   isSocket(path: string): boolean;
+  homes(): { path: string; mode: number }[];
 }
 export type CheckLine = { ok: boolean; line: string };
+// The command as it can be typed on the agent's machine: this file by its own path, as the user it must run as.
+const adminCommand = (command: string, config: string) => `sudo -u _dulystaff ${process.execPath} ${process.argv[1] ?? import.meta.filename} ${command} --config ${config}`;
 // Thrown by the check command when something is not ready: its message is every line, so the person reads them all, and the exit code is 1.
 export class NotReady extends Error {}
-const realCheckDeps = (): Omit<CheckDeps, 'config'> => ({ run: runCommand, fetch, isSocket: (p) => { try { return lstatSync(p).isSocket(); } catch { return false; } } });
+const realCheckDeps = (): Omit<CheckDeps, 'config'> => ({
+  run: runCommand, fetch, homes: () => listHomes(), isSocket: (p) => { try { return lstatSync(p).isSocket(); } catch { return false; } },
+});
 
 // What is ready on this machine and what is not, in plain words: the config, the owner, both launchd jobs, the socket, the tunnel, what Cloudflare
 // Access does with a visit that has no login, your Mac's reports, the agent's GitHub identity and the passkeys. It changes nothing and sends no token.
@@ -45,14 +63,15 @@ export async function check(deps: CheckDeps): Promise<CheckLine[]> {
   let config: Config;
   try { config = loadConfig(deps.config); } catch (e) { return [{ ok: false, line: `The config does not load: ${(e as Error).message}` }]; }
   const { agentName, origin } = config;
-  const seen = withState(deps.config, (db) => ({
+  const seen = readState(config.stateDir, (db) => ({
     owner: getState(db, 'owner') !== null, tunnel: getState<boolean>(db, 'tunnel_connected'),
     passkeys: Number(db.prepare('SELECT count(*) n FROM passkeys WHERE revoked_at IS NULL').get()!['n']),
   }));
   const lines: CheckLine[] = [{ ok: true, line: 'The config loads.' }];
   const add = (ok: boolean, line: string) => { lines.push({ ok, line }); };
-  add(seen.owner, seen.owner ? 'The owner is set.' : 'No owner is set yet. Run the installer, or dulystaff-admin init.');
-  for (const [label, name, how] of [[LAUNCHD_LABELS.controlPlane, "The control plane's job", ' Its errors are in control-plane.err in its state folder.'],
+  if (seen === null) add(false, 'The control plane is not set up yet: its database is not there. Run the installer.');
+  else add(seen.owner, seen.owner ? 'The owner is set.' : 'No owner is set yet. Run the installer.');
+  for (const [label, name, how] of [[LAUNCHD_LABELS.controlPlane, "The control plane's job", ` Its errors are in ${LOG_DIR}/control-plane.err.`],
     [LAUNCHD_LABELS.cloudflared, "cloudflared's job", '']] as const) {
     const r = await deps.run(['/bin/launchctl', 'print', `system/${label}`]);
     const state = /^\s*state = (\S+)/m.exec(r.out)?.[1];
@@ -62,14 +81,19 @@ export async function check(deps: CheckDeps): Promise<CheckLine[]> {
   }
   const socket = deps.isSocket(config.siteSocket);
   add(socket, socket ? "The site's socket is there." : `The site's socket is not there: ${config.siteSocket}. The control plane is not serving.`);
-  if (seen.tunnel === null) add(false, "Nothing says yet whether the tunnel is connected: the heartbeat has not read cloudflared's metrics.");
-  else add(seen.tunnel, seen.tunnel ? 'The tunnel is connected.' : 'The tunnel is not connected: cloudflared is not running, or its token is wrong.');
+  if (seen !== null && seen.tunnel === null) add(false, "Nothing says yet whether the tunnel is connected: the heartbeat has not read cloudflared's metrics.");
+  else if (seen !== null) add(seen.tunnel === true, seen.tunnel ? 'The tunnel is connected.' : 'The tunnel is not connected: cloudflared is not running, or its token is wrong.');
   lines.push(await accessLine(config, deps));
   add(config.reported !== null, config.reported !== null ? "Your Mac's reports are on." : "Your Mac's reports are off. Run the installer again with --reported-aud and --reported-client-id.");
   add(hasIdentity(config), hasIdentity(config) ? `${agentName} has a GitHub identity.` : `${agentName} has no GitHub identity yet. Open ${origin}${paths.githubApp}.`);
-  if (seen.passkeys === 0) add(false, `No passkey yet. Make one: dulystaff-admin setup-link --config ${deps.config}`);
-  else if (seen.passkeys === 1) add(false, 'Only one passkey. Add a second one, on another device or a security key.');
-  else add(true, `${seen.passkeys} passkeys.`);
+  if (seen !== null && seen.passkeys === 0) add(false, `No passkey yet. Make one: ${adminCommand('setup-link', deps.config)}`);
+  else if (seen !== null && seen.passkeys === 1) add(false, 'Only one passkey. Add a second one, on another device or a security key.');
+  else if (seen !== null) add(true, `${seen.passkeys} passkeys.`);
+  // The agent's users are other users of this machine: a home folder they can read is open to them, the keychain in it too.
+  const open = deps.homes().filter((h) => (h.mode & 0o077) !== 0).map((h) => h.path);
+  if (open.length === 0) add(true, 'No home folder under /Users is open to other users.');
+  else if (open.length === 1) add(false, `The home folder ${open[0]} is open to other users of this machine, so the agent's users could read it. Close it, as an administrator: chmod go-rwx ${open[0]}`);
+  else add(false, `The home folders ${open.slice(0, -1).join(', ')} and ${open.at(-1)} are open to other users of this machine, so the agent's users could read them. Close each one, as an administrator: chmod go-rwx <folder>`);
   return lines;
 }
 
@@ -86,18 +110,22 @@ async function accessLine(config: Config, deps: CheckDeps): Promise<CheckLine> {
   if (res.status >= 300 && res.status < 400) {
     const where = res.headers.get('location');
     const to = where && URL.canParse(where, url) ? new URL(where, url).host : '';
-    if (to === team) return { ok: true, line: `Cloudflare Access guards ${url}: a visit with no login is sent to ${team}.` };
+    if (to.toLowerCase() === team.toLowerCase()) return { ok: true, line: `Cloudflare Access guards ${url}: a visit with no login is sent to ${team}.` };
     return { ok: false, line: to === '' ? `${unguarded} it sent a visit somewhere other than ${team}.` : `${unguarded} it sent a visit to ${to}, not to ${team}.` };
   }
   if (res.status >= 200 && res.status < 300) return { ok: false, line: `${unguarded} it answered without a login.` };
   return { ok: false, line: `A visit with no login to ${url} got ${res.status}, where Cloudflare Access should send it to ${team}. Check the Access application and the tunnel.` };
 }
 
-export async function admin(args: string[], deps: Omit<CheckDeps, 'config'> = realCheckDeps()): Promise<string> {
+export async function admin(args: string[], deps: Omit<CheckDeps, 'config'> = realCheckDeps(), uid = process.getuid?.()): Promise<string> {
+  if (uid === 0) {
+    throw new Error(`dulystaff-admin must not run as root: what it makes, the control plane's user could not open. Run it as that user: sudo -u _dulystaff ${process.execPath} ${import.meta.filename} ${args.join(' ')}`);
+  }
   const [command, ...rest] = args;
   if (command === 'init') return init(rest);
   if (command === 'setup-link') return setupLink(rest);
   if (command === 'check') return checkCommand(rest, deps);
+  if (command === 'owner') return ownerCommand(rest);
   throw new Error(USAGE);
 }
 
@@ -117,10 +145,32 @@ function withState<T>(configFile: string, fn: (db: Db, cfg: Config) => T): T {
   try { return fn(db, cfg); } finally { db.close(); }
 }
 
+// A look at the database, read-only: null when it is not there or has no tables yet (the control plane has not made its schema). Makes nothing.
+function readState<T>(stateDir: string, fn: (db: Db) => T): T | null {
+  const db = openDbReadOnly(dbFile(stateDir));
+  if (db === null) return null;
+  try { return fn(db); } catch (e) { if (/no such table/.test((e as Error).message)) return null; throw e; } finally { db.close(); }
+}
+
+// What init saved, as one line the installer reads: OWNER and then JSON, or OWNER null where no owner is set. The line has a prefix because
+// Node may print a warning of its own before it. It takes the state folder, not the config: a config that does not load yet (a first run
+// that stopped after writing it) must not stop the installer from asking.
+function ownerCommand(args: string[]): string {
+  const { values } = parseArgs({ args, strict: true, options: { 'state-dir': { type: 'string' } } });
+  if (!values['state-dir']) throw new Error(`missing --state-dir\n${USAGE}`);
+  const owner = readState(values['state-dir'], (db) => {
+    const o = getState<{ githubId: number; accessEmail: string; name: string }>(db, 'owner');
+    return o === null ? null : { ...o, signingKey: getState<string>(db, 'signing_key'), trustedCharter: getState<string>(db, 'trusted_charter') };
+  });
+  return `OWNER ${JSON.stringify(owner)}`;
+}
+
 // Passkey recovery: a new one-time setup link, printed here and nowhere else. It replaces any link before it.
 function setupLink(args: string[]): string {
   const { values } = parseArgs({ args, strict: true, options: { config: { type: 'string' } } });
   if (!values.config) throw new Error(`missing --config\n${USAGE}`);
+  const stateDir = loadConfig(values.config).stateDir;
+  if (!existsSync(dbFile(stateDir))) throw new Error(`not set up yet: there is no database in ${stateDir}. Run the installer first.`); // a link in a database nobody made is one for nobody
   const link = withState(values.config, (db, cfg) => newSetupLink(db, cfg.origin, { now: Date.now }));
   return `Open this link on the device that will hold the passkey. It works once, for ${SETUP_LINK_MS / 60_000} minutes:\n${link}`;
 }

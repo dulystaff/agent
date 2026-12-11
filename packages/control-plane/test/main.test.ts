@@ -1143,6 +1143,23 @@ test('a site folder that root owns is served, as the installer leaves it, and on
   if (process.getuid?.() !== 0) assert.throws(() => checkSiteDist(cfg.siteDist, (process.getuid?.() ?? 0) + 1), /siteDist: .* must belong to the control plane's user or to root, and be writable by no one else/);
 });
 
+test('a link inside the site folder that leaves it, or leads nowhere, is refused; one that stays inside is served', async () => {
+  const secret = join(dir, 'deploy-key'); writeFileSync(secret, 'PRIVATE');
+  const leak = join(cfg.siteDist, 'key.txt');
+  symlinkSync(secret, leak); // an absolute link out of the folder: root's links passed the owner check since root's files were allowed
+  await assert.rejects(launch(), /siteDist: .*key\.txt is a link that leaves the site folder/);
+  rmSync(leak);
+  symlinkSync('../deploy-key', leak); // a relative one
+  await assert.rejects(launch(), /siteDist: .*key\.txt is a link that leaves the site folder/);
+  rmSync(leak);
+  symlinkSync(join(dir, 'gone'), leak); // one that points nowhere
+  await assert.rejects(launch(), /siteDist: .*key\.txt is a link that leads nowhere/);
+  rmSync(leak);
+  mkdirSync(join(cfg.siteDist, 'assets'));
+  symlinkSync('../index.html', join(cfg.siteDist, 'assets', 'home.html')); // inside: fine
+  assert.equal(checkSiteDist(cfg.siteDist), realpathSync(cfg.siteDist));
+});
+
 test('a site folder that is a symlink is refused, written with a trailing slash too', async () => {
   renameSync(cfg.siteDist, `${cfg.siteDist}-real`);
   symlinkSync(`${cfg.siteDist}-real`, cfg.siteDist);

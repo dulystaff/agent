@@ -174,7 +174,11 @@ export const TUNNEL_TOKEN_PATTERN = /^[A-Za-z0-9+/=_-]{40,4096}$/; // a Cloudfla
 export const INSTALL_FETCH_TIMEOUT_MS = 30_000; // the read of GitHub's published host keys
 export const INSTALL_READ_MAX = 64 * 1024; // a file the installer reads for its text is at most this big; a bigger one only counts as there (the database)
 export const INSTALL_FAIL_CHARS = 600; // the end of a failed command's output, shown with its name
+export const BOOTSTRAP_TRIES = 5; // a job just booted out may not be gone yet, so its bootstrap is tried again, this many times in all
+export const BOOTSTRAP_WAIT_MS = 1_000; // between two tries
 export const COMMAND_OUTPUT_MAX = 16 * 1024 * 1024; // the most bytes of output one command of the installer or the check may give; more fails that command
 export const CHECK_FETCH_TIMEOUT_MS = 15_000; // the check's one request to the site's public name
 // The launchd labels the installer writes and the check reads.
 export const LAUNCHD_LABELS = { controlPlane: 'com.dulystaff.control-plane', cloudflared: 'com.dulystaff.cloudflared' } as const;
+// Where the two jobs' errors go: a folder of root's, so the control plane's user can write the two files in it and cannot swap one for a link.
+export const LOG_DIR = '/Library/Logs/Dulystaff';

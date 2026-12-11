@@ -33,6 +33,7 @@ import { createControl, type Control } from './control.ts';
 import { dbFile, getState, openDb, setState } from './db.ts';
 import { createDecisions, type DecisionRow, type Shows } from './decisions.ts';
 import { createEffects } from './effects.ts';
+import { writableAbove } from './folders.ts';
 import { createGate } from './gate.ts';
 import { createGitHub, GitHubError, idleGitHub, NO_IDENTITY, type CutCause, type GitHub, type KnownInstallation } from './github.ts';
 import { createHeartbeat, HEARTBEAT_BRANCH } from './heartbeat.ts';
@@ -98,14 +99,16 @@ export function checkSiteDist(written: string, uid = process.getuid?.()): string
   // A folder above it that others can write to could swap the site for another: above the path as written (a link in it could be pointed
   // elsewhere) and above its real path. A sticky one (/tmp) lets them add, never swap.
   for (const start of [dirname(resolve(given)), dirname(dir)]) {
-    for (let p = start; ; p = dirname(p)) {
-      const mode = statSync(p).mode;
-      if ((mode & 0o022) !== 0 && (mode & 0o1000) === 0) throw new Error(`siteDist: ${p}, a folder above it, may not be writable by other users`);
-      if (p === dirname(p)) break;
-    }
+    const open = writableAbove(start);
+    if (open !== null) throw new Error(`siteDist: ${open}, a folder above it, may not be writable by other users`);
   }
   for (const p of [dir, ...readdirSync(dir, { recursive: true, encoding: 'utf8' }).map((f) => join(dir, f))]) {
     const st = lstatSync(p);
+    if (st.isSymbolicLink()) { // a link inside leads out of the folder only if its real path does: the static server would read what it points to
+      let to: string;
+      try { to = realpathSync(p); } catch { throw new Error(`siteDist: ${p} is a link that leads nowhere`); }
+      if (to !== dir && !to.startsWith(dir + sep)) throw new Error(`siteDist: ${p} is a link that leaves the site folder`);
+    }
     // Root's too: the installer leaves the app folder to root, read-only, so the control plane's user cannot change what it serves.
     if ((uid !== undefined && st.uid !== uid && st.uid !== 0) || (!st.isSymbolicLink() && (st.mode & 0o022) !== 0)) throw new Error(`siteDist: ${p} must belong to the control plane's user or to root, and be writable by no one else`);
   }
