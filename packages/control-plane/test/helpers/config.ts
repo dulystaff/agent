@@ -1,6 +1,8 @@
-import { chmodSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { stringify } from 'yaml';
+import { appFiles, loadConfig, type Config } from '../../src/config.ts';
+import type { FakeGitHub } from './fake-github.ts';
 import { email, sshUrl } from './example.ts';
 import { tempDir } from './tmp.ts';
 
@@ -28,6 +30,7 @@ export function configFixture() {
     access: { teamDomain: 'larch.cloudflareaccess.com', aud: 'aud-123' },
     reported: { aud: REPORTED_AUD, clientId: CLIENT_ID },
     github: {
+      identity: 'account', // path B: the tests written before path A keep it
       account: 'otto-agent',
       tokens: [
         { owner: 'larch-org', kind: 'fine_grained', file: tokenFile },
@@ -49,4 +52,22 @@ export function configFixture() {
     return copy;
   };
   return { dir, valid, write, without, keyFile, tokenFile, alexTokenFile, ledgerKeyFile, charterKeyFile };
+}
+
+// Path A: the App's two files in the state folder, as setup writes them, each mode 0600. Returns their paths.
+export function writeAppFiles(stateDir: string, app: { appId: number; slug: string; pem: string }) {
+  const f = appFiles(stateDir);
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  writeFileSync(f.pem, app.pem); writeFileSync(f.json, JSON.stringify({ appId: app.appId, slug: app.slug }));
+  chmodSync(f.pem, 0o600); chmodSync(f.json, 0o600);
+  return f;
+}
+
+// Path A against the fake: a valid config with Otto as the fake's one App (its two files in the state folder, and `github` added to the
+// config's github section), and the fake set so the App's installation tokens do Otto's work.
+export function appConfig(fake: FakeGitHub, github: Record<string, unknown> = {}): Config {
+  const f = configFixture();
+  writeAppFiles(f.valid.stateDir, { appId: fake.appId, slug: fake.appSlug, pem: readFileSync(fake.appKeyFile, 'utf8') });
+  fake.oneApp = true;
+  return loadConfig(f.write({ ...f.valid, github: { apiUrl: fake.url, ...github } })); // identity app is the default
 }

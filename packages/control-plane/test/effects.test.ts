@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createBus } from '../src/bus.ts';
 import { canonical, sha256hex } from '../src/canonical.ts';
 import { parseCharter, type Charter } from '../src/charter.ts';
@@ -17,7 +17,7 @@ import { createNotices, type Notices } from '../src/notices.ts';
 import type { Effect, EffectContext, EffectResult, GuardAction, MergeFacts } from '../src/ports.ts';
 import { quote } from '../src/prompt.ts';
 import { fakeClock, type FakeClock } from './helpers/clock.ts';
-import { configFixture } from './helpers/config.ts';
+import { appConfig, configFixture } from './helpers/config.ts';
 import { approveFaceId, insertSession, insertTask, question, tempDb } from './helpers/db.ts';
 import { email } from './helpers/example.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
@@ -403,6 +403,16 @@ test('a write that got no answer is read back from GitHub at once', async () => 
   drop = false; fake.failNext('POST', '/repos/alex/site/issues/9/comments', 502);
   assert.deepEqual(await fx2.perform(comment(9, 'Not posted.'), ctx()), { status: 'held', reason: 'settling' }, 'a 502 GitHub shows nothing of yet stays open');
   assert.equal(statusOf(lastIntended()), 'unsettled');
+});
+
+test('path A: an issue whose answer was lost is read back as made by the App\'s bot, which is Otto, and settles done', async () => {
+  config = appConfig(fake);
+  gh = createGitHub({ config, clock, guard, log: createLog(join(dirname(config.stateDir), 'agent.log'), () => gh.secrets()), onRevoked: async () => {}, onAppSuspended: () => {} });
+  const lossy: GitHub = { ...gh, request: (m, p, o) => (m === 'POST' ? gh.request(m, p, o).then(() => { throw new GitHubError(m, p, 0, null, 'got no answer'); }) : gh.request(m, p, o)) };
+  const r = await make({ gh: lossy }).perform({ kind: 'open_issue', repo: R, title: 'Fix the footer', body: 'Fix the footer link.' }, ctx(tasks.issue));
+  assert.equal(r.status, 'done', JSON.stringify(r));
+  assert.ok(fake.calls.some((c) => c.path.includes(`creator=${encodeURIComponent(`${fake.appSlug}[bot]`)}`)), 'looked for among the bot\'s issues');
+  assert.ok(fake.calls.every((c) => c.credential !== 'otto'));
 });
 
 test('a write with no clear answer that GitHub does not show stays open, and fails only once the slack has passed: every kind', async () => {

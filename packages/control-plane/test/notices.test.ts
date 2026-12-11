@@ -20,6 +20,15 @@ test('a notice opens once per kind and key, and can open again after it clears',
   assert.equal(state.changes, 3);
 });
 
+test('clearKind clears every open notice of one kind, whatever its key, and no other kind', () => {
+  const { n, state } = setup();
+  n.raise('token_revoked', 'alex', 'a'); n.raise('token_revoked', 'larch-org', 'b'); n.raise('terms_changed', 'u1', 'c');
+  const before = state.changes;
+  n.clearKind('token_revoked');
+  assert.deepEqual([n.open().map((x) => x.kind), state.changes - before], [['terms_changed'], 1]);
+  n.clearKind('token_revoked'); assert.equal(state.changes - before, 1, 'nothing open: no change');
+});
+
 test('the same kind with another key is another notice', () => {
   const { n } = setup();
   n.raise('terms_changed', 'u1', 'one'); n.raise('terms_changed', 'u2', 'two');
