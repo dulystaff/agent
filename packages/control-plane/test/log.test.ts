@@ -72,6 +72,27 @@ const hostile: [string, string][] = [
   ['repeated URL users and passwords with no @', 'https://a:b'.repeat(20_000)],
   ['repeated key prefixes of the other services', ['sk-', 'sk-ant-', 'AKIA', 'xoxb-', 'npm_', 'sk_live_', 'rk_test_'].join(' ').repeat(5_000)],
   ['a run of key characters after each prefix', ['sk-', 'xoxp-', 'sk_test_'].map((p) => p + 'a-'.repeat(30_000)).join(' ')],
+  // Fix round 1: one or more rows for each pattern it added, several at 1 MB.
+  ['repeated sk- prefixes of named keys', ' sk-ant-'.repeat(125_000)],
+  ['sk- and a 1 MB run of hyphenated words', 'sk-' + 'a-'.repeat(500_000)],
+  ['repeated new key prefixes', ['ASIA', 'xapp-', 'whsec_', 'AIza', 'glpat-', 'hf_'].join(' ').repeat(30_000)],
+  ['a run of key characters after each new prefix', ['xapp-', 'whsec_', 'AIza', 'glpat-', 'hf_'].map((p) => p + 'a-'.repeat(20_000)).join(' ')],
+  ['repeated Slack webhook paths', 'hooks.slack.com/services/'.repeat(40_000)],
+  ['repeated PGP key headers with no end line', '-----BEGIN PGP PRIVATE KEY BLOCK-----'.repeat(27_000)],
+  ['repeated secret flags with no value', ' --token'.repeat(125_000)],
+  ['secret flags at their longest names, then 8 spaces', (' --' + 'a'.repeat(32) + 'token' + 'b'.repeat(32) + ' '.repeat(8)).repeat(12_000)],
+  ['repeated set and a secret name with no value', ' set aws_secret '.repeat(60_000)],
+  ['repeated .netrc logins with no value', ' login a password '.repeat(50_000)],
+  ['a .netrc login with a long name', ' login ' + 'a'.repeat(1_000_000)],
+  ['repeated quoted values with no closing quote', ('token="' + 'a'.repeat(300)).repeat(3_000)],
+  ['repeated opening quotes after a secret name', 'token="'.repeat(140_000)],
+  ["repeated single quotes after a secret flag", " --password '".repeat(70_000)],
+  ['repeated Authorization schemes with no value', 'authorization: basic '.repeat(45_000)],
+  ['an Authorization scheme and a 1 MB run of token characters', 'Authorization: Bearer ' + 'a'.repeat(1_000_000)],
+  ['repeated bearer and tabs', ' bearer\t\t'.repeat(110_000)],
+  ['repeated curl -u with long users and no colon', (' -u ' + 'a'.repeat(100)).repeat(10_000)],
+  ['repeated curl -u user: with no password', ' -u a:'.repeat(160_000)],
+  ['repeated secret names with 8 tabs on each side of the =', ('api_key' + '\t'.repeat(8) + '=' + '\t'.repeat(8)).repeat(10_000)],
 ];
 for (const [name, text] of hostile) {
   test(`redact stays fast on ${name}`, () => {

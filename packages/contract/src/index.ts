@@ -183,15 +183,25 @@ export const paths = { today: '/', decision: (id: number) => `/decisions/${id}`,
 export const REPORTED_PATH = '/api/reported';
 export const REPORTED_BODY_MAX = 64 * 1024; // bytes in one batch's body: the control plane's BODY_LIMIT is this
 export const REPORTED_BATCH_MAX = 100; // items in one batch
-export const REPORTED_TEXT_MAX = 200; // characters in a command, a subagent's ID or type, or another text field
+export const REPORTED_DEVICE_MAX = 64; // characters in a batch's device name
+// Characters in an action's command and subagent, and in a subagent's id and type. Every other field has its own limit or pattern here.
+export const REPORTED_TEXT_MAX = 200;
 export const REPORTED_FILE_PATH_MAX = 200; // characters in one path of a summary's files, or in an action's target
 export const REPORTED_FILES_MAX = 50; // paths one summary lists; the rest are counted in moreFiles
+export const REPORTED_COMMITS_MAX = 50; // commits one summary lists; the rest are counted in moreCommits
 export const REPORTED_FOLDER_MAX = 100; // characters in a folder's own name
 export const REPORTED_SUBAGENTS_MAX = 20; // running subagents one session snapshot lists
-// A session ID as the control plane takes it. The Mac names a file by an ID that matches, so it never holds a path.
-export const REPORTED_SESSION_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
 export const OWN_SESSION_GONE_MS = 12 * 3_600_000; // a session with no activity for this long leaves Today, and is summed up with no end seen
+// The fields with a fixed form. None of these has a flag, so test() keeps no state between calls.
+export const REPORTED_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/; // an item's id: a UUID as randomUUID() writes it
+// A session ID. The Mac names a file by an ID that matches, so it never holds a path or starts like an option.
+export const REPORTED_SESSION_PATTERN = /^[a-z0-9][a-z0-9_-]{0,99}$/;
+export const REPORTED_TIME_PATTERN = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/; // `at` and `startedAt`, as toISOString() writes them
+export const REPORTED_REPO_PATTERN = /^[\w.-]{1,100}\/[\w.-]{1,100}$/; // a repo's owner/name
+export const REPORTED_COMMIT_PATTERN = /^[0-9a-f]{7,40}$/; // a CommitSha
+export const REPORTED_FOLDER_PATTERN = new RegExp(`^[^/]{1,${REPORTED_FOLDER_MAX}}$`); // a folder's own name, never a path
 
+export type CommitSha = string; // a commit's SHA, whole or cut to 7 or more characters: REPORTED_COMMIT_PATTERN
 export type ReportedKind = 'push' | 'pr_open' | 'pr_merge' | 'pr_comment' | 'issue_open' | 'issue_comment' | 'api_write' | 'deploy' | 'message' | 'file_outside';
 export interface OwnSubagent { id: string; type: string }
 // `id` is made on the Mac, once per item, so an item sent twice is written once. `folder` is the folder's own name, never its path.
@@ -201,7 +211,7 @@ export interface ReportedBase { id: string; at: Iso; session: string; folder: st
 export interface ReportedAction extends ReportedBase { type: 'action'; kind: ReportedKind; command: string; target: string | null; subagent: string | null }
 export interface ReportedSummary extends ReportedBase {
   type: 'summary'; startedAt: Iso; ended: 'session_end' | 'no_end_seen';
-  toolCalls: number; reads: number; edits: number; files: string[]; moreFiles: number; commits: string[];
+  toolCalls: number; reads: number; edits: number; files: string[]; moreFiles: number; commits: CommitSha[]; moreCommits: number;
 }
 // A session's whole state now: the newest `at` wins, so a lost or repeated snapshot does no harm.
 export interface ReportedSession extends ReportedBase { type: 'session'; startedAt: Iso; state: 'working' | 'idle' | 'ended'; subagents: OwnSubagent[] }
