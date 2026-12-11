@@ -96,7 +96,7 @@ export interface GitHubDeps {
   known?: { load(): KnownInstallation[]; save(list: KnownInstallation[]): void };
 }
 
-const API_VERSION = '2022-11-28';
+export const API_VERSION = '2022-11-28';
 // Both are matched on the path as it resolves. A lookup path is plain segments only: no %, which a server could decode into a / or a dot.
 const CHECK_RUN_PATH = /^\/repos\/([^/]+\/[^/]+)\/check-runs$/;
 const APP_LOOKUP_PATH = /^\/(?:app|installation)(?:\/[\w.-]+)*\/?$/;

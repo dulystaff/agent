@@ -30,7 +30,7 @@ test('every route in the design table is listed once, plus notice dismissal', ()
     'GET /api/ledger', 'POST /api/decisions/{id}/answer', 'POST /api/decisions/{id}/challenge',
     'POST /api/decisions/{id}/approve', 'POST /api/receipts/{seq}/undo', 'POST /api/pause', 'POST /api/lockdown',
     'POST /api/resume', 'POST /api/release', 'GET /api/passkeys', 'POST /api/passkeys/options', 'POST /api/passkeys',
-    'DELETE /api/passkeys/{id}', 'POST /api/notices/{id}/dismiss'];
+    'DELETE /api/passkeys/{id}', 'POST /api/notices/{id}/dismiss', 'GET /api/setup/github-app', 'POST /api/setup/github-app'];
   assert.deepEqual([...ROUTES].sort(), design.sort());
 });
 // The Mac's hook path: served before the site's own checks and never called by the site, so it is not a site route
@@ -144,14 +144,19 @@ test('statuses and paths the site acts on', () => {
   assert.equal(paths.setup, '/setup');
   assert.equal(paths.githubApp, '/setup/github-app');
 });
+// The one exception to 'self' and 'none': the GitHub App's setup form posts its manifest to github.com (own-sessions plan, Task 15).
+// A form post loads nothing into the site, so the site still loads nothing from another origin.
+const FORM_ACTION = "form-action 'self' https://github.com";
 test('the site policy loads nothing from another origin, runs nothing inline and has no data: URLs; frame-ancestors is left to the header', () => {
   assert.match(SITE_CSP, /^default-src 'none'; /);
-  assert.doesNotMatch(SITE_CSP, /unsafe-|data:|\*|https?:|frame-ancestors/);
-  for (const d of SITE_CSP.split('; ').slice(1)) assert.match(d, /^[a-z-]+ '(self|none)'$/);
+  assert.doesNotMatch(SITE_CSP, /unsafe-|data:|\*|http:|frame-ancestors/);
+  const directives = SITE_CSP.split('; ');
+  assert.deepEqual(directives.filter((d) => d.includes('https:')), [FORM_ACTION], 'only form-action names another origin, and only github.com');
+  for (const d of directives.slice(1).filter((d) => d !== FORM_ACTION)) assert.match(d, /^[a-z-]+ '(self|none)'$/);
 });
 test('the site policy is the one in the site plan, directive by directive, so none can be dropped from it and the meta tag together', () => {
   assert.deepEqual(SITE_CSP.split('; '), [
-    "default-src 'none'", "script-src 'self'", "style-src 'self'", "font-src 'self'", "img-src 'self'", "connect-src 'self'", "base-uri 'none'", "form-action 'self'",
+    "default-src 'none'", "script-src 'self'", "style-src 'self'", "font-src 'self'", "img-src 'self'", "connect-src 'self'", "base-uri 'none'", FORM_ACTION,
   ]);
 });
 

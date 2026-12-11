@@ -47,6 +47,9 @@ const table: [string, unknown[], string, string, unknown?][] = [
   ['addPasskey', [{ name: 'Phone', setupToken: 't1', response: fixtures.regResponse }], 'POST', '/api/passkeys', { name: 'Phone', setupToken: 't1', response: fixtures.regResponse }],
   ['removePasskey', [1], 'DELETE', '/api/passkeys/1'],
   ['dismissNotice', [8], 'POST', '/api/notices/8/dismiss'],
+  ['appForm', [null], 'GET', '/api/setup/github-app'],
+  ['appForm', ['larch org&x=1'], 'GET', '/api/setup/github-app?org=larch%20org%26x%3D1'], // the name is escaped, so it cannot add a field
+  ['finishApp', [{ code: 'c0de', state: 's1' }], 'POST', '/api/setup/github-app', { code: 'c0de', state: 's1' }],
 ];
 it.each(table)('%s sends %s %s on the same origin, with redirects not followed', async (name, args, method, url, body) => {
   const { fetch, calls } = fakeFetch(() => json(200, {}));

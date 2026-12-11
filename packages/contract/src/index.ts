@@ -103,6 +103,13 @@ export interface PasskeyOptionsRequest { setupToken?: string }
 export interface AddPasskeyRequest { name: string; setupToken?: string; response: WebAuthnJSON }
 export interface Ok { ok: true }
 export interface Opened { decisionId: number }
+// Making the agent's GitHub App (path A) with GitHub's manifest flow. The site posts `manifest` to `action`, with `state` in the action's
+// query as GitHub's docs show it. action: https://github.com/settings/apps/new, or https://github.com/organizations/<org>/settings/apps/new.
+// GitHub sends the owner back to paths.githubApp with ?code=<code>&state=<state>; the site posts both, and the control plane trades the
+// code for the App's key, which never reaches the browser. The control plane then restarts, and starts with the App.
+export interface AppManifestForm { action: string; manifest: string; state: string }
+export interface AppSetupRequest { code: string; state: string }
+export interface AppMade { slug: string; installUrl: string } // installUrl: where the owner installs the App on the repos it may work on
 // stale: the card moved, reload it. refused: the action was refused for another reason, and nothing happened (Resume while the record is
 // broken, or a start before Otto has settled after a restart). server: something failed on the machine, and the action may have run.
 export type ErrorCode = 'bad_request' | 'session' | 'access' | 'origin' | 'proof' | 'not_found' | 'stale' | 'refused' | 'too_large' | 'locked_down' | 'server';
@@ -132,6 +139,8 @@ export interface Api {
   'POST /api/passkeys': { req: AddPasskeyRequest; res: PasskeyView | Opened }; // PasskeyView with a setup token; Opened when signed in
   'DELETE /api/passkeys/{id}': { req: null; res: Opened };
   'POST /api/notices/{id}/dismiss': { req: null; res: Ok }; // not in the design's table: open point 6, decided allowed. A dismissed notice is hidden for good
+  'GET /api/setup/github-app': { req: { org?: string }; res: AppManifestForm }; // req travels as the query string; each call replaces the state before it
+  'POST /api/setup/github-app': { req: AppSetupRequest; res: AppMade }; // 409 refused once the agent has a GitHub identity; 423 while locked down
 }
 export type Route = keyof Api;
 export const ROUTES = [
@@ -140,7 +149,7 @@ export const ROUTES = [
   'POST /api/decisions/{id}/answer', 'POST /api/decisions/{id}/challenge', 'POST /api/decisions/{id}/approve',
   'POST /api/receipts/{seq}/undo', 'POST /api/pause', 'POST /api/lockdown', 'POST /api/resume', 'POST /api/release',
   'GET /api/passkeys', 'POST /api/passkeys/options', 'POST /api/passkeys', 'DELETE /api/passkeys/{id}',
-  'POST /api/notices/{id}/dismiss',
+  'POST /api/notices/{id}/dismiss', 'GET /api/setup/github-app', 'POST /api/setup/github-app',
 ] as const satisfies readonly Route[];
 const routesComplete: Exclude<Route, (typeof ROUTES)[number]> extends never ? true : never = true; // a route missing from ROUTES fails tsc
 void routesComplete;
@@ -162,8 +171,9 @@ export const STATUS = { badRequest: 400, session: 401, access: 403, notFound: 40
 
 // The site's content security policy, the one place it is written. The control plane's site API (its Task 22) is to send it as a header
 // with "; frame-ancestors 'none'" added (a meta tag cannot carry that); the site's index.html repeats it word for word in its meta tag (the
-// site's build test checks), and the end-to-end stub sends it as that header.
-export const SITE_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'";
+// site's build test checks), and the end-to-end stub sends it as that header. form-action also allows github.com, for the one form that
+// posts the GitHub App's manifest there: a post leaves the site, and loads nothing into it.
+export const SITE_CSP = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self' https://github.com";
 
 // The site's own pages. Alert issues in the ledger repo link to `${origin}${paths.decision(id)}` for a card,
 // and to `${origin}${paths.today}` for a notice. The server answers every path outside /api/ with the site.

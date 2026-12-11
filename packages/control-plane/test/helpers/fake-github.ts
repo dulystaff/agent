@@ -16,6 +16,8 @@
 //   Otto is the App's bot: what Otto made shows as { login: '<appSlug>[bot]', type: 'Bot' }. An installation's tokens stop working (401)
 //   once it is uninstalled (uninstallApp); the JWT and every installation token do once the App is deleted (deleteApp).
 //   GET /app names the App's owner, `fake.state.app.owner` ('alex' unless a test changes it), with that account's ID.
+//   POST /app-manifests/{code}/conversions takes no credential, as GitHub's does: a code from fake.manifestCode() answers once with the
+//   fake's own App (its ID, slug and key), and any other code, or one used before, gets 404.
 // What it sends: ETag (a matching If-None-Match gets 304), x-ratelimit-* (they never count down: set them with setRateLimit),
 //   and github-authentication-token-expiration for Otto's token once setTokenEnd has been called. Paged routes (per_page, page) send a
 //   Link header with rel="next", "last", "prev" and "first" when there is more than one page; a client must follow rel="next".
@@ -131,6 +133,8 @@ export interface FakeGitHub {
   uninstallApp(installation: number): void; // the installation and its tokens are gone, and its repos have none
   installApp(repo: string, installation: number): void; // the repo joins the installation, made for the repo's owner when it is new
   deleteApp(): void; // its JWT and installation tokens get 401 from now on
+  // A code GitHub's manifest flow would send back, good for one conversion, and the App's webhook and client secrets that answer holds.
+  manifestCode(): { code: string; secrets: string[] };
   oneApp: boolean; // path A: the App is Otto too, so its installation tokens also take Otto's routes (see above)
   failNext(method: string, pathPrefix: string, status: number | 'network', body?: unknown, headers?: Record<string, string>): void;
   revertConflicts: boolean; // true: revertPullRequest answers with a conflict error
@@ -299,6 +303,16 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     const token = `ghs_${randomBytes(20).toString('hex')}`; const expiresAt = now() + 3_600_000;
     tokens.set(token, { credential: 'installation', owner: null, installation: i.id, valid: true, expiresAt });
     return { status: 201, body: { token, expires_at: iso(expiresAt), permissions: { checks: 'write', metadata: 'read' } } };
+  });
+  // The manifest flow's last step: the code alone, no credential.
+  const manifestCodes = new Map<string, { used: boolean; secrets: string[] }>();
+  add('POST', '/app-manifests/:code/conversions', undefined, (req) => {
+    const m = manifestCodes.get(req.params['code']!);
+    if (!m || m.used) return fail(404, 'Not Found');
+    m.used = true;
+    const [webhookSecret, clientSecret] = m.secrets;
+    return { status: 201, body: { id: appId, slug: appSlug, node_id: `A_${appId}`, name: appSlug, owner: { login: state.app.owner, id: accountId(state.app.owner), type: 'User' },
+      html_url: `https://github.com/apps/${appSlug}`, client_id: `Iv1.${appId}`, client_secret: clientSecret, webhook_secret: webhookSecret, pem: appKey().privatePem } };
   });
   add('GET', '/installation/repositories', 'installation', (req) => {
     const list = Object.values(state.repos).filter((r) => r.installation === req.installation);
@@ -558,7 +572,8 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
       send(q.status, q.body ?? { message: 'Server Error' }, q.headers); return;
     }
     try {
-      const who = authenticate(token);
+      const open = method === 'POST' && /^\/app-manifests\/[^/]+\/conversions$/.test(u.pathname); // GitHub asks no credential there
+      const who = open ? { credential: 'none' as const, owner: null, installation: null } : authenticate(token);
       const query = Object.fromEntries(u.searchParams);
       const route = [...customRoutes, ...stockRoutes].find((r) => r.method === method && r.re.test(u.pathname));
       if (!route) { send(404, { message: 'Not Found', hint: `the fake GitHub has no route for ${method} ${u.pathname}: add one with fake.route()` }); return; }
@@ -612,6 +627,11 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     uninstallApp(id) { delete state.installations[id]; for (const r of Object.values(state.repos)) if (r.installation === id) r.installation = null; },
     installApp(repo, id) { install(needRepo(repo), id); },
     deleteApp() { state.app.deleted = true; },
+    manifestCode() {
+      const code = randomBytes(20).toString('hex'); const secrets = [randomBytes(20).toString('hex'), randomBytes(20).toString('hex')];
+      manifestCodes.set(code, { used: false, secrets });
+      return { code, secrets };
+    },
     oneApp: false,
     failNext(method, prefix, status, body, headers = {}) { queue.push({ method, prefix, status, body, headers }); },
     revertConflicts: false,

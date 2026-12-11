@@ -941,6 +941,28 @@ test('with no GitHub identity: Today, the ledger copy and reported batches work,
   assert.equal(await lastAuthor(HEARTBEAT_BRANCH), `${bot} <${address(`${fake.appId}+${bot}`, 'users.noreply.github.com')}>`);
 });
 
+test('the App made on the site: the answer reaches the browser, then the process stops and exits 0, and the next start works as the App', async () => {
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, github: { apiUrl: fake.url } }));
+  await launch();
+  await signIn();
+  const form = await api('GET', '/api/setup/github-app');
+  assert.equal(form.status, 200);
+  const { code } = fake.manifestCode();
+  const made = await api('POST', '/api/setup/github-app', { code, state: form.json.state });
+  assert.deepEqual([made.status, made.json], [200, { slug: fake.appSlug, installUrl: `https://github.com/apps/${fake.appSlug}/installations/new` }]);
+  await until(() => exits.length > 0, 'the restart');
+  assert.deepEqual(exits, [0], 'launchd starts it again');
+  await assert.rejects(api('GET', '/api/today'), 'the socket is closed');
+  cp = null;
+
+  fake.oneApp = true; fake.installApp(LEDGER, 7);
+  await launch();
+  await signInAgain();
+  assert.ok(!(await noticeKinds()).includes('github_missing'));
+  assert.deepEqual(fake.calls.filter((c) => c.credential === 'jwt').length > 0, true, 'the App signs with the key it was given');
+  assert.equal((await api('GET', '/api/setup/github-app')).status, 409, 'and the site cannot make another');
+});
+
 test('a repo Otto lost pauses with repo_lost, and its receipt names the repo, not a revoked token', async () => {
   await launch();
   await signIn();
