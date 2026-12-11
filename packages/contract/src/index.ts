@@ -27,7 +27,9 @@ export interface PlanWeek { used: number; pace: number; resetsAt: Iso } // share
 // The site's state on load: Today.state from GET /api/today, then every `state` event.
 export interface AgentState {
   agentName: string; // "Otto"
-  paused: boolean; lockedDown: boolean; pauseReason: 'owner' | 'token_revoked' | null; // Resume is a tap in both cases; release of Lock down is Face ID
+  // Resume is a tap; release of Lock down is Face ID. ledger_broken: the record on this machine does not verify, and Resume is refused until
+  // it is repaired and the control plane restarted.
+  paused: boolean; lockedDown: boolean; pauseReason: 'owner' | 'token_revoked' | 'ledger_broken' | null;
   sessionsRunning: number;
   sessionCap: number; // the most sessions that may run at once: the Charter's, 5 by default
   claudeSignedIn: boolean | null; tunnelConnected: boolean | null; // null: not known yet

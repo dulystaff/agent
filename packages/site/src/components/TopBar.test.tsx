@@ -191,6 +191,16 @@ it('paused: says so, and Resume is one tap with no sheet and no Face ID', async 
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(names(api)).not.toContain('challenge');
 });
+it('paused because the record does not verify: says so, in words that name the record', async () => {
+  renderWithApp(<TopBar />, { api: fakeApi({ today: async () => ({ ...fixtures.today, state: { ...fixtures.statePaused, pauseReason: 'ledger_broken' } }) }) });
+  expect(await screen.findByText('The record on this machine does not verify, so Otto is paused. Repair the record, then restart the control plane.')).toBeTruthy();
+  expect(screen.getByText('Paused')).toBeTruthy();
+});
+it('paused by you: no word about the record', async () => {
+  renderWithApp(<TopBar />, { api: pausedApi() });
+  await screen.findByText('Paused');
+  expect(screen.queryByText(/does not verify/)).toBeNull();
+});
 it('running: no Resume, and nothing says Paused', async () => {
   renderWithApp(<TopBar />);
   await screen.findByRole('button', { name: 'Pause' });

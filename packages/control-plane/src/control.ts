@@ -3,8 +3,8 @@ import type { Bus } from './bus.ts';
 import { ACTIVE_GAP_MAX_MS, SESSION_CAP_DEFAULT } from './constants.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
 import type { Decisions } from './decisions.ts';
-import { BadRequestError, LockedError } from './errors.ts';
-import type { EntryKind, Ledger } from './ledger.ts';
+import { BadRequestError, LockedError, StaleError } from './errors.ts';
+import type { Ledger } from './ledger.ts';
 import type { Notices } from './notices.ts';
 import type { Clock, Guard, GuardAction, RunnerPort } from './ports.ts';
 
@@ -18,6 +18,7 @@ export interface ControlDeps {
 
 export interface Control extends Guard {
   pause(by: 'owner' | 'token_revoked'): Promise<void>;
+  pause(by: 'ledger_broken', from: number): Promise<void>; // from: the entry where the local chain stops verifying
   lockDown(): Promise<void>;
   resume(): Promise<void>; // a tap, no Face ID
   openRelease(): number; // the Face ID card that ends Lock down
@@ -29,6 +30,10 @@ export interface Control extends Guard {
 
 // 0 running, 1 paused, 2 locked down. Locked down always includes paused.
 type Level = 0 | 1 | 2;
+type Reason = NonNullable<AgentState['pauseReason']>;
+// A pause for a reason ranked no higher than the one in place is a repeat. A tap never hides a revoked token, and nothing hides a broken record.
+const RANK: Record<Reason, number> = { owner: 0, token_revoked: 1, ledger_broken: 2 };
+const RECORD_BROKEN = (agent: string) => `The record on this machine does not verify, so ${agent} cannot resume. Repair the record, then restart the control plane.`;
 // The kill paths table (docs/design.md, "The front door"): the strictest level at which each action still runs. A Record, so a new action must be placed here.
 const OPEN_UNTIL: Record<GuardAction, Level> = {
   start_step: 0, github_write: 0,
@@ -54,9 +59,9 @@ export function createControl(deps: ControlDeps): Control {
 
   const publishState = () => afterCommit(db, () => bus.publish('state', control.state()));
 
-  // One entry in the ledger for what the owner (or a rule) did to the agent's state.
-  const receipt = (kind: Extract<EntryKind, 'owner' | 'system'>, what: string, undo: string) => ledger.append({ task: null, kind, status: 'done', settles: null, body: {
-    what, whoDecided: kind === 'owner' ? `${deps.ownerName}, by tap` : 'A rule: GitHub access was revoked', decidedBy: kind === 'owner' ? 'owner' : 'rule',
+  // One entry in the ledger for what the owner did to the agent's state, or a rule did when `rule` names it.
+  const receipt = (what: string, undo: string, rule?: string) => ledger.append({ task: null, kind: rule ? 'system' : 'owner', status: 'done', settles: null, body: {
+    what, whoDecided: rule ?? `${deps.ownerName}, by tap`, decidedBy: rule ? 'rule' : 'owner',
     repo: null, agent: null, evidence: [], cost: null, undo, model: null, charter: null, base: null, head: null,
   } });
 
@@ -75,18 +80,20 @@ export function createControl(deps: ControlDeps): Control {
   const control: Control = {
     allows: (action) => OPEN_UNTIL[action] >= level(),
     // A repeat is not an error and changes nothing, but it asks the runner again: a stop that failed the first time is then tried again.
-    // A revocation of the token while paused or locked down is not a repeat: it is a new fact, so it sets the reason and writes its receipt.
-    async pause(by) {
+    // A higher-ranked reason while paused or locked down is not a repeat: it is a new fact, so it sets the reason and writes its receipt.
+    async pause(by: Reason, from?: number) {
       tx(db, () => {
-        if (level() > 0 && (by === 'owner' || getState<string>(db, 'pause_reason') === 'token_revoked')) return;
+        if (level() > 0 && RANK[by] <= RANK[getState<Reason>(db, 'pause_reason') ?? 'owner']) return;
         if (level() === 0) { tick(); setState(db, 'paused', true); } // tick counts the time up to now, before the clock stops
         setState(db, 'pause_reason', by);
-        if (by === 'owner') receipt('owner', `Paused: ${deps.agentName} starts no new work`, 'Resume with a tap');
-        else receipt('system', `Paused: ${deps.agentName}'s GitHub access was revoked`, 'Resume with a tap, once access is back');
+        if (by === 'owner') receipt(`Paused: ${deps.agentName} starts no new work`, 'Resume with a tap');
+        else if (by === 'token_revoked') receipt(`Paused: ${deps.agentName}'s GitHub access was revoked`, 'Resume with a tap, once access is back', 'A rule: GitHub access was revoked');
+        else receipt(`Paused: the record on this machine does not verify, so ${deps.agentName} starts no new work`, 'Repair the record, then restart the control plane',
+          `A rule: the record on this machine does not verify from entry ${from}`);
         publishState();
       });
       // After the state is saved: if the runner cannot be reached, the agent is paused anyway. Locked down, the lock down is the reason it stops.
-      await runner.stopAll(level() === 2 ? 'lockdown' : by === 'owner' ? 'pause' : 'token_revoked');
+      await runner.stopAll(level() === 2 ? 'lockdown' : by === 'token_revoked' ? 'token_revoked' : 'pause');
     },
     async lockDown() {
       tx(db, () => {
@@ -95,7 +102,7 @@ export function createControl(deps: ControlDeps): Control {
         if (level() === 0) { setState(db, 'paused', true); setState(db, 'pause_reason', 'owner'); } // already paused: its reason stays
         setState(db, 'locked_down', true);
         db.prepare('UPDATE sessions SET ended_at = ? WHERE ended_at IS NULL').run(iso());
-        receipt('owner', `Locked down: ${deps.agentName} is paused and every site session has ended`, 'Release with Face ID, then Resume with a tap');
+        receipt(`Locked down: ${deps.agentName} is paused and every site session has ended`, 'Release with Face ID, then Resume with a tap');
         publishState();
       });
       await runner.stopAll('lockdown');
@@ -104,9 +111,10 @@ export function createControl(deps: ControlDeps): Control {
       tx(db, () => {
         if (level() === 2) throw new LockedError('locked down: release it with Face ID first');
         if (level() === 0) return;
+        if (!ledger.verify().ok) throw new StaleError(RECORD_BROKEN(deps.agentName)); // the whole chain, each time: Resume is rare
         tick(); // still paused here, so this only moves the clock's mark to now: the pause is not counted
         setState(db, 'paused', false); setState(db, 'pause_reason', null);
-        receipt('owner', `Resumed: ${deps.agentName} may start work again`, 'Pause with a tap');
+        receipt(`Resumed: ${deps.agentName} may start work again`, 'Pause with a tap');
         publishState();
         decisions.republishQuestions();
       });
@@ -128,7 +136,7 @@ export function createControl(deps: ControlDeps): Control {
       const usage = getState<{ used: number; resetsAt: string }>(db, 'plan_usage');
       const pace = deps.pace();
       return {
-        agentName: deps.agentName, paused: lv > 0, lockedDown: lv === 2, pauseReason: lv > 0 ? getState<'owner' | 'token_revoked'>(db, 'pause_reason') : null,
+        agentName: deps.agentName, paused: lv > 0, lockedDown: lv === 2, pauseReason: lv > 0 ? getState<Reason>(db, 'pause_reason') : null,
         sessionsRunning: deps.sessionsRunning(), sessionCap: deps.sessionCap?.() ?? SESSION_CAP_DEFAULT, claudeSignedIn: getState<boolean>(db, 'claude_signed_in'), tunnelConnected: getState<boolean>(db, 'tunnel_connected'),
         heartbeatAt: getState<string>(db, 'heartbeat_at'), planWeek: usage && pace !== null ? { used: usage.used, pace, resetsAt: usage.resetsAt } : null,
         notices: notices.open(),

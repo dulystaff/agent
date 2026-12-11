@@ -6,7 +6,7 @@ import { ACTIVE_GAP_MAX_MS, ACTIVE_TICK_MS, DAY_MS, SESSION_CAP_DEFAULT } from '
 import { createControl, type Control, type ControlDeps } from '../src/control.ts';
 import { getState, setState, tx, type Db } from '../src/db.ts';
 import { createDecisions, type Decisions } from '../src/decisions.ts';
-import { BadRequestError, LockedError, ProofError } from '../src/errors.ts';
+import { BadRequestError, LockedError, ProofError, StaleError } from '../src/errors.ts';
 import { createLedger, type Ledger } from '../src/ledger.ts';
 import { createNotices, type Notices } from '../src/notices.ts';
 import type { GuardAction } from '../src/ports.ts';
@@ -108,6 +108,35 @@ test('a revoked token pauses with its reason, writes a receipt from a rule, and 
   assert.equal(c.state().pauseReason, 'token_revoked');
   run(DAY_MS);
   assert.equal(c.state().paused, true);
+});
+
+test('a record that does not verify pauses with its own reason, and a receipt from a rule that names the entry', async () => {
+  await c.pause('ledger_broken', 4);
+  assert.deepEqual(runner.calls, [['stopAll', 'pause']]);
+  assert.deepEqual([last().kind, lastBody().decidedBy, lastBody().whoDecided], ['system', 'rule', 'A rule: the record on this machine does not verify from entry 4']);
+  assert.equal(c.state().pauseReason, 'ledger_broken');
+  const n = entries();
+  await c.pause('token_revoked'); await c.pause('owner'); await c.pause('ledger_broken', 4);
+  assert.equal(entries(), n, 'a later revocation, a tap, or the same again, is a repeat');
+  assert.equal(c.state().pauseReason, 'ledger_broken', 'nothing hides a broken record');
+});
+
+test('a record found broken after a revoked token becomes the reason', async () => {
+  await c.pause('token_revoked');
+  await c.pause('ledger_broken', 2);
+  assert.equal(c.state().pauseReason, 'ledger_broken');
+});
+
+test('resume is refused while the record does not verify, and works once it does again', async () => {
+  await c.pause('owner');
+  db.exec('DROP TRIGGER receipts_no_update');
+  db.prepare("UPDATE receipts SET body = replace(body, 'Paused', 'Stopped') WHERE seq = 1").run();
+  await assert.rejects(c.resume(), (e: unknown) => e instanceof StaleError
+    && e.message === 'The record on this machine does not verify, so Otto cannot resume. Repair the record, then restart the control plane.');
+  assert.equal(c.state().paused, true);
+  db.prepare("UPDATE receipts SET body = replace(body, 'Stopped', 'Paused') WHERE seq = 1").run();
+  await c.resume();
+  assert.equal(c.state().paused, false);
 });
 
 test('pause while paused is idempotent: no second receipt, no second event, and the reason stays', async () => {

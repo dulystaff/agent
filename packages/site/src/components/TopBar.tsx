@@ -79,6 +79,8 @@ export function TopBar() {
               : <button type="button" className="btn sm" aria-disabled={busy || undefined} onClick={() => void change(() => api.pause(), 'Pause did not happen.')}><Icon name="pause" />Pause</button>}
             <button type="button" className="btn sm" onClick={() => setLocking(true)}><Icon name="lock" />Lock down</button>
           </div>
+          {state.pauseReason === 'ledger_broken'
+            && <p className="note">The record on this machine does not verify, so {state.agentName} is paused. Repair the record, then restart the control plane.</p>}
           {problem && <p className="note" role="alert">{problem}</p>}
         </div>
       </header>

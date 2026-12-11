@@ -148,3 +148,4 @@ export const ACCESS_KEYS_MAX_AGE_MS = 60 * 60_000; // kept Access certs older th
 
 // Task 23: the main process
 export const ALERTS_DEBOUNCE_MS = 2_000; // proposed: a card or notice that changed sends the alerts round at most this long after it, so a burst of changes is one round
+export const BASE_READ_WAITS_MS = [1_000, 4_000]; // reading main for a task's base is tried again after these waits, on a 5xx or no answer only: 3 tries

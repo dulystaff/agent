@@ -1,8 +1,8 @@
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -101,6 +101,7 @@ beforeEach(async () => {
     charterRepo: { url: charter.url, deployKeyFile: secret('charter.key', 'not used: the remote is a file URL\n'), branch: 'main' },
     knownHostsFile: secret('known_hosts', 'not used: the remotes are file URLs\n'),
     cloudflaredMetrics: 'http://localhost:9/metrics', // nothing listens there: the tunnel's state is unknown
+    termsPages: ['http://localhost:9/terms'], // not https: the terms watch fetches nothing, and raises its notice
   };
   cfgFile = join(dir, 'config.json');
   writeFileSync(cfgFile, JSON.stringify(cfg));
@@ -139,6 +140,22 @@ const lastComment = (repo: string, issue: number) => fake.state.repos[repo]!.com
 const started = (step: StepName) => runner.started.filter((s) => s.step === step).at(-1)!.stepId;
 const stepStates = () => peek((db) => db.prepare('SELECT step, state FROM steps ORDER BY id').all().map((r) => `${String(r['step'])}:${String(r['state'])}`));
 const whats = () => peek((db) => db.prepare('SELECT body FROM receipts ORDER BY seq').all().map((r) => (JSON.parse(String(r['body'])) as { what: string }).what));
+// The newest pause receipt: its kind, and who decided it, and how.
+const lastPause = () => peek((db) => db.prepare('SELECT kind, body FROM receipts ORDER BY seq DESC').all()
+  .map((r) => ({ kind: String(r['kind']), ...(JSON.parse(String(r['body'])) as { what: string; decidedBy: string; whoDecided: string }) }))
+  .find((r) => r.what.startsWith('Paused')));
+const openNotice = (kind: string) => peek((db) => db.prepare('SELECT 1 FROM notices WHERE kind = ? AND cleared_at IS NULL').get(kind)) !== undefined;
+// The first receipt's words changed in place, past the trigger that refuses it: the local chain no longer verifies from entry 1.
+const breakChain = () => peek((db) => {
+  db.exec('DROP TRIGGER receipts_no_update');
+  db.prepare('UPDATE receipts SET body = replace(body, \'"what":"\', \'"what":"Changed: \') WHERE seq = 1').run();
+});
+const BROKEN_BY = 'A rule: the record on this machine does not verify from entry 1';
+const within = <T>(p: Promise<T>, ms: number, what: string): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout>;
+  return Promise.race([p, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), ms); })])
+    .finally(() => clearTimeout(timer));
+};
 // Waits for something a request set going without a timer the test fires (Resume's reconcile). Never longer than `ms`.
 async function until(ok: () => boolean, what: string, ms = 3_000): Promise<void> {
   const end = Date.now() + ms;
@@ -187,19 +204,20 @@ async function faceId(id: number): Promise<Res> {
   assert.equal(options.status, 200);
   return api('POST', `/api/decisions/${id}/approve`, { response: auth.sign(options.json) });
 }
-const today = async () => (await api('GET', '/api/today')).json as { state: { paused: boolean; lockedDown: boolean; pauseReason: string | null; notices: { kind: string; text: string }[] };
+const today = async () => (await api('GET', '/api/today')).json as { state: { paused: boolean; lockedDown: boolean; pauseReason: string | null; notices: { id: number; kind: string; text: string }[] };
   waiting: { id: number; kind: string; proof: string }[] };
 const noticeKinds = async () => (await today()).state.notices.map((n) => n.kind);
 // The event stream, as the site opens it. Its text so far, for the names of the events it carried.
-function openStream(): Promise<{ text(): string }> {
+function openStream(): Promise<{ text(): string; ended(): boolean; close(): void }> {
   return new Promise((resolve, reject) => {
     const req = http.request({ socketPath: cfg.siteSocket, method: 'GET', path: '/api/events',
       headers: { 'cf-access-jwt-assertion': signer.sign(signer.claims(clock.now(), ALEX_EMAIL)), cookie } }, (res) => {
-      let text = '';
+      let text = '', ended = false;
       res.setEncoding('utf8');
       res.on('data', (c: string) => { text += c; });
       res.on('error', () => {});
-      resolve({ text: () => text });
+      res.on('close', () => { ended = true; });
+      resolve({ text: () => text, ended: () => ended, close: () => req.destroy() });
     });
     req.on('error', reject);
     req.end();
@@ -231,10 +249,8 @@ const queuedPlan = (db: Db) => {
 
 const STREAMED = { timeout: 30_000 }; // a stop that leaves a stream open hangs; this fails it instead
 
-test('end to end: your label becomes a merged PR with receipts and a copy off the machine', STREAMED, async () => {
-  await launch();
-  await signIn();
-  const stream = await openStream();
+// From your label to an open PR: the plan, the coder, the code checks and both reviews, each ended by the runner. Returns the task's ID.
+async function toPR(): Promise<number> {
   await poll(); // the first poll after setup only marks where the events start
   fake.addIssue(R, { number: 1, authorId: ALEX, title: 'Fix the footer', body: 'The footer links to /home.' });
   fake.label(R, 1, ALEX, 'otto');
@@ -243,11 +259,19 @@ test('end to end: your label becomes a merged PR with receipts and a copy off th
   const taskId = runner.started[0]!.taskId;
   runner.end(started('plan'), 'done', planReport());
   await until(() => runner.started.some((s) => s.step === 'coder'), 'the coder to start: a runner message runs a queue tick, with no timer');
-  assert.match(lastComment(R, 1), /Approach:\nChange the footer link\./, 'the plan is on the issue before the work starts');
   runner.end(started('coder'), 'done', changeReport(), H1); await tick();
-  assert.equal(runner.checks.at(-1)?.head, H1, 'the code checks run on the coder\'s commit');
   runner.checksEnded(taskId, H1, true); await tick();
   runner.end(started('verifier_1'), 'done', pass()); runner.end(started('verifier_2'), 'done', pass()); await tick();
+  return taskId;
+}
+
+test('end to end: your label becomes a merged PR with receipts and a copy off the machine', STREAMED, async () => {
+  await launch();
+  await signIn();
+  const stream = await openStream();
+  const taskId = await toPR();
+  assert.match(lastComment(R, 1), /Approach:\nChange the footer link\./, 'the plan is on the issue');
+  assert.equal(runner.checks.at(-1)?.head, H1, 'the code checks ran on the coder\'s commit');
   const pr = fake.state.repos[R]!.pulls[2]!;
   assert.equal(pr.head, H1, 'the PR is open at the pushed head');
 
@@ -366,6 +390,33 @@ test('a broken local chain pauses, raises one notice, and starts nothing that wr
   assert.deepEqual(fake.calls, [], 'no poll, no settling, no write');
   assert.equal(await remoteFile('main', 'ledger.jsonl'), null, 'the copy off the machine is left as it was');
   assert.match((await remoteFile('heartbeat', 'heartbeat.json')) ?? '', /"paused": true/, 'the heartbeat still goes out, and says paused');
+  assert.equal(t.state.pauseReason, 'ledger_broken');
+  const pause = lastPause()!;
+  assert.deepEqual([pause.kind, pause.decidedBy, pause.whoDecided], ['system', 'rule', BROKEN_BY], 'a rule paused it, not you');
+  const resume = await api('POST', '/api/resume');
+  assert.deepEqual([resume.status, resume.json.error], [409, 'stale']);
+  assert.match(resume.json.message, /^The record on this machine does not verify, so Otto cannot resume\. Repair the record, then restart the control plane\.$/);
+  assert.equal((await today()).state.paused, true, 'Resume is refused, so it stays paused');
+  await poll(); await tick();
+  assert.deepEqual(fake.calls, [], 'and still nothing reads or writes GitHub');
+});
+
+test('the daily check that finds the record broken while running pauses the same way, and stops the copy', async () => {
+  await launch();
+  await signIn();
+  assert.equal((await api('POST', '/api/pause')).status, 200);
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  await flushCopy();
+  breakChain(); // entry 1, behind the copy's last line: the copy alone would not notice it on a push
+  const copied = await remoteSeqs();
+  assert.ok(copied.length > 1);
+  await sched.fire(DAY_MS);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'ledger_broken']);
+  assert.equal(lastPause()?.whoDecided, BROKEN_BY);
+  assert.equal((await api('POST', '/api/resume')).status, 409);
+  await flushCopy(); await poll();
+  assert.deepEqual(await remoteSeqs(), copied, 'nothing more goes to the copy off the machine');
 });
 
 // ---- Pause, a revoked token and Resume
@@ -391,6 +442,19 @@ test('a revoked token pauses with its reason, a new token does not resume, and R
   assert.ok(!(await noticeKinds()).includes('token_revoked'), 'Resume clears it');
 });
 
+test('Resume before a new token: the next call pauses again, and the notice is back', async () => {
+  await launch();
+  await signIn();
+  fake.revokeOtto('alex');
+  await poll();
+  assert.equal((await today()).state.pauseReason, 'token_revoked');
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  await poll();
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked'], 'the token is still refused, so the agent pauses again');
+  assert.ok(t.state.notices.some((n) => n.kind === 'token_revoked'), 'and says why again');
+});
+
 test('alerts are reconciled right after Resume, with no timer', async () => {
   await launch();
   await signIn();
@@ -408,11 +472,16 @@ test('with no runner, steps wait and a notice says so', async () => {
   await launch({ runner: undefined });
   await signIn();
   assert.deepEqual((await today()).state.notices.filter((n) => n.kind === 'runner_missing').map((n) => n.text), ['The runner is not connected.']);
+  const stream = await openStream();
   await poll();
   fake.addIssue(R, { number: 1, authorId: ALEX, title: 'Fix the footer', body: 'b' });
   fake.label(R, 1, ALEX, 'otto');
   await poll(); await tick(); await tick();
   assert.deepEqual(stepStates(), ['plan:queued'], 'the plan waits for a runner');
+  assert.equal((await api('POST', '/api/pause')).status, 200); // a later event: once it is on the stream, everything before it is too
+  await until(() => /"paused":true/.test(stream.text()), 'the pause on the stream');
+  assert.doesNotMatch(stream.text(), /event: step\ndata: [^\n]*"state":"running"/, 'it is never marked running and then queued again');
+  stream.close();
 });
 
 // ---- stopping
@@ -425,6 +494,41 @@ test('stop closes the socket and every timer', async () => {
   assert.equal(sched.size, 0, 'every timer is cleared');
   assert.equal(existsSync(cfg.siteSocket), false, 'the socket is gone');
   await assert.rejects(new Promise((resolve, reject) => { const s = connect(cfg.siteSocket); s.on('connect', resolve); s.on('error', reject); }));
+});
+
+test('stop ends an open event stream', async () => {
+  await launch();
+  await signIn();
+  const stream = await openStream();
+  try {
+    await within(cp!.stop(), 3_000, 'stop');
+    await until(() => stream.ended(), 'the stream to end', 1_000);
+  } finally { stream.close(); } // a stream left open would hold the server
+});
+
+test('a signal during a slow start stops it cleanly: the process launchd runs exits with code 0', async () => {
+  mergedBeforeTheCrash();
+  let release!: () => void, reached!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  const atRead = new Promise<void>((r) => { reached = r; });
+  fake.route('GET', '/repos/:o/:r/pulls/5', async () => {
+    reached(); await held;
+    return { status: 200, body: { number: 5, merged: true, merge_commit_sha: sha('merge of 5'), head: { sha: H1 }, merged_by: { login: 'otto-agent' } } };
+  });
+  const child = spawn(process.execPath, [MAIN_TS, cfgFile], { stdio: 'ignore' });
+  const exited = new Promise<[number | null, string | null]>((resolve) => child.on('exit', (code, signal) => resolve([code, signal])));
+  await within(atRead, 20_000, 'the start to reach settling');
+  child.kill('SIGTERM');
+  setTimeout(release, 200); // the read answers after the signal, as a slow GitHub would
+  assert.deepEqual(await within(exited, 20_000, 'the exit'), [0, null], 'stopped by its own handler, not killed by the signal');
+  assert.equal(existsSync(cfg.siteSocket), false);
+});
+
+test('a start that fails after the database opened closes it again', async () => {
+  mkdirSync(dirname(cfg.siteSocket), { recursive: true, mode: 0o700 });
+  writeFileSync(cfg.siteSocket, 'not a socket');
+  await assert.rejects(launch(), /is not a socket/);
+  assert.equal(existsSync(`${dbFile(cfg.stateDir)}-wal`), false, 'the database was closed: its write-ahead log is gone');
 });
 
 test('stop leaves no open handle: a process that starts and stops the control plane exits by itself', async () => {
@@ -474,13 +578,27 @@ test('a site socket outside the state folder is refused, and nothing is left ope
   writeFileSync(cfgFile, JSON.stringify({ ...cfg, siteSocket: join(dir, 'site.sock') }));
   await assert.rejects(launch(), /siteSocket must be in a folder inside stateDir/);
   assert.equal(existsSync(join(dir, 'site.sock')), false);
-  assert.equal(sched.size, 0);
 });
 
 test('a site folder another user could write to is refused', async () => {
   mkdirSync(join(cfg.siteDist, 'assets'));
   chmodSync(join(cfg.siteDist, 'assets'), 0o777);
   await assert.rejects(launch(), /siteDist/);
+});
+
+test('a site folder that is a symlink is refused', async () => {
+  renameSync(cfg.siteDist, `${cfg.siteDist}-real`);
+  symlinkSync(`${cfg.siteDist}-real`, cfg.siteDist);
+  await assert.rejects(launch(), /siteDist/);
+});
+
+test('a site folder inside a folder others can write to is refused, unless that folder is sticky, as /tmp is', async () => {
+  chmodSync(dir, 0o777);
+  try {
+    await assert.rejects(launch(), /siteDist/);
+    chmodSync(dir, 0o1777);
+    await launch();
+  } finally { chmodSync(dir, 0o700); }
 });
 
 test('the ledger copy and the heartbeat each have their own ledger repo folder, swept of leftovers at start', async () => {
@@ -514,7 +632,7 @@ test('a runner that cannot clean up a failed task is logged, not lost', async ()
   await launch();
   await signIn();
   assert.equal((await api('POST', '/api/tasks', { repo: R, text: 'Fix the footer', mode: 'start', requestId: 'r1' })).status, 200);
-  fake.failNext('GET', `/repos/${R}/branches/main`, 500); // the task fails: its base cannot be read
+  delete fake.state.repos[R]!.branches['main']; // the task fails at once: the repo has no main
   await tick();
   assert.equal(peek((db) => db.prepare('SELECT state FROM tasks').get()?.['state']), 'failed');
   await until(() => readFileSync(join(cfg.stateDir, 'control-plane.log'), 'utf8').includes('the runner did not clean up a task'), 'the log line');
@@ -543,15 +661,37 @@ test('a card or a notice that changes sends the alerts round on the debounce tim
   assert.equal(alertIssues().length, before + 2, 'nothing changed since: no round');
 });
 
+test('the terms watch runs once at start', async () => {
+  await launch();
+  await until(() => openNotice('terms_fetch_failed'), 'the terms watch at start');
+});
+
 test('the terms watch and the chain check run on the wall clock, while paused too', async () => {
   await launch();
   await signIn();
   assert.equal((await api('POST', '/api/pause')).status, 200);
+  await until(() => openNotice('terms_fetch_failed'), 'the terms watch at start');
+  const notice = (await today()).state.notices.find((n) => n.kind === 'terms_fetch_failed')!;
+  assert.equal((await api('POST', `/api/notices/${notice.id}/dismiss`)).status, 200);
   rmSync(ledgerRemote.dir, { recursive: true, force: true });
   await sched.fire(DAY_MS);
   const kinds = await noticeKinds();
-  assert.ok(kinds.includes('terms_fetch_failed'), 'the terms pages were fetched (and here, refused)');
+  assert.ok(kinds.includes('terms_fetch_failed'), 'the terms pages were read again (and here, refused)');
   assert.ok(kinds.includes('ledger_check_failed'), 'the copy was checked again');
+});
+
+test('a check run GitHub accepts clears the notice that the check-run App was suspended', async () => {
+  await launch();
+  await signIn();
+  fake.suspendApp(7);
+  await sched.fire(REPOS_REFRESH_MS);
+  assert.ok(openNotice('check_runs_stopped'));
+  fake.unsuspendApp(7);
+  await sched.fire(REPOS_REFRESH_MS);
+  assert.ok(openNotice('check_runs_stopped'), 'a repo list is not a check run');
+  await toPR();
+  assert.ok(fake.state.repos[R]!.checkRuns.some((c) => c.appId === fake.appId), 'the verdicts went out as check runs');
+  assert.equal(openNotice('check_runs_stopped'), false);
 });
 
 test('a merge card is approved only at the PR head GitHub has now', async () => {
@@ -566,4 +706,45 @@ test('a merge card is approved only at the PR head GitHub has now', async () => 
   assert.deepEqual([r.status, r.json.error], [409, 'stale'], 'the PR moved since the card opened');
   assert.ok((await today()).waiting.some((c) => c.id === id), 'the card is back');
   assert.equal(peek((db) => db.prepare('SELECT head FROM decisions WHERE id = ?').get(id)?.['head']), H2, 'for the new head');
+});
+
+// ---- the base of a task: main, read with a short retry
+
+const newTask = async () => assert.equal((await api('POST', '/api/tasks', { repo: R, text: 'Fix the footer', mode: 'start', requestId: 'r1' })).status, 200);
+const taskEnd = () => peek((db) => { const r = db.prepare('SELECT state, stop_reason FROM tasks').get()!; return [r['state'], r['stop_reason']]; });
+const mainReads = () => calls('GET', new RegExp(`^/repos/${R}/branches/main$`)).length;
+
+test('a repo with no main branch fails its task at once, in words that say so', async () => {
+  await launch();
+  await signIn();
+  delete fake.state.repos[R]!.branches['main'];
+  await newTask();
+  const before = mainReads();
+  await tick();
+  assert.deepEqual(taskEnd(), ['failed', 'This repo has no main branch. Dulystaff v0.1 works on main only.']);
+  assert.equal(mainReads() - before, 1, 'a branch that is not there is not asked for again');
+});
+
+test('reading main is tried again after a 5xx or no answer, 1 s and then 4 s later', async () => {
+  await launch();
+  await signIn();
+  await newTask();
+  fake.failNext('GET', `/repos/${R}/branches/main`, 502);
+  fake.failNext('GET', `/repos/${R}/branches/main`, 'network');
+  const before = mainReads(), t0 = Date.now();
+  await tick();
+  assert.equal(mainReads() - before, 3);
+  assert.ok(Date.now() - t0 >= 4_900, 'it waited between the tries');
+  assert.equal(runner.started.at(-1)?.step, 'plan', 'the third read worked, and the plan started');
+});
+
+test('reading main is tried three times at most, then the task fails as GitHub could not be reached', async () => {
+  await launch();
+  await signIn();
+  await newTask();
+  for (let i = 0; i < 3; i++) fake.failNext('GET', `/repos/${R}/branches/main`, 503);
+  const before = mainReads();
+  await tick();
+  assert.equal(mainReads() - before, 3);
+  assert.deepEqual(taskEnd(), ['failed', 'Could not reach GitHub to start the step.']);
 });

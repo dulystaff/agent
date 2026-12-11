@@ -2399,7 +2399,7 @@ git commit -m "Site API on the unix socket: Access on every request, sessions, o
 
 **Interfaces:**
 - Consumes: every module above.
-- Produces: `start(configFile: string, o?: { runner?: RunnerPort & { attach(e: RunnerEvents): void; close?(): Promise<void> }; publisher?: BranchPublisher; clock?: Clock; fetch?: typeof fetch; every?: (ms: number, fn: () => Promise<void>) => () => void; exit?: (code: number) => void }): Promise<{ server: http.Server; stop(): Promise<void> }>`. `fetch`, `every` and `exit` are for tests: no network, timers fired by hand, and the exit a closed database makes. Without a runner it uses a null runner that starts nothing and raises the notice "The runner is not connected." The launchd job runs `node packages/control-plane/src/main.ts <stateDir>/config.json`.
+- Produces: `start(configFile: string, o?: { runner?: RunnerPort & { attach(e: RunnerEvents): void; close?(): Promise<void> }; publisher?: BranchPublisher; clock?: Clock; fetch?: typeof fetch; every?: (ms: number, fn: () => Promise<void>) => () => void; exit?: (code: number) => void; signal?: AbortSignal }): Promise<{ server: http.Server; stop(): Promise<void> }>`. `fetch`, `every` and `exit` are for tests: no network, timers fired by hand, and the exit a closed database makes. `signal` is the process's SIGTERM and SIGINT, set before the start's first await: aborted, it stops and exits with code 0. Without a runner it uses a null runner that starts nothing and raises the notice "The runner is not connected." The launchd job runs `node packages/control-plane/src/main.ts <stateDir>/config.json`.
 
 - [ ] **Step 1: Write the failing tests**
 

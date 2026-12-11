@@ -68,6 +68,7 @@ export interface GitHub {
   pollAllowed(): boolean;
   tokenEnds(): { owner: string; at: Iso | null }[];
   secrets(): string[]; // for the log's redaction
+  rearm(): void; // after Resume: a token still known revoked calls onRevoked again at its next use, so the agent pauses again
 }
 export interface GitHubDeps {
   config: Config; clock: Clock; guard: Guard; log: Log;
@@ -409,5 +410,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   const tokenEnds = () => [...ottos.values()].map((t) => ({ owner: t.owner, at: t.end }));
   const secrets = () => [...[...ottos.values()].map((t) => t.token), ...[...installTokens.values()].map((t) => t.token), lastJwt].filter((s) => s !== '');
 
-  return { request, graphql, installations, repos, pollAllowed, tokenEnds, secrets };
+  const rearm = () => { for (const t of ottos.values()) if (t.revoked) t.notified = false; };
+
+  return { request, graphql, installations, repos, pollAllowed, tokenEnds, secrets, rearm };
 }
