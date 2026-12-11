@@ -175,6 +175,21 @@ test('a record that breaks while paused is found at Resume: it pauses for it, ra
   assert.equal(c.state().paused, false);
 });
 
+test('a chain found broken at Resume after a copy pause outranks it: the chain\'s words, its notice and one new rule receipt', async () => {
+  await c.pause('ledger_broken', 2, 'copy');
+  assert.equal(c.state().ledgerBroken, 'copy');
+  const n = entries();
+  db.exec('DROP TRIGGER receipts_no_update');
+  db.prepare("UPDATE receipts SET body = replace(body, 'Paused', 'Stopped') WHERE seq = 1").run(); // the copy pause's own receipt
+  await assert.rejects(c.resume(), refused);
+  assert.deepEqual([c.state().ledgerBroken, c.state().pauseReason, entries()], ['chain', 'ledger_broken', n + 1]);
+  assert.deepEqual([lastBody().what, lastBody().whoDecided, lastBody().undo], ['Paused: the record on this machine does not verify, so Otto starts no new work',
+    'A rule: the record on this machine does not verify from entry 1', 'Repair the record, then restart the control plane']);
+  assert.deepEqual(notices.open().map((x) => [x.kind, x.text]), [['ledger_broken', 'The record on this machine no longer verifies, from entry 1.']]);
+  await assert.rejects(c.resume(), refused, 'still the chain\'s words');
+  assert.equal(entries(), n + 1, 'and no second receipt');
+});
+
 test('a pause for a broken record keeps Resume refused, whatever the rows say', async () => {
   await c.pause('ledger_broken', 3, 'chain');
   assert.deepEqual(ledger.verify(), { ok: true });

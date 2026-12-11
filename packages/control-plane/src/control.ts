@@ -24,11 +24,13 @@ export interface Control extends Guard {
   pause(by: 'owner' | 'token_revoked'): Promise<void>;
   pause(by: 'repo_lost', repo: string, why: RepoLost): Promise<void>; // the poller's: its notice names the repo too
   // from: the entry where the record broke; cause: what broke, which picks the words. Raises the ledger_broken notice too, and from then
-  // on Resume is refused in this process, whatever the rows say later: only a restart clears it. The first break in a process is the one told.
+  // on Resume is refused in this process, whatever the rows say later: only a restart clears it. The first break in a process is the one told,
+  // except that a broken chain outranks a copy that disagrees.
   pause(by: 'ledger_broken', from: number, cause: Broken): Promise<void>;
   lockDown(): Promise<void>;
   resume(): Promise<void>; // a tap, no Face ID. It first checks the entries written since the last check, and a break there pauses for it
-  // The whole chain, at start and daily; a break pauses for it. Broken in this process, by the chain or the copy, it answers so unchecked.
+  // The whole chain, at start and daily; a break pauses for it. A chain broken in this process answers so unchecked; after a copy pause the
+  // chain is still checked, as a break outranks the copy, and a good one still answers broken.
   checkRecord(): Promise<{ ok: true } | { ok: false; seq: number }>;
   recordBroken(): boolean; // a pause for a broken record happened in this process
   openRelease(): number; // the Face ID card that ends Lock down
@@ -117,9 +119,12 @@ export function createControl(deps: ControlDeps): Control {
   // is a new fact, so it sets the reason and writes its receipt.
   type Lost = { repo: string; why: RepoLost };
   const hold = (by: Reason, from?: { seq: number; cause: Broken }, lost?: Lost) => tx(db, () => {
+    // A broken chain outranks a copy that disagrees: a new fact, with its own words and receipt. A copy after a broken chain is a repeat.
+    const worse = broken?.cause === 'copy' && from?.cause === 'chain';
+    if (worse) { broken = null; notices.clear('ledger_broken', 'chain'); }
     // One notice, key 'chain', whatever broke: the ledger copy raises the chain's words under it too, which does nothing while it is open.
     if (by === 'ledger_broken') { broken ??= from!; notices.raise('ledger_broken', 'chain', BROKEN[broken.cause].notice(broken.seq)); }
-    if (level() > 0 && RANK[by] <= RANK[getState<Reason>(db, 'pause_reason') ?? 'owner']) return;
+    if (level() > 0 && !worse && RANK[by] <= RANK[getState<Reason>(db, 'pause_reason') ?? 'owner']) return;
     if (level() === 0) { tick(); setState(db, 'paused', true); } // tick counts the time up to now, before the clock stops
     setState(db, 'pause_reason', by);
     if (by === 'owner') receipt(`Paused: ${deps.agentName} starts no new work`, 'Resume with a tap');
@@ -167,10 +172,12 @@ export function createControl(deps: ControlDeps): Control {
     },
     async resume() {
       if (level() === 1) { // only the entries since the last check: the whole chain is checked at start and daily
+        if (broken?.cause !== 'chain') { // after a copy pause too: a broken chain outranks it
+          const v = ledger.verifyAfter(mark);
+          if (!v.ok) { await pauseForRecord(v.seq); throw new RefusedError(RESUME_REFUSED(deps.agentName, 'chain')); }
+          mark = v.mark;
+        }
         if (broken !== null) throw new RefusedError(RESUME_REFUSED(deps.agentName, broken.cause));
-        const v = ledger.verifyAfter(mark);
-        if (!v.ok) { await pauseForRecord(v.seq); throw new RefusedError(RESUME_REFUSED(deps.agentName, 'chain')); }
-        mark = v.mark;
       }
       tx(db, () => {
         if (level() === 2) throw new LockedError('locked down: release it with Face ID first');
@@ -207,15 +214,18 @@ export function createControl(deps: ControlDeps): Control {
       };
     },
     async checkRecord() {
-      if (broken !== null) { // broken in this process: a repair in place does not count until a restart
-        notices.raise('ledger_broken', 'chain', BROKEN[broken.cause].notice(broken.seq));
-        return { ok: false, seq: broken.seq };
-      }
-      const v = ledger.verifyAfter(null);
+      const held = () => { // broken in this process: a repair in place does not count until a restart
+        notices.raise('ledger_broken', 'chain', BROKEN[broken!.cause].notice(broken!.seq));
+        return { ok: false as const, seq: broken!.seq };
+      };
+      if (broken?.cause === 'chain') return held();
+      const v = ledger.verifyAfter(null); // after a copy pause too: a broken chain outranks it
+      if (!v.ok) { await pauseForRecord(v.seq); return { ok: false, seq: v.seq }; }
+      mark = v.mark;
+      if (broken !== null) return held(); // the copy: held, so the copy's check cannot close its notice
       // A notice left open from before a restart is no longer true: if the copy still disagrees, its check opens one in the copy's words.
-      if (v.ok) { mark = v.mark; notices.clear('ledger_broken', 'chain'); return { ok: true }; }
-      await pauseForRecord(v.seq);
-      return { ok: false, seq: v.seq };
+      notices.clear('ledger_broken', 'chain');
+      return { ok: true };
     },
     recordBroken: () => broken !== null,
     publishState, tick, activeNow,

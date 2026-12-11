@@ -292,13 +292,14 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
 
     // 4. The heartbeat and the ledger copy run whatever the state; the check reads the copy at start and once a day (wall clock). An entry
     // of the copy that differs from the record, or one the record lacks (seq above 0), pauses as a broken record does (design: "The hash
-    // chain"), in the copy's own words when the record itself verifies. What the copy's history shows (a merge, a ref that could stand in
-    // for main, a commit that took lines out) raises its notice only, until Face ID can accept a copy as it is.
+    // chain"), in the copy's own words: the chain's own check (control.checkRecord) pauses for the chain, which outranks the copy. What the
+    // copy's history shows (a merge, a ref that could stand in for main, a commit that took lines out) raises its notice only, until Face ID
+    // can accept a copy as it is.
     const checkCopy = async (local: Awaited<ReturnType<Control['checkRecord']>>) => {
       try {
         const r = await copy.check(local);
         notices.clear('ledger_check_failed', 'copy');
-        if (!r.ok && r.seq > 0) await control.pause('ledger_broken', r.seq, local.ok ? 'copy' : 'chain');
+        if (!r.ok && r.seq > 0) await control.pause('ledger_broken', r.seq, 'copy');
       } catch (e) { // cannot tell: never counted as fine
         if (dead()) throw e;
         log.warn('main: the ledger copy could not be checked', { error: e });
