@@ -108,7 +108,7 @@ paths:
 - **Running:** a list of sessions. Otto's running steps come first, one row each: the agent, the task, its branch, minutes so far and plan share so far (the runner's estimate), with Stop. Then come your own Claude Code sessions that are running now ([how](#your-own-sessions-on-the-record)), one row each: the device, the repo or folder, when it started, its last activity, whether it is working, waiting for you or quiet, and its subagents. Your own sessions have no Stop: Dulystaff shows them and does not run them.
 - **Done today:** today's receipts, newest first. Each has Undo when a revert can undo it.
 
-In the plan, New task folds into Today, and `/new` opens Today.
+New task is no longer a place of its own: it folds into Today, and `/new` opens Today.
 
 **Ledger:** every receipt, newest first, with Undo where a revert can undo it.
 
