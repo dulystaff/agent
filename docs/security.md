@@ -12,17 +12,17 @@
 - **Fail closed.** The policy hook is set to block on failure or timeout (Claude Code's `"onFailure": "block"`). That does not cover output Claude Code reads as plain text, such as an answer cut off before its last brace, which with exit code 0 lets the call through. So the hook denies only with exit code 2, and exits 0 only after it has checked its own answer: exactly one line of valid JSON, the allow it meant. Anything else ends in exit code 2 ([how](design.md#the-runner-protocol)). An action the policy does not know waits for you.
 - **A hash-chained ledger,** copied off the machine, so a changed entry shows up against the copy. When the copy shows an edit, the control plane raises a notice and stops pushing; you can accept an intended edit with Face ID ([how](design.md#data)).
 - **The front door.** The site is reached through Cloudflare Access, then a passkey sign-in, then Face ID for each approval ([how](design.md#the-front-door), [risks](#the-front-door)).
-- **Kill paths.** Pause and Lock down on the site; on GitHub, revoking Otto's credential (its token or collaborator access on path B, the App's install on path A), which cuts it off in one place and works when the site is down; turning off the site in Cloudflare; shutting down the machine. What each one does is in the [design](design.md#the-front-door). Setup lists where to revoke each credential by hand.
+- **Kill paths.** Pause and Lock down on the site; on GitHub, revoking Otto's credential (its token or collaborator access on path B, the App's install on path A), which cuts it off in one place and works when the site is down; turning off the site in Cloudflare; shutting down the machine. What each one does is in the [design](design.md#the-front-door). [Setup](setup.md#remove-or-revoke) lists where to revoke each credential by hand.
 - **No personal data in this repo.** Your Charter lives in your own private repo.
 
 ## What the sandbox spikes found
 
 Spikes S2 and S3 test the sandbox and the policy hook on a virtual machine ([roadmap](../ROADMAP.md#prove-it-first)). Neither has passed yet, and a next version of each is planned. This is what the runs showed so far:
 
-- A shell job started with `claude --bg --exec` runs outside the sandbox. The runner never uses one.
+- A shell job started with `claude --bg --exec` runs outside the sandbox ([so the runner never starts one](design.md#the-runner-protocol)).
 - A `!` command in a background session runs inside the sandbox.
 - Inside the sandbox, the request to the Keychain was refused, the token files in the home folder were refused, and no debugger attached.
-- Files of another user that macOS leaves readable stay readable inside the sandbox unless the setup closes them ([the installer closes the administrator's home](#boundaries)).
+- Files of another user that macOS leaves readable stay readable inside the sandbox ([what the installer does about it](#boundaries)).
 - A repo's own `apiKeyHelper` setting runs its command when a session starts, even when the managed login policy then refuses the session. This is open. The design has to stop it before a session starts in a repo the agent did not write, and it is decided with the runner.
 - The policy hook's check for a command that starts Claude Code must not match the word in a commit message.
 - In S3's last run the policy hook saw every tool call in the session types the run could judge, and every way the hook can fail blocked the call. No flag, environment variable, user settings file or other config folder turned the hook off or took a command out of the sandbox.
