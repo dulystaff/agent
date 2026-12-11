@@ -140,9 +140,9 @@ export function createSiteServer(d: SiteDeps): http.Server {
       if (e instanceof HttpError) return refuse(res, e.status, e.code, e.message);
       if (e instanceof GuardRefused && d.control.state().lockedDown) return refuse(res, STATUS.lockedDown, 'locked_down', LOCKED); // a read that needs GitHub
       d.log.error('site api: a request failed', { route: route ?? 'site', error: e }); // the log redacts
-      // The contract has no error code for these: the site shows its own words for a 5xx.
-      if (e instanceof GitHubError) json(res, 502, { message: GITHUB_FAILED });
-      else json(res, 500, { message: FAILED });
+      // Always 500: the site reads 502, 503, 504 and 520 to 530 as Cloudflare saying the machine is down. The contract has no error code for
+      // a 500, so it carries only its fixed words.
+      json(res, 500, { message: e instanceof GitHubError ? GITHUB_FAILED : FAILED });
     } finally {
       if (changes && res.statusCode >= 200 && res.statusCode < 300) dropEnded(); // a refused change ended no session
     }

@@ -752,12 +752,15 @@ test('an unexpected error is a 500 with a fixed message, and the log has it reda
   assert.ok(!logged.includes(token));
 });
 
-test('a GitHub failure that reaches a route is a 502 with fixed words, logged redacted', async () => {
+// What the site's api.ts reads as down: what Cloudflare answers when the tunnel or the machine does not.
+const SITE_DOWN = (status: number) => status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 530);
+
+test('a GitHub failure that reaches a route is a 500 with fixed words, logged redacted', async () => {
   const done = mergeReceipt(9);
   const token = fake.ottoToken('alex');
   fake.failNext('GET', `/repos/${R}`, 500, { message: `It broke near ${token}` }); // Undo reads main first
   const r = await call('POST', `/api/receipts/${done}/undo`, { session: cookie });
-  assert.deepEqual([r.status, r.json], [502, { message: 'GitHub did not answer. Try again.' }]);
+  assert.deepEqual([r.status, r.json], [500, { message: 'GitHub did not answer. Try again.' }]);
   const logged = readFileSync(logFile, 'utf8');
   assert.match(logged, /It broke near \[redacted\]/);
   assert.ok(!logged.includes(token));
@@ -774,7 +777,28 @@ test('no response, event or log line holds a token, a key, the Access token or t
     ...lines(config.charterRepo.deployKeyFile), accessToken, cookie.slice(cookie.indexOf('=') + 1)];
   assert.ok(gh.secrets().length >= 4, 'both Otto tokens, an installation token and the App\'s JWT');
   responses.length = 0; // the sign-in before the test set this cookie
+  const streamed = await exerciseEveryRoute();
+  const out = responses.join('\n'); const events = `${published.join('\n')}\n${streamed}`; const logged = readFileSync(logFile, 'utf8');
+  assert.match(logged, /\[redacted\]/, 'the log was given secrets, and hid them');
+  assert.ok(streamed.includes('event: '), 'the stream carried events');
+  for (const c of canaries) {
+    assert.ok(!out.includes(c), `a response holds ${c.slice(0, 6)}`);
+    assert.ok(!events.includes(c), `an event holds ${c.slice(0, 6)}`);
+    assert.ok(!logged.includes(c), `the log holds ${c.slice(0, 6)}`);
+  }
+});
 
+test('no route answers a status the site reads as down, even when GitHub or the machine fails', async () => {
+  responses.length = 0;
+  await exerciseEveryRoute();
+  const statuses = responses.map((r) => (JSON.parse(r) as { status: number }).status);
+  assert.ok(statuses.includes(500), 'the failures were exercised');
+  assert.deepEqual(statuses.filter(SITE_DOWN), []);
+});
+
+// Calls every contract route at least once, with a failed GitHub read on the task page and on Undo, and a route that throws. Returns
+// what the event stream carried until Lock down ended it.
+async function exerciseEveryRoute(): Promise<string> {
   const hit = new Set<string>();
   const go = (route: Route, path: string, o: CallOptions = { session: cookie }) => { hit.add(route); return call(route.slice(0, route.indexOf(' ')), path, o); };
   const stream = await openStream(cookie); hit.add('GET /api/events');
@@ -792,6 +816,7 @@ test('no response, event or log line holds a token, a key, the Access token or t
   const allow = faceIdCard('PeekFile');
   const challenge = await go('POST /api/decisions/{id}/challenge', `/api/decisions/${allow}/challenge`);
   await go('POST /api/decisions/{id}/approve', `/api/decisions/${allow}/approve`, { session: cookie, body: { response: auth.sign(challenge.json) } });
+  fake.failNext('GET', `/repos/${R}`, 500, { message: `It broke near ${fake.ottoToken('alex')}` }); // Undo's read of main fails: a GitHubError reaches the route
   await go('POST /api/receipts/{seq}/undo', `/api/receipts/${mergeReceipt(9)}/undo`);
   await go('POST /api/pause', '/api/pause');
   await go('POST /api/resume', '/api/resume');
@@ -810,13 +835,5 @@ test('no response, event or log line holds a token, a key, the Access token or t
   await go('POST /api/release', '/api/release', { session: after });
   await go('DELETE /api/session', '/api/session', { session: after });
   assert.deepEqual([...hit].sort(), [...ROUTES].sort(), 'every route was called');
-
-  const out = responses.join('\n'); const events = `${published.join('\n')}\n${stream.text()}`; const logged = readFileSync(logFile, 'utf8');
-  assert.match(logged, /\[redacted\]/, 'the log was given secrets, and hid them');
-  assert.ok(stream.text().includes('event: '), 'the stream carried events');
-  for (const c of canaries) {
-    assert.ok(!out.includes(c), `a response holds ${c.slice(0, 6)}`);
-    assert.ok(!events.includes(c), `an event holds ${c.slice(0, 6)}`);
-    assert.ok(!logged.includes(c), `the log holds ${c.slice(0, 6)}`);
-  }
-});
+  return stream.text();
+}
