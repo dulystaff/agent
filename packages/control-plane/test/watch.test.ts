@@ -314,6 +314,18 @@ test('Undo and a tick at the same time make one revert PR', async () => {
   assert.deepEqual([revertCalls(), revertTasks().length, s.id], [[9], 1, revertTasks()[0]!['id']]);
 });
 
+test('Undo winning the race with a tick still records the head of main the revert was opened at', async () => {
+  await merged(9); mainFails();
+  const [s] = await Promise.all([watch.undo(settledSeq(9)), watch.tick()]);
+  assert.deepEqual([revertCalls(), revertTasks().length, s.id, repoRow()['revert_head']], [[9], 1, revertTasks()[0]!['id'], mainSha()]);
+});
+
+test('openRevert of a revert\'s own merge opens nothing', async () => {
+  await merged(9); mainFails(); await watch.tick(); await revertMergesClean(); await watch.tick();
+  assert.equal(await watch.openRevert(Number(mergesRows().at(-1)!['id']), 'a caller that did not check'), null);
+  assert.deepEqual([revertCalls(), revertTasks().length], [[9], 1]);
+});
+
 test('Undo of a revert\'s own merge is refused, and the site offers none: a new task brings the change back', async () => {
   await merged(9); mainFails(); await watch.tick(); await revertMergesClean(); await watch.tick();
   const rev = mergesRows().at(-1)!; assert.equal(rev['is_revert'], 1);
@@ -419,9 +431,23 @@ test('the resume card names the merges it exempts, and a merge written after it 
   await merged(9); fake.revertConflicts = true; mainFails(); await watch.tick();
   const [card] = cardsOf('resume_merges');
   assert.deepEqual(card!.evidence.map((e) => [e.name, e.result]), [['PR #9', 'fail']]);
+  assert.match(card!.why, /the watch reverts nothing there until main passes/);
   writtenWhileStopped(12);
   approveFaceId(decisions, card!.id);
   assert.deepEqual([mergeOf(9)!['green'], mergeOf(12)!['green'], mergeOf(12)!['watch_done']], [1, 0, 0]);
+});
+
+test('a resume card with main not known red says the watch keeps reverting, and it does', async () => {
+  await merged(9);
+  fake.state.repos[R]!.rules = [{ type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true, required_status_checks: [{ context: 'test' }] } }];
+  await assert.rejects(watch.undo(settledSeq(9)), /Could not open a revert/); // merges stop: revert it by hand
+  fake.state.repos[R]!.rules = []; fake.state.repos[R]!.checkRuns = []; await watch.tick(); // main pending
+  const [card] = cardsOf('resume_merges');
+  assert.match(card!.why, /the watch keeps reverting merges that break main/); assert.doesNotMatch(card!.why, /reverts nothing/);
+  db.prepare('UPDATE repos SET main_red = 1 WHERE full_name = ?').run(R); // a read failed after the card showed: Resume does only what it said
+  approveFaceId(decisions, card!.id);
+  await merged(12); mainFails(); await watch.tick();
+  assert.deepEqual([revertCalls(), repoRow()['main_red']], [[12], 1]);
 });
 
 test('the resume card is opened once across ticks, and a merge written since replaces it', async () => {

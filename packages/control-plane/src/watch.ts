@@ -90,7 +90,7 @@ export function createWatch(deps: WatchDeps): Watch {
   const revertHeadQ = db.prepare('UPDATE repos SET revert_head = ? WHERE full_name = ?');
   const revertedQ = db.prepare('UPDATE merges SET reverted_by = ?, watch_done = 1 WHERE id = ? AND reverted_by IS NULL');
   const endAskingQ = db.prepare('UPDATE repos SET asking_after_revert = 0, clean_merges_since = 0 WHERE full_name = ?');
-  const resumeQ = db.prepare('UPDATE repos SET merges_stopped = NULL, main_red = CASE main_red WHEN 1 THEN 2 ELSE main_red END WHERE full_name = ?');
+  const resumeQ = db.prepare('UPDATE repos SET merges_stopped = NULL, main_red = CASE WHEN ? = 1 AND main_red >= 1 THEN 2 ELSE main_red END WHERE full_name = ?');
   const exemptedQ = db.prepare('UPDATE merges SET green = 1, watch_done = 1 WHERE repo = ? AND id <= ? AND green = 0 AND reverted_by IS NULL');
 
   const acting = () => control.allows('github_write'); // asked again after every await: a Pause stops the watch, not only its writes
@@ -102,18 +102,27 @@ export function createWatch(deps: WatchDeps): Watch {
     return s ? (JSON.parse(ledger.get(s.seq)!.body) as ReceiptBody).undo : '';
   };
   const clearStops = (repo: string) => { for (const k of STOP_NOTICES) notices.clear(k, repo); };
+  // Why the agent does not revert this merge, or null. A revert's own merge: undoing it would bring the reverted change back as a clean
+  // revert, past asking and the watch (security.md, "What it never does" 3). A merge whose receipt says a revert cannot undo it.
+  const refusal = (m: MergeRow): string | null => {
+    if (m.is_revert === 1) return 'This merge is a revert, and Undo does not bring a reverted change back. To bring it back, start a new task.';
+    const undo = undoLine(m);
+    return undo.startsWith('Revert:') ? null : `Undo opens a revert only where the receipt says "Revert: PR #N". This one says "${undo}".`;
+  };
 
   // A revert was needed: the repo asks before each merge again, from zero clean merges.
   function backToAsking(repo: string): void { askQ.run(repo); closeCards('end_return_to_asking', repo); }
   // One Face ID card per repo while its merges are stopped and main is not green: the owner's way to resume them. It is bound to the merges
   // it exempts (every one written down so far), and lists those the watch would still revert. A merge written down later replaces it.
+  // `red`: main failed at the watch's last read with a result, so resuming accepts it as it is. The card says which, and binds it.
   function resumeCard(repo: string): void {
-    const upTo = Number(lastIdQ.get(repo)!['id']);
+    const upTo = Number(lastIdQ.get(repo)!['id']); const red = rowOf(repo)!.main_red >= 1;
     const evidence: EvidenceItem[] = exemptQ.all(repo, upTo).map((r) => ({ name: `PR #${String(r['pr'])}`, result: 'fail',
       detail: `merged since the last green run of ${BASE_BRANCH}: the watch no longer reverts it once you resume` }));
-    const id = decisions.open({ kind: 'resume_merges', taskId: null, head: null, action: { kind: 'resume_merges', repo, upTo }, shows: card(repo, {
-      title: `Resume merges in ${repo}`, undo: `Merges in ${repo} stop again at the next revert that cannot run, land or help`,
-      why: `A revert in ${repo} could not run, land or help, and ${BASE_BRANCH} has not passed since. Resuming accepts ${BASE_BRANCH} as it is: until it passes, the watch reverts nothing there.` }, evidence) });
+    const why = red ? `A revert in ${repo} could not run, land or help, and ${BASE_BRANCH} has failed since. Resuming accepts ${BASE_BRANCH} as it is: the watch reverts nothing there until ${BASE_BRANCH} passes.`
+      : `A revert in ${repo} could not run, land or help. Resuming lets merges go on, and the watch keeps reverting merges that break ${BASE_BRANCH}.`;
+    const id = decisions.open({ kind: 'resume_merges', taskId: null, head: null, action: { kind: 'resume_merges', repo, upTo, red }, shows: card(repo, {
+      title: `Resume merges in ${repo}`, undo: `Merges in ${repo} stop again at the next revert that cannot run, land or help`, why }, evidence) });
     closeCards('resume_merges', repo, id);
   }
   // A revert that cannot run, land or help: merges in the repo stop, with a notice that says what to do, and the repo asks again. The
@@ -144,9 +153,11 @@ export function createWatch(deps: WatchDeps): Watch {
     if (m.reverted_by !== null) return null;
     if (m.revert_task !== null && !ended(m.revert_task)) return m.revert_task;
     if (!acting() || deps.charter() === null) return null;
+    if (refusal(m) !== null) { if (m.is_revert === 0) stopMerges(m.repo, 'revert_cannot_help', CANNOT_HELP(m.repo, m.pr)); return null; } // every caller's guard
     if (unknownRevertQ.get(m.repo, m.pr)) { stopMerges(m.repo, 'revert_failed', UNKNOWN(m.repo, m.pr)); return null; }
     // The gate never brings a revert up to date, so where the branch wants that, a revert PR may never merge. The tick's read, or one now.
-    if ((main ?? await gate.main(m.repo)).strict) { if (acting()) stopMerges(m.repo, 'revert_by_hand', BY_HAND(m.repo, m.pr)); return null; }
+    const read = main ?? await gate.main(m.repo);
+    if (read.strict) { if (acting()) stopMerges(m.repo, 'revert_by_hand', BY_HAND(m.repo, m.pr)); return null; }
     if (!acting()) return null;
     const what = `Revert PR #${m.pr}: ${reason}`;
     const r = await effects.perform({ kind: 'revert', repo: m.repo, pr: m.pr }, { taskId: m.task, what, undo: 'Not undone by a revert' });
@@ -160,7 +171,7 @@ export function createWatch(deps: WatchDeps): Watch {
       if (now.revert_task !== null && !ended(now.revert_task)) return now.revert_task; // made by a call before this one
       const t = queue.create({ repo: m.repo, source, mode: 'start', text: what, type: 'revert', pr: pr!, revertsMerge: m.id, head })!;
       revertTaskQ.run(t.id, m.id);
-      if (main) revertHeadQ.run(main.head, m.repo);
+      revertHeadQ.run(read.head, m.repo); // whoever started it: a failure read again at that head opens no new revert
       backToAsking(m.repo);
       return t.id;
     });
@@ -191,7 +202,6 @@ export function createWatch(deps: WatchDeps): Watch {
     if (m.revert_task !== null && !ended(m.revert_task)) return; // its revert has yet to land, or has just landed
     if (m.revert_task !== null) { stopMerges(repo, 'revert_failed', ENDED(repo, m.pr)); return; } // never opened again on its own: you look
     if (main.head === row.revert_head) return; // the failure that opened the last revert, read again before main moved on
-    if (!undoLine(m).startsWith('Revert:')) { stopMerges(repo, 'revert_cannot_help', CANNOT_HELP(repo, m.pr)); return; } // a migration that ran, say
     await revert(m, `a required check failed on ${BASE_BRANCH} at ${short(main.head)}`, 'watch', main);
   }
 
@@ -251,12 +261,12 @@ export function createWatch(deps: WatchDeps): Watch {
     decisions.markUsed(a.id);
   });
   // Resuming merges, with Face ID (loosening): you accept main as it is. The merges the card names are not the watch's to revert any more
-  // (Undo still can), and none counts as a clean merge; a merge written down after the card stays watched. With main red at the last read,
+  // (Undo still can), and none counts as a clean merge; a merge written down after the card stays watched. When the card says main is red,
   // a failing main then reverts nothing until it passes once, so a merge made meanwhile is not blamed for a failure that was there.
   decisions.on('resume_merges', (d, a) => {
     const act = JSON.parse(d.action) as Json; const repo = String(act['repo']);
     if (rowOf(repo)?.merges_stopped == null) throw new BadRequestError(`merges in ${repo} are not stopped`);
-    resumeQ.run(repo); exemptedQ.run(repo, Number(act['upTo']));
+    resumeQ.run(act['red'] === true ? 1 : 0, repo); exemptedQ.run(repo, Number(act['upTo'])); // only what the card said
     clearStops(repo);
     decisions.markUsed(a.id);
   });
@@ -272,11 +282,9 @@ export function createWatch(deps: WatchDeps): Watch {
       const row = ledger.get(seq);
       const m = row?.kind === 'effect' && row.settles !== null ? byReceiptQ.get(row.settles) as unknown as MergeRow | undefined : undefined;
       if (!row || !m) throw new BadRequestError('Undo opens a revert only for a merge the agent made.');
-      // Undoing a revert would bring the reverted change back as a clean revert, past asking and the watch (security.md, "What it never does" 3).
-      if (m.is_revert === 1) throw new BadRequestError('This merge is a revert, and Undo does not bring a reverted change back. To bring it back, start a new task.');
-      const view = ledger.toView(row);
-      if (view.reverted || m.reverted_by !== null) throw new BadRequestError('This merge was reverted already.');
-      if (!view.undoable) throw new BadRequestError(`Undo opens a revert only where the receipt says "Revert: PR #N". This one says "${view.undo}".`);
+      if (ledger.toView(row).reverted || m.reverted_by !== null) throw new BadRequestError('This merge was reverted already.');
+      const no = refusal(m); // the same guard attempt() keeps for every caller; here it gives Undo its words
+      if (no !== null) throw new BadRequestError(no);
       if (!acting()) throw new BadRequestError('The agent is paused or locked down, so Undo opens no revert now. Resume first.');
       const id = await revert(m, 'Undo on the site', 'undo');
       if (id === null) throw new BadRequestError(`Could not open a revert of PR #${m.pr} now. A notice says why when it needs you; otherwise try again later.`);

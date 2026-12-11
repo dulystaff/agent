@@ -310,7 +310,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
       const row = ledger.get(seq)!;
       const b = JSON.parse(row.body) as ReceiptBody & { data: Record<string, unknown> };
       ledger.append({ task: row.task, kind: 'effect', status: out.status, settles: seq,
-        body: { ...b, data: { ...b.data, ...(out.status === 'done' ? { result: out.data } : { error: out.error }) } } });
+        body: { ...b, data: { ...b.data, ...(out.status === 'done' ? { result: out.data } : { error: out.error, ...(out.http ? { http: out.http } : {}) }) } } });
       if (out.status === 'failed' && typeof b.data['decision'] === 'number') cardBack(b.data['decision'], row.task);
     });
     if (out.status === 'done') return { status: 'done', receipt: seq, data: out.data };

@@ -6,7 +6,7 @@
 import type { ChangeKind, EvidenceItem, Sha, Signal } from '@dulystaff/contract';
 import { canonical, sha256hex } from './canonical.ts';
 import type { Charter } from './charter.ts';
-import { BASE_BRANCH, DESIGNER_PENDING_NOTICE_MS, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, UPDATE_BRANCH_WAIT_MS } from './constants.ts';
+import { BASE_BRANCH, DESIGNER_PENDING_NOTICE_MS, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, REVERT_MERGE_REFUSALS_MAX, UPDATE_BRANCH_WAIT_MS } from './constants.ts';
 import type { Control } from './control.ts';
 import { tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
@@ -98,6 +98,10 @@ export function createGate(deps: GateDeps): Gate {
   // The latest update of a task's PR that GitHub took at this head.
   const updatedQ = db.prepare(`SELECT d.at FROM receipts i JOIN receipts d ON d.settles = i.seq AND d.status = 'done' WHERE i.kind = 'effect' AND i.status = 'intended'
     AND i.task = ? AND json_extract(i.body, '$.data.effect.kind') = 'update_branch' AND json_extract(i.body, '$.data.effect.expectedHead') = ? ORDER BY i.seq DESC LIMIT 1`);
+  // A revert task's merges GitHub refused at this head, from the receipts (so a restart keeps the count). A rate limit never counts.
+  const refusalsQ = db.prepare(`SELECT COUNT(*) AS n FROM receipts i JOIN receipts s ON s.settles = i.seq AND s.status = 'failed' WHERE i.kind = 'effect'
+    AND i.status = 'intended' AND i.task = ? AND json_extract(i.body, '$.data.effect.kind') = 'merge' AND json_extract(i.body, '$.data.effect.sha') = ?
+    AND COALESCE(json_extract(s.body, '$.data.http'), 0) <> 429`);
   const insertMerge = db.prepare(`INSERT INTO merges (repo, task, pr, head, merge_commit, merged_at, receipt, is_revert, watch_ends_active_ms)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const countMerge = db.prepare('UPDATE repos SET merges_total = merges_total + 1 WHERE full_name = ?');
@@ -395,7 +399,8 @@ export function createGate(deps: GateDeps): Gate {
     if (r.status === 'done') { await recordDone(r.receipt, c, row); return true; }
     if (r.status === 'failed') { // settled failed: GitHub refused it; settled unknown: it may have merged, and a later tick reads it back
       if ((settledQ.get(r.receipt) as { status?: unknown } | undefined)?.status !== 'failed') return true;
-      if (t.type === 'revert') { await revertFailed(t, 'refused'); return false; } // tried again, it would only ask for Face ID
+      // A revert is tried again once at this head, with no Face ID (main may have moved under it); a second refusal ends it.
+      if (t.type === 'revert') { if (Number(refusalsQ.get(t.id, head)!['n']) >= REVERT_MERGE_REFUSALS_MAX) await revertFailed(t, 'refused'); return false; }
       refused.add(hash); return false;
     }
     if (r.status === 'refused') await stop(t, 'The policy refused the merge. Its receipt says why.');
