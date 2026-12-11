@@ -5,6 +5,8 @@ import { email, sshUrl } from './example.ts';
 import { tempDir } from './tmp.ts';
 
 export const ALEX_EMAIL = email('alex');
+// The second Access application, for POST /api/reported, and the Client ID of the service token on Alex's Mac.
+export const REPORTED_AUD = 'aud-reported'; export const CLIENT_ID = 'f3a1c0de.access';
 
 // A valid config file's content, with every secret file on disk at mode 0600.
 // `write(obj)` saves any object as the config file and returns its path; `without('a.b')` is `valid` minus one field.
@@ -24,6 +26,7 @@ export function configFixture() {
     agentName: 'Otto',
     ownerName: 'Alex',
     access: { teamDomain: 'larch.cloudflareaccess.com', aud: 'aud-123' },
+    reported: { aud: REPORTED_AUD, clientId: CLIENT_ID },
     github: {
       account: 'otto-agent',
       tokens: [

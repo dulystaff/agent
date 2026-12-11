@@ -7,6 +7,8 @@ export interface Config {
   origin: string; rpId: string; // rpId is the origin's host name
   agentName: string; ownerName: string;
   access: { teamDomain: string; aud: string };
+  // The second Access application, for POST /api/reported only, and the Client ID of the service token on your Mac. Null: that path is off.
+  reported: { aud: string; clientId: string } | null;
   github: {
     apiUrl: string;
     account: string; // Otto's login
@@ -78,6 +80,7 @@ export function loadConfig(file: string): Config {
   } catch { if (origin !== '') problems.push('origin must be an https origin with no path, such as https://otto.example.com'); }
   const agentName = top.str('agentName'); const ownerName = top.str('ownerName');
   const access = top.sub('access');
+  const reported = raw['reported'] == null ? null : top.sub('reported'); // optional, but once there it needs both keys
   const gh = top.sub('github');
   const app = gh.sub('app');
   const tokensRaw = gh.m['tokens'];
@@ -99,6 +102,7 @@ export function loadConfig(file: string): Config {
   const config: Config = {
     stateDir, siteSocket, siteDist, origin, rpId, agentName, ownerName,
     access: { teamDomain: access.str('teamDomain'), aud: access.str('aud') },
+    reported: reported && { aud: reported.str('aud'), clientId: reported.str('clientId') },
     github: {
       apiUrl: gh.url('apiUrl', DEFAULT_API_URL), account: gh.str('account'), tokens,
       app: { appId: appId as number, privateKeyFile: app.secret('privateKeyFile') },

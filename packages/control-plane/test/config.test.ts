@@ -48,6 +48,16 @@ test('every missing field is named in one error', () => {
   assert.throws(() => loadConfig(write(both)), (e: Error) => /access\.aud/.test(e.message) && /ownerName/.test(e.message));
 });
 
+test('reported needs both aud and clientId, or neither', () => {
+  assert.deepEqual(loadConfig(write(valid)).reported, { aud: valid.reported.aud, clientId: valid.reported.clientId });
+  assert.equal(loadConfig(write(without('reported'))).reported, null, 'no reported section: the service token is refused everywhere');
+  assert.throws(() => loadConfig(write(without('reported.clientId'))), /reported\.clientId/);
+  assert.throws(() => loadConfig(write(without('reported.aud'))), /reported\.aud/);
+  assert.throws(() => loadConfig(write({ ...valid, reported: {} })), (e: Error) => /reported\.aud/.test(e.message) && /reported\.clientId/.test(e.message));
+  assert.throws(() => loadConfig(write({ ...valid, reported: 'aud-reported' })), /reported is required \(a mapping\)/);
+  assert.throws(() => loadConfig(write({ ...valid, reported: { ...valid.reported, clientId: 7 } })), /reported\.clientId/);
+});
+
 test('a field of the wrong type is named', () => {
   assert.throws(() => loadConfig(write({ ...valid, github: { ...valid.github, app: { ...valid.github.app, appId: 'abc' } } })), /github\.app\.appId/);
   assert.throws(() => loadConfig(write({ ...valid, agentName: 7 })), /agentName/);

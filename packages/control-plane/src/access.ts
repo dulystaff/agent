@@ -3,7 +3,10 @@ import type { Config } from './config.ts';
 import { ACCESS_CERTS_REFETCH_MS, ACCESS_CERTS_TIMEOUT_MS, ACCESS_CLOCK_SKEW_S, ACCESS_KEYS_MAX_AGE_MS } from './constants.ts';
 import type { Clock } from './ports.ts';
 
-export interface Access { check(token: string | undefined): Promise<boolean> }
+export interface Access {
+  check(token: string | undefined): Promise<boolean>; // the owner's token, on every path of the site
+  checkReported(token: string | undefined): Promise<boolean>; // the service token on your Mac, on POST /api/reported only
+}
 
 type Json = Record<string, unknown>;
 // A-Z only: toLowerCase() would fold the Kelvin sign and other letters into a k or an i, so a lookalike address would pass.
@@ -17,7 +20,9 @@ const part = (s: string): Json => {
 // signed RS256 by a key from https://<teamDomain>/cdn-cgi/access/certs, issued by the team, for our audience, unexpired, and for the owner's
 // email. The certs are kept, and fetched again for a key ID they do not hold at most once every ACCESS_CERTS_REFETCH_MS. It needs no
 // GitHub token, so it runs while locked down too. It never throws and never logs: anything wrong is a refusal.
-export function createAccess(deps: { config: Pick<Config, 'access'>; ownerEmail: () => string; fetch?: typeof fetch; clock: Clock }): Access {
+// checkReported makes the same checks for the reported application's audience, then wants the service token's Client ID as common_name.
+// A service token's JWT has no email, so check refuses it everywhere else.
+export function createAccess(deps: { config: Pick<Config, 'access' | 'reported'>; ownerEmail: () => string; fetch?: typeof fetch; clock: Clock }): Access {
   const { teamDomain, aud } = deps.config.access;
   const issuer = `https://${teamDomain}`;
   const get = deps.fetch ?? fetch;
@@ -48,25 +53,41 @@ export function createAccess(deps: { config: Pick<Config, 'access'>; ownerEmail:
     return keys.get(kid);
   }
 
+  // The token's claims when it is signed by the team's certs, issued by the team, for this audience and unexpired; null for anything else.
+  async function claimsFor(token: string | undefined, forAud: string): Promise<Json | null> {
+    try {
+      const [h, p, s, extra] = (token ?? '').split('.');
+      if (h === undefined || p === undefined || s === undefined || extra !== undefined) return null;
+      const header = part(h);
+      if (header['alg'] !== 'RS256' || typeof header['kid'] !== 'string') return null; // RS256 only: never none, never a MAC
+      const key = await keyFor(header['kid']);
+      if (!key || !verify('sha256', Buffer.from(`${h}.${p}`), key, Buffer.from(s, 'base64url'))) return null;
+      const c = part(p);
+      const now = deps.clock.now() / 1000;
+      const auds = Array.isArray(c['aud']) ? c['aud'] : [c['aud']];
+      return c['iss'] === issuer && auds.includes(forAud) && typeof c['exp'] === 'number' && c['exp'] + ACCESS_CLOCK_SKEW_S > now
+        && (c['nbf'] === undefined || (typeof c['nbf'] === 'number' && c['nbf'] - ACCESS_CLOCK_SKEW_S <= now)) ? c : null;
+    } catch {
+      return null;
+    }
+  }
+
   return {
     async check(token) {
+      const c = await claimsFor(token, aud);
+      if (c === null) return false;
       try {
-        const [h, p, s, extra] = (token ?? '').split('.');
-        if (h === undefined || p === undefined || s === undefined || extra !== undefined) return false;
-        const header = part(h);
-        if (header['alg'] !== 'RS256' || typeof header['kid'] !== 'string') return false; // RS256 only: never none, never a MAC
-        const key = await keyFor(header['kid']);
-        if (!key || !verify('sha256', Buffer.from(`${h}.${p}`), key, Buffer.from(s, 'base64url'))) return false;
-        const c = part(p);
-        const now = deps.clock.now() / 1000;
-        const auds = Array.isArray(c['aud']) ? c['aud'] : [c['aud']];
         const owner = asciiLower(deps.ownerEmail());
-        return c['iss'] === issuer && auds.includes(aud) && typeof c['exp'] === 'number' && c['exp'] + ACCESS_CLOCK_SKEW_S > now
-          && (c['nbf'] === undefined || (typeof c['nbf'] === 'number' && c['nbf'] - ACCESS_CLOCK_SKEW_S <= now))
-          && owner !== '' && typeof c['email'] === 'string' && asciiLower(c['email']) === owner;
+        return owner !== '' && typeof c['email'] === 'string' && asciiLower(c['email']) === owner;
       } catch {
-        return false;
+        return false; // the owner's email could not be read
       }
+    },
+    async checkReported(token) {
+      const reported = deps.config.reported;
+      if (reported === null) return false;
+      const c = await claimsFor(token, reported.aud);
+      return c !== null && c['common_name'] === reported.clientId; // exact: no case folding
     },
   };
 }
