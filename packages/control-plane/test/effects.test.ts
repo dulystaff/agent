@@ -273,6 +273,16 @@ test('a check run goes out with the App, and every other effect with Otto\'s tok
   assert.equal(fake.state.repos[LEDGER]!.issues[3]!.state, 'closed');
 });
 
+test('a revert\'s receipt records the head GitHub made the revert with', async () => {
+  fake.state.repos[R]!.pulls[9]!.merged = true; ourMerge(9);
+  const r = await fx.perform({ kind: 'revert', repo: R, pr: 9 }, ctx(tasks.pr, { what: 'Revert PR #9' }));
+  assert.equal(r.status, 'done');
+  const made = fake.state.repos[R]!.pulls[(r as { data: { number: number } }).data.number]!;
+  assert.equal((r as { data: { sha?: string } }).data.sha, made.head);
+  const done = JSON.parse(settling(receiptOf(r))!.body) as { data: { result?: { sha?: string } } };
+  assert.equal(done.data.result?.sha, made.head, 'in the done receipt, for the revert task to be bound to');
+});
+
 test('a merge writes its own commit title and message, and titles are neutralized, so no model text closes an issue', async () => {
   fake.state.repos[R]!.pulls[9]!.title = 'Fixes #3, thanks @bob'; // what GitHub would put in the squash commit
   const m = await fx.perform(merge(), mergeCtx());

@@ -1,4 +1,4 @@
-import type { Agent, AgentState, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
+import type { Agent, AgentState, ChangeKind, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
   TaskSummary, TaskType } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
@@ -16,7 +16,8 @@ import { matches, pathTooLong } from './repo-file.ts';
 import { cutBytes, parseReport, type ChangeReport, type DirectionsReport, type PlanReport, type Question, type Report } from './reports.ts';
 
 export interface QueueSettings { maxSessions: number; attempts: number; ciReruns: number; weeklyShare: number; budget(step: StepName): { maxPlanShare: number; maxMinutes: number } }
-export interface NewTask { repo: string; source: TaskSource; mode: TaskMode; text: string; type?: TaskType; issue?: number; issueAuthor?: number; requestId?: string; pr?: number; revertsMerge?: number }
+export interface NewTask { repo: string; source: TaskSource; mode: TaskMode; text: string; type?: TaskType; issue?: number; issueAuthor?: number; requestId?: string; pr?: number; revertsMerge?: number;
+  head?: Sha } // a revert's head: the one GitHub made it with, from the revert's receipt. The gate merges a revert only at that head.
 export interface QueueDeps {
   db: Db; bus: Bus; ledger: Ledger; decisions: Decisions; control: Control; notices: Notices; effects: Effects; runner: RunnerPort; publisher: BranchPublisher;
   settings: () => QueueSettings; clock: Clock; ownerName: string;
@@ -32,6 +33,9 @@ export interface Queue {
   toMerging(taskId: number): void;
   ciFailed(taskId: number, head: Sha, failing: string[]): void;
   headMoved(taskId: number, head: Sha): void;
+  fail(taskId: number, reason: string): Promise<void>; // a fixed reason: the gate's, never text from outside
+  merged(taskId: number, what: string): void; // the gate merged the task's PR: done, its cards close and its worktree goes after the commit
+  setKind(taskId: number, kind: ChangeKind): void; // the kind of change, from the classification of the PR's diff
   summary(id: number): TaskSummary;
   steps(id: number): StepView[];
   progress(id: number): ProgressLine[];
@@ -105,8 +109,8 @@ export function createQueue(deps: QueueDeps): Queue {
   const stepsOfTask = db.prepare('SELECT * FROM steps WHERE task = ? ORDER BY id');
   const byRequest = db.prepare('SELECT * FROM tasks WHERE request_id = ?');
   const openOnIssue = db.prepare("SELECT 1 FROM tasks WHERE repo = ? AND issue = ? AND state NOT IN ('done', 'stopped', 'failed')");
-  const insertTask = db.prepare(`INSERT INTO tasks (repo, issue, type, source, mode, text, request_id, issue_author, title, state, pr, reverts_merge, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const insertTask = db.prepare(`INSERT INTO tasks (repo, issue, type, source, mode, text, request_id, issue_author, title, state, pr, reverts_merge, head, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const insertStep = db.prepare("INSERT INTO steps (task, step, state, from_commit, head, result) VALUES (?, ?, 'queued', ?, ?, ?)");
   const queued = db.prepare("SELECT * FROM steps WHERE state = 'queued' ORDER BY id");
   const runningAll = db.prepare("SELECT * FROM steps WHERE state = 'running' ORDER BY id");
@@ -168,7 +172,7 @@ export function createQueue(deps: QueueDeps): Queue {
 
   // Marks the task ended, its live steps stopped (so a late end from the runner is dropped), and closes its cards, approved ones included.
   // Returns the steps that were running, for the runner.
-  function endTask(id: number, state: 'stopped' | 'failed', reason: string | null, what: string, owner: boolean): number[] {
+  function endTask(id: number, state: 'done' | 'stopped' | 'failed', reason: string | null, what: string, owner: boolean): number[] {
     const running = stepsOf(id).filter((s) => s.state === 'running').map((s) => s.id);
     for (const r of db.prepare("UPDATE steps SET state = 'stopped', ended_at = ? WHERE task = ? AND state IN ('queued', 'running') RETURNING id").all(iso(), id)) {
       publishStep(Number(r['id'])); pausesAtStart.delete(Number(r['id']));
@@ -643,7 +647,7 @@ export function createQueue(deps: QueueDeps): Queue {
         const title = cut((n.text.split('\n')[0] ?? '').trim(), TASK_TITLE_MAX) || `A task in ${n.repo}`;
         const at = iso();
         const id = Number(insertTask.run(n.repo, n.issue ?? null, type, n.source, n.mode, n.text, n.requestId ?? null, n.issueAuthor ?? null, title,
-          type === 'revert' ? 'merging' : 'planning', n.pr ?? null, n.revertsMerge ?? null, at, at).lastInsertRowid);
+          type === 'revert' ? 'merging' : 'planning', n.pr ?? null, n.revertsMerge ?? null, type === 'revert' && isSha(n.head) ? n.head : null, at, at).lastInsertRowid);
         publishTask(id);
         entry(id, `Started a task: ${title}`, n.source === 'site' ? { owner: `${deps.ownerName}, by tap` } : n.source === 'label' ? { owner: `${deps.ownerName}, by a label on issue #${n.issue}` }
           : n.source === 'undo' ? { owner: `${deps.ownerName}, by Undo` } : { rule: 'A rule: the watch after a merge' });
@@ -695,12 +699,22 @@ export function createQueue(deps: QueueDeps): Queue {
       if (!isSha(head)) return;
       tx(db, () => {
         const t = taskRow(taskId);
-        if (!t || t.type === 'revert' || t.state !== 'merging' || t.head === head) return;
+        if (!t || t.type === 'revert' || t.state !== 'merging' || t.head === head) return; // a revert stays bound to the head GitHub made it with
         setTask(taskId, { head, state: 'working' });
         entry(taskId, `The PR's head moved to ${head.slice(0, 7)}: its checks run again, and approvals for the old head no longer count`);
         queueStep(t, 'code_checks', head, [], head); // the evidence is bound to the head
       });
     },
+    async fail(id, reason) { const t = taskRow(id); if (t) await fail(t, reason); },
+    merged(id, what) {
+      tx(db, () => {
+        const t = taskRow(id);
+        if (!t || FINAL.has(t.state)) return;
+        const running = endTask(id, 'done', null, what, false);
+        afterCommit(db, () => { letGo(id, running).catch(() => {}); }); // a cleanup that fails leaves only a worktree
+      });
+    },
+    setKind(id, kind) { tx(db, () => { const t = taskRow(id); if (t && t.kind !== kind) setTask(id, { kind }); }); },
     summary: (id) => summaryOf(found(id)),
     steps: (id) => stepsOf(found(id).id).map(viewOf),
     progress: (id) => [...(lines.get(found(id).id) ?? [])],

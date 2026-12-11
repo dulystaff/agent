@@ -38,6 +38,7 @@ export const CHANGES_CODE: ReadonlySet<Effect['kind']> = new Set<Effect['kind']>
 // which git refuses. So no .., no empty name, no @{, no refspec and no letter outside ASCII.
 const agentBranch = (b: unknown): b is string => typeof b === 'string' && /^agent\/[\w-]+(?:[./][\w-]+)*$/.test(b) && !/\.lock(?:\/|$)/.test(b);
 const FIX = 'fix the failing signal; the gate looks again';
+export const IRREVERSIBLE_ASKS = 'a PR that touches the irreversible set asks'; // the gate shows the files in its place
 const unknown = (): PolicyAnswer => ({ level: 'ask', rule: 'The policy does not know this action', nearest: null });
 const done = (rule: string): PolicyAnswer => ({ level: 'do', rule, nearest: null });
 const never = (rule: string, nearest: string): PolicyAnswer => ({ level: 'never', rule, nearest });
@@ -54,7 +55,7 @@ function mergeLevel(m: MergeRules, repoMode: Level, firstMerge: Level): { level:
     add(m.askingAfterRevert !== false, 'ask', 'after a revert, merges in this repo ask');
     add(m.testsWeakened !== false, 'ask', 'a PR that deletes, empties or skips a test asks');
   }
-  add(m.irreversible.length > 0, 'ask', `a PR that touches the irreversible set asks: ${m.irreversible.join(', ')}`);
+  add(m.irreversible.length > 0, 'ask', `${IRREVERSIBLE_ASKS}: ${m.irreversible.join(', ')}`);
   return { level: rows.reduce<Level>((l, [r]) => stricter(l, r), 'do'), why: rows.map(([, w]) => w) };
 }
 // The repo's merge mode: the stricter of the mode passed in and the repo's file in the Charter. A repo with no file there asks.

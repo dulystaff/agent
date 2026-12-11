@@ -94,7 +94,7 @@ const ADDS = new Set<Effect['kind']>(['open_issue', 'comment', 'open_pr', 'rever
 const AT_HEAD = new Set<Effect['kind']>(['push_branch', 'open_pr', 'update_pr']);
 
 // The Charter's no_merge_after: on that weekday, from that minute on, in the Charter's time zone. An error holds.
-function noMergeNow(c: Charter, now: number): boolean {
+export function noMergeNow(c: Charter, now: number): boolean {
   try {
     const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: c.rules.timezone, weekday: 'long', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
       .formatToParts(now).map((x) => [x.type, x.value]));
@@ -117,7 +117,7 @@ const everywhere = (e: unknown) => e instanceof GuardRefused || e instanceof Tok
   || (e instanceof GitHubError && (e.status === 0 || e.status === 429 || (e.status === 403 && /rate limit/i.test(e.message))));
 const transient = (e: unknown) => everywhere(e) || (e instanceof GitHubError && e.status >= 500);
 const FINAL = new Set(['done', 'stopped', 'failed']);
-const REVERT = 'mutation Revert($id: ID!, $title: String!, $body: String!) { revertPullRequest(input: { pullRequestId: $id, title: $title, body: $body }) { revertPullRequest { id number url } } }';
+const REVERT = 'mutation Revert($id: ID!, $title: String!, $body: String!) { revertPullRequest(input: { pullRequestId: $id, title: $title, body: $body }) { revertPullRequest { id number url headRefOid } } }';
 const settling = (): EffectResult => ({ status: 'held', reason: 'settling' });
 
 interface TaskRow { repo: string; issue: number | null; pr: number | null; head: Sha | null; branch: string | null; state: string; type: string; reverts_merge: number | null }
@@ -228,10 +228,11 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
         commit_title: neutralize(`Merge PR #${e.pr}`), commit_message: neutralize(`Merged by the control plane on passing evidence. Receipt ${seq}.`) });
       case 'revert': {
         const pr = await get<{ node_id: string }>(`/repos/${r}/pulls/${e.pr}`, r);
-        const out = await gh.graphql<{ revertPullRequest?: { revertPullRequest?: { id: string; number: number; url: string } | null } | null }>(REVERT,
+        const out = await gh.graphql<{ revertPullRequest?: { revertPullRequest?: { id: string; number: number; url: string; headRefOid?: unknown } | null } | null }>(REVERT,
           { id: pr.node_id, title: neutralize(`Revert PR #${e.pr}`), body: text(ctx.what) }, r);
         const made = out?.revertPullRequest?.revertPullRequest;
-        return pick(made && { number: made.number, html_url: made.url, node_id: made.id });
+        // sha: the head GitHub made the revert with. The revert task is bound to it, so the gate knows a clean revert from a later push.
+        return pick(made && { number: made.number, html_url: made.url, node_id: made.id, sha: made.headRefOid });
       }
       case 'push_branch': return { sha: (await deps.publisher.publish(ctx.taskId as number, e.ref.slice('refs/heads/'.length))).head }; // the policy bound taskId and ref
     }

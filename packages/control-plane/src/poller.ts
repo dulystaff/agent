@@ -1,5 +1,5 @@
 // Polling GitHub as Otto, with its token (no webhooks): the owner's labels start tasks, a new push on a task's PR moves its head, and
-// each repo with a task in merging goes to the merge gate. Everything GitHub sends is data. Each field is checked before use, text is
+// each repo with a task in merging, or with work the gate still owes it, goes to the merge gate. Everything GitHub sends is data. Each field is checked before use, text is
 // cut before it is stored, and no field names a repo, branch or task the control plane did not know already: repos come from the repos
 // table, tasks from the tasks table, and every read checks that GitHub's numeric ID for the repo is still the one the row holds. Each
 // poll of a repo starts by reading the repo itself, so a name another repo took is read no further.
@@ -19,7 +19,7 @@ export interface PollerDeps {
   db: Db; gh: Pick<GitHub, 'request' | 'graphql' | 'repos' | 'pollAllowed' | 'tokenEnds'>; queue: Pick<Queue, 'create' | 'headMoved'>;
   decisions: Pick<Decisions, 'refresh' | 'close'>; guard: Guard; notices: Notices; clock: Clock;
   onRevoked: (owner: string) => Promise<void>; // main pauses with token_revoked
-  gate: { tick(repo: string): Promise<void> };
+  gate: { tick(repo: string): Promise<void>; owes(repo: string): boolean }; // owes: the gate has work in the repo with no task in merging
   label: () => string | null; // the label that starts a task; null: none does
   ownerId: () => number; // the owner's GitHub account ID: only a label added by it counts
 }
@@ -252,7 +252,7 @@ export function createPoller(deps: PollerDeps): Poller {
         }
       }));
     }
-    if (tasks.length === 0) return;
+    if (tasks.length === 0 && !deps.gate.owes(repo)) return;
     allowed();
     if (!live.get(repo, row.gh_id)) throw new Skip();
     try { await deps.gate.tick(repo); } catch (e) { if (e instanceof GuardRefused) throw e; throw new Local(`The merge gate failed on ${repo}`); }
