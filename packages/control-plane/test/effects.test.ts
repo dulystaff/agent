@@ -797,3 +797,28 @@ test('a body goes to GitHub with every mention and closing keyword neutralized, 
   const posted = fake.state.repos[R]!.comments[0]!.body;
   assert.ok(posted.startsWith(`@\u200bbob this f\u200bixes #7\n${quote('@\u200bcarol f\u200bixes #7')}`), posted);
 });
+
+test('a caller may ask for the number of the intended receipt: it comes once, inside the transaction that writes the receipt, and for no effect that is held, refused or needs approval', async () => {
+  const seen: { seq: number; inTx: boolean; status: string | undefined }[] = [];
+  const hook = (seq: number) => { seen.push({ seq, inTx: db.isTransaction, status: ledger.get(seq)?.status }); };
+  const r = await fx.perform(comment(), ctx(), hook);
+  assert.equal(r.status, 'done');
+  assert.equal(seen.length, 1);
+  assert.deepEqual([seen[0]!.inTx, seen[0]!.status], [true, 'intended']);
+  assert.equal(receiptOf(r), seen[0]!.seq, 'the result names the receipt the caller was told of');
+  assert.equal(statusOf(seen[0]!.seq), 'done', 'and a later receipt settles it');
+
+  seen.length = 0;
+  guard.paused = true;
+  assert.equal((await fx.perform(comment(9, 'Another comment.'), ctx(), hook)).status, 'held');
+  guard.paused = false;
+  assert.equal((await fx.perform({ kind: 'push_branch', repo: R, ref: 'refs/heads/agent/task-1', force: true }, ctx(), hook)).status, 'refused');
+  firstMerge();
+  assert.equal((await fx.perform(merge(), mergeCtx(), hook)).status, 'needs_approval');
+  assert.deepEqual(seen, [], 'no intended receipt, no call');
+
+  // A hook that throws takes the receipt with it: nothing was written, and nothing was sent.
+  const before = [rows().length, writes().length];
+  await assert.rejects(fx.perform(comment(9, 'A third comment.'), ctx(), () => { throw new Error('no'); }), /no/);
+  assert.deepEqual([rows().length, writes().length], before);
+});

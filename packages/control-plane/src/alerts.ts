@@ -1,137 +1,226 @@
 // Alerts: the outside channel for what needs the owner (docs/design.md, "Notifications"). Each open card, and each open notice, has one
-// issue in the private ledger repo, so GitHub's own notifications reach the owner's phone. A card of a task shares one issue with the
-// task's other cards; a later card is a comment, at most one in ALERT_COMMENT_MIN_MS. The issue closes when its cause ends.
+// issue in the private ledger repo, so GitHub's own notifications reach the owner's phone. The cause of an alert is a task (all its
+// cards), a card with no task, or a notice's kind and key. A later card, or a notice that comes back, is a comment on the open issue, at
+// most one in ALERT_COMMENT_MIN_MS. The issue closes once its cause has been gone for ALERT_CLOSE_GRACE_MS, so a cause that comes and goes
+// keeps one issue. At most ALERT_OPENS_PER_HOUR new issues go out in a rolling hour; the rest wait, and a notice on the site says how many.
+//
 // Every write goes through effects, so the guard decides: paused or locked down, nothing is sent (an issue needs Otto's API token, and
 // Lock down allows the deploy key only), and the next call catches up. It writes no log: its text may hold words from outside.
-// An alert that cannot be sent is tried again later, with a wait that doubles. If one has not gone out for ALERT_STUCK_NOTICE_MS while
-// the agent runs, a notice on the site says so: the site is the channel that is left, and it is never an alert itself.
-import { paths, type DecisionCard } from '@dulystaff/contract';
+//
+// An alert that cannot be sent is tried again later, with a wait that doubles. If one has not gone out for ALERT_STUCK_NOTICE_MS while the
+// agent runs, a notice on the site says so: the site is the channel that is left, and it is never an alert itself. A write with no clear
+// answer (a 5xx, a dropped connection) is not sent again while GitHub may have it: effects reads GitHub back, and holds it until
+// SETTLE_SINCE_SLACK_MS has passed. So an issue that is not sure to have gone out can wait an hour; the notice after ten minutes is the signal.
+// The row keeps the intended receipt's number from before the write, so a write that landed is found later and never repeated.
+import { paths } from '@dulystaff/contract';
 import type { Config } from './config.ts';
-import { ALERT_COMMENT_MIN_MS, ALERT_RETRY_MAX_MS, ALERT_RETRY_MS, ALERT_STUCK_NOTICE_MS, ALERT_TEXT_MAX, ALERT_TITLE_MAX } from './constants.ts';
+import { ALERT_BODY_MAX, ALERT_CLOSE_GRACE_MS, ALERT_COMMENT_MIN_MS, ALERT_OPENS_PER_HOUR, ALERT_OPENS_WINDOW_MS, ALERT_RETRY_MAX_MS, ALERT_RETRY_MS,
+  ALERT_STUCK_NOTICE_MS, ALERT_TEXT_MAX, ALERT_TITLE_MAX } from './constants.ts';
 import type { Db } from './db.ts';
 import type { Decisions } from './decisions.ts';
+import { neutralize } from './effects.ts';
 import { redact } from './log.ts';
 import type { Notices } from './notices.ts';
 import type { Clock, Effect, EffectResult, Effects } from './ports.ts';
 import { quote } from './prompt.ts';
 
-export const ALERTS_FAILING = 'alerts_failing'; // the notice kind that says alerts do not get out; it has no alert of its own
+export const ALERTS_FAILING = 'alerts_failing'; // notice kinds that are the site's own word about alerts; neither has an alert of its own
+export const ALERTS_WAITING = 'alerts_waiting';
+const OWN_NOTICES = new Set([ALERTS_FAILING, ALERTS_WAITING]);
+const RESERVE = 200; // characters of ALERT_BODY_MAX kept for "and N more" and the receipt's marker
 
 export interface AlertsDeps {
   db: Db; effects: Effects; decisions: Decisions; notices: Notices; config: Pick<Config, 'origin' | 'agentName' | 'ledgerRepo'>;
-  clock?: Clock; // for the rate limit and the waits; the real clock when none is given
+  clock?: Clock; // for the rate limits and the waits; the real clock when none is given
+  secrets?: () => string[]; // what the log redacts too (gh.secrets()), on top of anything shaped like a token, a key or an address
 }
 export interface Alerts {
-  // Opens, comments on and closes issues until they match the open cards and notices. Call it every POLL_MS and after each card or notice
-  // changes. One call runs at a time; one that comes during a run makes it go round once more.
+  // Opens, comments on and closes issues until they match the open cards and notices. Call it every POLL_MS, after each card or notice
+  // changes and after a resume. One call runs at a time; one that comes during a run makes it go round once more.
   reconcile(): Promise<void>;
 }
 
-interface Row { key: string; issue: number; open: number; announced: number; commented_at: string | null }
-interface Want { cards: DecisionCard[]; title: string; body: string } // cards: ascending by id; none for a notice
-interface Stuck { since: number; fails: number; retryAt: number } // since: when it first did not go out; held: not a failure, no wait
-
-// Text from outside goes into an issue cut, with no token or address in it. The title is one line.
-const clean = (s: string, max: number): string => {
-  const cps = [...redact(s, [])];
-  return cps.length > max ? `${cps.slice(0, max - 3).join('')}...` : cps.join('');
-};
-const oneLine = (s: string, max: number): string => clean(s.replace(/\s+/g, ' ').trim(), max);
+interface Row { key: string; issue: number | null; open: number; announced: number; commented_at: string | null; gone_at: string | null;
+  failing_since: string | null; pending: number | null; pending_announced: number }
+interface Item { id: number; text: string; link: string } // a card, or a notice; text comes from outside
+interface Want { notice: boolean; items: Item[]; title: string } // items: ascending by id
 
 export function createAlerts(deps: AlertsDeps): Alerts {
   const { db, effects, decisions, notices, config } = deps;
   const clock = deps.clock ?? { now: Date.now };
   const repo = config.ledgerRepo.fullName;
   const agent = config.agentName;
-  const stuck = new Map<string, Stuck>(); // by alert key; in memory, so a restart tries again at once
-  const all = db.prepare('SELECT * FROM alerts');
-  // A key that comes back after its issue closed gets a new issue: the row keeps the new one.
-  const opened = db.prepare(`INSERT INTO alerts (key, issue, open, announced, commented_at) VALUES (?, ?, 1, ?, NULL)
-    ON CONFLICT(key) DO UPDATE SET issue = excluded.issue, open = 1, announced = excluded.announced, commented_at = NULL`);
-  const commented = db.prepare('UPDATE alerts SET announced = ?, commented_at = ? WHERE key = ?');
-  const closed = db.prepare('UPDATE alerts SET open = 0 WHERE key = ?');
+  const iso = () => new Date(clock.now()).toISOString();
+  const backoff = new Map<string, { fails: number; retryAt: number }>(); // in memory: a restart tries again at once, and that is one try
 
-  const link = (c: DecisionCard) => `${config.origin}${paths.decision(c.id)}`;
-  const named = (cards: DecisionCard[]) => cards.map((c) => `${link(c)}\n\n${quote(clean(c.title, ALERT_TEXT_MAX))}`).join('\n\n');
+  // Text from outside goes into an issue with no token, key, address or known secret in it, and cut. A title is one line, with no control,
+  // format or bidirectional character, and its cut leaves room for effects to put a zero-width space after every character.
+  const clean = (s: string, max: number): string => {
+    const cps = [...redact(s, deps.secrets?.() ?? [])];
+    return cps.length > max ? `${cps.slice(0, max - 3).join('')}...` : cps.join('');
+  };
+  const oneLine = (s: string, max: number): string => clean(s.replace(/\s+/g, ' ').replace(/[\p{Cc}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim(), max);
 
-  // What should have an issue now: one per task with an open card, one per open card with no task, one per open notice.
+  const q = {
+    all: db.prepare('SELECT * FROM alerts'),
+    notices: db.prepare('SELECT id, kind, key, text FROM notices WHERE cleared_at IS NULL ORDER BY id'), // notices.open() has no key, and a notice is keyed by it
+    stub: db.prepare('INSERT OR IGNORE INTO alerts (key, open) VALUES (?, 0)'),
+    drop: db.prepare('DELETE FROM alerts WHERE key = ?'),
+    settled: db.prepare('SELECT status, body FROM receipts WHERE settles = ? LIMIT 1'),
+    pendOpen: db.prepare('UPDATE alerts SET pending = ?, pending_announced = ? WHERE key = ?'),
+    pendComment: db.prepare('UPDATE alerts SET pending = ?, pending_announced = ?, commented_at = ? WHERE key = ?'), // the attempt counts for the rate limit
+    unpend: db.prepare('UPDATE alerts SET pending = NULL WHERE key = ?'),
+    // A key that comes back after its issue closed gets a new issue: the row keeps the new one.
+    opened: db.prepare('UPDATE alerts SET issue = ?, open = 1, announced = ?, commented_at = NULL, gone_at = NULL, failing_since = NULL, pending = NULL WHERE key = ?'),
+    commented: db.prepare('UPDATE alerts SET announced = MAX(announced, ?), commented_at = COALESCE(?, commented_at), failing_since = NULL, pending = NULL WHERE key = ?'),
+    closed: db.prepare('UPDATE alerts SET open = 0, gone_at = NULL, failing_since = NULL WHERE key = ?'),
+    gone: db.prepare('UPDATE alerts SET gone_at = ? WHERE key = ?'),
+    back: db.prepare('UPDATE alerts SET gone_at = NULL WHERE key = ?'),
+    failing: db.prepare('UPDATE alerts SET failing_since = COALESCE(failing_since, ?) WHERE key = ?'),
+    fine: db.prepare('UPDATE alerts SET failing_since = NULL WHERE key = ?'),
+    fineAll: db.prepare('UPDATE alerts SET failing_since = NULL WHERE failing_since IS NOT NULL'),
+    late: db.prepare('SELECT 1 FROM alerts WHERE failing_since IS NOT NULL AND failing_since <= ? LIMIT 1'),
+    // Issues opened in the ledger repo since a time: done receipts of an open_issue effect there.
+    recent: db.prepare(`SELECT count(*) AS n FROM receipts WHERE at > ? AND kind = 'effect' AND status = 'done'
+      AND json_extract(body, '$.data.effect.kind') = 'open_issue' AND json_extract(body, '$.repo') = ?`),
+    inFlight: db.prepare('SELECT count(*) AS n FROM alerts WHERE pending IS NOT NULL AND open = 0'),
+  };
+
+  // The cards and notices that should have an issue now, by alert key.
   function wanted(): Map<string, Want> {
     const out = new Map<string, Want>();
     for (const c of decisions.openCards()) {
       const key = c.taskId === null ? `decision:${c.id}` : `task:${c.taskId}`;
-      const w = out.get(key) ?? { cards: [], title: '', body: '' };
-      w.cards.push(c);
+      const w = out.get(key) ?? { notice: false, items: [], title: '' };
+      w.items.push({ id: c.id, text: c.title, link: `${config.origin}${paths.decision(c.id)}` });
       out.set(key, w);
     }
     for (const w of out.values()) {
-      const t = oneLine(w.cards[0]!.title, ALERT_TITLE_MAX);
-      w.title = `${agent} needs you${t === '' ? '' : `: ${t}`}`;
-      w.body = `${agent} needs you on the site. Open ${w.cards.length === 1 ? 'the card' : 'a card'} to see what it asks.\n\n${named(w.cards)}`;
+      const t = oneLine(w.items[0]!.text, ALERT_TITLE_MAX);
+      w.title = oneLine(t === '' ? `${agent} needs you` : `${agent} needs you: ${t}`, ALERT_TITLE_MAX);
     }
-    for (const n of notices.open()) {
-      if (n.kind === ALERTS_FAILING) continue;
-      out.set(`notice:${n.id}`, { cards: [], title: oneLine(n.text, ALERT_TITLE_MAX) || `${agent} has a notice`,
-        body: `${agent} raised a notice on the site. Open Today to see it.\n\n${config.origin}${paths.today}\n\n${quote(clean(n.text, ALERT_TEXT_MAX))}` });
+    for (const r of q.notices.all() as unknown as { id: number; kind: string; key: string; text: string }[]) {
+      if (OWN_NOTICES.has(r.kind)) continue;
+      out.set(`notice:${r.kind}:${r.key}`, { notice: true, items: [{ id: r.id, text: r.text, link: `${config.origin}${paths.today}` }],
+        title: oneLine(r.text, ALERT_TITLE_MAX) || `${agent} has a notice` });
     }
     return out;
   }
 
-  async function pass(): Promise<void> {
-    const rows = new Map((all.all() as unknown as Row[]).map((r) => [r.key, r]));
-    const want = wanted();
-    for (const key of stuck.keys()) if (!want.has(key) && rows.get(key)?.open !== 1) stuck.delete(key); // its cause ended: nothing is stuck
-    const run = { halted: false };
-
-    // An alert that did not go out. A failure waits, twice as long each time; a hold (an uncertain write that effects will not repeat)
-    // is tried again at the next call, which costs nothing.
-    const miss = (key: string, failed: boolean) => {
-      const s = stuck.get(key) ?? { since: clock.now(), fails: 0, retryAt: 0 };
-      if (failed) { s.fails++; s.retryAt = clock.now() + Math.min(ALERT_RETRY_MS * 2 ** (s.fails - 1), ALERT_RETRY_MAX_MS); }
-      stuck.set(key, s);
-    };
-    // One effect for one alert: its result when it is done. Anything else is a miss, and never stops the other alerts. Paused, locked
-    // down or rate limited is not a miss: nothing can go, and the next call after the guard opens catches up.
-    async function step(key: string, effect: Effect, what: string, undo: string): Promise<Extract<EffectResult, { status: 'done' }> | null> {
-      if (clock.now() < (stuck.get(key)?.retryAt ?? 0)) return null;
-      let r: EffectResult | null = null;
-      try { r = await effects.perform(effect, { taskId: null, what, undo }); } catch { /* counts as a failure below */ }
-      if (r?.status === 'done') { stuck.delete(key); return r; }
-      if (r?.status === 'held' && (r.reason === 'paused' || r.reason === 'locked_down' || r.reason === 'rate_limited')) { run.halted = true; return null; }
-      miss(key, r?.status !== 'held');
-      return null;
+  // The items, newest first, each with its link and its words quoted, until the body would pass ALERT_BODY_MAX as effects will send it
+  // (neutralized: a run of @ doubles). The rest are counted.
+  function listing(items: Item[], head: string): string {
+    const newest = [...items].sort((a, b) => b.id - a.id);
+    const out = [head];
+    let total = neutralize(head).length;
+    for (const [i, it] of newest.entries()) {
+      const chunk = `${it.link}\n\n${quote(clean(it.text, ALERT_TEXT_MAX))}`;
+      const size = neutralize(chunk).length + 2;
+      if (i > 0 && total + size > ALERT_BODY_MAX - RESERVE) { out.push(`and ${newest.length - i} more`); break; }
+      out.push(chunk); total += size;
     }
+    return out.join('\n\n');
+  }
 
-    // Opens and comments first, then closes. Every effect has taskId null, which effects never answers from an old receipt: the same
-    // words may need to go out twice, for a card that comes back after its issue closed.
+  // An open or a comment that was written down as intended settled while this was not looking (a 5xx that did land, a crash). Done: the
+  // row takes what the receipt says. Failed or unknown: it is sent again (an unknown one may be a second issue, never a lost alert).
+  // Nothing settling it yet: it waits.
+  function adopt(r: Row): void {
+    const s = q.settled.get(r.pending!) as { status: string; body: string } | undefined;
+    if (!s) return;
+    if (s.status !== 'done') { q.unpend.run(r.key); return; }
+    backoff.delete(r.key); // it went out after all: the wait for the try that seemed to fail is over
+    if (r.open === 1) { q.commented.run(r.pending_announced, null, r.key); return; } // a comment; an open is for a row whose issue is not open (a closed one's number is old)
+    const number = (JSON.parse(s.body) as { data?: { result?: { number?: number } } }).data?.result?.number;
+    if (Number.isSafeInteger(number)) q.opened.run(number!, r.pending_announced, r.key);
+    else q.unpend.run(r.key); // shortcut: a done open that names no issue is sent again, as a failed one; GitHub always names it
+  }
+
+  async function pass(): Promise<void> {
+    const want = wanted();
+    const at = iso();
+    const read = () => q.all.all() as unknown as Row[];
+
+    // What needs no GitHub call: a row for each wanted cause, what has settled since, when a cause went or came back, what is not owed.
+    for (const key of want.keys()) q.stub.run(key);
+    for (const r of read()) if (r.pending !== null) adopt(r);
+    const owedClose = (r: Row) => r.open === 1 && r.gone_at !== null && clock.now() - Date.parse(r.gone_at) >= ALERT_CLOSE_GRACE_MS;
+    for (const r of read()) {
+      if (want.has(r.key)) { if (r.gone_at !== null) q.back.run(r.key); continue; }
+      if (r.issue === null && r.pending === null) { q.drop.run(r.key); backoff.delete(r.key); continue; } // never sent, and no one needs it now
+      if (r.open === 1 && r.gone_at === null) { q.gone.run(at, r.key); r.gone_at = at; }
+      if (r.failing_since !== null && !owedClose(r)) q.fine.run(r.key); // its cause is gone: nothing is owed until a close is due
+    }
+    const rows = new Map(read().map((r) => [r.key, r]));
+    const run = { halted: false, stopped: false };
+    const ready = (key: string) => clock.now() >= (backoff.get(key)?.retryAt ?? 0);
+
+    // One effect for one alert. Anything but done is a miss for that alert only, and never stops the others. Paused or locked down: nothing
+    // can go, the pass ends, and it is not a miss. A rate limit hold ends the pass too, but it does count: the alert is late.
+    async function send(key: string, effect: Effect, what: string, undo: string, onIntended?: (seq: number) => void): Promise<EffectResult | null> {
+      let r: EffectResult | null = null;
+      try { r = await effects.perform(effect, { taskId: null, what, undo }, onIntended); } catch { /* a miss below */ }
+      if (r?.status === 'done') { backoff.delete(key); q.fine.run(key); return r; }
+      if (r?.status === 'held' && (r.reason === 'paused' || r.reason === 'locked_down')) { run.halted = true; return r; }
+      q.failing.run(iso(), key);
+      if (r && r.status !== 'held') q.unpend.run(key); // refused, asks or failed: it settled, and is sent again later
+      if (r?.status === 'held' && r.reason === 'rate_limited') { run.stopped = true; return r; }
+      const b = backoff.get(key) ?? { fails: 0, retryAt: 0 };
+      b.fails++; b.retryAt = clock.now() + Math.min(ALERT_RETRY_MS * 2 ** (b.fails - 1), ALERT_RETRY_MAX_MS);
+      backoff.set(key, b); // a failure, and a write with no clear answer, wait the same
+      return r;
+    }
+    const miss = (key: string) => { q.failing.run(iso(), key); backoff.set(key, { fails: 1, retryAt: clock.now() + ALERT_RETRY_MS }); };
+
+    // New issues: the cap, less what went out in the last hour and what may have.
+    const since = new Date(clock.now() - ALERT_OPENS_WINDOW_MS).toISOString();
+    let budget = ALERT_OPENS_PER_HOUR - Number((q.recent.get(since, repo) as { n: number }).n) - Number((q.inFlight.get() as { n: number }).n);
+    let waiting = 0;
+
     for (const [key, w] of want) {
-      if (run.halted) break;
-      const row = rows.get(key);
-      if (row?.open !== 1) {
-        const r = await step(key, { kind: 'open_issue', repo, title: w.title, body: w.body }, `Alert: open an issue in the ledger repo for ${key}`, 'Close the issue');
-        if (!r) continue;
-        if (r.data.number === undefined) miss(key, true); // done, but no issue number to keep: tried again, never silently lost
-        else opened.run(key, r.data.number, Math.max(0, ...w.cards.map((c) => c.id)));
+      if (run.halted || run.stopped) break;
+      const r = rows.get(key)!;
+      if (r.pending !== null) { q.failing.run(at, key); continue; } // sent, and GitHub has not said yet: not sent again
+      const newest = Math.max(...w.items.map((i) => i.id));
+      if (r.open !== 1) {
+        if (!ready(key)) continue;
+        if (budget <= 0) { waiting++; continue; }
+        const head = w.notice ? `${agent} raised a notice on the site. Open Today to see it.`
+          : `${agent} needs you on the site. Open ${w.items.length === 1 ? 'the card' : 'a card'} to see what it asks.`;
+        const res = await send(key, { kind: 'open_issue', repo, title: w.title, body: listing(w.items, head) },
+          `Alert: open an issue in the ledger repo for ${key}`, 'Close the issue', (seq) => { q.pendOpen.run(seq, newest, key); });
+        if (res?.status === 'done') {
+          if (res.data.number === undefined) { q.unpend.run(key); miss(key); } else q.opened.run(res.data.number, newest, key); // GitHub always names it
+        }
+        if (res?.status === 'done' || res?.status === 'held') budget--;
         continue;
       }
-      const fresh = w.cards.filter((c) => c.id > row.announced);
-      const last = row.commented_at === null ? null : Date.parse(row.commented_at);
-      if (fresh.length === 0 || (last !== null && clock.now() - last < ALERT_COMMENT_MIN_MS)) continue;
-      const at = new Date(clock.now()).toISOString();
-      const body = `${agent} has ${fresh.length === 1 ? 'another card' : `${fresh.length} more cards`} waiting for you, at ${at}.\n\n${named(fresh)}`;
-      const r = await step(key, { kind: 'comment', repo, issue: row.issue, body }, `Alert: add a comment to the issue in the ledger repo for ${key}`, 'Not undone by a revert');
-      if (r) commented.run(Math.max(...fresh.map((c) => c.id)), at, key);
+      const fresh = w.items.filter((i) => i.id > r.announced);
+      const last = r.commented_at === null ? null : Date.parse(r.commented_at);
+      if (fresh.length === 0 || (last !== null && clock.now() - last < ALERT_COMMENT_MIN_MS) || !ready(key)) continue;
+      const tried = iso();
+      const head = w.notice ? `${agent} raised this notice again, at ${tried}.`
+        : `${agent} has ${fresh.length === 1 ? 'another card' : `${fresh.length} more cards`} waiting for you, at ${tried}.`;
+      const res = await send(key, { kind: 'comment', repo, issue: r.issue!, body: listing(fresh, head) },
+        `Alert: add a comment to the issue in the ledger repo for ${key}`, 'Not undone by a revert', (seq) => { q.pendComment.run(seq, newest, tried, key); });
+      if (res?.status === 'done') q.commented.run(newest, tried, key);
     }
-    for (const row of rows.values()) {
-      if (run.halted) break;
-      if (row.open !== 1 || want.has(row.key)) continue;
-      const r = await step(row.key, { kind: 'close_issue', repo, issue: row.issue }, `Alert: close the issue in the ledger repo for ${row.key}`, 'Open the issue again');
-      if (r) closed.run(row.key);
+    for (const r of rows.values()) {
+      if (run.halted || run.stopped) break;
+      if (want.has(r.key) || !owedClose(r) || !ready(r.key)) continue;
+      const res = await send(r.key, { kind: 'close_issue', repo, issue: r.issue! }, `Alert: close the issue in the ledger repo for ${r.key}`, 'Open the issue again');
+      // An issue that answers 404 or 410 is gone, which is as good as closed.
+      if (res?.status === 'done' || (res?.status === 'failed' && /\banswered (404|410)\b/.test(res.error))) { q.closed.run(r.key); backoff.delete(r.key); }
     }
 
-    if (run.halted) { stuck.clear(); return; } // paused or locked down: what was stuck starts again at the resume, and the notice stays as it is
-    const late = [...stuck.values()].some((s) => clock.now() - s.since >= ALERT_STUCK_NOTICE_MS);
-    if (late) notices.raise(ALERTS_FAILING, 'ledger', `${agent} could not send an alert to your ledger repo for ${Math.round(ALERT_STUCK_NOTICE_MS / 60_000)} minutes, so a card or a notice may be waiting with no GitHub notification. ${agent} keeps trying. Today shows what needs you.`);
-    else notices.clear(ALERTS_FAILING, 'ledger');
+    if (run.halted) { q.fineAll.run(); backoff.clear(); return; } // paused or locked down: the time does not count, and what waits tries again at the resume
+    if (q.late.get(new Date(clock.now() - ALERT_STUCK_NOTICE_MS).toISOString())) {
+      notices.raise(ALERTS_FAILING, 'ledger', `${agent} could not send an alert to your ledger repo for ${Math.round(ALERT_STUCK_NOTICE_MS / 60_000)} minutes, so a card or a notice may be waiting with no GitHub notification. ${agent} keeps trying. Today shows what needs you.`);
+    } else notices.clear(ALERTS_FAILING, 'ledger');
+    if (run.stopped) return; // the count of what waits for the cap is not whole
+    const text = waiting === 0 ? null : `${waiting} ${waiting === 1 ? 'alert is' : 'alerts are'} waiting to go out. ${agent} opens at most ${ALERT_OPENS_PER_HOUR} new issues an hour in your ledger repo. Today shows what needs you.`;
+    const shown = notices.open().find((n) => n.kind === ALERTS_WAITING)?.text ?? null;
+    if (shown !== text) { notices.clear(ALERTS_WAITING, 'ledger'); if (text !== null) notices.raise(ALERTS_WAITING, 'ledger', text); }
   }
 
   let flight: Promise<void> | null = null;
