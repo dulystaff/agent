@@ -785,6 +785,13 @@ test('every line is neutralized, fenced or not: mentions, the character referenc
   for (const [text, out] of cases) assert.equal(neutralize(text), out, text);
 });
 
+test('neutralize takes bounded time on long runs of letters and digits', () => {
+  for (const text of ['fix'.repeat(21_000), `${'a'.repeat(64_000)}@x`, 'fix@'.repeat(16_000)]) {
+    const start = performance.now(); neutralize(text); const ms = performance.now() - start;
+    assert.ok(ms < 50, `${text.slice(0, 8)}... (${text.length} characters) took ${ms.toFixed(0)} ms`);
+  }
+});
+
 test('a body goes to GitHub with every mention and closing keyword neutralized, its quoted part too', async () => {
   await fx.perform(comment(9, `@bob this fixes #7\n${quote('@carol fixes #7')}`), ctx());
   const posted = fake.state.repos[R]!.comments[0]!.body;

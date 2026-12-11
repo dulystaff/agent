@@ -50,7 +50,7 @@ interface Item { body?: unknown; user?: { login?: unknown }; state?: unknown; me
 // Letters spelled as numeric character references are written as letters, and HTML comments are dropped, first, so neither can split a
 // keyword (`&#70;ixes`, `F<!---->ixes`). A reference with no `;` right before an @ or a keyword does not hide it either.
 const ZWSP = '\u200b';
-const START = '(?:(?<![A-Za-z0-9])|(?<=&#?[A-Za-z0-9]+))';
+const START = '(?:(?<![A-Za-z0-9])|(?<=&#?[A-Za-z0-9]{1,32}))'; // bounded: an unbounded run made each match scan back the whole run
 const AT = new RegExp(`${START}@|&(?:#0*64(?![0-9])|#x0*40(?![0-9a-f])|commat);?`, 'gi');
 const CLOSING = new RegExp(`${START}(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?![A-Za-z0-9])`, 'gi');
 const LETTER_REF = /&#(?:x([0-9a-f]+)|([0-9]+));?/gi;
