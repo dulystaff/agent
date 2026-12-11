@@ -1,17 +1,17 @@
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
-import { ROUTES, SITE_CSP, type LedgerPage, type Route, type Sha, type TaskDetail, type Today } from '@dulystaff/contract';
+import { REPORTED_PATH, ROUTES, SITE_CSP, type LedgerPage, type ReportedAction, type ReportedBatch, type ReportedItem, type Route, type Sha, type TaskDetail, type Today } from '@dulystaff/contract';
 import { createAccess } from '../src/access.ts';
 import { headline, routes, type SiteDeps } from '../src/api.ts';
 import { createBus, type Bus } from '../src/bus.ts';
 import { parseCharter, type Charter } from '../src/charter.ts';
 import { loadConfig, type Config } from '../src/config.ts';
-import { BODY_LIMIT, SITE_SESSION_MS, STEPS, STREAM_SESSION_CHECK_MS } from '../src/constants.ts';
+import { BODY_LIMIT, REPORTED_BATCHES_PER_MINUTE, SITE_SESSION_MS, STEPS, STREAM_SESSION_CHECK_MS } from '../src/constants.ts';
 import { createControl, type Control } from '../src/control.ts';
 import type { Db } from '../src/db.ts';
 import { createDecisions, type Decisions, type Shows } from '../src/decisions.ts';
@@ -23,14 +23,15 @@ import { createLog } from '../src/log.ts';
 import { createNotices, type Notices } from '../src/notices.ts';
 import { createPasskeys, type Passkeys } from '../src/passkeys.ts';
 import { createQueue, type Queue } from '../src/queue.ts';
+import { createReported } from '../src/reported.ts';
 import { close, createSiteServer, listenOnSocket } from '../src/server.ts';
 import { createSessions, type Sessions } from '../src/sessions.ts';
 import { createStepUp } from '../src/stepup.ts';
 import { createWatch } from '../src/watch.ts';
-import { accessSigner, type AccessSigner } from './helpers/access.ts';
+import { accessSigner, tamper, type AccessSigner } from './helpers/access.ts';
 import { ORIGIN, RP_ID, softAuthenticator, tokenOf, type SoftAuthenticator } from './helpers/authenticator.ts';
 import { fakeClock, type FakeClock } from './helpers/clock.ts';
-import { ALEX_EMAIL, configFixture } from './helpers/config.ts';
+import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD, configFixture } from './helpers/config.ts';
 import { insertTask, question, tempDb } from './helpers/db.ts';
 import { email } from './helpers/example.ts';
 import { startFakeGitHub, type FakeFile, type FakeGitHub } from './helpers/fake-github.ts';
@@ -105,7 +106,8 @@ beforeEach(async () => {
   const stepUp = createStepUp({ db, config, decisions, passkeys, clock, liveHead: async () => null });
   const access = createAccess({ config, ownerEmail: () => ALEX_EMAIL, fetch: signer.fetch, clock });
   db.prepare("INSERT INTO repos (full_name, gh_id, installation, private) VALUES (?, ?, 7, 0)").run(R, fake.state.repos[R]!.id);
-  deps = { config, db, bus, log, clock, access, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch,
+  const reported = createReported({ db, ledger, bus, clock, log, control });
+  deps = { config, db, bus, log, clock, access, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch, reported,
     charter: () => charter, budget: () => BUDGET, ready: () => true };
   server = createSiteServer(deps);
   await listenOnSocket(server, config.siteSocket);
@@ -318,10 +320,10 @@ test('a body over 64 KB gets 413', async () => {
 });
 
 // A POST /api/tasks that sends `chunks` and never ends its body. Resolves with the answer, and when the connection closes.
-function unfinished(headers: Record<string, string>, chunks: string[]): Promise<{ status: number; error: unknown; connection: unknown; closed: Promise<void> }> {
+function unfinished(headers: Record<string, string>, chunks: string[], path = '/api/tasks'): Promise<{ status: number; error: unknown; connection: unknown; closed: Promise<void> }> {
   return new Promise((resolve, reject) => {
     let closed: Promise<void> = Promise.resolve();
-    const req = http.request({ socketPath: config.siteSocket, method: 'POST', path: '/api/tasks', agent: false,
+    const req = http.request({ socketPath: config.siteSocket, method: 'POST', path, agent: false,
       headers: { 'cf-access-jwt-assertion': accessToken, origin: ORIGIN, cookie, 'content-type': 'application/json', ...headers } }, (res) => {
       const parts: Buffer[] = [];
       res.on('data', (c: Buffer) => parts.push(c));
@@ -825,6 +827,102 @@ test('the socket is the control plane\'s own, and a stale one is replaced', asyn
 // @ts-expect-error: Opened is { decisionId }, not { decision }
 const wrongShape: (typeof routes)['POST /api/release'] = () => ({ decision: 1 });
 void wrongShape;
+
+// ---- POST /api/reported, from Alex's Mac
+
+// A service token's claims as Cloudflare signs them, here for both audiences, so only its missing email keeps it off the site's paths.
+const serviceToken = (o: object = {}) => signer.sign({ type: 'app', iss: `https://${signer.teamDomain}`, aud: [signer.aud, REPORTED_AUD],
+  iat: Math.floor(clock.now() / 1000), exp: Math.floor(clock.now() / 1000) + 3600, common_name: CLIENT_ID, sub: '', ...o });
+const reportedPush = (): ReportedAction => ({ type: 'action', id: randomUUID(), at: new Date(clock.now()).toISOString(), session: randomUUID(), folder: 'larch-site',
+  repo: 'alex/larch-site', kind: 'push', command: 'git push origin fix-footer', target: null, subagent: null });
+const reportedBatch = (...items: ReportedItem[]): ReportedBatch => ({ v: 1, device: "Alex's Mac", items });
+// As the Mac sends a batch: the service token by default, no Origin, no cookie.
+const reportedCall = (b: unknown, o: { token?: string | false; raw?: string } = {}) =>
+  call('POST', REPORTED_PATH, { access: o.token ?? serviceToken(), origin: null, body: b, raw: o.raw });
+const reportedCount = () => count("receipts WHERE kind = 'reported'");
+
+test('POST /api/reported takes the service token and nothing else', async () => {
+  const r = await reportedCall(reportedBatch(reportedPush()));
+  assert.deepEqual([r.status, r.json], [200, { accepted: 1, dropped: 0 }]);
+  for (const [why, token] of [["the owner's token", accessToken], ['no token', false], ['another client ID', serviceToken({ common_name: 'other.access' })],
+    ['a token with an email', serviceToken({ email: ALEX_EMAIL })], ['a changed token', tamper(serviceToken())]] as const)
+    assert.deepEqual(pick(await reportedCall(reportedBatch(reportedPush()), { token })), { status: 403, error: 'access' }, why);
+  assert.equal(reportedCount(), 1);
+  const service = serviceToken();
+  assert.deepEqual(pick(await call('GET', '/api/today', { access: service, session: cookie })), { status: 403, error: 'access' });
+  assert.deepEqual(pick(await call('POST', '/api/pause', { access: service, session: cookie })), { status: 403, error: 'access' });
+  assert.equal((await call('GET', '/', { access: service })).status, 403);
+  assert.equal(control.state().paused, false);
+  // A check that throws refuses too, and says nothing of why.
+  deps.access = { ...deps.access, checkReported: async () => { throw new Error('the certs exploded'); } };
+  const thrown = await reportedCall(reportedBatch(reportedPush()));
+  assert.deepEqual(pick(thrown), { status: 403, error: 'access' });
+  assert.ok(!thrown.text.includes('exploded'));
+  assert.equal(reportedCount(), 1);
+});
+
+test('POST /api/reported needs no Origin and no session, and works while locked down', async () => {
+  await control.lockDown();
+  const r = await reportedCall(reportedBatch(reportedPush()));
+  assert.deepEqual([r.status, r.json], [200, { accepted: 1, dropped: 0 }]);
+  const elsewhere = await call('POST', REPORTED_PATH, { access: serviceToken(), origin: 'https://evil.example', session: '__Host-dulystaff=' + 'x'.repeat(43), body: reportedBatch(reportedPush()) });
+  assert.equal(elsewhere.status, 200, 'an Origin or a cookie changes nothing');
+  assert.equal(reportedCount(), 2);
+  assert.equal(control.state().lockedDown, true);
+});
+
+test('on the reported path, a body over 64 KB gets 413, a bad batch 400, another method 404, and with no reported section the path is 404', async () => {
+  const over = await within(unfinished({ 'cf-access-jwt-assertion': serviceToken(), 'content-length': String(BODY_LIMIT + 1) }, [], REPORTED_PATH), 'the 413');
+  assert.deepEqual([over.status, over.error, over.connection], [413, 'too_large', 'close']);
+  const padded = (n: number) => { const head = `{"v":1,"device":"Alex's Mac","items":[],"pad":"`; return `${head}${'x'.repeat(n - head.length - 2)}"}`; };
+  assert.deepEqual((await reportedCall(null, { raw: padded(BODY_LIMIT) })).json, { accepted: 0, dropped: 0 }, 'exactly the limit is taken');
+  for (const raw of ['{"v":', '[1, 2]', '', '{"v":2,"device":"Alex\'s Mac","items":[]}'])
+    assert.deepEqual(pick(await reportedCall(null, { raw })), { status: 400, error: 'bad_request' }, raw);
+  for (const method of ['GET', 'PUT', 'DELETE'])
+    assert.deepEqual(pick(await call(method, REPORTED_PATH, { access: serviceToken(), origin: null })), { status: 404, error: 'not_found' }, method);
+  deps.config = { ...config, reported: null };
+  assert.deepEqual(pick(await reportedCall(reportedBatch(reportedPush()))), { status: 404, error: 'not_found' });
+  assert.equal(reportedCount(), 0);
+});
+
+test('on the reported path, an item with a deeply nested field it does not know is taken, never a 500', async () => {
+  const deep = `${'['.repeat(30_000)}${']'.repeat(30_000)}`;
+  const raw = `{"v":1,"device":"Alex's Mac","items":[${JSON.stringify(reportedPush()).slice(0, -1)},"extra":${deep}}]}`;
+  assert.ok(Buffer.byteLength(raw) <= BODY_LIMIT);
+  const r = await reportedCall(null, { raw });
+  assert.deepEqual([r.status, r.json], [200, { accepted: 1, dropped: 0 }]);
+  assert.equal(reportedCount(), 1);
+});
+
+test('on the reported path, too many batches get 429 with retry-after, and a broken record 409 refused, each an ApiError', async () => {
+  for (let i = 0; i < REPORTED_BATCHES_PER_MINUTE; i++) assert.equal((await reportedCall(reportedBatch())).status, 200);
+  const many = await reportedCall(reportedBatch(reportedPush()));
+  assert.deepEqual([many.status, many.headers['retry-after'], Object.keys(many.json), many.json.error], [429, '60', ['error', 'message'], 'refused']);
+  clock.advance(60_000);
+  await control.pause('ledger_broken', 1, 'chain');
+  const broken = await reportedCall(reportedBatch(reportedPush()));
+  assert.deepEqual([broken.status, broken.json], [409, { error: 'refused', message: "The record on the agent's machine does not verify. Your Mac keeps this batch." }]);
+  assert.equal(reportedCount(), 0);
+});
+
+test('no response, event or log line holds the service JWT', async () => {
+  const service = serviceToken();
+  responses.length = 0;
+  assert.deepEqual((await reportedCall(reportedBatch(reportedPush(), { ...reportedPush(), folder: 'a/b' }), { token: service })).json, { accepted: 1, dropped: 1 });
+  assert.equal((await reportedCall({ v: 2 }, { token: service })).status, 400);
+  assert.equal((await call('GET', '/api/today', { access: service, session: cookie })).status, 403);
+  assert.equal((await call('GET', REPORTED_PATH, { access: service })).status, 404);
+  deps.reported = { take: () => { throw new Error(`the batch broke near ${service}`); } };
+  const failed = await reportedCall(reportedBatch(), { token: service });
+  assert.deepEqual([failed.status, failed.json.error], [500, 'server']);
+  assert.ok(!failed.text.includes('broke'));
+  const logged = readFileSync(logFile, 'utf8');
+  assert.match(logged, /reported: an item was dropped/);
+  assert.match(logged, /the batch broke near \[redacted\]/);
+  assert.ok(published.some((e) => e.includes('"receipt"')), 'the stream carried the receipt');
+  for (const [where, text] of [['a response', responses.join('\n')], ['an event', published.join('\n')], ['the log', logged]] as const)
+    for (const c of [service, service.split('.')[2]!]) assert.ok(!text.includes(c), `${where} holds the service token`);
+});
 
 // ---- errors and secrets
 
