@@ -3,23 +3,30 @@ import type { Bus } from './bus.ts';
 import { ACTIVE_GAP_MAX_MS, SESSION_CAP_DEFAULT } from './constants.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
 import type { Decisions } from './decisions.ts';
-import { BadRequestError, LockedError } from './errors.ts';
-import type { EntryKind, Ledger } from './ledger.ts';
+import { BadRequestError, LockedError, StaleError } from './errors.ts';
+import { RECORD_BROKEN, type Ledger, type Mark } from './ledger.ts';
+import type { Log } from './log.ts';
 import type { Notices } from './notices.ts';
 import type { Clock, Guard, GuardAction, RunnerPort } from './ports.ts';
 
 export interface ControlDeps {
   db: Db; decisions: Decisions; ledger: Ledger; notices: Notices; bus: Bus; clock: Clock; agentName: string; ownerName: string;
-  runner: Pick<RunnerPort, 'stopAll'>;
+  runner: Pick<RunnerPort, 'stopAll'> | null; // null: no runner is attached, so the active clock stands still, as when the process is down
   pace: () => number | null; // Task 17's paceNow, bound to the weekly share and the clock
   sessionsRunning: () => number; // from the queue
   sessionCap?: () => number; // the Charter's cap; SESSION_CAP_DEFAULT until it is wired
+  log?: Log; // a runner that did not stop for a broken record is logged: it never replaces the pause's own answer
 }
 
 export interface Control extends Guard {
   pause(by: 'owner' | 'token_revoked'): Promise<void>;
+  // from: the entry where the local chain stops verifying. Raises the ledger_broken notice too, and from then on Resume is refused in this
+  // process, whatever the rows say later: only a restart clears it.
+  pause(by: 'ledger_broken', from: number): Promise<void>;
   lockDown(): Promise<void>;
-  resume(): Promise<void>; // a tap, no Face ID
+  resume(): Promise<void>; // a tap, no Face ID. It first checks the entries written since the last check, and a break there pauses for it
+  checkRecord(): Promise<{ ok: true } | { ok: false; seq: number }>; // the whole chain, at start and daily; a break pauses for it
+  recordBroken(): boolean; // a pause for a broken record happened in this process
   openRelease(): number; // the Face ID card that ends Lock down
   state(): AgentState;
   publishState(): void;
@@ -29,6 +36,10 @@ export interface Control extends Guard {
 
 // 0 running, 1 paused, 2 locked down. Locked down always includes paused.
 type Level = 0 | 1 | 2;
+type Reason = NonNullable<AgentState['pauseReason']>;
+// A pause for a reason ranked no higher than the one in place is a repeat. A tap never hides a revoked token, and nothing hides a broken record.
+const RANK: Record<Reason, number> = { owner: 0, token_revoked: 1, ledger_broken: 2 };
+const RESUME_REFUSED = (agent: string) => `The record on this machine does not verify, so ${agent} cannot resume. Repair the record, then restart the control plane.`;
 // The kill paths table (docs/design.md, "The front door"): the strictest level at which each action still runs. A Record, so a new action must be placed here.
 const OPEN_UNTIL: Record<GuardAction, Level> = {
   start_step: 0, github_write: 0,
@@ -42,21 +53,23 @@ export function createControl(deps: ControlDeps): Control {
   const { db, decisions, ledger, bus, clock, notices, runner } = deps;
   const iso = () => new Date(clock.now()).toISOString();
   const level = (): Level => (getState<boolean>(db, 'locked_down') ? 2 : getState<boolean>(db, 'paused') ? 1 : 0);
+  let brokenAt: number | null = null; // where the record broke, in memory: a restart is what clears it
+  let mark: Mark | null = null; // the last entry a check found good; null: none checked yet in this process
 
   // Time is counted from the last tick, only while running. A new control starts from now, so the time the process was down is never counted.
   // One gap adds at most ACTIVE_GAP_MAX_MS (two ticks): a longer one is a sleep, a suspend or a clock jump, and counts as down. A clock that moves back adds nothing.
   const activeNow = () => {
     const since = Date.parse(getState<string>(db, 'active_tick_at')!);
-    return (getState<number>(db, 'active_ms') ?? 0) + (level() === 0 ? Math.min(Math.max(0, clock.now() - since), ACTIVE_GAP_MAX_MS) : 0);
+    return (getState<number>(db, 'active_ms') ?? 0) + (level() === 0 && runner !== null ? Math.min(Math.max(0, clock.now() - since), ACTIVE_GAP_MAX_MS) : 0);
   };
   const tick = () => tx(db, () => { setState(db, 'active_ms', activeNow()); setState(db, 'active_tick_at', iso()); });
   setState(db, 'active_tick_at', iso());
 
   const publishState = () => afterCommit(db, () => bus.publish('state', control.state()));
 
-  // One entry in the ledger for what the owner (or a rule) did to the agent's state.
-  const receipt = (kind: Extract<EntryKind, 'owner' | 'system'>, what: string, undo: string) => ledger.append({ task: null, kind, status: 'done', settles: null, body: {
-    what, whoDecided: kind === 'owner' ? `${deps.ownerName}, by tap` : 'A rule: GitHub access was revoked', decidedBy: kind === 'owner' ? 'owner' : 'rule',
+  // One entry in the ledger for what the owner did to the agent's state, or a rule did when `rule` names it.
+  const receipt = (what: string, undo: string, rule?: string) => ledger.append({ task: null, kind: rule ? 'system' : 'owner', status: 'done', settles: null, body: {
+    what, whoDecided: rule ?? `${deps.ownerName}, by tap`, decidedBy: rule ? 'rule' : 'owner',
     repo: null, agent: null, evidence: [], cost: null, undo, model: null, charter: null, base: null, head: null,
   } });
 
@@ -72,21 +85,34 @@ export function createControl(deps: ControlDeps): Control {
     decisions.republishQuestions(); // the clock waits for Resume, so the site gets each question's deadline again from the active clock
   });
 
+  // The pause, saved. A repeat is not an error and changes nothing. A higher-ranked reason while paused or locked down is not a repeat: it
+  // is a new fact, so it sets the reason and writes its receipt.
+  const hold = (by: Reason, from?: number) => tx(db, () => {
+    if (by === 'ledger_broken') { brokenAt ??= from!; notices.raise('ledger_broken', 'chain', RECORD_BROKEN(from!)); } // the ledger copy raises the same: one notice
+    if (level() > 0 && RANK[by] <= RANK[getState<Reason>(db, 'pause_reason') ?? 'owner']) return;
+    if (level() === 0) { tick(); setState(db, 'paused', true); } // tick counts the time up to now, before the clock stops
+    setState(db, 'pause_reason', by);
+    if (by === 'owner') receipt(`Paused: ${deps.agentName} starts no new work`, 'Resume with a tap');
+    else if (by === 'token_revoked') receipt(`Paused: ${deps.agentName}'s GitHub access was revoked`, 'Resume with a tap, once access is back', 'A rule: GitHub access was revoked');
+    else receipt(`Paused: the record on this machine does not verify, so ${deps.agentName} starts no new work`, 'Repair the record, then restart the control plane',
+      `A rule: the record on this machine does not verify from entry ${from}`);
+    publishState();
+  });
+  // After the state is saved: if the runner cannot be reached, the agent is paused anyway. Locked down, the lock down is the reason it stops.
+  const stopRunner = (by: Reason) => runner?.stopAll(level() === 2 ? 'lockdown' : by === 'token_revoked' ? 'token_revoked' : 'pause');
+  // For a broken record, a runner that is down is logged, never thrown: at start it would make launchd restart the process in a loop, and
+  // at Resume it would hide the refusal. Only the runner's error is caught; one from the database throws, as anywhere.
+  const pauseForRecord = async (seq: number) => {
+    hold('ledger_broken', seq);
+    try { await stopRunner('ledger_broken'); } catch (e) { deps.log?.warn('control: the runner did not stop for a broken record', { error: e }); }
+  };
+
   const control: Control = {
     allows: (action) => OPEN_UNTIL[action] >= level(),
-    // A repeat is not an error and changes nothing, but it asks the runner again: a stop that failed the first time is then tried again.
-    // A revocation of the token while paused or locked down is not a repeat: it is a new fact, so it sets the reason and writes its receipt.
-    async pause(by) {
-      tx(db, () => {
-        if (level() > 0 && (by === 'owner' || getState<string>(db, 'pause_reason') === 'token_revoked')) return;
-        if (level() === 0) { tick(); setState(db, 'paused', true); } // tick counts the time up to now, before the clock stops
-        setState(db, 'pause_reason', by);
-        if (by === 'owner') receipt('owner', `Paused: ${deps.agentName} starts no new work`, 'Resume with a tap');
-        else receipt('system', `Paused: ${deps.agentName}'s GitHub access was revoked`, 'Resume with a tap, once access is back');
-        publishState();
-      });
-      // After the state is saved: if the runner cannot be reached, the agent is paused anyway. Locked down, the lock down is the reason it stops.
-      await runner.stopAll(level() === 2 ? 'lockdown' : by === 'owner' ? 'pause' : 'token_revoked');
+    // A repeat asks the runner again: a stop that failed the first time is then tried again.
+    async pause(by: Reason, from?: number) {
+      hold(by, from);
+      await stopRunner(by);
     },
     async lockDown() {
       tx(db, () => {
@@ -95,18 +121,24 @@ export function createControl(deps: ControlDeps): Control {
         if (level() === 0) { setState(db, 'paused', true); setState(db, 'pause_reason', 'owner'); } // already paused: its reason stays
         setState(db, 'locked_down', true);
         db.prepare('UPDATE sessions SET ended_at = ? WHERE ended_at IS NULL').run(iso());
-        receipt('owner', `Locked down: ${deps.agentName} is paused and every site session has ended`, 'Release with Face ID, then Resume with a tap');
+        receipt(`Locked down: ${deps.agentName} is paused and every site session has ended`, 'Release with Face ID, then Resume with a tap');
         publishState();
       });
-      await runner.stopAll('lockdown');
+      await runner?.stopAll('lockdown');
     },
     async resume() {
+      if (level() === 1) { // only the entries since the last check: the whole chain is checked at start and daily
+        if (brokenAt !== null) throw new StaleError(RESUME_REFUSED(deps.agentName));
+        const v = ledger.verifyAfter(mark);
+        if (!v.ok) { await pauseForRecord(v.seq); throw new StaleError(RESUME_REFUSED(deps.agentName)); }
+        mark = v.mark;
+      }
       tx(db, () => {
         if (level() === 2) throw new LockedError('locked down: release it with Face ID first');
         if (level() === 0) return;
         tick(); // still paused here, so this only moves the clock's mark to now: the pause is not counted
         setState(db, 'paused', false); setState(db, 'pause_reason', null);
-        receipt('owner', `Resumed: ${deps.agentName} may start work again`, 'Pause with a tap');
+        receipt(`Resumed: ${deps.agentName} may start work again`, 'Pause with a tap');
         publishState();
         decisions.republishQuestions();
       });
@@ -128,12 +160,23 @@ export function createControl(deps: ControlDeps): Control {
       const usage = getState<{ used: number; resetsAt: string }>(db, 'plan_usage');
       const pace = deps.pace();
       return {
-        agentName: deps.agentName, paused: lv > 0, lockedDown: lv === 2, pauseReason: lv > 0 ? getState<'owner' | 'token_revoked'>(db, 'pause_reason') : null,
+        agentName: deps.agentName, paused: lv > 0, lockedDown: lv === 2, pauseReason: lv > 0 ? getState<Reason>(db, 'pause_reason') : null,
         sessionsRunning: deps.sessionsRunning(), sessionCap: deps.sessionCap?.() ?? SESSION_CAP_DEFAULT, claudeSignedIn: getState<boolean>(db, 'claude_signed_in'), tunnelConnected: getState<boolean>(db, 'tunnel_connected'),
         heartbeatAt: getState<string>(db, 'heartbeat_at'), planWeek: usage && pace !== null ? { used: usage.used, pace, resetsAt: usage.resetsAt } : null,
         notices: notices.open(),
       };
     },
+    async checkRecord() {
+      if (brokenAt !== null) { // broken in this process: a repair in place does not count until a restart
+        notices.raise('ledger_broken', 'chain', RECORD_BROKEN(brokenAt));
+        return { ok: false, seq: brokenAt };
+      }
+      const v = ledger.verifyAfter(null);
+      if (v.ok) { mark = v.mark; return { ok: true }; }
+      await pauseForRecord(v.seq);
+      return { ok: false, seq: v.seq };
+    },
+    recordBroken: () => brokenAt !== null,
     publishState, tick, activeNow,
   };
   return control;

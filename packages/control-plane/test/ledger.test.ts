@@ -161,6 +161,25 @@ test('verify passes on an empty ledger and on a clean chain', () => {
   assert.deepEqual(ledger.verify(), { ok: true });
 });
 
+test('verifyAfter checks the marked entry itself: a rewrite of it, a cut below it, or a mark past the end is a break', () => {
+  const { db, ledger } = setup();
+  assert.deepEqual(ledger.verifyAfter(null), { ok: true, mark: { seq: 0, hash: ZEROS } }, 'an empty ledger');
+  assert.deepEqual(ledger.verifyAfter({ seq: 0, hash: ZEROS }), { ok: true, mark: { seq: 0, hash: ZEROS } });
+  assert.deepEqual(ledger.verifyAfter({ seq: 99, hash: 'x' }), { ok: false, seq: 99 }, 'a mark past the end');
+  for (let i = 0; i < 3; i++) ledger.append(entry({ what: `Merged PR #${i}` }));
+  const v = ledger.verifyAfter(null);
+  assert.ok(v.ok);
+  const mark = v.mark; // entry 3
+  assert.deepEqual(ledger.verifyAfter(mark), { ok: true, mark });
+  assert.deepEqual(ledger.verifyAfter({ ...mark, hash: ZEROS }), { ok: false, seq: 3 }, 'not the hash the mark holds');
+  allowEdits(db);
+  db.exec("UPDATE receipts SET body = replace(body, 'PR #2', 'PR #9') WHERE seq = 3");
+  assert.deepEqual(ledger.verifyAfter(mark), { ok: false, seq: 3 }, 'the marked entry rewritten, its stored hash kept');
+  db.exec("UPDATE receipts SET body = replace(body, 'PR #9', 'PR #2') WHERE seq = 3");
+  db.exec('DELETE FROM receipts WHERE seq >= 2');
+  assert.deepEqual(ledger.verifyAfter(mark), { ok: false, seq: 3 }, 'the record cut below the mark');
+});
+
 test('verify finds one changed byte', () => {
   const { db, ledger } = setup();
   ledger.append(entry()); ledger.append(entry());

@@ -10,7 +10,7 @@
 // with a merge, such a commit or such a ref is not pushed over.
 // Limit: a forced push that rewrites the history takes this evidence with it. Only blocking force pushes on the ledger repo's main
 // stops that, and GitHub Free does not offer that for a private personal repo.
-import type { Ledger, ReceiptRow } from './ledger.ts';
+import { RECORD_BROKEN, type Ledger, type ReceiptRow } from './ledger.ts';
 import type { LedgerRepo } from './ledger-repo.ts';
 import type { Notices } from './notices.ts';
 import type { Clock } from './ports.ts';
@@ -23,7 +23,8 @@ export interface LedgerCopy {
   push(): Promise<void>;
   // The whole copy against the local ledger, the history of the copy, then the local chain. Entries not pushed yet are fine.
   // Rejects when the copy or its history cannot be read. seq is 0 when no single entry is meant (a commit took lines out of the copy).
-  check(): Promise<CopyCheck>;
+  // `chain`: a check of the local chain made just before, which is used instead of a second one.
+  check(chain?: { ok: true } | { ok: false; seq: number }): Promise<CopyCheck>;
   // When the first push failed that no good push has followed, in this run; null when the copy is not behind. A refusal by a guard
   // counts, a disagreement does not (it raises its own notice). The startup task raises a notice after LEDGER_BEHIND_NOTICE_MS.
   behindSince(): string | null;
@@ -91,7 +92,7 @@ export function createLedgerCopy(deps: { ledger: Ledger; repo: LedgerRepo; notic
         await clean();
       }
     },
-    async check() {
+    async check(chain) {
       const bad = disagree((await repo.read(FILE)) ?? '', true);
       if (bad) return { ok: false, ...raise(bad) };
       const found = await repo.history(FILE);
@@ -100,9 +101,9 @@ export function createLedgerCopy(deps: { ledger: Ledger; repo: LedgerRepo; notic
       if (cut) return { ok: false, ...raise(cut) };
       historyRead = true;
       notices.clear('ledger_copy_differs', 'copy');
-      const v = ledger.verify();
+      const v = chain ?? ledger.verify();
       if (!v.ok) {
-        notices.raise('ledger_broken', 'chain', `The ledger on this machine no longer verifies, from entry ${v.seq}.`);
+        notices.raise('ledger_broken', 'chain', RECORD_BROKEN(v.seq));
         return { ok: false, seq: v.seq, why: 'the chain does not verify' };
       }
       notices.clear('ledger_broken', 'chain');

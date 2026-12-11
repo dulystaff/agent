@@ -79,6 +79,9 @@ export function TopBar() {
               : <button type="button" className="btn sm" aria-disabled={busy || undefined} onClick={() => void change(() => api.pause(), 'Pause did not happen.')}><Icon name="pause" />Pause</button>}
             <button type="button" className="btn sm" onClick={() => setLocking(true)}><Icon name="lock" />Lock down</button>
           </div>
+          {/* Its own polite live region, always there (empty, it takes no room), so the line is announced when it comes. */}
+          <p className="note" aria-live="polite">{state.pauseReason === 'ledger_broken'
+            && `The record on this machine does not verify, so ${state.agentName} is paused. Repair the record, then restart the control plane.`}</p>
           {problem && <p className="note" role="alert">{problem}</p>}
         </div>
       </header>

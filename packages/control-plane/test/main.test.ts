@@ -1,0 +1,924 @@
+import { after, afterEach, before, beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { connect } from 'node:net';
+import { dirname, join } from 'node:path';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import type { Sha, StepName } from '@dulystaff/contract';
+import { admin } from '../src/admin.ts';
+import { createBus } from '../src/bus.ts';
+import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_MS, REPOS_REFRESH_MS,
+  SETTLE_SINCE_SLACK_MS } from '../src/constants.ts';
+import { dbFile, getState, openDb, setState, type Db } from '../src/db.ts';
+import { createDecisions } from '../src/decisions.ts';
+import { git } from '../src/git.ts';
+import { createLedger, type Entry } from '../src/ledger.ts';
+import { start, type StartOptions } from '../src/main.ts';
+import { newSetupLink } from '../src/passkeys.ts';
+import type { BranchPublisher } from '../src/ports.ts';
+import { accessSigner, type AccessSigner } from './helpers/access.ts';
+import { ORIGIN, RP_ID, softAuthenticator, tokenOf, type SoftAuthenticator } from './helpers/authenticator.ts';
+import { fakeClock, type FakeClock } from './helpers/clock.ts';
+import { ALEX_EMAIL } from './helpers/config.ts';
+import { insertTask, question } from './helpers/db.ts';
+import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
+import { fakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
+import { bareRemote, charterRemote, sshKeyPair } from './helpers/git-fixtures.ts';
+import { tempDir } from './helpers/tmp.ts';
+
+const R = 'alex/site';
+const LEDGER = 'alex/otto-ledger';
+const ALEX = 1001; // Alex's GitHub account ID
+const sha = (s: string) => createHash('sha1').update(s).digest('hex') as Sha;
+const H1 = sha('the coder\'s commit');
+const REPO_FILE = 'test: npm test\npaths:\n  tests: ["test/**"]\n  docs: ["docs/**"]\n  ui: ["web/**"]\n  manifests: ["package.json"]\n  lockfiles: ["package-lock.json"]\n  migrations: ["migrations/**"]\n  auth: ["src/auth/**"]\n';
+const planReport = () => ({ kind: 'plan', title: 'Fix the footer', approach: 'Change the footer link.', acceptance: ['The footer links to /about.'], refactor: false, questions: [] });
+const changeReport = () => ({ kind: 'change', summary: 'Changed the footer link.', testing: 'A new test checks the link.', owed: [], questions: [] });
+const pass = () => ({ kind: 'verdict', verdict: 'pass', checked: ['src/footer.ts'], findings: [] });
+const MAIN_TS = fileURLToPath(new URL('../src/main.ts', import.meta.url));
+
+const keyDir = tempDir('keys');
+const alexKey = sshKeyPair(keyDir); // once: the Charter is signed with it in every test
+
+// Timers the test fires by hand: each `every` is kept by its interval, and fire(ms) runs those of that interval in order, awaiting each.
+interface Scheduler { every(ms: number, fn: () => Promise<void>): () => void; fire(ms: number): Promise<void>; readonly size: number }
+function scheduler(): Scheduler {
+  const timers = new Set<{ ms: number; fn: () => Promise<void> }>();
+  return {
+    every(ms, fn) { const t = { ms, fn }; timers.add(t); return () => { timers.delete(t); }; },
+    async fire(ms) { for (const t of [...timers]) if (t.ms === ms && timers.has(t)) await t.fn(); },
+    get size() { return timers.size; },
+  };
+}
+
+let signer: AccessSigner;
+before(async () => { signer = await accessSigner(); });
+after(async () => { await signer.close(); });
+
+let fake: FakeGitHub, clock: FakeClock, sched: Scheduler, runner: FakeRunner, auth: SoftAuthenticator;
+let dir: string, cfgFile: string, cfg: Record<string, unknown> & { stateDir: string; siteSocket: string; siteDist: string };
+let tokenFile: string, ledgerRemote: { dir: string; url: string }, charterUrl: { dir: string };
+let exits: number[], cookie: string, cp: { server: http.Server; stop(): Promise<void> } | null;
+
+// The runner link's push: GitHub's branch moves to the commit the coder made.
+const publisher: BranchPublisher = { async publish(_taskId, branch) { fake.state.repos[R]!.branches[branch] = { sha: H1 }; return { head: H1 }; } };
+
+beforeEach(async () => {
+  clock = fakeClock(); sched = scheduler(); runner = fakeRunner(); exits = []; cookie = ''; cp = null;
+  auth = softAuthenticator({ origin: ORIGIN, rpId: RP_ID });
+  fake = await startFakeGitHub({ clock });
+  fake.addRepo(R, { installation: 7, requiredChecks: [{ context: 'test' }] });
+  fake.addRepo(LEDGER, { private: true }); // where the alert issues go
+  // Every commit has the repo file and an empty tree; the coder's commit changes one file against main.
+  fake.route('GET', '/repos/:o/:r/contents/*path', (req) => ({ status: 200,
+    body: { type: 'file', path: req.params['path'], encoding: 'base64', content: Buffer.from(REPO_FILE).toString('base64') } }));
+  fake.route('GET', '/repos/:o/:r/git/trees/:sha', (req) => ({ status: 200, body: { sha: req.params['sha'], truncated: false, tree: [] } }));
+  fake.route('GET', '/repos/:o/:r/compare/*basehead', (req) => {
+    const [base, head] = req.params['basehead']!.split('...') as [string, string];
+    return head !== H1 ? { status: 404, body: { message: 'Not Found' } } : { status: 200, body: { status: 'ahead', ahead_by: 1, behind_by: 0, total_commits: 1,
+      merge_base_commit: { sha: base }, commits: [{ sha: H1 }], files: [{ filename: 'src/footer.ts', status: 'modified' }] } };
+  });
+
+  dir = tempDir('main');
+  const stateDir = join(dir, 'state');
+  const secret = (name: string, text: string) => { const p = join(dir, name); writeFileSync(p, text); chmodSync(p, 0o600); return p; };
+  tokenFile = secret('alex.token', `${fake.ottoToken('alex')}\n`);
+  const charter = await charterRemote(alexKey.file);
+  charterUrl = charter;
+  ledgerRemote = await bareRemote();
+  const siteDist = join(dir, 'site-dist');
+  mkdirSync(siteDist, { mode: 0o755 });
+  writeFileSync(join(siteDist, 'index.html'), '<!doctype html><title>Otto</title>');
+  cfg = {
+    stateDir, siteSocket: join(stateDir, 'site', 'site.sock'), siteDist, origin: ORIGIN, agentName: 'Otto', ownerName: 'Alex',
+    access: { teamDomain: signer.teamDomain, aud: signer.aud },
+    github: { apiUrl: fake.url, account: 'otto-agent', tokens: [{ owner: 'alex', kind: 'classic', file: tokenFile }], app: { appId: fake.appId, privateKeyFile: fake.appKeyFile } },
+    ledgerRepo: { fullName: LEDGER, url: ledgerRemote.url, deployKeyFile: secret('ledger.key', 'not used: the remote is a file URL\n') },
+    charterRepo: { url: charter.url, deployKeyFile: secret('charter.key', 'not used: the remote is a file URL\n'), branch: 'main' },
+    knownHostsFile: secret('known_hosts', 'not used: the remotes are file URLs\n'),
+    cloudflaredMetrics: 'http://localhost:9/metrics', // nothing listens there: the tunnel's state is unknown
+    termsPages: ['http://localhost:9/terms'], // not https: the terms watch fetches nothing, and raises its notice
+  };
+  cfgFile = join(dir, 'config.json');
+  writeFileSync(cfgFile, JSON.stringify(cfg));
+  await admin(['init', '--config', cfgFile, '--owner-github-id', String(ALEX), '--owner-access-email', ALEX_EMAIL, '--owner-name', 'Alex',
+    '--signing-key', `${alexKey.file}.pub`, '--trusted-charter', charter.head]);
+});
+afterEach(async () => {
+  await cp?.stop();
+  await fake.close();
+});
+
+const launch = async (o: StartOptions = {}) => {
+  cp = await start(cfgFile, { runner, publisher, clock, fetch: signer.fetch, every: sched.every, exit: (code) => { exits.push(code); }, ...o });
+  return cp;
+};
+const poll = () => sched.fire(POLL_MS);
+const tick = () => sched.fire(ACTIVE_TICK_MS);
+const flushCopy = () => sched.fire(LEDGER_PUSH_DEBOUNCE_MS);
+
+// ---- reading what happened
+
+// A second connection to the control plane's database, as another process would open it.
+function peek<T>(fn: (db: Db) => T): T {
+  const db = openDb(dbFile(cfg.stateDir));
+  try { return fn(db); } finally { db.close(); }
+}
+const unsettled = () => peek((db) => createLedger(db, createBus(), clock).unsettled().length);
+const allSeqs = () => peek((db) => db.prepare('SELECT seq FROM receipts ORDER BY seq').all().map((r) => Number(r['seq'])));
+const ledgerVerify = () => peek((db) => createLedger(db, createBus(), clock).verify());
+const remoteFile = async (ref: string, path: string) => git(['show', `${ref}:${path}`], { cwd: ledgerRemote.dir }).catch(() => null);
+const remoteSeqs = async () => ((await remoteFile('main', 'ledger.jsonl')) ?? '').split('\n').filter(Boolean).map((l) => (JSON.parse(l) as { seq: number }).seq);
+const calls = (method: string, path: RegExp) => fake.calls.filter((c) => c.method === method && path.test(c.path.split('?')[0]!));
+const mergeCalls = () => calls('PUT', /\/pulls\/\d+\/merge$/);
+const alertIssues = () => calls('POST', new RegExp(`^/repos/${LEDGER}/issues$`));
+const lastComment = (repo: string, issue: number) => fake.state.repos[repo]!.comments.filter((c) => c.issue === issue).at(-1)?.body ?? '';
+const started = (step: StepName) => runner.started.filter((s) => s.step === step).at(-1)!.stepId;
+const stepStates = () => peek((db) => db.prepare('SELECT step, state FROM steps ORDER BY id').all().map((r) => `${String(r['step'])}:${String(r['state'])}`));
+const whats = () => peek((db) => db.prepare('SELECT body FROM receipts ORDER BY seq').all().map((r) => (JSON.parse(String(r['body'])) as { what: string }).what));
+// The newest pause receipt: its kind, and who decided it, and how.
+const lastPause = () => peek((db) => db.prepare('SELECT kind, body FROM receipts ORDER BY seq DESC').all()
+  .map((r) => ({ kind: String(r['kind']), ...(JSON.parse(String(r['body'])) as { what: string; decidedBy: string; whoDecided: string }) }))
+  .find((r) => r.what.startsWith('Paused')));
+const openNotice = (kind: string) => peek((db) => db.prepare('SELECT 1 FROM notices WHERE kind = ? AND cleared_at IS NULL').get(kind)) !== undefined;
+// A receipt's words changed in place, past the trigger that refuses it: the local chain no longer verifies from that entry (the first,
+// unless named). `back` puts the words back: the record is repaired in place.
+const breakChain = (seq = 1, back = false) => peek((db) => {
+  db.exec('DROP TRIGGER IF EXISTS receipts_no_update');
+  const [from, to] = back ? ['"what":"Changed: ', '"what":"'] : ['"what":"', '"what":"Changed: '];
+  db.prepare('UPDATE receipts SET body = replace(body, ?, ?) WHERE seq = ?').run(from, to, seq);
+});
+const BROKEN_BY = 'A rule: the record on this machine does not verify from entry 1';
+const within = <T>(p: Promise<T>, ms: number, what: string): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout>;
+  return Promise.race([p, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), ms); })])
+    .finally(() => clearTimeout(timer));
+};
+// Waits for something a request set going without a timer the test fires (Resume's reconcile). Never longer than `ms`.
+async function until(ok: () => boolean, what: string, ms = 3_000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!ok()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+// ---- the site, over its socket
+
+interface Res { status: number; headers: http.IncomingHttpHeaders; json: any } // eslint-disable-line @typescript-eslint/no-explicit-any
+function api(method: string, path: string, body?: unknown): Promise<Res> {
+  const headers: Record<string, string> = { 'cf-access-jwt-assertion': signer.sign(signer.claims(clock.now(), ALEX_EMAIL)) };
+  if (cookie) headers['cookie'] = cookie;
+  if (method !== 'GET') headers['origin'] = ORIGIN;
+  const data = body === undefined ? undefined : JSON.stringify(body);
+  if (data !== undefined) headers['content-type'] = 'application/json';
+  return new Promise((resolve, reject) => {
+    const req = http.request({ socketPath: cfg.siteSocket, method, path, headers }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (c: Buffer) => chunks.push(c));
+      res.on('end', () => {
+        let json: unknown;
+        try { json = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { json = undefined; }
+        resolve({ status: res.statusCode ?? 0, headers: res.headers, json });
+      });
+    });
+    req.on('error', reject);
+    req.end(data);
+  });
+}
+// The first passkey from a setup link, as dulystaff-admin setup-link makes one, then a Face ID sign-in.
+async function signIn(): Promise<void> {
+  const setupToken = tokenOf(peek((db) => newSetupLink(db, ORIGIN, clock)));
+  const options = await api('POST', '/api/passkeys/options', { setupToken });
+  assert.equal(options.status, 200);
+  assert.equal((await api('POST', '/api/passkeys', { name: 'Alex\'s phone', setupToken, response: auth.register(options.json) })).status, 200);
+  const signInOptions = await api('POST', '/api/session/options');
+  const r = await api('POST', '/api/session', { response: auth.sign(signInOptions.json) });
+  assert.equal(r.status, 200);
+  cookie = String(r.headers['set-cookie']![0]).split(';')[0]!;
+}
+async function faceId(id: number): Promise<Res> {
+  const options = await api('POST', `/api/decisions/${id}/challenge`);
+  assert.equal(options.status, 200);
+  return api('POST', `/api/decisions/${id}/approve`, { response: auth.sign(options.json) });
+}
+const today = async () => (await api('GET', '/api/today')).json as { state: { paused: boolean; lockedDown: boolean; pauseReason: string | null; notices: { id: number; kind: string; text: string }[] };
+  waiting: { id: number; kind: string; proof: string }[] };
+const noticeKinds = async () => (await today()).state.notices.map((n) => n.kind);
+// The event stream, as the site opens it. Its text so far, for the names of the events it carried.
+function openStream(): Promise<{ text(): string; ended(): boolean; close(): void }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ socketPath: cfg.siteSocket, method: 'GET', path: '/api/events',
+      headers: { 'cf-access-jwt-assertion': signer.sign(signer.claims(clock.now(), ALEX_EMAIL)), cookie } }, (res) => {
+      let text = '', ended = false;
+      res.setEncoding('utf8');
+      res.on('data', (c: string) => { text += c; });
+      res.on('error', () => {});
+      res.on('close', () => { ended = true; });
+      resolve({ text: () => text, ended: () => ended, close: () => req.destroy() });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+const eventNames = (text: string) => new Set([...text.matchAll(/^event: (\w+)$/gm)].map((m) => m[1]));
+
+// ---- seeding the database before a start, as a crash would leave it
+
+function seed(entries: Entry[], more: (db: Db) => void = () => {}): number[] {
+  return peek((db) => { const ledger = createLedger(db, createBus(), clock); more(db); return entries.map((e) => ledger.append(e)); });
+}
+const intended = (effect: object, what: string): Entry => ({ task: null, kind: 'effect', status: 'intended', settles: null, body: { what, whoDecided: 'A rule', decidedBy: 'rule',
+  repo: R, agent: null, evidence: [], cost: null, undo: 'Nothing to undo', model: null, charter: null, base: null, head: null,
+  data: { hash: sha(what), effect, approval: null, decision: null } } });
+// PR #5, merged by Otto at H1, and the intended receipt of that merge with no settling entry: the process stopped before it wrote one.
+function mergedBeforeTheCrash(): void {
+  fake.addPull(R, { number: 5, head: H1, branch: 'agent/task-9' });
+  Object.assign(fake.state.repos[R]!.pulls[5]!, { merged: true, state: 'closed', mergeCommit: sha('merge of 5'), mergedAt: '2026-12-10T13:59:00Z' });
+  seed([intended({ kind: 'merge', repo: R, pr: 5, sha: H1 }, 'Merge PR #5 into main')]);
+}
+// A task whose plan step waits to start.
+const queuedPlan = (db: Db) => {
+  const id = insertTask(db, { repo: R, issue: null, state: 'planning' });
+  db.prepare("INSERT INTO steps (task, step, state, result) VALUES (?, 'plan', 'queued', ?)").run(id, JSON.stringify({ findings: [] }));
+};
+
+// ---- the end to end run
+
+const STREAMED = { timeout: 30_000 }; // a stop that leaves a stream open hangs; this fails it instead
+
+// From your label to an open PR: the plan, the coder, the code checks and both reviews, each ended by the runner. Returns the task's ID.
+async function toPR(): Promise<number> {
+  await poll(); // the first poll after setup only marks where the events start
+  fake.addIssue(R, { number: 1, authorId: ALEX, title: 'Fix the footer', body: 'The footer links to /home.' });
+  fake.label(R, 1, ALEX, 'otto');
+  await poll(); await tick();
+  assert.equal(runner.started[0]?.step, 'plan', 'your own label on your own issue plans at once');
+  const taskId = runner.started[0]!.taskId;
+  let onIssue = '';
+  runner.onStart = (m) => { if (m.step === 'coder') onIssue = lastComment(R, 1); }; // what the issue holds as the coder starts
+  runner.end(started('plan'), 'done', planReport());
+  await until(() => runner.started.some((s) => s.step === 'coder'), 'the coder to start: a runner message runs a queue tick, with no timer');
+  runner.onStart = null;
+  assert.match(onIssue, /Approach:\nChange the footer link\./, 'the plan is on the issue before the work starts');
+  runner.end(started('coder'), 'done', changeReport(), H1); await tick();
+  runner.checksEnded(taskId, H1, true); await tick();
+  runner.end(started('verifier_1'), 'done', pass()); runner.end(started('verifier_2'), 'done', pass()); await tick();
+  return taskId;
+}
+
+test('end to end: your label becomes a merged PR with receipts and a copy off the machine', STREAMED, async () => {
+  await launch();
+  await signIn();
+  const stream = await openStream();
+  const taskId = await toPR();
+  assert.match(lastComment(R, 1), /Approach:\nChange the footer link\./, 'the plan is on the issue');
+  assert.equal(runner.checks.at(-1)?.head, H1, 'the code checks ran on the coder\'s commit');
+  const pr = fake.state.repos[R]!.pulls[2]!;
+  assert.equal(pr.head, H1, 'the PR is open at the pushed head');
+
+  fake.checkRun(R, H1, 'test', 'success'); await poll();
+  const card = (await today()).waiting[0]!;
+  assert.deepEqual([card.kind, card.proof], ['merge_approval', 'face_id'], 'the first merge in a repo asks');
+  assert.equal(mergeCalls().length, 0, 'nothing merges before you approve');
+  assert.equal((await faceId(card.id)).status, 200);
+  await poll();
+
+  assert.equal(mergeCalls().length, 1);
+  const body = mergeCalls()[0]!.body as Record<string, unknown>;
+  assert.equal(body['sha'], H1);
+  assert.equal(body['merge_method'], 'squash');
+  assert.equal(body['commit_title'], `Merge PR #${pr.number}`);
+  const receipt = /^Merged by the control plane on passing evidence\. Receipt (\d+)\.$/.exec(String(body['commit_message']));
+  assert.ok(receipt, `the fixed commit message, not ${String(body['commit_message'])}`);
+  assert.equal(peek((db) => db.prepare('SELECT status FROM receipts WHERE seq = ?').get(Number(receipt[1]))?.['status']), 'intended', 'it names the merge\'s own receipt');
+  assert.equal(peek((db) => db.prepare('SELECT state FROM tasks WHERE id = ?').get(taskId)?.['state']), 'done');
+  assert.ok(alertIssues().length > 0, 'the card that asked went out as an alert issue in the ledger repo');
+
+  await flushCopy();
+  assert.deepEqual(await remoteSeqs(), allSeqs(), 'every receipt is in the copy off the machine');
+  assert.deepEqual(ledgerVerify(), { ok: true });
+  const names = eventNames(stream.text());
+  for (const name of ['task', 'step', 'decision', 'receipt']) assert.ok(names.has(name), `the site's stream carried ${name} events from the one bus`);
+  await cp!.stop();
+});
+
+// ---- settling unfinished receipts first
+
+test('after a crash, unfinished receipts are settled before any step starts', async () => {
+  mergedBeforeTheCrash();
+  seed([], queuedPlan);
+  let release!: () => void, reached!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  const atRead = new Promise<void>((r) => { reached = r; });
+  // Settling reads PR #5 back from GitHub; the read waits until the test lets it go.
+  fake.route('GET', '/repos/:o/:r/pulls/5', async () => {
+    reached(); await held;
+    return { status: 200, body: { number: 5, merged: true, merge_commit_sha: sha('merge of 5'), head: { sha: H1 }, merged_by: { login: 'otto-agent' } } };
+  });
+  const seen: number[] = [];
+  runner.onStart = () => { seen.push(unsettled()); };
+  const starting = launch();
+  await atRead;
+  await tick(); await tick();
+  assert.deepEqual(runner.started, [], 'no step starts while a receipt is being settled');
+  release();
+  await starting;
+  await tick();
+  assert.equal(runner.started.length, 1);
+  assert.deepEqual(seen, [0], 'the merge was settled before the first step started');
+  assert.equal(peek((db) => db.prepare("SELECT status FROM receipts WHERE settles IS NOT NULL").get()?.['status']), 'done');
+});
+
+test('a receipt GitHub shows nothing of yet does not hold the work, and is settled on a later poll', async () => {
+  fake.addIssue(R, { number: 1, authorId: ALEX, title: 'Fix the footer', body: 'b' });
+  const [seq] = seed([intended({ kind: 'comment', repo: R, issue: 1 }, 'Post the plan on issue #1')], queuedPlan);
+  await launch();
+  await tick();
+  assert.equal(runner.started.length, 1, 'work starts once only receipts that wait for GitHub are left');
+  assert.equal(unsettled(), 1);
+  clock.advance(SETTLE_SINCE_SLACK_MS);
+  await poll();
+  assert.equal(unsettled(), 0, 'settling goes on every poll for as long as the process runs');
+  assert.equal(peek((db) => db.prepare('SELECT status FROM receipts WHERE settles = ?').get(seq!)?.['status']), 'failed');
+});
+
+test('a control plane that starts locked down stays locked down, and settles only after release', async () => {
+  mergedBeforeTheCrash();
+  peek((db) => { setState(db, 'paused', true); setState(db, 'pause_reason', 'owner'); setState(db, 'locked_down', true); });
+  let asked = 0;
+  const status = runner.status;
+  runner.status = () => { asked++; return status(); };
+  fake.calls.length = 0;
+  await launch();
+  await poll(); await tick();
+  assert.deepEqual(fake.calls, [], 'no GitHub call at all while locked down');
+  assert.equal(unsettled(), 1);
+  assert.equal(asked, 0, 'nothing past the wait for release: not even the runner\'s running steps');
+  await signIn();
+  assert.equal((await today()).state.lockedDown, true);
+  const release = await api('POST', '/api/release');
+  assert.equal(release.status, 200);
+  assert.equal((await faceId(release.json.decisionId)).status, 200);
+  assert.deepEqual([(await today()).state.lockedDown, (await today()).state.paused], [false, true], 'release leaves Pause on');
+  assert.deepEqual(fake.calls, []);
+  await poll();
+  assert.equal(unsettled(), 0, 'settled once released, while still paused');
+  assert.ok(calls('GET', /\/pulls\/5$/).length > 0);
+  assert.equal(asked, 1, 'then the runner\'s running steps');
+});
+
+test('locked down with nothing to settle, nothing past the wait for release runs', async () => {
+  peek((db) => { setState(db, 'paused', true); setState(db, 'pause_reason', 'owner'); setState(db, 'locked_down', true); });
+  let asked = 0;
+  const status = runner.status;
+  runner.status = () => { asked++; return status(); };
+  fake.calls.length = 0;
+  await launch();
+  await poll(); await tick();
+  assert.deepEqual([asked, fake.calls.length], [0, 0], 'no repo list, no settling, no running steps asked for');
+});
+
+test('a broken local chain pauses, raises one notice, and starts nothing that writes', async () => {
+  seed([intended({ kind: 'comment', repo: R, issue: 1 }, 'first'), intended({ kind: 'comment', repo: R, issue: 1 }, 'second')]);
+  peek((db) => { db.exec('DROP TRIGGER receipts_no_update'); db.prepare("UPDATE receipts SET body = replace(body, 'first', 'changed') WHERE seq = 1").run(); });
+  fake.calls.length = 0;
+  await launch();
+  await poll(); await tick(); await flushCopy();
+  await signIn();
+  const t = await today();
+  assert.equal(t.state.paused, true);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'ledger_broken').map((n) => n.text), ['The record on this machine no longer verifies, from entry 1.']);
+  assert.deepEqual(fake.calls, [], 'no poll, no settling, no write');
+  assert.equal(await remoteFile('main', 'ledger.jsonl'), null, 'the copy off the machine is left as it was');
+  assert.match((await remoteFile('heartbeat', 'heartbeat.json')) ?? '', /"paused": true/, 'the heartbeat still goes out, and says paused');
+  assert.equal(t.state.pauseReason, 'ledger_broken');
+  const pause = lastPause()!;
+  assert.deepEqual([pause.kind, pause.decidedBy, pause.whoDecided], ['system', 'rule', BROKEN_BY], 'a rule paused it, not you');
+  const resume = await api('POST', '/api/resume');
+  assert.deepEqual([resume.status, resume.json.error], [409, 'stale']);
+  assert.match(resume.json.message, /^The record on this machine does not verify, so Otto cannot resume\. Repair the record, then restart the control plane\.$/);
+  assert.equal((await today()).state.paused, true, 'Resume is refused, so it stays paused');
+  await poll(); await tick();
+  assert.deepEqual(fake.calls, [], 'and still nothing reads or writes GitHub');
+});
+
+test('a record repaired in place is still refused at Resume: only a restart clears a broken record', async () => {
+  seed([intended({ kind: 'comment', repo: R, issue: 1 }, 'first'), intended({ kind: 'comment', repo: R, issue: 1 }, 'second')]);
+  breakChain();
+  await launch();
+  await signIn();
+  breakChain(1, true);
+  assert.deepEqual(ledgerVerify(), { ok: true }, 'the rows verify again');
+  fake.calls.length = 0;
+  const r = await api('POST', '/api/resume');
+  assert.deepEqual([r.status, r.json.error], [409, 'stale']);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'ledger_broken']);
+  await poll(); await tick();
+  assert.deepEqual(fake.calls, [], 'nothing runs');
+});
+
+test('a record repaired in place keeps its notice at the daily check: it stays broken until a restart', async () => {
+  seed([intended({ kind: 'comment', repo: R, issue: 1 }, 'first'), intended({ kind: 'comment', repo: R, issue: 1 }, 'second')]);
+  breakChain();
+  await launch();
+  breakChain(1, true);
+  await sched.fire(DAY_MS);
+  assert.ok(openNotice('ledger_broken'));
+});
+
+test('a broken record with the runner out of reach still starts, paused for the record, so launchd does not restart it in a loop', async () => {
+  seed([intended({ kind: 'comment', repo: R, issue: 1 }, 'first'), intended({ kind: 'comment', repo: R, issue: 1 }, 'second')]);
+  breakChain();
+  runner.stopAll = async () => { throw new Error('the runner does not answer'); };
+  await launch();
+  assert.deepEqual(peek((db) => [getState(db, 'paused'), getState(db, 'pause_reason')]), [true, 'ledger_broken']);
+});
+
+test('a record that breaks while paused is found at Resume, which pauses for it and says why', async () => {
+  await launch();
+  await signIn();
+  assert.equal((await api('POST', '/api/pause')).status, 200);
+  const newest = allSeqs().at(-1)!;
+  breakChain(newest); // written after the check at start: Resume's own check finds it
+  const r = await api('POST', '/api/resume');
+  assert.deepEqual([r.status, r.json.error], [409, 'stale']);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'ledger_broken']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'ledger_broken').map((n) => n.text), [`The record on this machine no longer verifies, from entry ${newest}.`]);
+});
+
+test('the chain is checked once at start and once a day, and Resume checks only the entries since', async () => {
+  const iterate = StatementSync.prototype.iterate;
+  const from: unknown[] = []; // the seq each pass over the chain starts after
+  StatementSync.prototype.iterate = function (this: StatementSync, ...args: unknown[]) {
+    if (/FROM receipts WHERE seq > \? ORDER BY seq/.test(this.sourceSQL)) from.push(args[0]);
+    return (iterate as (...a: unknown[]) => ReturnType<StatementSync['iterate']>).apply(this, args);
+  } as StatementSync['iterate'];
+  try {
+    await launch();
+    assert.deepEqual(from, [0], 'once at start: the copy check reuses that result');
+    await signIn();
+    assert.equal((await api('POST', '/api/pause')).status, 200); // an entry, so the daily check ends past 0
+    await sched.fire(DAY_MS);
+    assert.deepEqual(from, [0, 0], 'once a day, the whole chain');
+    const checked = allSeqs().at(-1)!;
+    assert.equal((await api('POST', '/api/resume')).status, 200);
+    assert.deepEqual(from, [0, 0, checked], 'Resume starts after the last entry the daily check found good');
+  } finally { StatementSync.prototype.iterate = iterate; }
+});
+
+test('the daily check that finds the record broken while running pauses the same way, and stops the copy', async () => {
+  await launch();
+  await signIn();
+  assert.equal((await api('POST', '/api/pause')).status, 200);
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  await flushCopy();
+  breakChain(); // entry 1, behind the copy's last line: the copy alone would not notice it on a push
+  const copied = await remoteSeqs();
+  assert.ok(copied.length > 1);
+  await sched.fire(DAY_MS);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'ledger_broken']);
+  assert.equal(lastPause()?.whoDecided, BROKEN_BY);
+  assert.equal((await api('POST', '/api/resume')).status, 409);
+  await flushCopy(); await poll();
+  assert.deepEqual(await remoteSeqs(), copied, 'nothing more goes to the copy off the machine');
+});
+
+// ---- Pause, a revoked token and Resume
+
+test('a revoked token pauses with its reason, a new token does not resume, and Resume is a tap', STREAMED, async () => {
+  await launch();
+  await signIn();
+  const stream = await openStream();
+  fake.revokeOtto('alex');
+  await poll(); await poll();
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
+  assert.ok(t.state.notices.some((n) => n.kind === 'token_revoked'));
+  assert.equal(whats().filter((w) => w === 'Paused: Otto\'s GitHub access was revoked').length, 1, 'the pause is made once, however often GitHub refuses');
+  assert.match(stream.text(), /event: state\ndata: [^\n]*"pauseReason":"token_revoked"/, 'the site heard it on the one bus');
+
+  writeFileSync(tokenFile, `${fake.issueOttoToken('alex')}\n`);
+  await poll();
+  assert.equal((await today()).state.paused, true, 'a new token does not resume');
+  assert.ok((await noticeKinds()).includes('token_revoked'), 'and does not clear the notice');
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  assert.equal((await today()).state.paused, false);
+  assert.ok(!(await noticeKinds()).includes('token_revoked'), 'Resume clears it');
+});
+
+test('Resume before a new token: the next call pauses again, and the notice is back', async () => {
+  await launch();
+  await signIn();
+  fake.revokeOtto('alex');
+  await poll();
+  assert.equal((await today()).state.pauseReason, 'token_revoked');
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  await poll();
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked'], 'the token is still refused, so the agent pauses again');
+  assert.ok(t.state.notices.some((n) => n.kind === 'token_revoked'), 'and says why again');
+});
+
+test('a Resume tapped while a revoked token\'s pause is still stopping the runner pauses again at the next call', async () => {
+  await launch();
+  await signIn();
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  runner.stopAll = async () => { await held; };
+  fake.revokeOtto('alex');
+  const polled = poll();
+  try {
+    await until(() => peek((db) => getState(db, 'paused')) === true && openNotice('token_revoked'), 'the pause, and its notice before the runner stops');
+    assert.equal((await api('POST', '/api/resume')).status, 200);
+  } finally { release(); await polled; } // a failure above must not leave the stop held, or the next stop waits for ever
+  runner.stopAll = async () => {};
+  await poll();
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked'], 'the token is still refused, so it pauses again');
+  assert.ok(t.state.notices.some((n) => n.kind === 'token_revoked'), 'and the notice is back');
+});
+
+test('alerts are reconciled right after Resume, with no timer', async () => {
+  await launch();
+  await signIn();
+  assert.equal((await api('POST', '/api/pause')).status, 200);
+  await poll();
+  const before = alertIssues().length;
+  peek((db) => { db.prepare("INSERT INTO notices (kind, key, text, at) VALUES ('example', 'k', 'Something needs you.', ?)").run(new Date(clock.now()).toISOString()); });
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  await until(() => alertIssues().length > before, 'the alert issue after Resume');
+});
+
+// ---- no runner
+
+test('with no runner, the active clock stands still, so a question\'s deadline does not pass unseen', async () => {
+  const id = peek((db) => createDecisions(db, createLedger(db, createBus(), clock), createBus(), clock, 'Alex', () => 0).open(question({ afterMs: 3_600_000 })));
+  peek((db) => { setState(db, 'active_ms', 3_590_000); }); // 10 seconds of active time left
+  await launch({ runner: undefined });
+  await signIn();
+  for (let i = 0; i < 6; i++) { clock.advance(ACTIVE_TICK_MS); await tick(); }
+  const card = (await today()).waiting.find((c) => c.id === id) as unknown as { deadline: { at: string } } | undefined;
+  assert.ok(card, 'the question is still open');
+  assert.ok(Date.parse(card.deadline.at) > clock.now(), 'and its deadline is still ahead');
+  assert.equal(peek((db) => getState(db, 'active_ms')), 3_590_000);
+});
+
+test('with no runner, steps wait and a notice says so', async () => {
+  await launch({ runner: undefined });
+  await signIn();
+  assert.deepEqual((await today()).state.notices.filter((n) => n.kind === 'runner_missing').map((n) => n.text), ['The runner is not connected.']);
+  const stream = await openStream();
+  await poll();
+  fake.addIssue(R, { number: 1, authorId: ALEX, title: 'Fix the footer', body: 'b' });
+  fake.label(R, 1, ALEX, 'otto');
+  await poll(); await tick(); await tick();
+  assert.deepEqual(stepStates(), ['plan:queued'], 'the plan waits for a runner');
+  assert.equal((await api('POST', '/api/pause')).status, 200); // a later event: once it is on the stream, everything before it is too
+  await until(() => /"paused":true/.test(stream.text()), 'the pause on the stream');
+  assert.doesNotMatch(stream.text(), /event: step\ndata: [^\n]*"state":"running"/, 'it is never marked running and then queued again');
+  stream.close();
+});
+
+// ---- stopping
+
+test('stop closes the socket and every timer', async () => {
+  await launch();
+  assert.ok(sched.size > 0);
+  await cp!.stop();
+  await cp!.stop(); // a second stop is a no-op
+  assert.equal(sched.size, 0, 'every timer is cleared');
+  assert.equal(existsSync(cfg.siteSocket), false, 'the socket is gone');
+  await assert.rejects(new Promise((resolve, reject) => { const s = connect(cfg.siteSocket); s.on('connect', resolve); s.on('error', reject); }));
+});
+
+test('stop ends an open event stream', async () => {
+  await launch();
+  await signIn();
+  const stream = await openStream();
+  try {
+    await within(cp!.stop(), 3_000, 'stop');
+    await until(() => stream.ended(), 'the stream to end', 1_000);
+  } finally { stream.close(); } // a stream left open would hold the server
+});
+
+test('a signal during a slow start stops it cleanly: the process launchd runs exits with code 0', async () => {
+  mergedBeforeTheCrash();
+  let release!: () => void, reached!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  const atRead = new Promise<void>((r) => { reached = r; });
+  fake.route('GET', '/repos/:o/:r/pulls/5', async () => {
+    reached(); await held;
+    return { status: 200, body: { number: 5, merged: true, merge_commit_sha: sha('merge of 5'), head: { sha: H1 }, merged_by: { login: 'otto-agent' } } };
+  });
+  const child = spawn(process.execPath, [MAIN_TS, cfgFile], { stdio: 'ignore' });
+  const exited = new Promise<[number | null, string | null]>((resolve) => child.on('exit', (code, signal) => resolve([code, signal])));
+  await within(atRead, 20_000, 'the start to reach settling');
+  child.kill('SIGTERM');
+  setTimeout(release, 200); // the read answers after the signal, as a slow GitHub would
+  assert.deepEqual(await within(exited, 20_000, 'the exit'), [0, null], 'stopped by its own handler, not killed by the signal');
+  assert.equal(existsSync(cfg.siteSocket), false);
+});
+
+test('a start that fails after the database opened closes it again', async () => {
+  mkdirSync(dirname(cfg.siteSocket), { recursive: true, mode: 0o700 });
+  writeFileSync(cfg.siteSocket, 'not a socket');
+  await assert.rejects(launch(), /is not a socket/);
+  assert.equal(existsSync(`${dbFile(cfg.stateDir)}-wal`), false, 'the database was closed: its write-ahead log is gone');
+});
+
+test('stop leaves no open handle: a process that starts and stops the control plane exits by itself', async () => {
+  const script = join(tempDir('child'), 'run.mjs');
+  writeFileSync(script, `import { start } from ${JSON.stringify(MAIN_TS)};\nconst cp = await start(process.argv[2]);\nawait cp.stop();\nprocess.stdout.write('stopped\\n');\n`);
+  const out = await new Promise<{ code: number | null; stdout: string; killed: boolean }>((resolve) => {
+    const child = execFile(process.execPath, [script, cfgFile], { timeout: 30_000 }, (e, stdout) => resolve({ code: child.exitCode, stdout, killed: e?.killed === true }));
+  });
+  assert.deepEqual(out, { code: 0, stdout: 'stopped\n', killed: false }, 'it exited on its own after stop, with nothing left open');
+});
+
+// ---- the database
+
+test('a database that a failed ROLLBACK closed is fatal: the process exits with code 1, so launchd starts it again', async () => {
+  const status = runner.status;
+  runner.status = async () => { throw Object.assign(new Error('Invalid state: the stream is closed'), { code: 'ERR_INVALID_STATE' }); };
+  await launch();
+  assert.deepEqual(exits, [], 'the same code from a closed stream is not the database: logged, and tried again');
+  runner.status = status;
+  await poll(); // the work starts now
+  rmSync(charterUrl.dir, { recursive: true, force: true }); // an ordinary failure: the Charter cannot be fetched
+  await sched.fire(CHARTER_REFRESH_MS); await tick();
+  assert.deepEqual(exits, [], 'an ordinary failure is logged and the loops go on');
+  const exec = DatabaseSync.prototype.exec;
+  // COMMIT fails, then ROLLBACK fails with the transaction still open: db.ts closes the database, as it does on SQLite's own errors.
+  DatabaseSync.prototype.exec = function (this: DatabaseSync, sql: string) {
+    if (sql === 'COMMIT' || sql === 'ROLLBACK') throw Object.assign(new Error('disk I/O error'), { errcode: 10 });
+    return exec.call(this, sql);
+  };
+  try { await tick(); } finally { DatabaseSync.prototype.exec = exec; }
+  assert.deepEqual(exits, [1], 'exit code 1 at the tick that found it');
+  await tick();
+  assert.deepEqual(exits, [1], 'once');
+});
+
+// ---- folders
+
+test('the site socket lives in a private folder of the state folder, made 0700 before it listens', async () => {
+  mkdirSync(dirname(cfg.siteSocket), { recursive: true, mode: 0o755 });
+  chmodSync(dirname(cfg.siteSocket), 0o755);
+  await launch();
+  assert.equal(statSync(dirname(cfg.siteSocket)).mode & 0o777, 0o700);
+  assert.equal(statSync(cfg.siteSocket).mode & 0o777, 0o600);
+});
+
+test('a site socket outside the state folder is refused, and nothing is left open', async () => {
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, siteSocket: join(dir, 'site.sock') }));
+  await assert.rejects(launch(), /siteSocket must be in a folder inside stateDir/);
+  assert.equal(existsSync(join(dir, 'site.sock')), false);
+});
+
+test('a site folder another user could write to is refused', async () => {
+  mkdirSync(join(cfg.siteDist, 'assets'));
+  chmodSync(join(cfg.siteDist, 'assets'), 0o777);
+  await assert.rejects(launch(), /siteDist/);
+});
+
+test('a site folder that is a symlink is refused, written with a trailing slash too', async () => {
+  renameSync(cfg.siteDist, `${cfg.siteDist}-real`);
+  symlinkSync(`${cfg.siteDist}-real`, cfg.siteDist);
+  await assert.rejects(launch(), /siteDist/);
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, siteDist: `${cfg.siteDist}//` })); // lstat of "link/" follows the link
+  await assert.rejects(launch(), /siteDist/);
+});
+
+test('a site folder reached through a link in a folder others can write to is refused', async () => {
+  const open = join(dir, 'open'); const real = join(dir, 'real');
+  mkdirSync(open); chmodSync(open, 0o777); mkdirSync(join(real, 'dist'), { recursive: true });
+  writeFileSync(join(real, 'dist', 'index.html'), '<!doctype html><title>Otto</title>');
+  symlinkSync(real, join(open, 'link')); // another user could point this link anywhere
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, siteDist: join(open, 'link', 'dist') }));
+  await assert.rejects(launch(), /siteDist/);
+});
+
+test('a site folder inside a folder others can write to is refused, unless that folder is sticky, as /tmp is', async () => {
+  chmodSync(dir, 0o777);
+  try {
+    await assert.rejects(launch(), /siteDist/);
+    chmodSync(dir, 0o1777);
+    await launch();
+  } finally { chmodSync(dir, 0o700); }
+});
+
+test('the ledger copy and the heartbeat each have their own ledger repo folder, swept of leftovers at start', async () => {
+  const leftovers = [join(cfg.stateDir, 'ledger-repo', 'git-left'), join(cfg.stateDir, 'heartbeat-repo', 'ls-left')];
+  for (const d of leftovers) mkdirSync(d, { recursive: true });
+  writeFileSync(join(cfg.stateDir, 'ledger-repo', 'kept.txt'), 'not a leftover of a call\n');
+  await launch();
+  for (const d of leftovers) assert.equal(existsSync(d), false, `${d} was swept`);
+  assert.equal(readFileSync(join(cfg.stateDir, 'ledger-repo', 'kept.txt'), 'utf8'), 'not a leftover of a call\n');
+  assert.deepEqual(await remoteSeqs(), allSeqs(), 'the copy is on main');
+  assert.match((await remoteFile('heartbeat', 'heartbeat.json')) ?? '', /"agent": "Otto"/, 'the heartbeat is on its own branch');
+  assert.equal(await remoteFile('main', 'heartbeat.json'), null);
+});
+
+test('a copy that cannot be pushed raises a notice once it is behind for long, and a check that cannot read it says so', STREAMED, async () => {
+  rmSync(ledgerRemote.dir, { recursive: true, force: true });
+  await launch();
+  await signIn();
+  assert.ok((await noticeKinds()).includes('ledger_check_failed'), 'a check that cannot read the copy is "cannot tell", never fine');
+  const stream = await openStream();
+  await poll();
+  assert.ok(!(await noticeKinds()).includes('ledger_copy_behind'));
+  clock.advance(LEDGER_BEHIND_NOTICE_MS);
+  await poll();
+  assert.ok((await noticeKinds()).includes('ledger_copy_behind'));
+  assert.match(stream.text(), /event: state\ndata: [^\n]*"kind":"ledger_copy_behind"/, 'a notice that opens publishes the state to the site');
+});
+
+test('a runner that cannot clean up a failed task is logged, not lost', async () => {
+  runner.cleanup = async () => { throw new Error('the worktree is busy'); };
+  await launch();
+  await signIn();
+  assert.equal((await api('POST', '/api/tasks', { repo: R, text: 'Fix the footer', mode: 'start', requestId: 'r1' })).status, 200);
+  delete fake.state.repos[R]!.branches['main']; // the task fails at once: the repo has no main
+  await tick();
+  assert.equal(peek((db) => db.prepare('SELECT state FROM tasks').get()?.['state']), 'failed');
+  await until(() => readFileSync(join(cfg.stateDir, 'control-plane.log'), 'utf8').includes('the runner did not clean up a task'), 'the log line');
+});
+
+// ---- alerts on the debounce timer, the daily jobs, and a card whose PR moved
+
+test('a card or a notice that changes sends the alerts round on the debounce timer', async () => {
+  await launch();
+  await signIn();
+  await poll();
+  const before = alertIssues().length;
+  fake.suspendApp(7);
+  await sched.fire(REPOS_REFRESH_MS); // the repo refresh reads the App's installations, and finds it suspended
+  const t = await today();
+  assert.ok(t.state.notices.some((n) => n.kind === 'check_runs_stopped'), 'a suspended App raises its notice');
+  assert.equal(t.state.paused, false, 'and pauses nothing');
+  await sched.fire(ALERTS_DEBOUNCE_MS);
+  assert.equal(alertIssues().length, before + 1, 'the notice went out as an alert');
+  const options = await api('POST', '/api/passkeys/options', {});
+  const added = await api('POST', '/api/passkeys', { name: 'Alex\'s laptop', response: auth.register(options.json) });
+  assert.equal(typeof added.json.decisionId, 'number', 'a new passkey waits on a Face ID card');
+  await sched.fire(ALERTS_DEBOUNCE_MS);
+  assert.equal(alertIssues().length, before + 2, 'the card went out as an alert');
+  await sched.fire(ALERTS_DEBOUNCE_MS);
+  assert.equal(alertIssues().length, before + 2, 'nothing changed since: no round');
+});
+
+test('with two installations, a check run on one does not clear the notice while the other is still suspended', async () => {
+  fake.addRepo('larch-org/shop', { installation: 8 });
+  await launch();
+  await signIn();
+  fake.suspendApp(8);
+  await sched.fire(REPOS_REFRESH_MS);
+  assert.ok(openNotice('check_runs_stopped'));
+  await toPR();
+  assert.ok(fake.state.repos[R]!.checkRuns.some((c) => c.appId === fake.appId), 'check runs went out on the installation that works');
+  assert.ok(openNotice('check_runs_stopped'), 'the other installation is still suspended');
+});
+
+test('the terms watch runs once at start', async () => {
+  await launch();
+  await until(() => openNotice('terms_fetch_failed'), 'the terms watch at start');
+});
+
+test('the terms watch and the chain check run on the wall clock, while paused too', async () => {
+  await launch();
+  await signIn();
+  assert.equal((await api('POST', '/api/pause')).status, 200);
+  await until(() => openNotice('terms_fetch_failed'), 'the terms watch at start');
+  const notice = (await today()).state.notices.find((n) => n.kind === 'terms_fetch_failed')!;
+  assert.equal((await api('POST', `/api/notices/${notice.id}/dismiss`)).status, 200);
+  rmSync(ledgerRemote.dir, { recursive: true, force: true });
+  await sched.fire(DAY_MS);
+  const kinds = await noticeKinds();
+  assert.ok(kinds.includes('terms_fetch_failed'), 'the terms pages were read again (and here, refused)');
+  assert.ok(kinds.includes('ledger_check_failed'), 'the copy was checked again');
+});
+
+test('a check run GitHub accepts clears the notice that the check-run App was suspended', async () => {
+  await launch();
+  await signIn();
+  fake.suspendApp(7);
+  await sched.fire(REPOS_REFRESH_MS);
+  assert.ok(openNotice('check_runs_stopped'));
+  fake.unsuspendApp(7);
+  await sched.fire(REPOS_REFRESH_MS);
+  assert.ok(openNotice('check_runs_stopped'), 'a repo list is not a check run');
+  await toPR();
+  assert.ok(fake.state.repos[R]!.checkRuns.some((c) => c.appId === fake.appId), 'the verdicts went out as check runs');
+  assert.equal(openNotice('check_runs_stopped'), false);
+});
+
+test('a merge card is approved only at the PR head GitHub has now', async () => {
+  await launch();
+  await signIn();
+  const H2 = sha('a later push');
+  fake.addPull(R, { number: 5, head: H2, branch: 'agent/task-9' });
+  const id = peek((db) => createDecisions(db, createLedger(db, createBus(), clock), createBus(), clock, 'Alex', () => 0).open({ kind: 'merge_approval', taskId: null, head: H1,
+    action: { kind: 'merge', repo: R, pr: 5, sha: H1 }, shows: { title: 'Merge PR #5', why: 'The first merge in a repo asks.', options: [], evidence: [], risk: [], cost: null,
+      undo: 'Revert: PR #5', links: [], githubReviewNeeded: false, repo: R, pr: 5, passkeyChange: null } }));
+  const r = await faceId(id);
+  assert.deepEqual([r.status, r.json.error], [409, 'stale'], 'the PR moved since the card opened');
+  assert.ok((await today()).waiting.some((c) => c.id === id), 'the card is back');
+  assert.equal(peek((db) => db.prepare('SELECT head FROM decisions WHERE id = ?').get(id)?.['head']), H2, 'for the new head');
+});
+
+// ---- the base of a task: main, read with a short retry
+
+const newTask = async () => assert.equal((await api('POST', '/api/tasks', { repo: R, text: 'Fix the footer', mode: 'start', requestId: 'r1' })).status, 200);
+const taskEnd = () => peek((db) => { const r = db.prepare('SELECT state, stop_reason FROM tasks').get()!; return [r['state'], r['stop_reason']]; });
+const mainReads = () => calls('GET', new RegExp(`^/repos/${R}/branches/main$`)).length;
+
+test('a repo with no main branch fails its task at once, in words that say so', async () => {
+  await launch();
+  await signIn();
+  delete fake.state.repos[R]!.branches['main'];
+  await newTask();
+  const before = mainReads();
+  await tick();
+  assert.deepEqual(taskEnd(), ['failed', 'This repo has no main branch. Dulystaff v0.1 works on main only.']);
+  assert.equal(mainReads() - before, 1, 'a branch that is not there is not asked for again');
+});
+
+test('a repo GitHub no longer shows fails its task as out of reach, not as a repo with no main', async () => {
+  await launch();
+  await signIn();
+  await newTask();
+  fake.removeCollaborator(R);
+  await tick();
+  assert.deepEqual(taskEnd(), ['failed', 'Could not reach the repo on GitHub.']);
+});
+
+test('reading main is tried again after a 5xx or no answer, 1 s and then 4 s later', async () => {
+  await launch();
+  await signIn();
+  await newTask();
+  fake.failNext('GET', `/repos/${R}/branches/main`, 502);
+  fake.failNext('GET', `/repos/${R}/branches/main`, 'network');
+  const before = mainReads(), t0 = Date.now();
+  await tick();
+  assert.equal(mainReads() - before, 3);
+  assert.ok(Date.now() - t0 >= 4_900, 'it waited between the tries');
+  assert.equal(runner.started.at(-1)?.step, 'plan', 'the third read worked, and the plan started');
+});
+
+test('reading main is tried three times at most, then the task fails as GitHub could not be reached', async () => {
+  await launch();
+  await signIn();
+  await newTask();
+  for (let i = 0; i < 3; i++) fake.failNext('GET', `/repos/${R}/branches/main`, 503);
+  const before = mainReads();
+  await tick();
+  assert.equal(mainReads() - before, 3);
+  assert.deepEqual(taskEnd(), ['failed', 'Could not reach GitHub to start the step.']);
+});
+
+// ---- the ledger copy: one push at a time
+
+// Every git call the control plane makes goes through a script first on PATH, which counts the ls-remote calls (one per LedgerRepo call).
+function countGit(): { lsRemote(): number; restore(): void } {
+  const bin = tempDir('git-spy'); const log = join(bin, 'calls');
+  const real = execFileSync('/bin/sh', ['-c', 'command -v git']).toString().trim();
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" ls-remote "*) echo x >> ${JSON.stringify(log)};; esac\nexec ${JSON.stringify(real)} "$@"\n`, { mode: 0o755 });
+  writeFileSync(log, '');
+  const path = process.env['PATH'];
+  process.env['PATH'] = `${bin}:${path}`;
+  return { lsRemote: () => readFileSync(log, 'utf8').length / 2, restore: () => { process.env['PATH'] = path; } };
+}
+
+test('a push the receipt timer starts and one the retry timer starts at the same time are one push', async () => {
+  await launch();
+  await signIn();
+  const away = `${ledgerRemote.dir}-away`;
+  // The copy falls behind (a push fails), then the remote is back, with a new receipt waiting: both timers now want a push.
+  const behindAndDue = async () => {
+    renameSync(ledgerRemote.dir, away);
+    assert.equal((await api('POST', '/api/pause')).status, 200);
+    await flushCopy();
+    renameSync(away, ledgerRemote.dir);
+    assert.equal((await api('POST', '/api/resume')).status, 200);
+  };
+  const spy = countGit();
+  try {
+    await behindAndDue();
+    let n = spy.lsRemote();
+    await flushCopy(); // the receipt timer alone
+    const alone = spy.lsRemote() - n;
+    await behindAndDue();
+    n = spy.lsRemote();
+    await Promise.all([flushCopy(), poll()]); // both timers at once: the retry finds the push under way, and waits for it
+    assert.equal(spy.lsRemote() - n, alone, 'the same git calls as one push');
+    assert.deepEqual(await remoteSeqs(), allSeqs());
+  } finally { spy.restore(); }
+});
