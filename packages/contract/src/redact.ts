@@ -14,7 +14,8 @@ const SETTING = String.raw`(?:${WORD}[\w-]{0,64}|${ENDING})["']?[ \t]{0,8}[=:][ 
 const SPACED = String.raw`(?:(?:(?:^|\s)--?|\bset[ \t]{1,8}|\blogin[ \t]{1,8}\S{1,100}[ \t]{1,8})[\w.-]{0,32}(?:${WORD}[\w.-]{0,32}|${ENDING})[ \t]{1,8}`
   + String.raw`|(?:^|\s)--?auth(?:[ \t]{1,8}|=))`;
 const COOKIE_FLAG = String.raw`(?:^|\s)(?:-b|--cookie)(?:[ \t]{1,8}|=)`; // curl's cookie flags
-const PAIR = String.raw`(?=[\w.-]{1,64}=)`; // a cookie flag's value starts with name=; without it, it is a cookie file or git checkout -b's branch
+// A cookie flag's value starts with name=, spaces allowed before the =; without it, it is a cookie file or git checkout -b's branch.
+const PAIR = String.raw`(?=[\w.-]{1,64}[ \t]{0,8}=)`;
 const NAMED = `(?:${SETTING}|${SPACED})`;
 // A quoted value after a name, whole up to 256 characters (an escaped quote does not end it).
 const QUOTED = (name: string, start = '') =>
