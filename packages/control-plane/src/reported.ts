@@ -3,15 +3,19 @@
 // happen: it records what the Mac sent, held to the contract's rules, redacted again, and limited in rate. server.ts checks the service
 // token and the body's size first. Nothing here looks at Pause or Lock down: a reported receipt writes nothing outside the machine.
 import {
-  REPORTED_BATCH_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_DEVICE_MAX, REPORTED_DEVICE_PATTERN, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_PATTERN,
-  REPORTED_ID_PATTERN, REPORTED_KINDS, REPORTED_REPO_PATTERN, REPORTED_SESSION_PATTERN, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, STATUS,
+  OWN_SESSION_GONE_MS, REPORTED_BATCH_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_DEVICE_MAX, REPORTED_DEVICE_PATTERN, REPORTED_FILES_MAX,
+  REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_FOLDER_PATTERN, REPORTED_ID_PATTERN, REPORTED_KINDS, REPORTED_REPO_PATTERN, REPORTED_SESSION_PATTERN, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, STATUS,
   isReportedCount, isReportedTime, redact,
   type ErrorCode, type ReportedAction, type ReportedAnswer, type ReportedItem, type ReportedKind, type ReportedSummary,
 } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
-import { REPORTED_BATCHES_PER_MINUTE, REPORTED_BATCH_WINDOW_MS, REPORTED_FUTURE_SKEW_MS, REPORTED_RECEIPTS_PER_HOUR, REPORTED_RECEIPT_WINDOW_MS } from './constants.ts';
+import {
+  OWN_SESSIONS_MAX, REPORTED_BATCHES_PER_MINUTE, REPORTED_BATCH_WINDOW_MS, REPORTED_EARLIEST, REPORTED_FUTURE_SKEW_MS, REPORTED_HOUR_WINDOW_MS, REPORTED_RECEIPTS_PER_HOUR,
+  REPORTED_SESSIONS_PER_HOUR,
+} from './constants.ts';
 import type { Control } from './control.ts';
 import { afterCommit, tx, type Db } from './db.ts';
+import type { StatementSync } from 'node:sqlite';
 import type { Ledger, ReceiptBody } from './ledger.ts';
 import type { Log } from './log.ts';
 import type { Clock } from './ports.ts';
@@ -48,14 +52,34 @@ const RULES: Record<ReportedItem['type'], Record<string, Rule>> = {
 const typeOf = (i: unknown) => (isObj(i) && typeof i['type'] === 'string' && Object.hasOwn(RULES, i['type']) ? i['type'] as ReportedItem['type'] : null);
 
 // The first field of an item that breaks its rule, or null when it keeps every one. `latest`: the latest time an item may carry.
+// Times are in toISOString() form once isReportedTime passes, so they compare as text.
 function fault(i: unknown, latest: number): string | null {
   const type = typeOf(i);
   if (type === null || !isObj(i)) return 'type';
   for (const [field, rule] of Object.entries(RULES[type])) if (!rule(i[field])) return field;
-  if (!isReportedTime(i['at']) || Date.parse(i['at']) > latest) return 'at';
-  // A start after the end is refused; both are in toISOString() form, so they compare as text.
-  if (type !== 'action' && !(isReportedTime(i['startedAt']) && i['startedAt'] <= i['at'])) return 'startedAt';
+  if (!isReportedTime(i['at']) || i['at'] < REPORTED_EARLIEST || Date.parse(i['at']) > latest) return 'at';
+  if (type !== 'action' && !(isReportedTime(i['startedAt']) && i['startedAt'] >= REPORTED_EARLIEST && i['startedAt'] <= i['at'])) return 'startedAt';
+  // The session and the repo are kept as sent, as names. One that redact would change holds a secret, so the item is refused.
+  if (redact(i['session'] as string) !== i['session']) return 'session';
+  if (i['repo'] !== null && redact(i['repo'] as string) !== i['repo']) return 'repo';
   return null;
+}
+
+// Cut to `max` UTF-16 units, as the contract's limits count, and one fewer when the cut would split a character in two.
+const cut = (s: string, max: number) => (s.length <= max ? s : s.slice(0, /[\uD800-\uDBFF]/.test(s[max - 1]!) ? max - 1 : max));
+// A free text, through the one redact again (the hook removed what it knew; this machine removes it once more), then cut to its limit,
+// as [redacted] can be longer than what it hides.
+const text = (s: string, max: number) => cut(redact(s), max);
+// The item as it is written: built from its known fields only, so a field it does not know is never read, however deep it goes.
+// The free texts are redacted; the ID, session, repo, times and commits keep their checked form.
+function clean(i: ReportedItem): ReportedItem {
+  const base = { id: i.id, at: i.at, session: i.session, folder: text(i.folder, REPORTED_FOLDER_MAX), repo: i.repo };
+  if (i.type === 'action') return { ...base, type: i.type, kind: i.kind, command: text(i.command, REPORTED_TEXT_MAX),
+    target: i.target === null ? null : text(i.target, REPORTED_FILE_PATH_MAX), subagent: i.subagent === null ? null : text(i.subagent, REPORTED_TEXT_MAX) };
+  if (i.type === 'summary') return { ...base, type: i.type, startedAt: i.startedAt, ended: i.ended, toolCalls: i.toolCalls, reads: i.reads, edits: i.edits,
+    files: i.files.map((f) => text(f, REPORTED_FILE_PATH_MAX)), moreFiles: i.moreFiles, commits: [...i.commits], moreCommits: i.moreCommits };
+  return { ...base, type: i.type, startedAt: i.startedAt, state: i.state,
+    subagents: i.subagents.map((a) => ({ id: text(a.id, REPORTED_TEXT_MAX), type: text(a.type, REPORTED_TEXT_MAX) })) };
 }
 
 const UNDO: Record<Exclude<ReportedKind, 'pr_merge'>, string> = {
@@ -67,13 +91,14 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const listed = (label: string, items: string[], more: number) =>
   items.length + more === 0 ? [] : [`${label}: ${items.join(', ')}${more > 0 ? `${items.length > 0 ? ' and ' : ''}${more} more` : ''}`];
 
+const OWN_WORDS = /^(?:Wrote|Edited) /; // a file outside, in the hook's own words: "Wrote ~/notes/plan.md". Anything else reads as a command.
 // The receipt an action or a summary becomes. The site adds the repo after `what`, so `what` names the folder only when there is no repo.
 function receiptOf(i: ReportedAction | ReportedSummary, device: string): ReceiptBody {
   const who = `Your session ${i.session.slice(0, 8)} on ${device}`;
   const seen = `Reported by your Mac at ${i.at}. Dulystaff did not see it happen.`;
   const common = { decidedBy: 'owner' as const, repo: i.repo, agent: null, model: null, charter: null, base: null, head: null, reported: { device, session: i.session } };
   if (i.type === 'action') return { ...common,
-    what: i.kind === 'file_outside' ? i.command : `Ran ${i.command}`, // a file outside is already said in words: "Wrote ~/notes/plan.md"
+    what: i.kind === 'file_outside' && OWN_WORDS.test(i.command) ? i.command : `Ran ${i.command}`,
     whoDecided: i.subagent === null ? who : `${who}, subagent ${i.subagent}`, evidence: [seen], cost: null,
     undo: i.kind === 'pr_merge' ? `Revert: open a revert of ${i.target === null ? 'the merged PR' : `PR ${i.target}`}` : UNDO[i.kind],
     data: { reportedId: i.id, kind: i.kind } };
@@ -100,18 +125,29 @@ function windowOf(max: number, ms: number, clock: Clock) {
   };
 }
 
+// How many distinct values of `field`, on items of these types, the statement does not find yet: what a batch could add.
+// Only strings are asked: an item with anything else is dropped later, and a list cannot be bound as a value.
+const unseen = (items: unknown[], types: ReportedItem['type'][], field: string, seen: StatementSync) => new Set(items.flatMap((i) => {
+  const v = isObj(i) && types.includes(typeOf(i)!) ? i[field] : undefined;
+  return typeof v === 'string' && seen.get(v) === undefined ? [v] : [];
+})).size;
+
 export function createReported(deps: { db: Db; ledger: Ledger; bus: Bus; clock: Clock; log: Log; control: Pick<Control, 'recordBroken'> }): Reported {
   const { db, ledger, bus, clock, log } = deps;
   const batches = windowOf(REPORTED_BATCHES_PER_MINUTE, REPORTED_BATCH_WINDOW_MS, clock);
-  const receipts = windowOf(REPORTED_RECEIPTS_PER_HOUR, REPORTED_RECEIPT_WINDOW_MS, clock);
+  const receipts = windowOf(REPORTED_RECEIPTS_PER_HOUR, REPORTED_HOUR_WINDOW_MS, clock);
+  const sessions = windowOf(REPORTED_SESSIONS_PER_HOUR, REPORTED_HOUR_WINDOW_MS, clock);
   const written = db.prepare('SELECT 1 FROM reported_ids WHERE id = ?');
   const remember = db.prepare('INSERT INTO reported_ids (id, seq) VALUES (?, ?)'); // only after `written` found none, in the same transaction
-  // Only a newer `at` replaces a row: a lost or repeated snapshot does no harm. Both are in toISOString() form, so they compare as text.
+  const known = db.prepare('SELECT 1 FROM own_sessions WHERE id = ?');
+  const kept = db.prepare('SELECT count(*) n FROM own_sessions');
+  const prune = db.prepare('DELETE FROM own_sessions WHERE last_at < ?');
+  // Only a newer `at` changes a row, so a lost or repeated snapshot does no harm. The first device and the earliest start stay: a later
+  // snapshot changes the state, the last activity, the repo, the folder and the subagents.
   const upsert = db.prepare(`INSERT INTO own_sessions (id, device, folder, repo, started_at, last_at, state, subagents) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET device = excluded.device, folder = excluded.folder, repo = excluded.repo, started_at = excluded.started_at,
+    ON CONFLICT(id) DO UPDATE SET folder = excluded.folder, repo = excluded.repo, started_at = min(own_sessions.started_at, excluded.started_at),
     last_at = excluded.last_at, state = excluded.state, subagents = excluded.subagents WHERE excluded.last_at > own_sessions.last_at`);
-  // Every text in an item, through the one redact again: the hook removed what it knew, and this machine removes it once more.
-  const scrub = <T>(v: T): T => JSON.parse(JSON.stringify(v, (_k, x: unknown) => (typeof x === 'string' ? redact(x) : x))) as T;
+  const dropped = (i: unknown, why: string) => log.warn('reported: an item was dropped', { type: typeOf(i) ?? 'unknown', why }); // never the item: it is the Mac's text
 
   return {
     take(body) {
@@ -119,27 +155,33 @@ export function createReported(deps: { db: Db; ledger: Ledger; bus: Bus; clock: 
         return { status: STATUS.badRequest, error: 'bad_request', message: ENVELOPE };
       if (deps.control.recordBroken()) return { status: STATUS.refused, error: 'refused', message: BROKEN };
       const items: unknown[] = body['items'];
-      // At most the receipts this batch could write; a batch with only snapshots writes none, so it is never held back for them.
-      const wait = Math.max(batches.wait(1), receipts.wait(items.filter((i) => typeOf(i) === 'action' || typeOf(i) === 'summary').length));
+      // Each hourly limit holds a batch by what it could add: items not written before, and sessions not kept yet. A batch sent again,
+      // or a snapshot of a session already kept, adds nothing, so it is never held back.
+      const wait = Math.max(batches.wait(1), receipts.wait(unseen(items, ['action', 'summary'], 'id', written)),
+        sessions.wait(unseen(items, ['session'], 'session', known)));
       if (wait > 0) return { status: TOO_MANY, error: 'refused', message: LATER(wait), retryAfterS: wait };
       batches.add(1);
 
-      const latest = clock.now() + REPORTED_FUTURE_SKEW_MS;
+      const now = clock.now();
+      const nowIso = new Date(now).toISOString();
       const good: ReportedItem[] = [];
       for (const i of items) {
-        const why = fault(i, latest);
-        if (why === null) good.push(i as ReportedItem);
-        else log.warn('reported: an item was dropped', { type: typeOf(i) ?? 'unknown', why }); // never the item: it is the Mac's text
+        const why = fault(i, now + REPORTED_FUTURE_SKEW_MS);
+        if (why === null) good.push(i as ReportedItem); else dropped(i, why);
       }
-      const device = redact(body['device'] as string);
-      let wrote = 0;
+      const device = text(body['device'] as string, REPORTED_DEVICE_MAX);
+      const asNow = (t: string) => (t > nowIso ? nowIso : t); // a time ahead counts as now, so a snapshot dated ahead cannot hold its row
+      let refused = items.length - good.length, wrote = 0, added = 0;
       tx(db, () => {
+        prune.run(new Date(now - OWN_SESSION_GONE_MS).toISOString());
         const changed = new Set<string>();
-        for (const raw of good) {
-          const i = scrub(raw);
+        for (const i of good.map(clean)) {
           if (i.type === 'session') {
-            const subagents = JSON.stringify(i.subagents.map(({ id, type }) => ({ id, type }))); // the two fields, nothing else the Mac added
-            if (upsert.run(i.session, device, i.folder, i.repo, i.startedAt, i.at, i.state, subagents).changes > 0 && !changed.has(i.session)) {
+            const isNew = known.get(i.session) === undefined;
+            if (isNew && Number(kept.get()!['n']) >= OWN_SESSIONS_MAX) { dropped(i, 'sessions'); refused++; continue; }
+            if (upsert.run(i.session, device, i.folder, i.repo, asNow(i.startedAt), asNow(i.at), i.state, JSON.stringify(i.subagents)).changes === 0) continue;
+            if (isNew) added++;
+            if (!changed.has(i.session)) {
               changed.add(i.session);
               afterCommit(db, () => bus.publish('own_session', { id: i.session }));
             }
@@ -149,8 +191,9 @@ export function createReported(deps: { db: Db; ledger: Ledger; bus: Bus; clock: 
           }
         }
       });
-      receipts.add(wrote); // what was written, not what was sent: a batch sent again costs nothing
-      return { status: 200, answer: { accepted: good.length, dropped: items.length - good.length } };
+      receipts.add(wrote); // what was written, not what was sent
+      sessions.add(added);
+      return { status: 200, answer: { accepted: items.length - refused, dropped: refused } };
     },
   };
 }

@@ -4,12 +4,14 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  REDACTED, REPORTED_BATCH_MAX, REPORTED_COMMITS_MAX, REPORTED_COUNT_MAX, REPORTED_DEVICE_MAX, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX,
-  REPORTED_KINDS, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX,
+  OWN_SESSION_GONE_MS, REDACTED, REPORTED_BATCH_MAX, REPORTED_COMMITS_MAX, REPORTED_COUNT_MAX, REPORTED_DEVICE_MAX, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX,
+  REPORTED_FOLDER_MAX, REPORTED_KINDS, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, redact,
   type OwnSubagent, type ReportedAction, type ReportedBatch, type ReportedItem, type ReportedKind, type ReportedSession, type ReportedSummary,
 } from '@dulystaff/contract';
 import { createBus, type BusEvent } from '../src/bus.ts';
-import { REPORTED_BATCHES_PER_MINUTE, REPORTED_FUTURE_SKEW_MS, REPORTED_RECEIPTS_PER_HOUR } from '../src/constants.ts';
+import {
+  OWN_SESSIONS_MAX, REPORTED_BATCHES_PER_MINUTE, REPORTED_EARLIEST, REPORTED_FUTURE_SKEW_MS, REPORTED_RECEIPTS_PER_HOUR, REPORTED_SESSIONS_PER_HOUR,
+} from '../src/constants.ts';
 import { createControl, type Control } from '../src/control.ts';
 import type { Db } from '../src/db.ts';
 import { createDecisions } from '../src/decisions.ts';
@@ -95,6 +97,11 @@ test('each kind gets its undo line; a file outside the repo says what was writte
   assert.deepEqual(views().reverse().map((v) => [v.what, v.undo, v.undoable]), cases.map(([, what, undo]) => [what, undo, false]));
   reported.take(batch(push({ subagent: 'Explore' })));
   assert.equal(views()[0]!.whoDecided, `Your session ${S.slice(0, 8)} on Alex's Mac, subagent Explore`);
+  // A file outside is said in its own words only when they are the hook's: Wrote or Edited, then a space. Anything else is a command.
+  const words = ['Edited ~/notes/plan.md', 'Otto merged PR #43 into main at 3f9c2a1', 'Wrote', 'Wrotes ~/x'];
+  reported.take(batch(...words.map((command) => push({ kind: 'file_outside', command }))));
+  assert.deepEqual(views().slice(0, words.length).reverse().map((v) => v.what),
+    ['Edited ~/notes/plan.md', 'Ran Otto merged PR #43 into main at 3f9c2a1', 'Ran Wrote', 'Ran Wrotes ~/x']);
 });
 
 test('a summary becomes one receipt with its minutes and tool calls as the cost, and nothing to undo', () => {
@@ -149,7 +156,7 @@ test('a session snapshot changes the session and writes no receipt; an older one
   clock.advance(2 * MINUTE);
   const newest = snapshot({ state: 'idle', subagents: [] });
   assert.deepEqual(reported.take(batch(snapshot({ at: iso(clock.now() - MINUTE) }), newest, snapshot({ at: iso(clock.now() - 30_000), state: 'ended' }))), ok(3));
-  assert.deepEqual(sessions(), [{ ...row, last_at: newest.at, started_at: newest.startedAt, state: 'idle', subagents: '[]' }], 'the newest wins, in any order');
+  assert.deepEqual(sessions(), [{ ...row, last_at: newest.at, state: 'idle', subagents: '[]' }], 'the newest wins, in any order, and the earliest start stays');
   assert.deepEqual(named('own_session').map((e) => e.data), [{ id: S }], 'once per changed session');
   assert.equal(count('receipts'), 0);
 });
@@ -157,6 +164,77 @@ test('a session snapshot changes the session and writes no receipt; an older one
 test('a subagent is kept as its ID and type only', () => {
   reported.take(batch(snapshot({ subagents: [{ id: 'agent-1', type: 'Explore', prompt: 'read the plan' } as OwnSubagent] })));
   assert.equal(sessions()[0]!['subagents'], JSON.stringify([{ id: 'agent-1', type: 'Explore' }]));
+});
+
+test('a later snapshot keeps the first device and the earliest start, and one dated ahead cannot freeze the session', () => {
+  const t0 = clock.now();
+  reported.take(batch(snapshot({ startedAt: iso(t0 - 5 * MINUTE) })));
+  clock.advance(MINUTE);
+  reported.take({ v: 1, device: 'Another Mac', items: [snapshot({ startedAt: iso(t0 - 2 * MINUTE), state: 'idle', folder: 'larch-shop', repo: 'alex/larch-shop', subagents: [] })] });
+  assert.deepEqual(sessions(), [{ id: S, device: DEVICE, folder: 'larch-shop', repo: 'alex/larch-shop', started_at: iso(t0 - 5 * MINUTE), last_at: iso(t0 + MINUTE),
+    state: 'idle', subagents: '[]' }]);
+  clock.advance(MINUTE);
+  reported.take(batch(snapshot({ startedAt: iso(t0 - 10 * MINUTE) })));
+  assert.equal(sessions()[0]!['started_at'], iso(t0 - 10 * MINUTE), 'an earlier start is kept');
+
+  clock.advance(MINUTE);
+  reported.take(batch(snapshot({ at: iso(clock.now() + REPORTED_FUTURE_SKEW_MS), state: 'ended' })));
+  assert.deepEqual([sessions()[0]!['state'], sessions()[0]!['last_at']], ['ended', iso(clock.now())], 'a time ahead counts as now');
+  clock.advance(MINUTE);
+  reported.take(batch(snapshot({ state: 'working' })));
+  assert.deepEqual([sessions()[0]!['state'], sessions()[0]!['last_at']], ['working', iso(clock.now())]);
+});
+
+test('new sessions past the hourly limit: 429 and nothing written; a session already known still changes', () => {
+  assert.ok(REPORTED_SESSIONS_PER_HOUR >= REPORTED_BATCH_MAX, 'a full batch of new sessions always fits an empty hour');
+  const t0 = clock.now();
+  const known: string[] = [];
+  for (let left = REPORTED_SESSIONS_PER_HOUR - 1; left > 0; left -= REPORTED_BATCH_MAX) {
+    const b = batch(...Array.from({ length: Math.min(left, REPORTED_BATCH_MAX) }, () => snapshot({ session: randomUUID() })));
+    assert.deepEqual(reported.take(b), ok(b.items.length));
+    known.push(...b.items.map((i) => i.session));
+  }
+  for (const state of ['idle', 'working', 'idle'] as const) { // one place left: a session already kept changes, and takes none of it
+    clock.advance(1_000);
+    assert.deepEqual(reported.take(batch(snapshot({ session: known[0]!, state }), snapshot({ session: known[1]!, state }), push())), ok(3));
+  }
+  assert.equal(sessions().find((s) => s['id'] === known[0])!['state'], 'idle');
+  assert.deepEqual(reported.take(batch(snapshot({ session: randomUUID() }))), ok(1), 'the last place');
+  clock.advance(MINUTE);
+  const receipts = count('receipts');
+  const r = reported.take(batch(snapshot({ session: randomUUID() }), push()));
+  assert.equal(r.status, 429);
+  assert.deepEqual(r.status === 429 && [r.error, r.retryAfterS], ['refused', Math.ceil((t0 + HOUR - clock.now()) / 1000)]);
+  assert.equal(count('own_sessions'), REPORTED_SESSIONS_PER_HOUR);
+  assert.equal(count('receipts'), receipts, 'nothing written');
+  clock.advance(t0 + HOUR - clock.now());
+  assert.deepEqual(reported.take(batch(snapshot({ session: randomUUID() }))), ok(1), 'an hour after, there is room again');
+});
+
+test('a session with no activity for 12 hours is removed at the next batch', () => {
+  reported.take(batch(snapshot()));
+  clock.advance(OWN_SESSION_GONE_MS);
+  const other = randomUUID();
+  reported.take(batch(snapshot({ session: other })));
+  assert.deepEqual(sessions().map((r) => r['id']).sort(), [S, other].sort(), 'exactly 12 hours: still there');
+  clock.advance(1);
+  assert.deepEqual(reported.take(batch()), ok(0));
+  assert.deepEqual(sessions().map((r) => r['id']), [other]);
+});
+
+test('the sessions kept have a cap: a new one past it is dropped and logged, and one already there still changes', () => {
+  const made: string[] = [];
+  while (made.length < OWN_SESSIONS_MAX) {
+    const b = batch(...Array.from({ length: Math.min(REPORTED_BATCH_MAX, REPORTED_SESSIONS_PER_HOUR, OWN_SESSIONS_MAX - made.length) }, () => snapshot({ session: randomUUID() })));
+    assert.deepEqual(reported.take(b), ok(b.items.length));
+    made.push(...b.items.map((i) => i.session));
+    clock.advance(HOUR); // past the hourly limit's window, well inside OWN_SESSION_GONE_MS
+  }
+  assert.deepEqual(reported.take(batch(snapshot({ session: randomUUID() }), snapshot({ session: made[0]!, state: 'idle' }))), ok(1, 1));
+  assert.equal(count('own_sessions'), OWN_SESSIONS_MAX);
+  assert.equal(sessions().find((s) => s['id'] === made[0])!['state'], 'idle');
+  const last = JSON.parse(logText().trim().split('\n').at(-1)!) as Record<string, unknown>;
+  assert.deepEqual([last['msg'], last['type'], last['why']], ['reported: an item was dropped', 'session', 'sessions']);
 });
 
 // ---- checks
@@ -183,6 +261,9 @@ test('every field is held to the contract\'s rule; an item past one is dropped, 
     ['a session with a path', push({ session: '../x' })], ['a session in capitals', push({ session: 'ABC' })], ['a session like an option', push({ session: '-rf' })],
     ['a time that is not real', push({ at: '2026-02-30T00:00:00.000Z' })], ['a time in another form', push({ at: '2026-12-10T14:00:00Z' })],
     ['a time too far ahead', push({ at: iso(now + REPORTED_FUTURE_SKEW_MS + 1) })], ['no time', push({ at: undefined as unknown as string })],
+    ['a time before the earliest', push({ at: iso(Date.parse(REPORTED_EARLIEST) - 1) })], ['a time in 1970', push({ at: iso(0) })],
+    ['a start before the earliest', summary({ startedAt: iso(Date.parse(REPORTED_EARLIEST) - 1) })],
+    ['a snapshot start before the earliest', snapshot({ startedAt: '0001-01-01T00:00:00.000Z' })],
     ['an empty folder', push({ folder: '' })], ['a long folder', push({ folder: 'x'.repeat(REPORTED_FOLDER_MAX + 1) })], ['a folder with a control character', push({ folder: 'a\nb' })],
     ['a repo that climbs', push({ repo: '../x' })], ['a repo that is a number', push({ repo: 7 as unknown as string })], ['no repo field', { ...push(), repo: undefined }],
     ['a long command', push({ command: 'x'.repeat(REPORTED_TEXT_MAX + 1) })], ['an empty command', push({ command: '' })], ['no command', push({ command: undefined as unknown as string })],
@@ -209,7 +290,7 @@ test('every field is held to the contract\'s rule; an item past one is dropped, 
     push({ command: 'x'.repeat(REPORTED_TEXT_MAX), target: 'y'.repeat(REPORTED_FILE_PATH_MAX), subagent: 'z'.repeat(REPORTED_TEXT_MAX), at: iso(now + REPORTED_FUTURE_SKEW_MS),
       folder: 'f'.repeat(REPORTED_FOLDER_MAX), repo: null, session: 'a'.repeat(100) }),
     summary({ files: many(REPORTED_FILES_MAX, () => 'f'.repeat(REPORTED_FILE_PATH_MAX)), commits: many(REPORTED_COMMITS_MAX, () => 'a'.repeat(64)), toolCalls: REPORTED_COUNT_MAX,
-      reads: 0, moreFiles: REPORTED_COUNT_MAX, startedAt: iso(now), at: iso(now) }),
+      reads: 0, moreFiles: REPORTED_COUNT_MAX, startedAt: REPORTED_EARLIEST, at: iso(now) }),
     snapshot({ subagents: many(REPORTED_SUBAGENTS_MAX, (i) => ({ id: `agent-${i}`, type: 'x'.repeat(REPORTED_TEXT_MAX) })) }),
   ];
   assert.deepEqual(reported.take(batch(...edge)), ok(3));
@@ -217,19 +298,51 @@ test('every field is held to the contract\'s rule; an item past one is dropped, 
   assert.equal(count('own_sessions'), 1);
 });
 
-test('a token is removed again before the receipt is written', () => {
+test('a token is removed again from every text before anything is written; a token-shaped session or repo drops the item', () => {
   const canary = ['ghp', 'A1b2C3d4'.repeat(5)].join('_'); // built from parts: no token sits in the source
-  const command = `git push https://${canary}@github.com/alex/larch-site main`;
-  assert.deepEqual(reported.take(batch(push({ command, target: canary }), summary({ files: [`notes/${canary}.txt`] }), snapshot({ folder: canary }))), ok(3));
+  const lower = ['ghp', 'a1b2c3d4'.repeat(5)].join('_'); // fits the session and repo patterns, which are never redacted
+  const items = [
+    push({ kind: 'pr_merge', command: `git push https://${canary}@github.com/alex/larch-site main`, target: `#${canary}`, subagent: `Explore ${canary}`, folder: `site ${canary}` }),
+    summary({ files: [`notes/${canary}.txt`] }),
+    snapshot({ folder: canary, subagents: [{ id: `agent-${canary}`, type: `Explore ${canary}` }] }),
+    push({ session: lower }), snapshot({ session: lower }), push({ repo: `alex/${lower}` }), summary({ repo: `alex/${lower}` }),
+  ];
+  assert.deepEqual(reported.take({ v: 1, device: `Alex's Mac ${canary}`, items }), ok(3, 4));
   const rows = ledger.page({ source: 'reported' });
   assert.equal(rows.length, 2);
-  for (const r of rows) {
-    assert.ok(!ledger.lineOf(r).includes(canary), `entry ${r.seq}`);
-    assert.ok(ledger.lineOf(r).includes(REDACTED), `entry ${r.seq}`);
-  }
-  assert.equal(views()[1]!.what, `Ran git push https://${REDACTED}@github.com/alex/larch-site main`);
-  assert.equal(sessions()[0]!['folder'], REDACTED);
-  assert.ok(!JSON.stringify(events).includes(canary));
+  for (const r of rows) assert.ok(ledger.lineOf(r).includes(REDACTED), `entry ${r.seq}`);
+  const [summed, pushed] = views();
+  assert.equal(pushed!.what, `Ran git push https://${REDACTED}@github.com/alex/larch-site main`);
+  assert.equal(pushed!.undo, `Revert: open a revert of PR #${REDACTED}`);
+  assert.equal(pushed!.whoDecided, `Your session ${S.slice(0, 8)} on Alex's Mac ${REDACTED}, subagent Explore ${REDACTED}`);
+  assert.deepEqual([pushed!.reported, summed!.reported], [{ device: `Alex's Mac ${REDACTED}`, session: S }, { device: `Alex's Mac ${REDACTED}`, session: S }]);
+  assert.deepEqual(sessions().map((r) => [r['id'], r['device'], r['folder'], r['subagents']]),
+    [[S, `Alex's Mac ${REDACTED}`, REDACTED, JSON.stringify([{ id: `agent-${REDACTED}`, type: `Explore ${REDACTED}` }])]]);
+  const lines = logText().trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+  assert.deepEqual(lines.map((l) => [l['type'], l['why']]), [['action', 'session'], ['session', 'session'], ['action', 'repo'], ['summary', 'repo']]);
+  const everything = [...rows.map((r) => ledger.lineOf(r)), JSON.stringify(views()), JSON.stringify(sessions()), JSON.stringify(events), logText()].join('\n');
+  for (const c of [canary, lower]) assert.ok(!everything.includes(c), c.slice(0, 6));
+});
+
+test('an unknown field is never read, however deep it goes', () => {
+  const deep = JSON.parse('['.repeat(30_000) + ']'.repeat(30_000)) as unknown;
+  const items = [{ ...push(), extra: deep }, { ...summary(), extra: deep }, snapshot({ subagents: [{ id: 'agent-1', type: 'Explore', extra: deep } as OwnSubagent] })];
+  assert.deepEqual(reported.take({ v: 1, device: DEVICE, extra: deep, items }), ok(3));
+  for (const r of ledger.page({})) assert.ok(!r.body.includes('extra'), `entry ${r.seq}`);
+  assert.equal(sessions()[0]!['subagents'], JSON.stringify([{ id: 'agent-1', type: 'Explore' }]));
+});
+
+test('a text that redaction makes longer is cut to its limit, never inside a character', () => {
+  const grows = `pwd_=x  ${'\u{1F600}'.repeat(96)}`; // at the limit; [redacted] in place of x makes it longer
+  assert.equal(grows.length, REPORTED_TEXT_MAX);
+  const whole = redact(grows);
+  assert.ok(whole.length > REPORTED_TEXT_MAX && /[\uD800-\uDBFF]$/.test(whole.slice(0, REPORTED_TEXT_MAX)), 'a plain cut would split an emoji');
+  const cut = whole.slice(0, REPORTED_TEXT_MAX - 1);
+  assert.deepEqual(reported.take(batch(push({ command: grows, subagent: grows }), snapshot({ subagents: [{ id: grows, type: grows }] }))), ok(2));
+  const [v] = views();
+  assert.equal(v!.what, `Ran ${cut}`);
+  assert.equal(v!.whoDecided, `Your session ${S.slice(0, 8)} on Alex's Mac, subagent ${cut}`);
+  assert.deepEqual(JSON.parse(String(sessions()[0]!['subagents'])), [{ id: cut, type: cut }]);
 });
 
 // ---- the state of the agent, and limits
@@ -282,6 +395,8 @@ test('a re-sent batch counts what it writes, not what it holds, toward the hourl
   for (const b of sent.slice(0, -1)) assert.deepEqual(reported.take(b), ok(REPORTED_BATCH_MAX));
   for (let i = 0; i < 3; i++) assert.deepEqual(reported.take(sent[0]!), ok(REPORTED_BATCH_MAX), 'the first batch again: written already');
   assert.deepEqual(reported.take(sent.at(-1)!), ok(REPORTED_BATCH_MAX), 'the last hundred fit');
+  assert.equal(count('receipts'), REPORTED_RECEIPTS_PER_HOUR);
+  assert.deepEqual(reported.take(sent[0]!), ok(REPORTED_BATCH_MAX), 'at the limit, a batch sent again still goes through: it writes nothing');
   assert.equal(count('receipts'), REPORTED_RECEIPTS_PER_HOUR);
 });
 

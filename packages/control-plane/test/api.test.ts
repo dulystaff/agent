@@ -885,6 +885,15 @@ test('on the reported path, a body over 64 KB gets 413, a bad batch 400, another
   assert.equal(reportedCount(), 0);
 });
 
+test('on the reported path, an item with a deeply nested field it does not know is taken, never a 500', async () => {
+  const deep = `${'['.repeat(30_000)}${']'.repeat(30_000)}`;
+  const raw = `{"v":1,"device":"Alex's Mac","items":[${JSON.stringify(reportedPush()).slice(0, -1)},"extra":${deep}}]}`;
+  assert.ok(Buffer.byteLength(raw) <= BODY_LIMIT);
+  const r = await reportedCall(null, { raw });
+  assert.deepEqual([r.status, r.json], [200, { accepted: 1, dropped: 0 }]);
+  assert.equal(reportedCount(), 1);
+});
+
 test('on the reported path, too many batches get 429 with retry-after, and a broken record 409 refused, each an ApiError', async () => {
   for (let i = 0; i < REPORTED_BATCHES_PER_MINUTE; i++) assert.equal((await reportedCall(reportedBatch())).status, 200);
   const many = await reportedCall(reportedBatch(reportedPush()));
