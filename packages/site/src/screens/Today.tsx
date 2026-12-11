@@ -1,4 +1,5 @@
-// Today: what waits for the owner, what is running, what just happened. Locked down, the same page is read-only.
+// Today, the console: what waits for the owner, the prompt to start work, what is running, what just happened. Locked down, the
+// same page is read-only and has no prompt.
 import type { RunningRow } from '@dulystaff/contract';
 import { useEffect, useId, useRef, useState } from 'react';
 import { DecisionCard, haltedWord, readOnlyNote } from '../components/DecisionCard';
@@ -84,17 +85,20 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
         })}
         {notDismissed && <p className="note" role="alert">{notDismissed}</p>}
 
+        {/* Out of the section, which comes and goes: a live region must be there before what it says. */}
+        <p className="vh" role="status">{said}</p>
+        {(waiting.length > 0 || folded.length > 0) && (
+          <section className="sec waiting" aria-labelledby={waitId}>
+            <h2 className="lbl" id={waitId}>Waiting on you <b className={waiting.length ? 'n' : 'n zero'}>{waiting.length}</b></h2>
+            {folded.map((line, i) => <p className="folded you print m-ok" key={i}>{line}</p>)}
+            {waiting.map((d) => <DecisionCard key={d.id} decision={d} readOnly={locked} onDecided={(line) => { setFolded((f) => [...f, line]); setSaid(line); }} />)}
+            {waiting.length === 0 && <p className="calm">Nothing needs you.</p>}
+          </section>
+        )}
+
         {!locked && <NewTaskForm />}
 
-        <section className="sec waiting" aria-labelledby={waitId}>
-          <h2 className="lbl" id={waitId}>Waiting on you <b className={waiting.length ? 'n' : 'n zero'}>{waiting.length}</b></h2>
-          <p className="vh" role="status">{said}</p>
-          {folded.map((line, i) => <p className="folded you print m-ok" key={i}>{line}</p>)}
-          {waiting.map((d) => <DecisionCard key={d.id} decision={d} readOnly={locked} onDecided={(line) => { setFolded((f) => [...f, line]); setSaid(line); }} />)}
-          {waiting.length === 0 && <p className="calm">Nothing needs you.</p>}
-        </section>
-
-        <section className="sec" aria-labelledby={runId}>
+        <section className="sec running" aria-labelledby={runId}>
           <h2 className="lbl" id={runId}>Running <span className="lbl-x">{`${running.length} session${running.length === 1 ? '' : 's'}`}</span></h2>
           {running.length === 0
             ? <p className="calm">{halted ? `Nothing runs while ${halted}. Each session stopped at its last commit.` : 'Nothing is running.'}</p>

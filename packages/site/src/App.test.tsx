@@ -112,7 +112,7 @@ it('a sheet open when lock down lands does not survive it', async () => {
   expect(screen.getAllByRole('button').map((b) => b.textContent)).toEqual([expect.stringMatching(/^Release with/)]);
 });
 it.each([
-  ['/', { level: 1, name: fixtures.today.headline }], ['/new', { level: 1, name: 'New task' }],
+  ['/', { level: 1, name: fixtures.today.headline }], ['/new', { level: 1, name: fixtures.today.headline }],
   ['/ledger', { level: 1, name: 'Ledger' }], ['/tasks/13', { level: 1, name: fixtures.task13.task.title }],
   ['/passkeys', { level: 1, name: 'Passkeys' }], ['/nope', { level: 1, name: 'No such page.' }],
 ])('%s shows its screen under the top bar', async (route, heading) => {
@@ -128,7 +128,7 @@ it('a page that does not exist links back to Today', async () => {
   expect(await screen.findByRole('heading', { level: 1, name: fixtures.today.headline })).toBeTruthy();
   expect(location.pathname).toBe('/');
 });
-it.each([['/', 'Otto'], ['/ledger', 'Ledger, Otto'], ['/tasks/13', 'Task, Otto'], ['/nope', 'No such page, Otto']])('the title on %s is "%s"', async (route, title) => {
+it.each([['/', 'Otto'], ['/new', 'Otto'], ['/ledger', 'Ledger, Otto'], ['/tasks/13', 'Task, Otto'], ['/nope', 'No such page, Otto']])('the title on %s is "%s"', async (route, title) => {
   renderWithApp(<App />, { route });
   await screen.findByRole('heading', { level: 1 });
   await waitFor(() => expect(document.title).toBe(title));
