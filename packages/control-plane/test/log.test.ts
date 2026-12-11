@@ -58,6 +58,20 @@ const hostile: [string, string][] = [
   ['repeated key headers with no end line', '-----BEGIN PRIVATE KEY-----'.repeat(7_000)],
   ['a key header with a long label and no key words', '-----BEGIN ' + 'A '.repeat(100_000)],
   ['repeated token prefixes', 'ghp_'.repeat(50_000)],
+  ['a long run of token characters', 'a'.repeat(1_000_000)],
+  ['repeated names and colons', 'a:'.repeat(100_000)],
+  ['repeated names and equals signs', 'x='.repeat(100_000)],
+  ['repeated secret names with no separator', 'token'.repeat(40_000)],
+  ['repeated secret names and separators', 'password: '.repeat(20_000)],
+  ['a secret name, a separator and a long run of spaces', 'api_key=' + ' '.repeat(200_000)],
+  ['a long secret name with no separator', 'secret' + '_x'.repeat(100_000)],
+  ['repeated Bearer', 'Bearer '.repeat(30_000)],
+  ['Bearer and a long run of token characters', 'Bearer ' + 'a'.repeat(200_000)],
+  ['repeated URL starts', '://'.repeat(70_000)],
+  ['a URL user and a long password with no @', 'https://a:' + 'b'.repeat(200_000)],
+  ['repeated URL users and passwords with no @', 'https://a:b'.repeat(20_000)],
+  ['repeated key prefixes of the other services', ['sk-', 'sk-ant-', 'AKIA', 'xoxb-', 'npm_', 'sk_live_', 'rk_test_'].join(' ').repeat(5_000)],
+  ['a run of key characters after each prefix', ['sk-', 'xoxp-', 'sk_test_'].map((p) => p + 'a-'.repeat(30_000)).join(' ')],
 ];
 for (const [name, text] of hostile) {
   test(`redact stays fast on ${name}`, () => {

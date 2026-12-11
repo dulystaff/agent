@@ -113,7 +113,7 @@ const passkeyAddDecision = card({
 const receipt = (seq: number, time: string, r: Partial<ReceiptView> & Pick<ReceiptView, 'what'>, date = day): ReceiptView => ({
   seq, at: at(time, date), taskId: null, repo: 'alex/larch-shop', agent: null, status: 'done', settles: null,
   whoDecided: 'Rule: merge on evidence', decidedBy: 'rule', evidence: [], cost: null, undo: 'Not undone by a revert',
-  model: null, charter: null, base: null, head: null, undoable: false, reverted: false, revertedBy: null, ...r,
+  model: null, charter: null, base: null, head: null, undoable: false, reverted: false, revertedBy: null, reported: null, ...r,
 });
 const you = { whoDecided: 'Alex, on the site', decidedBy: 'owner' } as const;
 const SONNET = 'claude-sonnet-5-5';
@@ -166,6 +166,7 @@ const today: Today = {
     { stepId: 41, taskId: 15, step: 'coder', taskTitle: 'Fix crash on empty config', repo: 'alex/larch-site', branch: 'agent/15-empty-config', minutes: 12, planShare: 0.02 },
     { stepId: 34, taskId: 13, step: 'verifier_1', taskTitle: 'Low-stock badge on product cards', repo: 'alex/larch-shop', branch: 'agent/13-stock-badge', minutes: 6, planShare: 0.01 },
   ],
+  ownSessions: [],
   doneToday: [r2321, r2320, r2319, r2316],
 };
 

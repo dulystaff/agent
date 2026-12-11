@@ -1,5 +1,5 @@
 // @dulystaff/contract: the site's HTTP API and its event stream, named as in docs/design.md, "The site's API".
-// Shared by packages/control-plane and packages/site. Types, plus the few constants both sides need. No dependencies.
+// Shared by packages/control-plane and packages/site. Types, the few constants both sides need, and `redact`. No dependencies.
 
 export type Iso = string; // ISO 8601, UTC
 export type Sha = string; // a full commit SHA
@@ -68,8 +68,9 @@ export interface ReceiptView {
   undoable: boolean; // Undo can open a revert for it
   reverted: boolean; // a later entry reverted it: show it struck through
   revertedBy: number | null; // the seq of the entry that reverted it; null unless `reverted`
+  reported: { device: string; session: string } | null; // an entry your Mac sent: its device and your session's ID; null for every other entry
 }
-export interface Today { headline: string; state: AgentState; waiting: DecisionCard[]; running: RunningRow[]; doneToday: ReceiptView[] }
+export interface Today { headline: string; state: AgentState; waiting: DecisionCard[]; running: RunningRow[]; ownSessions: OwnSessionView[]; doneToday: ReceiptView[] }
 export interface TaskSummary {
   id: number; repo: string; issue: number | null; title: string; type: TaskType; source: TaskSource; mode: TaskMode;
   state: TaskState; kind: ChangeKind | null; branch: string | null; pr: number | null; head: Sha | null; updatedAt: Iso;
@@ -85,9 +86,10 @@ export interface TaskDetail {
   watchUntil: Iso | null; // when the watch after the merge ends; null: no watch running
 }
 export interface RepoView { fullName: string; private: boolean }
-// GET /api/ledger?before=<seq>&limit=<1 to 200, default 50>&repo=<owner/name>&agent=<Agent or none>&decidedBy=<DecidedBy>
+// GET /api/ledger?before=<seq>&limit=<1 to 200, default 50>&repo=<owner/name>&agent=<Agent or none>&decidedBy=<DecidedBy>&source=<agent or reported>
 // agent=none selects the entries with no agent: the agent's own acts (merges, starts, stops, answers, reverts).
-export interface LedgerQuery { before?: number; limit?: number; repo?: string; agent?: Agent | 'none'; decidedBy?: DecidedBy }
+// source=reported selects the entries your Mac sent; source=agent every other entry.
+export interface LedgerQuery { before?: number; limit?: number; repo?: string; agent?: Agent | 'none'; decidedBy?: DecidedBy; source?: 'agent' | 'reported' }
 export interface LedgerPage { receipts: ReceiptView[]; nextBefore: number | null } // pass nextBefore as `before` for the next page
 export interface PasskeyView { id: number; name: string; addedAt: Iso; addedHow: 'setup_link' | 'face_id'; lastUsedAt: Iso | null }
 
@@ -146,10 +148,12 @@ void routesComplete;
 export interface Closed { id: number; closed: true }
 export interface Events {
   task: TaskSummary; step: StepView; progress: ProgressLine; decision: DecisionCard | Closed;
-  receipt: ReceiptView; state: AgentState; reload: { reason: 'too_old' | 'restarted' };
+  receipt: ReceiptView; state: AgentState;
+  own_session: { id: string }; // a session of yours on Today changed: its ID
+  reload: { reason: 'too_old' | 'restarted' };
 }
 export type EventName = keyof Events;
-export const EVENT_NAMES = ['task', 'step', 'progress', 'decision', 'receipt', 'state', 'reload'] as const satisfies readonly EventName[];
+export const EVENT_NAMES = ['task', 'step', 'progress', 'decision', 'receipt', 'state', 'own_session', 'reload'] as const satisfies readonly EventName[];
 
 // 401: no site session, show sign-in. 403: only Cloudflare Access refused, reload the page. 409: the card is stale, reload it, or, with
 // error 'refused', the action was refused and nothing happened. 422: Face ID was not accepted (or a tap was sent for a Face ID card).
@@ -172,3 +176,41 @@ export const paths = { today: '/', decision: (id: number) => `/decisions/${id}`,
 // It stays inactive until that card is approved (challenge, approve) with a passkey you already have, within the control plane's
 // PENDING_PASSKEY_MS; a newer add from the same session, or closing the card, drops it. Removing: DELETE /api/passkeys/{id} returns Opened, and the
 // Face ID approval revokes it. Release works the same way: it returns Opened, and the approval acts. Resume returns Ok at once.
+
+// Your own sessions on the record (docs/design.md, "Your own sessions on the record"). The hook on your Mac posts a ReportedBatch to
+// REPORTED_PATH with the service token. The site never calls it, so it is not in Api or ROUTES. The Mac cuts or caps every field to
+// these limits before it keeps an item, and the control plane drops an item past them.
+export const REPORTED_PATH = '/api/reported';
+export const REPORTED_BODY_MAX = 64 * 1024; // bytes in one batch's body: the control plane's BODY_LIMIT is this
+export const REPORTED_BATCH_MAX = 100; // items in one batch
+export const REPORTED_TEXT_MAX = 200; // characters in a command, a subagent's ID or type, or another text field
+export const REPORTED_FILE_PATH_MAX = 200; // characters in one path of a summary's files, or in an action's target
+export const REPORTED_FILES_MAX = 50; // paths one summary lists; the rest are counted in moreFiles
+export const REPORTED_FOLDER_MAX = 100; // characters in a folder's own name
+export const REPORTED_SUBAGENTS_MAX = 20; // running subagents one session snapshot lists
+// A session ID as the control plane takes it. The Mac names a file by an ID that matches, so it never holds a path.
+export const REPORTED_SESSION_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
+export const OWN_SESSION_GONE_MS = 12 * 3_600_000; // a session with no activity for this long leaves Today, and is summed up with no end seen
+
+export type ReportedKind = 'push' | 'pr_open' | 'pr_merge' | 'pr_comment' | 'issue_open' | 'issue_comment' | 'api_write' | 'deploy' | 'message' | 'file_outside';
+export interface OwnSubagent { id: string; type: string }
+// `id` is made on the Mac, once per item, so an item sent twice is written once. `folder` is the folder's own name, never its path.
+export interface ReportedBase { id: string; at: Iso; session: string; folder: string; repo: string | null }
+// One outward action: `command` is its short form, never its output; `target` the PR, issue or path it acts on; `subagent` the type of
+// the subagent that ran it.
+export interface ReportedAction extends ReportedBase { type: 'action'; kind: ReportedKind; command: string; target: string | null; subagent: string | null }
+export interface ReportedSummary extends ReportedBase {
+  type: 'summary'; startedAt: Iso; ended: 'session_end' | 'no_end_seen';
+  toolCalls: number; reads: number; edits: number; files: string[]; moreFiles: number; commits: string[];
+}
+// A session's whole state now: the newest `at` wins, so a lost or repeated snapshot does no harm.
+export interface ReportedSession extends ReportedBase { type: 'session'; startedAt: Iso; state: 'working' | 'idle' | 'ended'; subagents: OwnSubagent[] }
+export type ReportedItem = ReportedAction | ReportedSummary | ReportedSession;
+export interface ReportedBatch { v: 1; device: string; items: ReportedItem[] }
+export interface ReportedAnswer { accepted: number; dropped: number }
+// A session of yours on Today. quiet: working, but no activity for 15 minutes.
+export interface OwnSessionView {
+  id: string; device: string; folder: string; repo: string | null; startedAt: Iso; lastAt: Iso; state: 'working' | 'idle' | 'quiet'; subagents: OwnSubagent[];
+}
+
+export { REDACTED, redact } from './redact.ts';

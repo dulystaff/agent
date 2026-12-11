@@ -329,7 +329,7 @@ test('a view carries the receipt fields of the contract, and not the body data',
     seq: 2, at: '2026-12-10T14:00:00.000Z', taskId: 7, repo: 'alex/site', agent: 'coder', status: 'done', settles: 1,
     what: 'Merged PR #42 into main', whoDecided: 'Alex, with Face ID', decidedBy: 'owner', evidence: ['CI passes', 'Both verifier runs pass'],
     cost: 'about 2% of plan week', undo: 'Revert: PR #43', model: 'claude-example', charter: 'c'.repeat(40), base: 'b'.repeat(40), head: 'h'.repeat(40),
-    undoable: true, reverted: false, revertedBy: null,
+    undoable: true, reverted: false, revertedBy: null, reported: null,
   });
 });
 
