@@ -165,7 +165,8 @@ test('redact removes every known kind of token, and keeps the words around it', 
     part('rk', '_test_', 'i'.repeat(24)), part('wh', 'sec_', 'j'.repeat(32)), part('AI', 'za', 'k'.repeat(35)), part('gl', 'pat-', 'lM'.repeat(10)),
     part('gl', 'pat-', 'xK9-aB3dEf_Gh1-jKlMnOpQr'), part('hf', '_', 'm'.repeat(34)), part('sk', '-or-v1-', 'a1'.repeat(32)), part('sk', '-None-', 'Ab'.repeat(24)),
     part('sk', '-lf-', '1234abcd-1234-1234-1234-123456789abc'), part('sk', '-', 'Ab_'.repeat(16)), part('sk', '-', 'aB-9'.repeat(10)),
-    part('sk', '-helicone-', 'q7xk2-Pm4vd-9wTz3-hb8nf')];
+    part('sk', '-', 'Ab3dEf6hIj9kLm2nOp4qRsT-Xy7Zw5Vu3Ts1Rq9Po'), // urlsafe, its first hyphen after 20 word characters: hidden with its tail
+    ...['-', '-eu-', '-rl-', '-cp-', '-eu-rl-'].map((v) => part('sk', '-helicone', v, 'aizk36y-5yue2my-qmy5tza-n7x3aqa'))]; // Helicone's own shapes
   for (const c of canaries) assert.equal(redact(`git push ${c} origin`), `git push ${REDACTED} origin`, c.slice(0, 6));
   assert.equal(redact(`curl https://alex:pw${at}example.com/x`), `curl https://${REDACTED}${at}example.com/x`); // before the email pattern
   assert.equal(redact('deploy --api-key=abc123 --verbose'), `deploy --api-key=${REDACTED} --verbose`);
@@ -227,6 +228,10 @@ test('redact hides secret values in a URL query and the value of a cookie header
   assert.equal(redact('curl -b "a=b; c=d" https://x'), `curl -b "${REDACTED}" https://x`);
   assert.equal(redact("curl -b 'a=b; c=d' https://x"), `curl -b '${REDACTED}' https://x`);
   assert.equal(redact('curl -b "sid = abc; theme =\tdark" https://x'), `curl -b "${REDACTED}" https://x`);
+  // quoted cookie data whose first name is not a plain word
+  assert.equal(redact("curl 'https://x/api' -b 'AMCV_0123456789ABCDEF%40AdobeOrg=MCMID|123; session=s3cr3t'"), `curl 'https://x/api' -b '${REDACTED}'`);
+  for (const data of ['cart[items]=3; PHPSESSID=s3cr3t', ' session=s3cr3t', '$Version=1; session=x'])
+    assert.equal(redact(`curl -b "${data}" https://x`), `curl -b "${REDACTED}" https://x`, data);
   assert.equal(redact("curl --cookie 'sid  =  abc' https://x"), `curl --cookie '${REDACTED}' https://x`);
   assert.equal(redact('https://b/k?X-Amz-Date=1&X-Amz-Signature=f0f0&x=1'), `https://b/k?X-Amz-Date=1&X-Amz-Signature=${REDACTED}&x=1`);
   assert.equal(redact('https://b/k?X-Goog-Signature=a0a0'), `https://b/k?X-Goog-Signature=${REDACTED}`);
@@ -242,6 +247,7 @@ test('redact leaves ordinary text alone', () => {
     'git checkout -b sk-1234-fix-the-footer-links-on-mobile', 'cd ~/code/sk-website-redesign-for-larch-shop', 'deploy --token --verbose', 'git push -u origin main',
     'https://example.com/a?keyboard=us&monkey=1&page=2', 'NPM_AUTH_TYPE=legacy', 'CI_BYPASS=1', 'git push origin xapp-config-loader-refactor',
     'git push origin glpat-rotation-script-for-ci', 'git push origin AIza-maps-wrapper-cleanup-for-shop-pages', 'git push origin sk-or-v1-migration',
-    'git checkout -b fix-footer-links', 'curl -b cookies.txt https://x', 'echo $OLDPWD', 'git checkout -b "feature/x"', "git checkout -b 'fix/x'"])
+    'git checkout -b fix-footer-links', 'curl -b cookies.txt https://x', 'echo $OLDPWD', 'git checkout -b "feature/x"', "git checkout -b 'fix/x'",
+    'curl -b "cookies.txt" https://x', 'curl -b sid = abc https://x', 'make -b VAR = 1'])
     assert.equal(redact(text), text);
 });

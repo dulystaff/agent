@@ -14,8 +14,6 @@ const SETTING = String.raw`(?:${WORD}[\w-]{0,64}|${ENDING})["']?[ \t]{0,8}[=:][ 
 const SPACED = String.raw`(?:(?:(?:^|\s)--?|\bset[ \t]{1,8}|\blogin[ \t]{1,8}\S{1,100}[ \t]{1,8})[\w.-]{0,32}(?:${WORD}[\w.-]{0,32}|${ENDING})[ \t]{1,8}`
   + String.raw`|(?:^|\s)--?auth(?:[ \t]{1,8}|=))`;
 const COOKIE_FLAG = String.raw`(?:^|\s)(?:-b|--cookie)(?:[ \t]{1,8}|=)`; // curl's cookie flags
-// A cookie flag's value starts with name=, spaces allowed before the =; without it, it is a cookie file or git checkout -b's branch.
-const PAIR = String.raw`(?=[\w.-]{1,64}[ \t]{0,8}=)`;
 const NAMED = `(?:${SETTING}|${SPACED})`;
 // A quoted value after a name, whole up to 256 characters (an escaped quote does not end it).
 const QUOTED = (name: string, start = '') =>
@@ -31,9 +29,11 @@ const PATTERNS = [
   /gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}/g, // GitHub tokens
   // The ones below start only where a run of their characters starts, or right after a fixed word (the lookbehinds), so a long run is
   // scanned once, not from every position in it: linear time on text that comes from outside.
-  // sk- keys (Anthropic, OpenAI, OpenRouter, Langfuse and others), and any other sk- run with an uppercase letter in its first 65
-  // characters (urlsafe keys); not a name such as sk-learn-upgrade, as branch names are lowercase
-  /(?<![\w-])sk-(?:(?:ant|proj|svcacct|admin|or-v1|None|lf)-[\w-]{20,}|\w{20,}|(?=[\w-]{0,64}[A-Z])[\w-]{20,})/g,
+  // sk- keys. After a known prefix (Anthropic, OpenAI, OpenRouter, Langfuse, Helicone with its -eu, -rl and -cp forms, and others), a
+  // run of 20 or more letters, digits, _ and -. Otherwise the same run with an uppercase letter in its first 65 characters, whole
+  // (urlsafe keys), or 20 or more letters, digits and _ up to the first hyphen. So an all-lowercase hyphenated name such as
+  // sk-learn-upgrade stays, and one with an uppercase letter is hidden.
+  /(?<![\w-])sk-(?:(?:ant|proj|svcacct|admin|or-v1|None|lf|helicone)-[\w-]{20,}|(?=[\w-]{0,64}[A-Z])[\w-]{20,}|\w{20,})/g,
   // AWS access key IDs, lasting and temporary. shortcut: a bare AWS secret access key has no prefix to find it by, so it is hidden only
   // after a secret name (aws_secret_access_key=); add a check of its 40-character shape if one is seen bare.
   /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
@@ -64,9 +64,11 @@ const PATTERNS = [
   /(?<=(?:^|\s)(?:-u[ \t]{0,8}|--user(?:[ \t]{1,8}|=))["']?[^\s:'"]{1,100}:)[^\s'"]+/g,
   // A named value; the name stays. A quoted one first; a longer one is hidden to its first space below.
   new RegExp(QUOTED(NAMED), 'gi'),
-  // curl -b or --cookie with name=value pairs, quoted or not. Each branch checks one character first, so a run of spaces
-  // or of word characters does not run its lookbehind at every position.
-  new RegExp(String.raw`(?<=["'])(?:${QUOTED(COOKIE_FLAG, PAIR)})|(?=[\w.-])(?<=${COOKIE_FLAG})${PAIR}[^\s'"]+`, 'g'),
+  // curl -b or --cookie with cookie data: quoted, a value with an = in it, whatever its first name; unquoted, one that starts with
+  // name=. A cookie file or git checkout -b's branch has no =. Each branch checks one character first, so a run of spaces or of word
+  // characters does not run its lookbehind at every position.
+  new RegExp(String.raw`(?<=["'])(?:${QUOTED(COOKIE_FLAG, String.raw`(?=[^"'\\\n]{0,256}=)`)})`
+    + String.raw`|(?=[\w.-])(?<=${COOKIE_FLAG})(?=[\w.-]{1,64}=)[^\s'"]+`, 'g'),
   // A flag's value, never the next flag, as in `--token --verbose`. shortcut: a password attached to -p (mysql -phunter22) is kept, as
   // it looks like -p8080; hide it if a command that takes one shows up in the record.
   new RegExp(String.raw`(?=[^\s'",;&-])(?<=${SPACED}["']?)${VALUE}`, 'gi'),

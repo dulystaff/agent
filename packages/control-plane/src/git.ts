@@ -1,13 +1,23 @@
 // The only way the control plane runs git. Repos hold data from outside, so nothing in a repo may decide what runs.
 import { spawn } from 'node:child_process';
-import { GIT_OUTPUT_LIMIT, SSH_ALIVE_INTERVAL_S, SSH_CONNECT_TIMEOUT_S } from './constants.ts';
+import { GIT_OUTPUT_LIMIT, GIT_STDERR_KEEP, SSH_ALIVE_INTERVAL_S, SSH_CONNECT_TIMEOUT_S } from './constants.ts';
 import { redact } from './log.ts';
+
+// The end of git's stderr, where it says what failed: redacting all 64 MiB it may print would hold the event loop for seconds. What
+// is kept starts at a line, so a secret cut in two never shows its second half without the name that marks it.
+function tail(stderr: string): string {
+  const size = Buffer.byteLength(stderr);
+  if (size <= GIT_STDERR_KEEP) return stderr;
+  const end = Buffer.from(stderr.slice(-GIT_STDERR_KEEP)).subarray(-GIT_STDERR_KEEP).toString('utf8');
+  const kept = end.slice(end.indexOf('\n') + 1 || end.length); // no line break: no line starts in it, so none of it is kept
+  return `(${size - Buffer.byteLength(kept)} bytes of git's stderr before this are left out)\n${kept}`;
+}
 
 export class GitError extends Error {
   code: number; // git's exit code; -1 when git did not start, was killed, or printed too much
-  stderr: string; // redacted
+  stderr: string; // redacted, and at most its last GIT_STDERR_KEEP bytes
   constructor(subcommand: string, code: number, stderr: string) {
-    const safe = redact(stderr, []);
+    const safe = redact(tail(stderr), []);
     super(`git ${subcommand} failed (${code}): ${safe.trim()}`);
     this.name = 'GitError';
     this.code = code;
