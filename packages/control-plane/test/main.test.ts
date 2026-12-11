@@ -646,6 +646,52 @@ test('a restart that finds the record repaired but the copy changed gives the co
   await saysCopy(1);
 });
 
+// A broken chain outranks a copy that disagrees: found after a copy pause it is a new fact, with its own receipt. The reverse changes nothing.
+const CHAIN_PAUSED = 'Paused: the record on this machine does not verify, so Otto starts no new work';
+const CHAIN_REFUSED = 'The record on this machine does not verify, so Otto cannot resume. Repair the record, then restart the control plane.';
+async function saysChain(seq: number): Promise<void> {
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason, t.state.ledgerBroken], [true, 'ledger_broken', 'chain']);
+  assert.deepEqual(t.state.notices.filter((x) => x.kind === 'ledger_broken').map((x) => x.text), [`The record on this machine no longer verifies, from entry ${seq}.`]);
+  const pause = lastPause()!;
+  assert.deepEqual([pause.kind, pause.decidedBy, pause.what, pause.whoDecided, pause.undo],
+    ['system', 'rule', CHAIN_PAUSED, `A rule: the record on this machine does not verify from entry ${seq}`, 'Repair the record, then restart the control plane']);
+  const resume = await api('POST', '/api/resume');
+  assert.deepEqual([resume.status, resume.json.error, resume.json.message], [409, 'refused', CHAIN_REFUSED]);
+}
+
+test('a chain that breaks after a copy pause is found at the daily check and outranks it: the chain\'s words, its notice, one new receipt', async () => {
+  await launch();
+  await signIn();
+  await flushCopy();
+  await changeCopy({ edit: changedEntry });
+  await sched.fire(DAY_MS);
+  recordsCopy(1);
+  const newest = allSeqs().at(-1)!;
+  breakChain(newest); // the copy pause's own receipt
+  await sched.fire(DAY_MS);
+  await saysChain(newest);
+  await sched.fire(DAY_MS);
+  assert.equal(whats().filter((w) => w === CHAIN_PAUSED).length, 1, 'one receipt for the new fact: the next check is a repeat');
+});
+
+test('a copy that disagrees, found after the chain broke, changes nothing: the chain\'s words stay', async () => {
+  await launch();
+  await signIn();
+  await flushCopy();
+  assert.equal((await api('POST', '/api/pause')).status, 200);
+  const newest = allSeqs().at(-1)!;
+  breakChain(newest);
+  assert.equal((await api('POST', '/api/resume')).status, 409); // Resume's check finds the chain broken, and pauses for it
+  const written = allSeqs().length;
+  await changeCopy({ edit: changedEntry });
+  await sched.fire(DAY_MS);
+  assert.ok(openNotice('ledger_copy_differs'), 'the copy was checked, and disagrees');
+  assert.equal(allSeqs().length, written, 'no receipt for the copy');
+  await saysChain(newest);
+  assert.doesNotMatch(allWords(), /copy of the record off the machine|copy off the machine disagrees|Check the ledger repo's copy/);
+});
+
 test('a merge in the copy\'s history only raises the notice: it does not pause', async () => {
   await launch();
   await flushCopy();
