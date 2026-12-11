@@ -12,7 +12,7 @@
 > [!IMPORTANT]
 > **Status: nothing to install yet. Feedback wanted.**
 >
-> The control plane and the site it serves are built on the build branch, in the draft [PR #9](https://github.com/dulystaff/agent/pull/9), which is under review. The runner waits on the sandbox spikes, [S2](spikes/S2.md) and [S3](spikes/S3.md). Until that pull request merges, `main` holds the design, the roadmap, the spike specs and an example Charter. Every sentence that describes behaviour describes the plan.
+> The control plane and the site it serves are built, and on `main` since [PR #9](https://github.com/dulystaff/agent/pull/9). The runner, which runs the agents' sessions, waits on the sandbox spikes, [S2](spikes/S2.md) and [S3](spikes/S3.md). The installer comes after it. Until both are built there is nothing to install, and feedback on the design is the most useful thing you can give. Sentences about the runner, the installer or the agents at work describe the plan.
 
 ## Vision and mission
 
@@ -69,7 +69,7 @@ Next, in v0.2: Telegram, a web chat and the 15-minute hold. Later: client worksp
 
 ## Give feedback
 
-The design is the product right now, so feedback changes it. [Open a feedback issue](https://github.com/dulystaff/agent/issues/new?template=feedback.yml). The question that matters most: **if you run your own agent setup, what worked and what broke?** More in [CONTRIBUTING.md](CONTRIBUTING.md).
+Most of it is still a design, so feedback changes it. [Open a feedback issue](https://github.com/dulystaff/agent/issues/new?template=feedback.yml). The question that matters most: **if you run your own agent setup, what worked and what broke?** More in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 

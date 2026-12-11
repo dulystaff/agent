@@ -4,7 +4,7 @@ A plan, not a promise, and no dates. The spikes below decide whether the design 
 
 ## Prove it first
 
-Throwaway experiments on a real Mac, before any product code. No build plan until S1, S2 and S3 pass. The rest must pass before v0.1 ships.
+Throwaway experiments on a real Mac. The control plane and the site it serves are already built, on `main`. The runner is not: no build plan for it until S1, S2 and S3 pass. The rest must pass before v0.1 ships.
 
 | Spike | Proves |
 |---|---|
