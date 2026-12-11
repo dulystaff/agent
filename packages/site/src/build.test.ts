@@ -21,10 +21,13 @@ it('the built site holds no fixture value', async () => {
   const { files, text } = await builtFiles();
   const all = files.map((f) => text(f.fileName)).join('\n');
   expect(all).toContain('/assets/'); // the scan reads the real output
-  const examples = [fixtures.today.headline, ...fixtures.repos.map((r) => r.fullName), ...fixtures.today.state.notices.map((n) => n.text)];
-  expect(examples.length).toBeGreaterThanOrEqual(3); // a headline, repos and notices: an empty fixture would pass the scan for nothing
-  for (const s of examples) expect(s.length).toBeGreaterThan(8);
+  const examples = [fixtures.today.headline, fixtures.today.state.agentName, fixtures.task13.task.title, ...fixtures.repos.map((r) => r.fullName),
+    ...fixtures.today.state.notices.map((n) => n.text)];
+  expect(examples.length).toBeGreaterThanOrEqual(5); // a headline, a name, a title, repos and notices: an empty fixture would pass the scan for nothing
+  for (const s of examples) expect(s.length).toBeGreaterThan(3);
   for (const s of examples) expect(all.includes(s), `the built site holds "${s}"`).toBe(false);
+  // The example names themselves, as whole words, wherever they come from (a template, JSX text, a library): none is in what an owner gets.
+  expect(all).not.toMatch(/\b(Otto|larch|Alex)\b/);
 }, 30_000);
 
 it('the built page loads only /assets/ files by absolute path, so /tasks/13 works, and has nothing inline for the policy to refuse', async () => {

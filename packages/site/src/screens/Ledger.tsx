@@ -26,8 +26,8 @@ const Pair = ({ k, cls, children }: { k: string; cls?: string; children: ReactNo
   <div><dt>{k}</dt><dd className={cls}>{children}</dd></div>
 );
 
-function Row({ r, agentName, sel }: { r: ReceiptView; agentName: string; sel: boolean }) {
-  const agent = r.reported ? 'Your session' : r.agent ? agentLabel(r.agent) : agentName; // a null agent is the agent's own act, unless your Mac reported it
+function Row({ r, name, sel }: { r: ReceiptView; name: string; sel: boolean }) {
+  const agent = r.reported ? 'Your session' : r.agent ? agentLabel(r.agent) : name; // a null agent is the agent's own act, unless your Mac reported it
   const you = r.decidedBy === 'owner';
   const facts: { text: string; title?: string }[] = [];
   if (r.charter) facts.push({ text: `Charter ${short(r.charter)}`, title: r.charter });
@@ -112,7 +112,7 @@ export function Ledger({ seq }: { seq?: number }) {
 
   const showAll = Object.values(filters).some(Boolean);
   const set = (k: keyof Filters) => (e: { target: { value: string } }) => setFilters((f) => ({ ...f, [k]: e.target.value }));
-  const name = agentName(today);
+  const name = agentName(today, 'start'); // each place it shows is a label of its own: a filter option and the agent cell
 
   return (
     <main className="page">
@@ -152,7 +152,7 @@ export function Ledger({ seq }: { seq?: number }) {
 
       <div className="ledger">
         <div className="lhead"><span>No.</span><span>Time</span><span>Repo</span><span>Agent</span><span>What</span><span>Who decided</span><span>Undo</span></div>
-        {list?.rows.map((r) => <Row key={r.seq} r={r} agentName={name} sel={r.seq === seq} />)}
+        {list?.rows.map((r) => <Row key={r.seq} r={r} name={name} sel={r.seq === seq} />)}
         {!list && !failed && <p className="empty">Loading receipts.</p>}
         {list?.rows.length === 0 && (showAll
           ? <p className="empty">No receipts match these filters. <button type="button" className="btn sm" onClick={() => setFilters(NO_FILTERS)}>Show all</button></p>

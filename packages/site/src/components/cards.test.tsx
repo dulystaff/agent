@@ -7,7 +7,7 @@ import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
 import { expectBusyKeepsFocus, grabApp, renderWithApp } from '../test/render';
 import { resetPrompting } from './ApprovalSheet';
-import { DecisionCard, foldedLine } from './DecisionCard';
+import { DeadlineLines, DecisionCard, foldedLine } from './DecisionCard';
 import { ReceiptRow } from './ReceiptRow';
 
 vi.mock('../passkey', () => ({ approveWithPasskey: vi.fn() }));
@@ -238,6 +238,11 @@ it('read-only: no button, no link, no flag, but the card and its deadline line',
     if (d.kind === 'question') expect(container.querySelector('dl.opts')!.textContent).toContain(d.options[1]!.label);
     unmount();
   }
+});
+it('the deadline line says "the agent" in mid-sentence before Today has loaded, and no example name', () => {
+  renderWithApp(<DeadlineLines decision={fixtures.question14} />, { api: fakeApi({ today: () => new Promise(() => {}) }) });
+  expect(screen.getByText('If you do not answer, the agent uses A at 18:00.')).toBeTruthy();
+  expect(screen.queryByText(/Otto/)).toBeNull();
 });
 it('read-only, a paused question still says the deadline waits', async () => {
   renderWithApp(<DecisionCard decision={fixtures.question14} readOnly />, { api: fakeApi({ today: async () => ({ ...fixtures.today, state: fixtures.stateLocked }) }) });

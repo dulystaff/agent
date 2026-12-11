@@ -14,7 +14,7 @@ import { useApp } from '../store';
 
 // A tap question with its form. The instruction in the box is the chosen option's own until you edit it; `note` is undefined until then,
 // so an unedited answer sends no instruction and the server uses the option's. The state lives here, so lock down and release keep your edit.
-function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDecided(line: string): void }) {
+export function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDecided(line: string): void }) {
   const { api, today, reloadToday } = useApp();
   const name = agentName(today);
   const first = agentName(today, 'start'); // where the name starts a sentence or a line

@@ -101,7 +101,7 @@ export function loadConfig(file: string): Config {
     const u = new URL(origin);
     if (u.protocol !== 'https:' || u.origin !== origin) throw new Error('not an origin');
     rpId = u.hostname;
-  } catch { if (origin !== '') problems.push('origin must be an https origin with no path, such as https://otto.example.com'); }
+  } catch { if (origin !== '') problems.push('origin must be an https origin with no path, such as https://agent.example.com'); }
   const agentName = top.str('agentName'); const ownerName = top.str('ownerName');
   const access = top.sub('access');
   // Optional, but once there it needs both keys. Not a mapping is one problem, with none for its keys.
