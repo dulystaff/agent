@@ -65,6 +65,7 @@ The site is a new way in from the internet. How it works is in the [design](desi
 - **The tunnel token.** Whoever holds it can run a connector for your site's name and receive some of its requests, your session cookie included. That gives them your taps, and the changed-code risk above, but not a passkey. It sits in the control plane's state folder; if in doubt, rotate it in Cloudflare.
 - **The site is down when the machine is,** and when the tunnel or Access is. Then you cannot approve or pause from the site. Revoking Otto's credential on GitHub still stops it.
 - **The setup link works while locked down.** Making one needs access to the machine, and it is how you get back in when every passkey is lost. Using it adds a passkey and ends every site session.
+- **The service token on your Mac.** This part is planned ([design](design.md#your-own-sessions-on-the-record)). Whoever copies the token from your Keychain can add receipts and session states marked "reported by your Mac", until you revoke it in Cloudflare. It cannot read the record, answer a card or change a setting.
 
 ## Otto's GitHub credential
 

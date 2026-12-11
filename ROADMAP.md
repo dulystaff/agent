@@ -26,7 +26,7 @@ Throwaway experiments on a real Mac. The control plane and the site it serves ar
 
 **Start a task on its site, get a merged pull request with a receipt.** For one owner, on one machine of its own. You work on the site, which that machine serves through your own Cloudflare front door. GitHub stays underneath as the code record, so the first users will be people who build in GitHub. How it works is in the [design](docs/design.md#how-it-works).
 
-- The site: start tasks, answer questions, see what runs, approve with Face ID (a passkey), and receipts with Undo. A GitHub issue you label starts planning too
+- The site: start tasks, answer questions, see what runs, approve with Face ID (a passkey), and receipts with Undo. Also your own Claude Code sessions, live and on the record. A GitHub issue you label starts planning too
 - The front door: a Cloudflare Tunnel from the agent's machine and Cloudflare Access on your domain
 - Claude Code sessions in worktrees, on your own plan, on a machine of its own
 - A coder, a verifier and a designer, which also proposes new designs when you ask
