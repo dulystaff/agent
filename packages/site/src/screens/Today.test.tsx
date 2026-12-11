@@ -1,4 +1,4 @@
-import type { ReceiptView, Today as TodayData } from '@dulystaff/contract';
+import type { ReceiptView, StartTaskRequest, Today as TodayData } from '@dulystaff/contract';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ApiError, type SiteEvent } from '../api';
@@ -6,7 +6,7 @@ import css from '../app.css?raw';
 import { resetPrompting } from '../components/ApprovalSheet';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
-import { grabApp, renderWithApp } from '../test/render';
+import { expectBusyKeepsFocus, grabApp, renderWithApp } from '../test/render';
 import { Today } from './Today';
 
 beforeEach(() => { // times are relative to today, so today is fixed
@@ -17,6 +17,8 @@ beforeEach(() => { // times are relative to today, so today is fixed
 
 const withToday = (change: Partial<TodayData>) => fakeApi({ today: async () => ({ ...fixtures.today, ...change }) });
 const lockedApi = () => withToday({ state: fixtures.stateLocked });
+// The live region that says what arrives and what was decided. It is always there, so what comes into it is heard.
+const said = () => document.querySelector('main .col > p.vh[role="status"]');
 
 it('shows the headline, the date, the notices and the three sections', async () => {
   renderWithApp(<Today />);
@@ -81,10 +83,23 @@ it('does not sort Waiting on you itself', async () => {
   renderWithApp(<Today />, { api: withToday({ waiting: reversed }) });
   await waitFor(() => expect(waitingTitles()).toEqual(reversed.map((d) => d.title)));
 });
-it('says Nothing needs you. when nothing waits', async () => {
+it('with nothing waiting there is no Waiting section, and the headline says so', async () => {
   renderWithApp(<Today />, { api: withToday({ waiting: [], headline: 'Nothing needs you.' }) });
-  expect(await screen.findByText('Nothing needs you.', { selector: 'p' })).toBeTruthy();
-  expect(screen.getByRole('heading', { name: /Waiting on you 0/ })).toBeTruthy();
+  expect(await screen.findByRole('heading', { level: 1, name: 'Nothing needs you.' })).toBeTruthy();
+  expect(document.querySelector('.waiting')).toBeNull();
+  expect(screen.queryByRole('heading', { name: /Waiting on you/ })).toBeNull();
+});
+it('with nothing waiting, a card that arrives is said aloud by a live region that was already there', async () => {
+  let calls = 0;
+  const api = fakeApi({ today: async () => ({ ...fixtures.today, waiting: ++calls > 1 ? [fixtures.planOk16] : [] }) });
+  renderWithApp(<Today />, { api });
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
+  const status = said()!;
+  expect(status.textContent).toBe('');
+  await act(() => grabApp().reloadToday());
+  expect(document.querySelector('.waiting .slip')).toBeTruthy(); // the section came with the card
+  expect(said()).toBe(status); // the same region, there before the card
+  expect(status.textContent).toBe(`New: ${fixtures.planOk16.title}`);
 });
 
 it('a running row shows the agent, task, branch, minutes and plan share, and has Stop', async () => {
@@ -150,7 +165,7 @@ it('says Nothing is running. when nothing runs', async () => {
   renderWithApp(<Today />, { api: withToday({ running: [] }) });
   expect(await screen.findByText('Nothing is running.')).toBeTruthy();
 });
-it('paused: nothing runs, and New task adds to the queue', async () => {
+it('paused: nothing runs, and the console adds to the queue', async () => {
   renderWithApp(<Today />, { api: withToday({ running: [], state: fixtures.statePaused }) });
   expect(await screen.findByText('Nothing runs while paused. Each session stopped at its last commit.')).toBeTruthy();
   expect(await screen.findByRole('button', { name: 'Add to queue' })).toBeTruthy();
@@ -161,15 +176,308 @@ it('locked down: nothing runs, and it says why', async () => {
   expect(await screen.findByText('Nothing runs while locked down. Each session stopped at its last commit.')).toBeTruthy();
 });
 
-it('has the New task form on Today, with a text line and the repo labelled "New task in"', async () => {
+// ---- the console: where the owner tells the agent what to do. The task page takes over from there ----
+const consoleForm = () => document.querySelector<HTMLFormElement>('form.console')!;
+const textBox = () => screen.findByLabelText('What should Otto do?');
+const start = () => within(consoleForm()).getByRole('button', { name: 'Start' }); // a plan card has a Start too
+const createCalls = (api: { calls: { name: string; args: unknown[] }[] }) => api.calls.filter((c) => c.name === 'createTask').map((c) => c.args[0] as StartTaskRequest);
+
+it('the prompt asks what Otto should do, in a text area with a visible label, the repo, Plan first and Start', async () => {
+  renderWithApp(<Today />);
+  const box = await textBox();
+  expect(box.tagName).toBe('TEXTAREA');
+  expect(box.getAttribute('rows')).toBe('4');
+  expect(box.closest('form.console')).toBe(consoleForm());
+  expect(document.querySelector('form.console label .vh')).toBeNull(); // the label is seen, not only heard
+  for (const name of ['Repo', 'Plan first, ask me before starting']) expect(within(consoleForm()).getByLabelText(name)).toBeTruthy();
+  expect(within(consoleForm()).getByLabelText('Repo').tagName).toBe('SELECT');
+  expect(start().getAttribute('type')).toBe('submit');
+  expect(document.querySelectorAll('form')).toHaveLength(1); // one console
+});
+it('cards that wait sit above the prompt, and Running below it', async () => {
+  renderWithApp(<Today />);
+  await textBox();
+  const [w, f, r] = ['.waiting', 'form.console', 'section.running'].map((sel) => document.querySelector(sel)!);
+  expect(w.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(f.compareDocumentPosition(r) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(r.querySelector('h2')!.textContent).toMatch(/^Running/);
+});
+it('the console keeps the reminder of what Start does', async () => {
+  renderWithApp(<Today />);
+  await textBox();
+  const line = within(consoleForm()).getByText('Without "Plan first", work starts at once and runs until the first step that needs you. Stop is on the task page.');
+  expect(line.matches('p.fine')).toBe(true);
+  expect(start().compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy(); // after Start, which it explains
+});
+it('the plan week line sits under the prompt, above Running', async () => {
+  renderWithApp(<Today />);
+  const line = await screen.findByText('Runs on your Claude plan. This week: 31% used, pace 34%.');
+  expect((await textBox()).compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(line.compareDocumentPosition(document.querySelector('section.running')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+it('says nothing about the plan week until the runner has reported it', async () => {
+  renderWithApp(<Today />, { api: withToday({ state: { ...fixtures.today.state, planWeek: null } }) });
+  await textBox();
+  expect(screen.queryByText(/Runs on your Claude plan/)).toBeNull();
+});
+it('Start opens the task page', async () => {
   const { api } = renderWithApp(<Today />);
-  const text = await screen.findByLabelText('What should Otto do?');
-  expect(text.tagName).toBe('INPUT');
-  expect(screen.getByLabelText('New task in').tagName).toBe('SELECT');
-  fireEvent.change(text, { target: { value: 'Fix the crash on empty config' } });
-  fireEvent.click(within(text.closest('form')!).getByRole('button', { name: 'Start' })); // the plan card has a Start too
-  await waitFor(() => expect(api.calls.find((c) => c.name === 'createTask')?.args[0]).toMatchObject({ repo: 'alex/larch-site', text: 'Fix the crash on empty config', mode: 'start' }));
+  fireEvent.change(await textBox(), { target: { value: 'Fix the crash on empty config' } });
+  fireEvent.click(start());
+  await waitFor(() => expect(createCalls(api)[0]).toMatchObject({ repo: 'alex/larch-site', text: 'Fix the crash on empty config', mode: 'start' }));
   await waitFor(() => expect(location.pathname).toBe('/tasks/15'));
+});
+it('lists the repos and sends start, or plan_first when Plan first is ticked', async () => {
+  const { api } = renderWithApp(<Today />);
+  fireEvent.change(await textBox(), { target: { value: 'Fix the crash on empty config' } });
+  expect(within(consoleForm()).getAllByRole('option').map((o) => o.textContent)).toEqual(['alex/larch-site', 'alex/larch-shop']);
+  fireEvent.change(screen.getByLabelText('Repo'), { target: { value: 'alex/larch-shop' } });
+  fireEvent.click(screen.getByLabelText('Plan first, ask me before starting'));
+  fireEvent.click(start());
+  await waitFor(() => expect(createCalls(api)[0]).toMatchObject({ repo: 'alex/larch-shop', text: 'Fix the crash on empty config', mode: 'plan_first' }));
+});
+it('sends start when Plan first is not ticked, to the first repo, with the text trimmed', async () => {
+  const { api } = renderWithApp(<Today />);
+  fireEvent.change(await textBox(), { target: { value: '  Fix it  ' } });
+  fireEvent.click(start());
+  await waitFor(() => expect(createCalls(api)[0]).toMatchObject({ repo: 'alex/larch-site', text: 'Fix it', mode: 'start' }));
+});
+it('blank text sends nothing, and says so', async () => {
+  const { api } = renderWithApp(<Today />);
+  await textBox();
+  fireEvent.click(start());
+  fireEvent.change(screen.getByLabelText('What should Otto do?'), { target: { value: '   ' } });
+  fireEvent.click(start());
+  expect((await screen.findByRole('alert')).textContent).toBe('Say what Otto should do.');
+  expect(createCalls(api)).toHaveLength(0);
+});
+it('a public repo says the text becomes a public issue', async () => {
+  renderWithApp(<Today />);
+  fireEvent.change(await screen.findByLabelText('Repo'), { target: { value: 'alex/larch-site' } });
+  const note = screen.getByText('alex/larch-site is public. What you write here becomes a public issue.');
+  expect(screen.getByLabelText('Repo').getAttribute('aria-describedby')).toBe(note.id); // read out with the menu
+  const box = screen.getByLabelText('What should Otto do?');
+  expect(box.getAttribute('aria-describedby')).toBe(note.id); // and with the text area, where the words are written
+  expect(box.closest('label')!.nextElementSibling).toBe(note); // drawn right under it
+  fireEvent.change(screen.getByLabelText('Repo'), { target: { value: 'alex/larch-shop' } });
+  expect(screen.queryByText(/is public/)).toBeNull(); // a private repo says nothing
+  expect(screen.getByLabelText('Repo').getAttribute('aria-describedby')).toBeNull();
+  expect(box.getAttribute('aria-describedby')).toBeNull();
+});
+it('Start keeps focus while it sends, and a retry reuses the request ID', async () => {
+  let n = 0;
+  const createTask = vi.fn((_body: StartTaskRequest) => (n++ === 0 ? Promise.reject(new ApiError('down', 0)) : Promise.resolve(fixtures.task15.task)));
+  renderWithApp(<Today />, { api: fakeApi({ createTask }) });
+  fireEvent.change(await textBox(), { target: { value: 'Fix it' } });
+  start().focus();
+  fireEvent.click(start());
+  expectBusyKeepsFocus(start()); // aria-disabled, not disabled: a disabled button drops keyboard focus
+  const line = await screen.findByText('Otto did not answer. Try again; the task will not start twice.');
+  expect(line.getAttribute('role')).toBe('alert');
+  expect(start().getAttribute('aria-disabled')).toBeNull();
+  fireEvent.click(start());
+  await waitFor(() => expect(createTask).toHaveBeenCalledTimes(2));
+  expect(createTask.mock.calls[1]![0].requestId).toBe(createTask.mock.calls[0]![0].requestId);
+  expect(createTask.mock.calls[0]![0].requestId).toMatch(/^[0-9a-f-]{36}$/);
+  await waitFor(() => expect(location.pathname).toBe(`/tasks/${fixtures.task15.task.id}`));
+  expect(screen.queryByText(/did not answer/)).toBeNull();
+});
+it('a second tap while it sends sends nothing more', async () => {
+  let finish!: () => void;
+  const createTask = vi.fn((_body: StartTaskRequest) => new Promise<typeof fixtures.task15.task>((r) => (finish = () => r(fixtures.task15.task))));
+  renderWithApp(<Today />, { api: fakeApi({ createTask }) });
+  fireEvent.change(await textBox(), { target: { value: 'Fix it' } });
+  fireEvent.click(start());
+  fireEvent.click(start()); // Start keeps focus while busy, so it can be tapped again
+  fireEvent.submit(consoleForm()); // and Enter in the box submits too
+  finish();
+  await waitFor(() => expect(location.pathname).toBe('/tasks/15'));
+  expect(createTask).toHaveBeenCalledTimes(1);
+});
+it.each([
+  ['Enter', {}], ['Cmd+Enter', { metaKey: true }], ['Ctrl+Enter', { ctrlKey: true }], ['Shift+Cmd+Enter', { shiftKey: true, metaKey: true }],
+] as const)('%s in the box sends', async (_keys, mods) => {
+  const { api } = renderWithApp(<Today />);
+  const box = await textBox();
+  fireEvent.change(box, { target: { value: 'Fix it' } });
+  expect(fireEvent.keyDown(box, { key: 'Enter', ...mods })).toBe(false); // no new line
+  await waitFor(() => expect(createCalls(api)[0]).toMatchObject({ repo: 'alex/larch-site', text: 'Fix it', mode: 'start' }));
+  await waitFor(() => expect(location.pathname).toBe('/tasks/15'));
+});
+it.each([
+  ['Shift+Enter, which adds a line', { shiftKey: true }],
+  ['Enter while an input method is composing', { isComposing: true }],
+  ['Enter that ends a composition in Safari', { keyCode: 229 }],
+  ['another key', { key: 'a' }],
+] as const)('%s sends nothing', async (_what, init) => {
+  const { api } = renderWithApp(<Today />);
+  const box = await textBox();
+  fireEvent.change(box, { target: { value: 'Fix it' } });
+  expect(fireEvent.keyDown(box, { key: 'Enter', ...init })).toBe(true); // the key does what it always does
+  await act(async () => {});
+  expect(createCalls(api)).toHaveLength(0);
+  expect(location.pathname).toBe('/');
+});
+// A phone's keyboard has no Shift+Enter, so on a touch screen Return adds a line and Start sends. jsdom has no matchMedia, which counts as a fine pointer.
+const pointer = (coarse: boolean) => vi.stubGlobal('matchMedia', (q: string) => ({ matches: coarse && q === '(pointer: coarse)', media: q }));
+it('on a touch screen, Return adds a line and sends nothing, and its key says so; Cmd+Enter still sends', async () => {
+  pointer(true);
+  try {
+    const { api } = renderWithApp(<Today />);
+    const box = await textBox();
+    expect(box.getAttribute('enterkeyhint')).toBe('enter'); // the key reads as a new line, not Send
+    fireEvent.change(box, { target: { value: 'Fix it' } });
+    expect(fireEvent.keyDown(box, { key: 'Enter' })).toBe(true); // a new line, as the key always does
+    await act(async () => {});
+    expect(createCalls(api)).toHaveLength(0);
+    expect(fireEvent.keyDown(box, { key: 'Enter', metaKey: true })).toBe(false);
+    await waitFor(() => expect(createCalls(api)).toHaveLength(1));
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+it('with a fine pointer, Enter sends, and the key has no hint', async () => {
+  pointer(false);
+  try {
+    const { api } = renderWithApp(<Today />);
+    const box = await textBox();
+    expect(box.hasAttribute('enterkeyhint')).toBe(false);
+    fireEvent.change(box, { target: { value: 'Fix it' } });
+    expect(fireEvent.keyDown(box, { key: 'Enter' })).toBe(false);
+    await waitFor(() => expect(createCalls(api)).toHaveLength(1));
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+it('Enter sends through Start where forms have no requestSubmit (Safari before 16)', async () => {
+  const had = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'requestSubmit')!;
+  Object.defineProperty(HTMLFormElement.prototype, 'requestSubmit', { value: undefined, configurable: true });
+  try {
+    const { api } = renderWithApp(<Today />);
+    const box = await textBox();
+    fireEvent.change(box, { target: { value: 'Fix it' } });
+    expect(fireEvent.keyDown(box, { key: 'Enter' })).toBe(false);
+    await waitFor(() => expect(createCalls(api)[0]).toMatchObject({ text: 'Fix it', mode: 'start' }));
+  } finally {
+    Object.defineProperty(HTMLFormElement.prototype, 'requestSubmit', had);
+  }
+});
+it('Enter keeps the rules of Start: blank sends nothing, a second Enter while it sends sends nothing more, a retry reuses the request ID', async () => {
+  let n = 0;
+  let finish!: () => void;
+  const createTask = vi.fn((_body: StartTaskRequest) => (n++ === 0 ? Promise.reject(new ApiError('down', 0)) : new Promise<typeof fixtures.task15.task>((r) => (finish = () => r(fixtures.task15.task)))));
+  renderWithApp(<Today />, { api: fakeApi({ createTask }) });
+  const box = await textBox();
+  fireEvent.change(box, { target: { value: '   ' } });
+  fireEvent.keyDown(box, { key: 'Enter' });
+  expect((await screen.findByRole('alert')).textContent).toBe('Say what Otto should do.');
+  expect(createTask).not.toHaveBeenCalled();
+  fireEvent.change(box, { target: { value: 'Fix it' } });
+  fireEvent.keyDown(box, { key: 'Enter' });
+  await screen.findByText('Otto did not answer. Try again; the task will not start twice.');
+  fireEvent.keyDown(box, { key: 'Enter' });
+  fireEvent.keyDown(box, { key: 'Enter' }); // still sending
+  await waitFor(() => expect(createTask).toHaveBeenCalledTimes(2));
+  finish();
+  await waitFor(() => expect(location.pathname).toBe('/tasks/15'));
+  expect(createTask).toHaveBeenCalledTimes(2);
+  expect(createTask.mock.calls[1]![0].requestId).toBe(createTask.mock.calls[0]![0].requestId);
+});
+it('the next task after a success has a new request ID, even with the same words', async () => {
+  const createTask = vi.fn((_body: StartTaskRequest) => Promise.resolve(fixtures.task15.task));
+  renderWithApp(<Today />, { api: fakeApi({ createTask }) });
+  fireEvent.change(await textBox(), { target: { value: 'One' } });
+  fireEvent.click(start());
+  await waitFor(() => expect(createTask).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect((screen.getByLabelText('What should Otto do?') as HTMLTextAreaElement).value).toBe('')); // sent, so cleared
+  fireEvent.change(screen.getByLabelText('What should Otto do?'), { target: { value: 'One' } });
+  fireEvent.click(start());
+  await waitFor(() => expect(createTask).toHaveBeenCalledTimes(2));
+  expect(createTask.mock.calls[1]![0].requestId).not.toBe(createTask.mock.calls[0]![0].requestId);
+});
+// A retry after "did not answer" is the same task only if nothing changed. Otherwise the server would hand back the first task, with the old text.
+async function failOnceThenEdit(edit: () => void) {
+  let n = 0;
+  const createTask = vi.fn((_body: StartTaskRequest) => (n++ === 0 ? Promise.reject(new ApiError('down', 0)) : Promise.resolve(fixtures.task15.task)));
+  renderWithApp(<Today />, { api: fakeApi({ createTask }) });
+  fireEvent.change(await textBox(), { target: { value: 'Fix it' } });
+  fireEvent.click(start());
+  await screen.findByText('Otto did not answer. Try again; the task will not start twice.');
+  edit();
+  fireEvent.click(start());
+  await waitFor(() => expect(createTask).toHaveBeenCalledTimes(2));
+  return createTask.mock.calls.map((c) => c[0]);
+}
+it.each([
+  ['the text', () => fireEvent.change(screen.getByLabelText('What should Otto do?'), { target: { value: 'Fix it, and add a test' } })],
+  ['the repo', () => fireEvent.change(screen.getByLabelText('Repo'), { target: { value: 'alex/larch-shop' } })],
+  ['Plan first', () => fireEvent.click(screen.getByLabelText('Plan first, ask me before starting'))],
+] as const)('a retry after %s changed is a new task, with a new request ID', async (_what, edit) => {
+  const [first, second] = await failOnceThenEdit(edit);
+  expect(second!.requestId).not.toBe(first!.requestId);
+});
+it('a retry that changes only the spaces around the text is the same task', async () => {
+  const [first, second] = await failOnceThenEdit(() => fireEvent.change(screen.getByLabelText('What should Otto do?'), { target: { value: '  Fix it ' } }));
+  expect(second!.requestId).toBe(first!.requestId);
+  expect(second!.text).toBe('Fix it');
+});
+it('a retry that changes nothing keeps the request ID', async () => {
+  const [first, second] = await failOnceThenEdit(() => {});
+  expect(second).toEqual(first);
+});
+it('changing a field and changing it back is the same task', async () => {
+  const [first, second] = await failOnceThenEdit(() => {
+    const box = screen.getByLabelText('What should Otto do?');
+    fireEvent.change(box, { target: { value: 'Something else' } });
+    fireEvent.change(box, { target: { value: 'Fix it' } });
+  });
+  expect(second!.requestId).toBe(first!.requestId);
+});
+it('keeps the text, and says the task was not started, when the site refuses', async () => {
+  const createTask = vi.fn((_body: StartTaskRequest) => Promise.reject(new ApiError('refused', 423)));
+  const { api } = renderWithApp(<Today />, { api: fakeApi({ createTask }) });
+  fireEvent.change(await textBox(), { target: { value: 'Fix it' } });
+  fireEvent.click(start());
+  expect(await screen.findByText('The site is locked down. The task was not started.')).toBeTruthy();
+  await waitFor(() => expect(api.calls.filter((c) => c.name === 'today')).toHaveLength(2)); // a 423 changes what the whole site shows
+  expect((screen.getByLabelText('What should Otto do?') as HTMLTextAreaElement).value).toBe('Fix it');
+  expect(location.pathname).toBe('/');
+});
+it('a server error keeps the request ID, because the task may have started', async () => {
+  const createTask = vi.fn((_body: StartTaskRequest) => Promise.reject(new ApiError('server', 500)));
+  renderWithApp(<Today />, { api: fakeApi({ createTask }) });
+  fireEvent.change(await textBox(), { target: { value: 'Fix it' } });
+  fireEvent.click(start());
+  expect(await screen.findByText('Otto did not answer. Try again; the task will not start twice.')).toBeTruthy();
+  fireEvent.click(start());
+  await waitFor(() => expect(createTask).toHaveBeenCalledTimes(2));
+  expect(createTask.mock.calls[1]![0].requestId).toBe(createTask.mock.calls[0]![0].requestId);
+});
+it('uses the agent name from Today', async () => {
+  renderWithApp(<Today />, { api: withToday({ state: { ...fixtures.today.state, agentName: 'Tilly' } }) });
+  expect((await screen.findByLabelText('What should Tilly do?')).tagName).toBe('TEXTAREA');
+});
+it('no repos: says the account cannot write to any, and has no console', async () => {
+  renderWithApp(<Today />, { api: fakeApi({ repos: async () => [] }) });
+  expect(await screen.findByText("Otto's GitHub account cannot write to any repo yet.")).toBeTruthy();
+  expect(document.querySelector('form')).toBeNull();
+  expect(screen.queryByLabelText('What should Otto do?')).toBeNull();
+});
+it('repos that fail to load say so, and can be loaded again', async () => {
+  let n = 0;
+  const repos = vi.fn(() => (n++ === 0 ? Promise.reject(new ApiError('down', 0)) : Promise.resolve(fixtures.repos)));
+  renderWithApp(<Today />, { api: fakeApi({ repos }) });
+  expect((await screen.findByRole('alert')).textContent).toContain('Could not load the repos.');
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await textBox()).toBeTruthy();
+  expect(repos).toHaveBeenCalledTimes(2);
+});
+it('paused: the button says Add to queue and the console says why', async () => {
+  const { api } = renderWithApp(<Today />, { api: withToday({ state: fixtures.statePaused }) });
+  fireEvent.change(await textBox(), { target: { value: 'Fix it' } });
+  fireEvent.click(await within(consoleForm()).findByRole('button', { name: 'Add to queue' }));
+  expect(screen.getByText('Paused. A new task waits in the queue and starts when you resume.')).toBeTruthy();
+  await waitFor(() => expect(createCalls(api)).toHaveLength(1)); // it sends as before: the server queues it
 });
 
 it('a decided card folds into a line where it stood', async () => {
@@ -180,14 +488,14 @@ it('a decided card folds into a line where it stood', async () => {
   });
   renderWithApp(<Today />, { api });
   fireEvent.click(await screen.findByRole('button', { name: 'Use A' }));
-  const status = document.querySelector('.waiting [role="status"]')!; // there before the line, or a screen reader would miss it
+  const status = said()!; // there before the line, or a screen reader would miss it
   await waitFor(() => expect(screen.queryByRole('button', { name: 'Use A' })).toBeNull()); // the card is gone
   expect(document.querySelector('.waiting .folded')?.textContent).toMatch(/^#14 answered: A\. Decided by you, a tap, \d\d:\d\d\.$/);
   const titles = [...document.querySelectorAll('.waiting .slip h2')].map((h) => h.textContent);
   expect(titles).toEqual([fixtures.approval12.title, fixtures.planOk16.title]);
   const folded = document.querySelector('.waiting .folded')!;
   expect(folded.compareDocumentPosition(document.querySelector('.waiting .slip')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy(); // before the cards
-  expect(document.querySelector('.waiting [role="status"]')).toBe(status); // the same live region, not a new one
+  expect(said()).toBe(status); // the same live region, not a new one
   expect(status.textContent).toBe(folded.textContent); // said aloud
   expect(status.contains(folded)).toBe(false); // the visible line is plain text in the list; the live region takes no room
   expect(screen.getByRole('heading', { name: /Waiting on you 2/ })).toBeTruthy();
@@ -200,7 +508,7 @@ it('a decided last card leaves its line and Nothing needs you.', async () => {
   });
   renderWithApp(<Today />, { api });
   await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
-  fireEvent.click(within(document.querySelector('.waiting') as HTMLElement).getByRole('button', { name: 'Start' })); // the New task form has a Start too
+  fireEvent.click(within(document.querySelector('.waiting') as HTMLElement).getByRole('button', { name: 'Start' })); // the console has a Start too
   await waitFor(() => expect(document.querySelector('.waiting .folded')?.textContent).toMatch(/^#16 answered: Start\./));
   expect(await screen.findByText('Nothing needs you.', { selector: 'p.calm' })).toBeTruthy();
 });
@@ -223,14 +531,14 @@ it('says a card that arrives later aloud, once, and not the ones that were there
   const api = fakeApi({ today: async () => ({ ...fixtures.today, waiting: ++calls > 1 ? [...fixtures.today.waiting, later] : fixtures.today.waiting }) });
   renderWithApp(<Today />, { api });
   await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
-  const status = document.querySelector('.waiting [role="status"]')!;
+  const status = said()!;
   expect(status.textContent).toBe(''); // the first load says nothing
   expect(status.className).toBe('vh'); // out of sight, and not a box in the list
   await act(() => grabApp().reloadToday());
   expect(status.textContent).toBe('New: Plan: a later card');
   await act(() => grabApp().reloadToday());
   expect(status.textContent).toBe('New: Plan: a later card'); // the same card is not news twice
-  expect(document.querySelector('.waiting [role="status"]')).toBe(status);
+  expect(said()).toBe(status);
 });
 it('says each later card in turn, not the old ones again', async () => {
   const card = (id: number) => ({ ...fixtures.planOk16, id, taskId: id, title: `Plan: card ${id}` });
@@ -238,7 +546,7 @@ it('says each later card in turn, not the old ones again', async () => {
   const api = fakeApi({ today: async () => ({ ...fixtures.today, waiting: [...fixtures.today.waiting, ...Array.from({ length: extra }, (_, i) => card(30 + i))] }) });
   renderWithApp(<Today />, { api });
   await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
-  const status = document.querySelector('.waiting [role="status"]')!;
+  const status = said()!;
   extra = 1;
   await act(() => grabApp().reloadToday());
   expect(status.textContent).toBe('New: Plan: card 30');
@@ -280,7 +588,7 @@ it('a receipt on the tape has its Undo, and pressing it asks for that receipt to
   await waitFor(() => expect(api.calls.find((c) => c.name === 'undo')?.args).toEqual([2321]));
 });
 
-it('read-only: the same data, nothing to press, no New task form, no link into the site', async () => {
+it('read-only: the same data, nothing to press, no console, no link into the site', async () => {
   const { container, api } = renderWithApp(<Today readOnly />, { api: lockedApi() });
   expect(await screen.findByRole('heading', { level: 2, name: fixtures.today.headline })).toBeTruthy();
   expect(screen.queryByRole('heading', { level: 1 })).toBeNull();
@@ -290,6 +598,7 @@ it('read-only: the same data, nothing to press, no New task form, no link into t
   expect(screen.queryAllByRole('button')).toHaveLength(0);
   expect(container.querySelector('a[href^="/"], textarea, input, select')).toBeNull();
   expect(api.calls.some((c) => c.name === 'repos')).toBe(false); // the form is not even mounted: it would have asked for the repos
+  expect(screen.queryByText(/Runs on your Claude plan/)).toBeNull(); // the plan week line goes with the console
   expect(screen.getByText('Read-only. Otto does not poll GitHub while locked down, so this may be out of date.')).toBeTruthy();
 });
 it('is read-only whenever the state is locked down, whoever asked', async () => {
@@ -342,6 +651,16 @@ it('has no display:contents, which Safari can use to drop the role of a live reg
   expect(css).not.toContain('display:contents');
 });
 
+// ---- the console's type ----
+it('the prompt is large, and nothing in the console is under 16 px, so a phone does not zoom in on it', () => {
+  expect(css).toMatch(/\.console>\.c-ask\{[^}]*font:700 22px\//);
+  expect(css).toMatch(/\.console textarea\{[^}]*font:400 17px\//);
+  expect(css).toMatch(/\.console select\{[^}]*font-size:16px/);
+  const desk = css.slice(css.indexOf('.console{'));
+  expect(desk).toMatch(/@media \(min-width:900px\)\{[^@]*\.console>\.c-ask\{font-size:26px\}/);
+  expect(desk).toMatch(/@media \(min-width:900px\)\{[^@]*\.console textarea\{font-size:18px\}/);
+});
+
 // ---- targets the size of a thumb on a phone ----
 // The body of every `@media (max-width:899px){...}`: brace matching, so a rule outside the block cannot pass for one inside it.
 function phoneRules(): string[] {
@@ -358,9 +677,9 @@ function phoneRules(): string[] {
   }
   return out;
 }
-it('keeps the buttons on the tape, in a running row and the Plan first box at 44 px on a phone', () => {
+it('keeps the buttons on the tape, in a running row and the Plan first box on the console at 44 px on a phone', () => {
   const phone = phoneRules().join('\n');
   expect(phone).toMatch(/\.t-row \.btn\.sm[^{}]*\{[^}]*min-height:44px/);
   expect(phone).toMatch(/\.rrow \.btn\.sm[^{}]*\{[^}]*min-height:44px/);
-  expect(phone).toMatch(/\.composer>\.check[^{}]*\{[^}]*min-height:44px/);
+  expect(phone).toMatch(/\.console>\.check[^{}]*\{[^}]*min-height:44px/);
 });

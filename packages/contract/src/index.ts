@@ -191,18 +191,30 @@ export const REPORTED_FILES_MAX = 50; // paths one summary lists; the rest are c
 export const REPORTED_COMMITS_MAX = 50; // commits one summary lists; the rest are counted in moreCommits
 export const REPORTED_FOLDER_MAX = 100; // characters in a folder's own name
 export const REPORTED_SUBAGENTS_MAX = 20; // running subagents one session snapshot lists
+export const REPORTED_COUNT_MAX = 1_000_000; // the most a summary's count may be: toolCalls, reads, edits, moreFiles, moreCommits
 export const OWN_SESSION_GONE_MS = 12 * 3_600_000; // a session with no activity for this long leaves Today, and is summed up with no end seen
 // The fields with a fixed form. None of these has a flag, so test() keeps no state between calls.
 export const REPORTED_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/; // an item's id: a UUID as randomUUID() writes it
 // A session ID. The Mac names a file by an ID that matches, so it never holds a path or starts like an option.
 export const REPORTED_SESSION_PATTERN = /^[a-z0-9][a-z0-9_-]{0,99}$/;
-export const REPORTED_TIME_PATTERN = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/; // `at` and `startedAt`, as toISOString() writes them
-export const REPORTED_REPO_PATTERN = /^[\w.-]{1,100}\/[\w.-]{1,100}$/; // a repo's owner/name
-export const REPORTED_COMMIT_PATTERN = /^[0-9a-f]{7,40}$/; // a CommitSha
-export const REPORTED_FOLDER_PATTERN = new RegExp(`^[^/]{1,${REPORTED_FOLDER_MAX}}$`); // a folder's own name, never a path
+// `at` and `startedAt` as toISOString() writes them. Only a first filter: isReportedTime also checks the date is real.
+export const REPORTED_TIME_PATTERN = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
+export const REPORTED_REPO_PATTERN = /^(?!\.\.?\/)[\w.-]{1,100}\/(?!\.\.?$)[\w.-]{1,100}$/; // a repo's owner/name; neither is . or ..
+export const REPORTED_COMMIT_PATTERN = /^(?:[0-9a-f]{7,40}|[0-9a-f]{64})$/; // a CommitSha
+const NO_CONTROL = String.raw`\u0000-\u001f\u007f-\u009f`; // the control characters: C0, DEL and C1
+export const REPORTED_DEVICE_PATTERN = new RegExp(`^[^${NO_CONTROL}]{1,${REPORTED_DEVICE_MAX}}$`); // a batch's device name
+export const REPORTED_FOLDER_PATTERN = new RegExp(`^[^/${NO_CONTROL}]{1,${REPORTED_FOLDER_MAX}}$`); // a folder's own name, never a path
+// A time is taken only in toISOString() form and only when it names a real moment: 2026-02-30 is refused.
+export function isReportedTime(s: unknown): s is Iso {
+  if (typeof s !== 'string' || !REPORTED_TIME_PATTERN.test(s)) return false;
+  const t = Date.parse(s);
+  return !Number.isNaN(t) && new Date(t).toISOString() === s; // toISOString() throws on an invalid date, so NaN is checked first
+}
+export const isReportedCount = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= REPORTED_COUNT_MAX;
 
-export type CommitSha = string; // a commit's SHA, whole or cut to 7 or more characters: REPORTED_COMMIT_PATTERN
-export type ReportedKind = 'push' | 'pr_open' | 'pr_merge' | 'pr_comment' | 'issue_open' | 'issue_comment' | 'api_write' | 'deploy' | 'message' | 'file_outside';
+export type CommitSha = string; // a commit's SHA-1, whole or cut to 7 or more characters, or a whole SHA-256: REPORTED_COMMIT_PATTERN
+export const REPORTED_KINDS = ['push', 'pr_open', 'pr_merge', 'pr_comment', 'issue_open', 'issue_comment', 'api_write', 'deploy', 'message', 'file_outside'] as const;
+export type ReportedKind = (typeof REPORTED_KINDS)[number];
 export interface OwnSubagent { id: string; type: string }
 // `id` is made on the Mac, once per item, so an item sent twice is written once. `folder` is the folder's own name, never its path.
 export interface ReportedBase { id: string; at: Iso; session: string; folder: string; repo: string | null }

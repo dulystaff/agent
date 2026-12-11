@@ -98,17 +98,17 @@ paths:
 
 **The site** is the web app that the control plane serves from the agent's machine, at a name on your domain such as `otto.example.com`. It is not this project's landing page. In v0.1 it is where you work with Otto: you see what runs, start tasks, answer questions and approve. It works in a phone browser and can be added to the home screen. GitHub stays underneath as the code record: each task has an issue, each change a branch and a PR, each verdict a check run. The screens below are the plan; their look follows the [brand](../brand/BRAND.md).
 
-**Two places:** Today and Ledger. Every screen's top bar has them, and Pause and Lock down. Lock down asks you to confirm first. Today is the entry screen, and it works as a console: you start, answer and watch on one screen. The console and the list of your own sessions are the plan; on `main`, starting a task is still a separate New task page.
+**Two places:** Today and Ledger. Every screen's top bar has them, and Pause and Lock down. Lock down asks you to confirm first. Today is the entry screen, and it works as a console: you start, answer and watch on one screen. The list of your own sessions is the plan.
 
 **Today**, from the top:
 
-- **A sentence headline,** such as "Two things need you. Three agents are working." Notices sit under it: Claude signed out, a terms page changed, a revert that could not run. The plan week ("plan week 31%, pace 40%") is shown there too.
-- **Waiting on you,** shown only when a card waits: one card per decision, oldest first, each drawn as a receipt slip. A question card shows its default and its deadline, and answers with one tap on the recommended option or another, or you edit the instruction first. An approval card shows the action and the rule that made it ask; its button opens the approval sheet. A yellow "Sign here" flag marks the cards that need Face ID, and only those.
-- **The console:** a large "What should Otto do?" prompt. Pick a repo (one Otto can write to), say what to do, then Start, which begins at once, or Plan first, which parks the plan for your OK. On a public repo the console says that the text will become a public issue. Starting a task opens its task page, which follows the work live.
+- **A sentence headline,** such as "Two things need you. Three agents are working." Notices sit under it: Claude signed out, a terms page changed, a revert that could not run.
+- **Waiting on you,** shown when a card waits, or while a card you just decided still shows its line: one card per decision, oldest first, each drawn as a receipt slip. A question card shows its default and its deadline, and answers with one tap on the recommended option or another, or you edit the instruction first. An approval card shows the action and the rule that made it ask; its button opens the approval sheet. A yellow "Sign here" flag marks the cards that need Face ID, and only those.
+- **The console:** a large "What should Otto do?" prompt. Pick a repo (one Otto can write to), say what to do, then Start, which begins at once, or Plan first, which parks the plan for your OK. On a public repo the console says that the text will become a public issue. On a computer, Enter sends and Shift+Enter adds a line. On a phone, Return adds a line and Start sends. Under the prompt, a line gives the plan week ("This week: 31% used, pace 34%"), the cost to keep in mind before you start; the top bar shows it on every screen. Starting a task opens its task page, which follows the work live.
 - **Running:** a list of sessions. Otto's running steps come first, one row each: the agent, the task, its branch, minutes so far and plan share so far (the runner's estimate), with Stop. Then come your own Claude Code sessions that are running now ([how](#your-own-sessions-on-the-record)), one row each: the device, the repo or folder, when it started, its last activity, whether it is working, waiting for you or quiet, and its subagents. Your own sessions have no Stop: Dulystaff shows them and does not run them.
 - **Done today:** today's receipts, newest first. Each has Undo when a revert can undo it.
 
-In the plan, New task folds into Today, and `/new` opens Today.
+There is no New task page: `/new` opens Today, so old links and home-screen icons still work.
 
 **Ledger:** every receipt, newest first, with Undo where a revert can undo it.
 
