@@ -13,6 +13,7 @@ export function StopSheet({ taskId, title, onClose }: { taskId: number; title: s
   const [problem, setProblem] = useState<string>();
 
   async function stop() {
+    if (busy) return;
     setBusy(true);
     setProblem(undefined);
     try {
@@ -35,7 +36,7 @@ export function StopSheet({ taskId, title, onClose }: { taskId: number; title: s
         <>
           {problem && <p className="note" role="alert">{problem}</p>}
           <div className="acts">
-            <button className="btn danger" disabled={busy} onClick={stop}><Icon name="stop" />Stop the task</button>
+            <button className="btn danger" aria-disabled={busy || undefined} onClick={stop}><Icon name="stop" />Stop the task</button>
             <button className="btn quiet" onClick={onClose}>Cancel</button>
           </div>
         </>

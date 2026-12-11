@@ -37,6 +37,7 @@ export function TopBar() {
   const here = route.name === 'task' || route.name === 'decision' ? 'today' : route.name; // a task and a card are places under Today
 
   async function change(call: () => Promise<void>, notDone: string) {
+    if (busy) return;
     setBusy(true);
     setProblem(undefined);
     try {
@@ -59,7 +60,7 @@ export function TopBar() {
     <>
       <header className="top">
         <div className="top-in">
-          <Link to={href.today} className="plate"><Mark />{state.agentName}</Link>
+          <Link to={href.today} className="plate" title={state.agentName}><Mark /><span>{state.agentName}</span></Link>
           {/* The live region is always there, so a pill that arrives is announced. */}
           <span className="pill" role="status">{state.paused && <span className="st line"><Icon name="pause" />Paused</span>}</span>
           <nav className="nav" aria-label="Main">{places}</nav>
@@ -72,9 +73,10 @@ export function TopBar() {
             <Link to={href.passkeys}>Passkeys</Link>
           </p>
           <div className="kill">
+            {/* aria-disabled, not disabled: a disabled button drops keyboard focus, and Resume takes Pause's place in the same element */}
             {state.paused
-              ? <button type="button" className="btn sm pri" disabled={busy} onClick={() => void change(() => api.resume(), 'Resume did not happen.')}>Resume</button>
-              : <button type="button" className="btn sm" disabled={busy} onClick={() => void change(() => api.pause(), 'Pause did not happen.')}><Icon name="pause" />Pause</button>}
+              ? <button type="button" className="btn sm pri" aria-disabled={busy || undefined} onClick={() => void change(() => api.resume(), 'Resume did not happen.')}>Resume</button>
+              : <button type="button" className="btn sm" aria-disabled={busy || undefined} onClick={() => void change(() => api.pause(), 'Pause did not happen.')}><Icon name="pause" />Pause</button>}
             <button type="button" className="btn sm" onClick={() => setLocking(true)}><Icon name="lock" />Lock down</button>
           </div>
           {problem && <p className="note" role="alert">{problem}</p>}

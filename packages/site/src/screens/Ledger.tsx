@@ -153,7 +153,7 @@ export function Ledger({ seq }: { seq?: number }) {
           : <p className="empty">No receipts yet.</p>)}
         {failed && <p className="empty" role="alert">Could not load receipts. <button type="button" className="btn sm" onClick={() => void load(failed.before, failed.more)}>Try again</button></p>}
       </div>
-      {list && list.next !== null && <div className="acts"><button type="button" className="btn" disabled={busy} onClick={() => void load(list.next!, true)}>Older receipts</button></div>}
+      {list && list.next !== null && <div className="acts"><button type="button" className="btn" aria-disabled={busy || undefined} onClick={() => { if (!busy) void load(list.next!, true); }}>Older receipts</button></div>}
     </main>
   );
 }

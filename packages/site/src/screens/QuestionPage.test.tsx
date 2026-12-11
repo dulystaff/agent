@@ -6,7 +6,7 @@ import { ApiError } from '../api';
 import { resetPrompting } from '../components/ApprovalSheet';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
-import { grabApp, renderWithApp } from '../test/render';
+import { expectBusyKeepsFocus, grabApp, renderWithApp } from '../test/render';
 import { QuestionPage } from './QuestionPage';
 
 beforeEach(() => { // times are relative to today, so today is fixed
@@ -88,11 +88,12 @@ it('an empty instruction cannot be sent, and says why', async () => {
   expect(screen.queryByText(/Write what Otto should do/)).toBeNull();
   expect(box().getAttribute('aria-describedby')).toBeNull();
 });
-it('the button is disabled while the answer sends, so it goes once', async () => {
+it('the button says it is busy while the answer sends, keeps focus, and the answer goes once', async () => {
   let finish!: () => void;
   const { api } = page(14, fakeApi({ answer: () => new Promise<void>((r) => (finish = r)) }));
-  fireEvent.click(await screen.findByRole('button', { name: `Use ${A.id}` }));
-  expect(screen.getByRole('button', { name: `Use ${A.id}` }).hasAttribute('disabled')).toBe(true);
+  (await screen.findByRole('button', { name: `Use ${A.id}` })).focus();
+  fireEvent.click(screen.getByRole('button', { name: `Use ${A.id}` }));
+  expectBusyKeepsFocus(screen.getByRole('button', { name: `Use ${A.id}` }));
   fireEvent.click(screen.getByRole('button', { name: `Use ${A.id}` }));
   finish();
   await screen.findByText(/^#14 answered/);

@@ -42,6 +42,7 @@ function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDe
   const blank = text.trim() === ''; // the server refuses an edited instruction with nothing in it
 
   async function answer(choice: string) {
+    if (busy) return;
     setBusy(true);
     setProblem(undefined);
     try {
@@ -94,7 +95,7 @@ function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDe
             <textarea id={noteId} rows={3} value={text} aria-describedby={blank ? hintId : undefined} onChange={(e) => { setNote(e.target.value); setMoved(undefined); }} />
           </div>
           <div className="acts">
-            <button type="button" className="btn pri" disabled={busy || blank} onClick={() => void answer(chosen.id)}>{`Use ${chosen.id}`}</button>
+            <button type="button" className="btn pri" disabled={blank} aria-disabled={busy || undefined} onClick={() => void answer(chosen.id)}>{`Use ${chosen.id}`}</button>
             <Link to={href.today} className="btn quiet">Not now</Link>
           </div>
           {blank && <p className="fine" id={hintId}>{`Write what ${name} should do.`}</p>}
