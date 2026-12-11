@@ -251,7 +251,11 @@ const handlers: Handlers = {
     cookie(res, '', 0);
     return ok;
   },
-  'POST /api/resume': () => { setState({ paused: false, pauseReason: null }); return ok; }, // a tap: no challenge
+  'POST /api/resume': () => { // a tap: no challenge. A broken record is refused, as the control plane does, until it restarts
+    if (world.today.state.pauseReason === 'ledger_broken') refuse('refused', 'the record on this machine does not verify');
+    setState({ paused: false, pauseReason: null });
+    return ok;
+  },
   'POST /api/release': () => {
     const waiting = world.today.waiting.find((d) => d.kind === 'release');
     if (waiting) return { decisionId: waiting.id };

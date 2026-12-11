@@ -796,6 +796,14 @@ it('lists the receipts of this task, newest first, links the ledger at the newes
   await waitFor(() => expect(api.calls.find((c) => c.name === 'undo')?.args).toEqual([2324]));
   expect(await screen.findByText('Revert opened.')).toBeTruthy();
 });
+it('a receipt of this task that failed, or whose outcome is not known, says so', async () => {
+  const task = t13();
+  task.receipts[0] = { ...task.receipts[0]!, status: 'failed' };
+  task.receipts[1] = { ...task.receipts[1]!, status: 'unknown' };
+  show(13, withTask(task));
+  await heading();
+  expect([...document.querySelectorAll('.tape .st')].map((s) => s.textContent)).toEqual(['Failed', 'Outcome not known']);
+});
 it('with no receipt yet, says so and links the ledger as it is', async () => {
   show(16, withTask(t16()));
   expect(await screen.findByText('No receipts yet.')).toBeTruthy();

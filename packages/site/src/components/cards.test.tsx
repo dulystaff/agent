@@ -1,3 +1,4 @@
+import type { ReceiptView } from '@dulystaff/contract';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ApiError } from '../api';
@@ -309,6 +310,34 @@ it('a failed Undo says so, and can be tried again', async () => {
   const said = await screen.findByText('The site is locked down. Undo did not go through.');
   expect(said.getAttribute('role')).toBe('alert');
   expect(screen.getByRole('button', { name: 'Undo' }).hasAttribute('disabled')).toBe(false);
+});
+it('a resume_merges card is a Face ID approval: the Sign here flag, its title, why and no deadline; its sheet shows what it exempts and its undo', async () => {
+  const d = fixtures.resumeMerges;
+  renderWithApp(<DecisionCard decision={d} />, { api: fakeApi({ today: async () => ({ ...structuredClone(fixtures.today), waiting: [structuredClone(d)] }) }) });
+  await waitFor(() => expect(grabApp().today).toBeTruthy());
+  expect(screen.getByText(d.title)).toBeTruthy();
+  expect(screen.getByText('Sign here')).toBeTruthy();
+  expect(screen.getByText(d.why)).toBeTruthy();
+  expect(screen.getByText('No deadline. If you do nothing, nothing happens.')).toBeTruthy();
+  expect(screen.queryByRole('button', { name: /^Use / })).toBeNull(); // no tap answers a Face ID card
+  fireEvent.click(screen.getByRole('button', { name: /^Approve with/ }));
+  const sheet = await screen.findByRole('dialog');
+  expect(sheet.textContent).toContain('PR #31');
+  expect(sheet.textContent).toContain(d.undo!);
+});
+it('a receipt that is not done says so: Failed in red, Outcome not known, Not settled yet; a done one says nothing more', () => {
+  const said = (r: ReceiptView) => {
+    const { container, unmount } = renderWithApp(<ReceiptRow receipt={r} />);
+    const st = container.querySelector('.t-row .st');
+    const out = st && [st.textContent, st.className];
+    unmount();
+    return out;
+  };
+  expect(said({ ...receipt(2321), status: 'failed' })).toEqual(['Failed', 'st bad']);
+  expect(said({ ...receipt(2321), status: 'unknown' })).toEqual(['Outcome not known', 'st line']);
+  expect(said({ ...receipt(2321), status: 'intended' })).toEqual(['Not settled yet', 'st live']);
+  expect(said(receipt(2321))).toBeNull();
+  expect(said(receipt(2319))).toBeNull(); // the entry that reverted another is its own kind of done
 });
 it('a reversed receipt is struck through, with a stamp to the receipt that reversed it', async () => {
   const { container } = renderWithApp(<ReceiptRow receipt={receipt(2316)} />);

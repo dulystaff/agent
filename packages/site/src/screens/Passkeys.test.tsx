@@ -126,6 +126,19 @@ describe('Remove', () => {
     fireEvent.click(await removeButton(phone)); // a disabled button does nothing
     expect(callsOf(api, 'removePasskey').length).toBe(1);
   });
+  it('Remove opened the card but Today could not load it: no sheet that says the card closed, and a line that says so', async () => {
+    let fail = false;
+    renderWithApp(<Passkeys />, { api: withCard({ today: async () => {
+      if (fail) throw new ApiError('down', 502);
+      return { ...structuredClone(fixtures.today), waiting: openCard ? [structuredClone(openCard)] : [] };
+    } }) });
+    const remove = await removeButton(laptop);
+    fail = true;
+    fireEvent.click(remove);
+    expect((await screen.findByRole('alert')).textContent).toBe('The card to remove this passkey is open, but Today could not be loaded, so it cannot be shown yet. Find it on Today in a moment.');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByText('This card has closed.')).toBeNull();
+  });
   it('Remove is on again once Today no longer holds the card', async () => {
     renderWithApp(<Passkeys />, { api: withCard() });
     fireEvent.click(await removeButton(laptop));

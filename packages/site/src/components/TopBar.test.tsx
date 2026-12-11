@@ -196,6 +196,30 @@ it('paused because the record does not verify: says so, in words that name the r
   expect(await screen.findByText('The record on this machine does not verify, so Otto is paused. Repair the record, then restart the control plane.')).toBeTruthy();
   expect(screen.getByText('Paused')).toBeTruthy();
 });
+it('paused because the record does not verify: no Resume, which the control plane refuses until a restart; Lock down stays', async () => {
+  renderWithApp(<TopBar />, { api: fakeApi({ today: async () => ({ ...fixtures.today, state: { ...fixtures.statePaused, pauseReason: 'ledger_broken' } }) }) });
+  await screen.findByText(/does not verify/);
+  expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Pause' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Lock down' })).toBeTruthy();
+});
+it('paused because a repo was lost: its own line, and Resume is there', async () => {
+  renderWithApp(<TopBar />, { api: fakeApi({ today: async () => ({ ...fixtures.today, state: { ...fixtures.statePaused, pauseReason: 'repo_lost' } }) }) });
+  expect(await screen.findByText('Otto lost a repo it works in, so it is paused. A notice on Today names it. Give the account access again, then tap Resume.')).toBeTruthy();
+  expect(screen.queryByText(/revoked|does not verify/)).toBeNull();
+  expect(screen.getByRole('button', { name: 'Resume' })).toBeTruthy();
+});
+it('a Resume refused with 409 refused says it did not happen; one answered stale does not claim that', async () => {
+  const said = async (e: ApiError) => {
+    const { unmount } = renderWithApp(<TopBar />, { api: pausedApi({ resume: () => Promise.reject(e) }) });
+    fireEvent.click(await screen.findByRole('button', { name: 'Resume' }));
+    const text = (await screen.findByRole('alert')).textContent;
+    unmount();
+    return text;
+  };
+  expect(await said(new ApiError('refused', 409))).toBe('Something went wrong. Resume did not happen.');
+  expect(await said(new ApiError('stale', 409))).toBe('Something went wrong. Check Today before you try again.');
+});
 it('the record line sits in a polite live region that was there before it, so it is announced', async () => {
   renderWithApp(<TopBar />);
   await screen.findByRole('button', { name: 'Pause' });

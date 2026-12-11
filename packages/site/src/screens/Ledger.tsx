@@ -2,7 +2,7 @@
 import type { Agent, DecidedBy, LedgerQuery, ReceiptView, RepoView } from '@dulystaff/contract';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from '../components/Link';
-import { UndoButton } from '../components/ReceiptRow';
+import { StatusMark, UndoButton } from '../components/ReceiptRow';
 import { clock } from '../format';
 import { href, navigate } from '../routes';
 import { useApp } from '../store';
@@ -39,7 +39,7 @@ function Row({ r, agentName, sel }: { r: ReceiptView; agentName: string; sel: bo
       <summary>
         <span className="c-no">{r.seq}</span><span className="c-time">{clock(r.at)}</span>
         <span className="c-repo">{r.repo ?? 'all repos'}</span><span className="c-agent">{agent}</span>
-        <span className="c-what">{r.what}</span><span className={`c-who${you ? ' you' : ''}`}>{r.whoDecided}</span><span className="c-undo">{r.undo}</span>
+        <span className="c-what">{r.what} <StatusMark status={r.status} /></span><span className={`c-who${you ? ' you' : ''}`}>{r.whoDecided}</span><span className="c-undo">{r.undo}</span>
         {r.reverted && (r.revertedBy === null
           ? <span className="stamp">Reversed</span>
           : <Link to={href.ledger(r.revertedBy)} className="stamp">{`Reversed by No. ${r.revertedBy}`}</Link>)}
@@ -139,7 +139,7 @@ export function Ledger({ seq }: { seq?: number }) {
         <p className="fine" aria-live="polite">{list ? `${list.rows.length} receipt${list.rows.length === 1 ? '' : 's'}` : ''}</p>
       </form>
 
-      <div role="status">
+      <div className="fresh" role="status">
         {fresh && <button type="button" className="btn sm" onClick={() => (seq === undefined ? void load(undefined, false) : navigate(href.ledger()))}>New receipts. Show them</button>}
       </div>
       {seq !== undefined && list?.seq === seq && !list.rows.some((r) => r.seq === seq) && <p className="fine">{`No. ${seq} is not in this list.`}</p>}

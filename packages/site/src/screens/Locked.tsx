@@ -25,8 +25,9 @@ export function Locked() {
     setProblem(undefined);
     try {
       const { decisionId } = await api.release();
-      await reloadToday(); // the card comes from Today, so Today must hold it before the sheet opens
-      setOpened(decisionId);
+      // The card comes from Today, so Today must hold it before the sheet opens; a sheet would say "This card has closed" about a card that waits.
+      if (await reloadToday()) setProblem('The release card is open, but Today could not be loaded, so it cannot be shown yet. Tap Release again in a moment.');
+      else setOpened(decisionId);
     } catch (e) {
       void reloadToday(); // a 401 changes what the whole site shows
       setProblem(failed(e, 'Release did not happen.'));
@@ -48,7 +49,9 @@ export function Locked() {
             <button type="button" className="btn pri" aria-disabled={busy || undefined} onClick={() => void release()}><Icon name="face" />Release with {label}</button>
           </div>
           {problem && <p className="note" role="alert">{problem}</p>}
-          <p className="fine">{`No deadline. After release ${name} stays paused until you tap Resume.`}</p>
+          <p className="fine">{today?.state.pauseReason === 'ledger_broken'
+            ? `No deadline. After release ${name} stays paused: the record on this machine does not verify, so Resume works only once it is repaired and the control plane restarted.`
+            : `No deadline. After release ${name} stays paused until you tap Resume.`}</p>
         </Slip>
       </section>
       <Today readOnly />

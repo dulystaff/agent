@@ -74,14 +74,18 @@ export function TopBar() {
           </p>
           <div className="kill">
             {/* aria-disabled, not disabled: a disabled button drops keyboard focus, and Resume takes Pause's place in the same element */}
+            {/* A broken record has no Resume: the control plane refuses it until the record is repaired and it restarts. The line says so. */}
             {state.paused
-              ? <button type="button" className="btn sm pri" aria-disabled={busy || undefined} onClick={() => void change(() => api.resume(), 'Resume did not happen.')}>Resume</button>
+              ? state.pauseReason !== 'ledger_broken'
+                && <button type="button" className="btn sm pri" aria-disabled={busy || undefined} onClick={() => void change(() => api.resume(), 'Resume did not happen.')}>Resume</button>
               : <button type="button" className="btn sm" aria-disabled={busy || undefined} onClick={() => void change(() => api.pause(), 'Pause did not happen.')}><Icon name="pause" />Pause</button>}
             <button type="button" className="btn sm" onClick={() => setLocking(true)}><Icon name="lock" />Lock down</button>
           </div>
           {/* Its own polite live region, always there (empty, it takes no room), so the line is announced when it comes. */}
           <p className="note" aria-live="polite">{state.pauseReason === 'ledger_broken'
-            && `The record on this machine does not verify, so ${state.agentName} is paused. Repair the record, then restart the control plane.`}</p>
+            ? `The record on this machine does not verify, so ${state.agentName} is paused. Repair the record, then restart the control plane.`
+            : state.pauseReason === 'repo_lost'
+              && `${state.agentName} lost a repo it works in, so it is paused. A notice on Today names it. Give the account access again, then tap Resume.`}</p>
           {problem && <p className="note" role="alert">{problem}</p>}
         </div>
       </header>

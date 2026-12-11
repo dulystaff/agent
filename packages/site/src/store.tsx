@@ -38,6 +38,7 @@ export function AppProvider({ api, children }: { api: Api; children: ReactNode }
   const [startedAdd, setStartedAdd] = useState<StartedAdd>();
   const [stream, setStreamState] = useState<StreamStatus>('open'); // the first connect reports 'open' and changes nothing
   const streamNow = useRef<StreamStatus>('open');
+  const opened = useRef(false); // this stream has said open once: events from before it were missed, so the first open reloads Today
   const listeners = useRef(new Set<(event: SiteEvent) => void>());
   const reloadTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const newest = useRef(0);
@@ -89,6 +90,8 @@ export function AppProvider({ api, children }: { api: Api; children: ReactNode }
     setStreamState(status);
     // A stream that drops may be an ended session or Access login: this load then fails with 401 or 403, which the shell shows.
     if (was === 'open' && status === 'down') reloadSoon();
+    // The first open: events between the first load and now were missed.
+    if (status === 'open' && !opened.current) { opened.current = true; reloadSoon(); }
     // Events were missed while it was down, so every screen starts again from the server.
     if (was === 'down' && status === 'open') {
       reloadSoon(); // a drop and a return close together give one load
@@ -97,6 +100,7 @@ export function AppProvider({ api, children }: { api: Api; children: ReactNode }
   }, [reloadSoon, publish]);
 
   const streamClosed = useCallback(() => {
+    opened.current = false; // the next stream (after a sign-in) has missed events too
     streamNow.current = 'open';
     setStreamState('open');
   }, []);

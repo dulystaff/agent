@@ -155,6 +155,14 @@ it('Older receipts sends the page cursor, and is pressed once at a time', async 
   expect(screen.queryByRole('button', { name: 'Older receipts' })).toBeNull();
 });
 
+it('a row that is not done says so: Failed in red, Outcome not known, and Not settled yet for an intended entry', async () => {
+  const rows = [{ ...seqOf(2321), seq: 2400, status: 'intended' as const }, { ...seqOf(2320), seq: 2399, status: 'unknown' as const }, seqOf(2304)];
+  renderWithApp(<Ledger />, { api: fakeApi({ ledger: async () => page(rows) }) });
+  await screen.findAllByRole('group');
+  expect([2400, 2399, 2304].map((n) => { const st = rowOf(n).querySelector('summary .st'); return st && [st.textContent, st.className]; }))
+    .toEqual([['Not settled yet', 'st live'], ['Outcome not known', 'st line'], ['Failed', 'st bad']]);
+  expect(rowOf(2304).querySelector('summary')!.textContent).toContain('Failed');
+});
 it('a reversed receipt is struck through and stamped', async () => {
   renderWithApp(<Ledger />);
   const stamp = await screen.findByText('Reversed by No. 2319');
@@ -384,6 +392,17 @@ it('a failed Older receipts keeps the rows and asks for the same page again', as
   expect(ledgerCalls(api)).toEqual([{}, { before: 2304 }, { before: 2304 }]);
 });
 
+it('on a phone, the Ledger\'s small buttons are 44 px: Undo, New receipts, Show all and Try again', async () => {
+  const phone = /@media \(max-width:899px\)\{ \/\* a thumb[^]*?\n\}/.exec(css)?.[0] ?? '';
+  expect(phone).toMatch(/\.ledger \.btn\.sm[^{}]*\{min-height:44px\}/);
+  expect(phone).toMatch(/\.fresh \.btn\.sm[^{}]*\{min-height:44px\}/);
+  renderWithApp(<Ledger />);
+  await screen.findAllByRole('group');
+  open(rowOf(2321));
+  expect(within(rowOf(2321)).getByRole('button', { name: 'Undo' }).closest('.ledger')).toBeTruthy(); // Show all and Try again sit in .ledger too
+  act(() => grabApp().publish({ type: 'reset' }));
+  expect((await screen.findByRole('button', { name: 'New receipts. Show them' })).closest('.fresh')).toBeTruthy();
+});
 it('the focus ring of a row stays inside the ledger, which clips what is outside it', () => {
   const rule = /\.lrow>summary:focus-visible\{([^}]*)\}/.exec(css)?.[1] ?? '';
   expect(rule).toMatch(/outline-offset:\s*-\d/);

@@ -251,6 +251,21 @@ test('a request without a valid Access token gets 403, even straight on the sock
   assert.ok(!r.text.includes('exploded'));
 });
 
+test('an Access refusal outside /api/ is a small page with fixed words, not JSON, under the same policy', async () => {
+  for (const path of ['/', '/tasks/13', '/assets/app.js']) {
+    const r = await onSocket('GET', path);
+    assert.equal(r.status, 403, path);
+    assert.match(String(r.headers['content-type']), /^text\/html; charset=utf-8$/);
+    assert.equal(r.headers['content-security-policy'], `${SITE_CSP}; frame-ancestors 'none'`);
+    assert.equal(r.headers['cache-control'], 'no-store');
+    assert.match(r.text, /^<!doctype html>/);
+    assert.match(r.text, /<h1>Sign in to Access<\/h1>/);
+    assert.match(r.text, /Cloudflare Access did not let this browser in\. Open the site again to sign in to Access\./);
+    assert.doesNotMatch(r.text, /<script|style=|INDEX|\{"error"/);
+  }
+  assert.deepEqual(pick(await onSocket('GET', '/api/today')), { status: 403, error: 'access' }, 'the API still answers JSON');
+});
+
 test('the built site needs only Access, and is served with a content security policy', async () => {
   const r = await call('GET', '/', { access: true });
   assert.equal(r.status, 200);

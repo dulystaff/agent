@@ -83,6 +83,21 @@ it('reloads Today and publishes reset when the stream comes back', async () => {
   await waitFor(() => expect(todayCalls(api)).toBe(3)); // and the load as it came back
   expect(seen).toContain('reset');
 });
+it('reloads Today when the stream first opens, since events between the first load and the open were missed; and once more after it is closed and opened again', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const { api } = renderWithApp(<Probe />);
+  await screen.findByText(/paused=false/);
+  act(() => grabApp().setStream('open'));
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(todayCalls(api)).toBe(2);
+  act(() => grabApp().setStream('open')); // the browser says open again after its own retry: nothing new
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(todayCalls(api)).toBe(2);
+  act(() => grabApp().streamClosed()); // signed out: the stream closes; the next sign-in opens a new one
+  act(() => grabApp().setStream('open'));
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(todayCalls(api)).toBe(3);
+});
 it('reloads Today once when the stream goes down, so an ended session or Access login shows, and not again while it stays down', async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   const { api } = renderWithApp(<Probe />);

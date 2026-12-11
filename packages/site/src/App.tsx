@@ -1,7 +1,7 @@
 // The shell: which screen the owner sees. The gates come first, in order: no session (sign-in, or the setup link for the
 // first passkey), an Access login that ended, nothing loaded yet, lock down. Past them: the top bar, a banner while the
 // machine does not answer, and the page.
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Component, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Mark } from './components/Icons';
 import { Link } from './components/Link';
 import { TopBar } from './components/TopBar';
@@ -38,6 +38,23 @@ function mayReloadForAccess(): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+// A page that throws shows this in its place. The top bar stays above it, so Pause and Lock down keep working. A move to another page
+// draws a new boundary, which tries again.
+class PageBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <main className="page narrow">
+        <h1>This page could not be shown.</h1>
+        <p>Something on it went wrong. Pause and Lock down above still work.</p>
+        <div className="acts"><Link to={href.today} className="btn">Go to Today</Link></div>
+      </main>
+    );
   }
 }
 
@@ -117,10 +134,18 @@ export function App({ reload = reloadPage }: { reload?: () => void }) {
   }, [error, reload]);
 
   const name = today?.state.agentName;
+  // A kept Today whose reload failed for another reason than the machine not answering: what it shows may be out of date.
+  const stale = today !== undefined && error !== undefined && error.kind !== 'down' && !signedOut && !accessFailed;
   // Always in the tree, so what arrives in it is heard; empty while the machine answers.
   const banner = (
     <section aria-label="Connection">
       <p className="note banner" role="status">{downSince && `${name ?? 'The agent'} is not answering since ${clock(downSince)}. Trying again.`}</p>
+      {stale && (
+        <p className="note banner" role="alert">
+          <span>Could not refresh Today. What you see may be out of date.</span>{' '}
+          <button type="button" className="btn" onClick={() => void reloadToday()}>Try again</button>
+        </p>
+      )}
     </section>
   );
 
@@ -138,11 +163,23 @@ export function App({ reload = reloadPage }: { reload?: () => void }) {
     );
   } else if (!today) shown = error && <>{banner}<Today /></>; // Today says it could not load, with Try again
   else if (today.state.lockedDown) [place, shown] = ['Locked down', <Locked />];
-  else shown = <><TopBar />{banner}{screenFor(route)}</>;
+  else shown = <><TopBar />{banner}<PageBoundary key={JSON.stringify(route)}>{screenFor(route)}</PageBoundary></>;
 
+  const title = place ? `${place}, ${name ?? 'Dulystaff'}` : name ?? 'Dulystaff';
+  useEffect(() => { document.title = title; }, [title]);
+
+  // A move to another page: focus goes to its heading (or the page, while it loads), and the page is said aloud. The first load moves nothing.
+  const [announced, setAnnounced] = useState('');
+  const firstRoute = useRef(true);
   useEffect(() => {
-    document.title = place ? `${place}, ${name ?? 'Dulystaff'}` : name ?? 'Dulystaff';
-  }, [place, name]);
+    if (firstRoute.current) { firstRoute.current = false; return; }
+    const target = document.querySelector<HTMLElement>('main h1') ?? document.querySelector<HTMLElement>('main');
+    if (target) {
+      if (!target.hasAttribute('tabindex')) target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+    }
+    setAnnounced(document.title);
+  }, [route]);
 
-  return shown;
+  return <>{shown}<p className="vh" role="status" data-announce="">{announced}</p></>;
 }

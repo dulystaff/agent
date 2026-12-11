@@ -1,4 +1,4 @@
-import type { Today as TodayData } from '@dulystaff/contract';
+import type { ReceiptView, Today as TodayData } from '@dulystaff/contract';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ApiError, type SiteEvent } from '../api';
@@ -259,6 +259,12 @@ it('shows Done today as a tape of receipts, with a count and a link to the Ledge
   expect(container.querySelector('.tape')!.textContent).toContain('4 receipts since midnight. 1 reversed.');
   expect(screen.getByRole('link', { name: 'All receipts' }).getAttribute('href')).toBe('/ledger');
   expect(container.querySelector('.tape')!.getAttribute('role')).toBe('log'); // new receipts are announced
+});
+it('a failed or unknown receipt on Done today says so, and does not look done', async () => {
+  const [a, b] = fixtures.today.doneToday as [ReceiptView, ReceiptView];
+  const { container } = renderWithApp(<Today />, { api: withToday({ doneToday: [{ ...a, status: 'failed' }, { ...b, status: 'unknown' }] }) });
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
+  expect([...container.querySelectorAll('.tape .st')].map((s) => [s.textContent, s.className])).toEqual([['Failed', 'st bad'], ['Outcome not known', 'st line']]);
 });
 it('says so when there are no receipts today, and counts one in the singular', async () => {
   const none = renderWithApp(<Today />, { api: withToday({ doneToday: [] }) });

@@ -22,6 +22,7 @@ const ALREADY = 'Nothing was added. This passkey is already added, its name is t
 // the owner is never asked to compare them. The owner approves that card only if they started it, by the code they saw then.
 const WAITING_ELSEWHERE: Said = { text: 'It was not added: another passkey is already waiting for approval. Approve that one only if you started it and its code matches the code shown when you started it. If you did not start it, use Lock down, which drops it.', alert: true };
 const TODAY_DOWN: Said = { text: 'Your passkey was made and is waiting for approval, but Today could not be loaded, so its card cannot be shown yet. Try Review the card in a moment.', alert: true };
+const REMOVE_TODAY_DOWN: Said = { text: 'The card to remove this passkey is open, but Today could not be loaded, so it cannot be shown yet. Find it on Today in a moment.', alert: true };
 const REVIEW_DOWN: Said = { text: 'Today could not be loaded, so the card cannot be shown. Try again in a moment.', alert: true };
 const BAD_NAME: Said = { text: 'That name was not accepted. Try another name.', alert: true };
 const CLOSED: Said = { text: 'That card closed or ran out of time, and your list shows no new passkey. Start again with Add a passkey.', alert: true };
@@ -157,7 +158,7 @@ export function Passkeys() {
     begin();
     try {
       const { decisionId } = await api.removePasskey(passkey.id);
-      await reloadToday();
+      if (await reloadToday()) { setBusy(false); setSaid(REMOVE_TODAY_DOWN); return; } // a sheet would say "This card has closed" about a card that waits
       setCard({ id: decisionId, kind: 'remove', passkey });
     } catch (e) {
       fail(removeError(e), e);
