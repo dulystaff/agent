@@ -8,7 +8,7 @@ import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import type { Sha, StepName } from '@dulystaff/contract';
+import { REPORTED_PATH, type ReportedBatch, type Sha, type StepName } from '@dulystaff/contract';
 import { admin } from '../src/admin.ts';
 import { createBus } from '../src/bus.ts';
 import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_MS, REPOS_REFRESH_MS,
@@ -23,7 +23,7 @@ import type { BranchPublisher } from '../src/ports.ts';
 import { accessSigner, type AccessSigner } from './helpers/access.ts';
 import { ORIGIN, RP_ID, softAuthenticator, tokenOf, type SoftAuthenticator } from './helpers/authenticator.ts';
 import { fakeClock, type FakeClock } from './helpers/clock.ts';
-import { ALEX_EMAIL, writeAppFiles } from './helpers/config.ts';
+import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD, writeAppFiles } from './helpers/config.ts';
 import { insertTask, question } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
@@ -198,8 +198,8 @@ async function until(ok: () => boolean, what: string, ms = 3_000): Promise<void>
 // ---- the site, over its socket
 
 interface Res { status: number; headers: http.IncomingHttpHeaders; json: any } // eslint-disable-line @typescript-eslint/no-explicit-any
-function api(method: string, path: string, body?: unknown): Promise<Res> {
-  const headers: Record<string, string> = { 'cf-access-jwt-assertion': signer.sign(signer.claims(clock.now(), ALEX_EMAIL)) };
+function api(method: string, path: string, body?: unknown, token = signer.sign(signer.claims(clock.now(), ALEX_EMAIL))): Promise<Res> {
+  const headers: Record<string, string> = { 'cf-access-jwt-assertion': token };
   if (cookie) headers['cookie'] = cookie;
   if (method !== 'GET') headers['origin'] = ORIGIN;
   const data = body === undefined ? undefined : JSON.stringify(body);
@@ -332,6 +332,42 @@ test('end to end: your label becomes a merged PR with receipts and a copy off th
   assert.deepEqual(ledgerVerify(), { ok: true });
   const names = eventNames(stream.text());
   for (const name of ['task', 'step', 'decision', 'receipt']) assert.ok(names.has(name), `the site's stream carried ${name} events from the one bus`);
+  await cp!.stop();
+});
+
+// A batch as the Mac sends it: the service token, which has no email, on the one path that takes it.
+const serviceToken = () => signer.sign({ type: 'app', iss: `https://${signer.teamDomain}`, aud: [REPORTED_AUD], iat: Math.floor(clock.now() / 1000), exp: Math.floor(clock.now() / 1000) + 3600,
+  common_name: CLIENT_ID, sub: '' });
+
+test('a batch through the socket shows on Today and in the ledger, and is copied off the machine', STREAMED, async () => {
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, reported: { aud: REPORTED_AUD, clientId: CLIENT_ID } }));
+  await launch();
+  await flushCopy(); // the push, then the alerts the start raised: they are written and sent before the batch comes
+  await signIn();
+  const stream = await openStream();
+  const at = new Date(clock.now()).toISOString();
+  const session = 'c0ffee00-0000-4000-8000-000000000000';
+  const batch: ReportedBatch = { v: 1, device: "Alex's Mac", items: [
+    { type: 'session', id: '5e550000-0000-4000-8000-000000000001', at, session, folder: 'larch-site', repo: 'alex/larch-site', startedAt: new Date(clock.now() - 60_000).toISOString(),
+      state: 'working', subagents: [{ id: 'agent-1', type: 'Explore' }] },
+    { type: 'action', id: '5e550000-0000-4000-8000-000000000002', at, session, folder: 'larch-site', repo: 'alex/larch-site', kind: 'push', command: 'git push origin fix-footer',
+      target: null, subagent: null }] };
+  const sent = await api('POST', REPORTED_PATH, batch, serviceToken());
+  assert.deepEqual([sent.status, sent.json], [200, { accepted: 2, dropped: 0 }]);
+
+  const t = (await api('GET', '/api/today')).json;
+  assert.deepEqual(t.ownSessions, [{ id: session, device: "Alex's Mac", folder: 'larch-site', repo: 'alex/larch-site', startedAt: new Date(clock.now() - 60_000).toISOString(), lastAt: at,
+    state: 'working', subagents: [{ id: 'agent-1', type: 'Explore' }] }]);
+  assert.equal(t.doneToday[0].reported.device, "Alex's Mac");
+  assert.equal(t.doneToday[0].what, 'Ran git push origin fix-footer');
+  assert.ok(eventNames(stream.text()).has('own_session'), "the site's stream carried the session's event from the one bus");
+
+  await flushCopy();
+  const receipt = peek((db) => Number(db.prepare("SELECT seq FROM receipts WHERE kind = 'reported'").get()!['seq']));
+  const copied = await remoteSeqs();
+  assert.ok(copied.includes(receipt), 'the reported receipt is in the copy off the machine');
+  assert.deepEqual(copied, allSeqs(), 'every receipt is in the copy off the machine');
+  assert.deepEqual(ledgerVerify(), { ok: true });
   await cp!.stop();
 });
 

@@ -1,6 +1,6 @@
 // Today, the console: what waits for the owner, the prompt to start work, what is running (the agent's steps, then your own Claude
 // Code sessions), what just happened. Locked down, the same page is read-only and has no prompt.
-import type { RunningRow } from '@dulystaff/contract';
+import { OWN_SESSION_GONE_MS, type RunningRow } from '@dulystaff/contract';
 import { useEffect, useId, useRef, useState } from 'react';
 import { DecisionCard, haltedWord, readOnlyNote } from '../components/DecisionCard';
 import { Link } from '../components/Link';
@@ -40,7 +40,10 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
     if (added.length) setSaid(`New: ${added.join('. ')}`);
   }, [today]);
   // "last active" and Quiet change with the clock, not with the server: one timer for the page, only while one of your sessions shows.
-  const hasOwn = (today?.ownSessions.length ?? 0) > 0;
+  // A session silent for OWN_SESSION_GONE_MS is not shown, as the server's next read would not list it: a page left open agrees with it.
+  const now = new Date(); // each render reads the clock; the minute tick below only asks for one
+  const ownSessions = (today?.ownSessions ?? []).filter((s) => now.getTime() - Date.parse(s.lastAt) <= OWN_SESSION_GONE_MS);
+  const hasOwn = ownSessions.length > 0;
   const [, tick] = useState(0);
   useEffect(() => {
     if (!hasOwn) return;
@@ -62,9 +65,8 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
     );
   }
 
-  const { state, waiting, running, ownSessions, doneToday } = today;
+  const { state, waiting, running, doneToday } = today;
   const sessions = running.length + ownSessions.length; // Otto's steps, and your own Claude Code sessions after them
-  const now = new Date(); // each render reads the clock; the minute tick above only asks for one
   async function dismiss(id: number) {
     setNotDismissed(undefined);
     try {
