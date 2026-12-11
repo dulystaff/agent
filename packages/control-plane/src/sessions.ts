@@ -17,6 +17,8 @@ export interface Sessions {
 
 const COOKIE = '__Host-dulystaff';
 const VALUE = new RegExp(`(?:^|;\\s*)${COOKIE}=([\\w-]{43})(?:;|$)`);
+const ATTRIBUTES = 'Path=/; HttpOnly; Secure; SameSite=Strict';
+export const SIGNED_OUT_COOKIE = `${COOKIE}=; ${ATTRIBUTES}; Max-Age=0`; // sign-out's Set-Cookie: the browser drops the cookie
 
 // Site sessions: Face ID once, then a 12-hour cookie the page's scripts cannot read. Only the cookie's hash is stored. A session
 // counts until it expires, is ended (sign out, Lock down), or its passkey is revoked. Sign-in challenges live in memory, each
@@ -48,7 +50,7 @@ export function createSessions(deps: { db: Db; config: Pick<Config, 'rpId'>; pas
         passkeys.recordUse(passkeyId, counter);
         return Number(insert.run(sha256hex(value), passkeyId, iso(), iso(clock.now() + SITE_SESSION_MS)).lastInsertRowid);
       });
-      return { setCookie: `${COOKIE}=${value}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SITE_SESSION_MS / 1000}`, sessionId };
+      return { setCookie: `${COOKIE}=${value}; ${ATTRIBUTES}; Max-Age=${SITE_SESSION_MS / 1000}`, sessionId };
     },
     check(cookieHeader) {
       const value = VALUE.exec(cookieHeader ?? '')?.[1];

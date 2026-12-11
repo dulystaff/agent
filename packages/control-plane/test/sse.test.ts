@@ -212,6 +212,24 @@ test('a closed connection stops its keep-alive timer and takes no more events', 
   assert.deepEqual(s.written, []);
 });
 
+test('the end callback runs once whenever a stream ends: by its end function, closeAll, the client leaving or a reload', async () => {
+  let ends = 0;
+  const handle = (s: ReturnType<typeof stalled>) => stream.handle(s.req as unknown as IncomingMessage, s.res as unknown as ServerResponse, () => { ends++; });
+  const end = handle(stalled());
+  end(); end();
+  assert.equal(ends, 1);
+  handle(stalled()); stream.closeAll();
+  assert.equal(ends, 2);
+  const leaving = stalled(); handle(leaving);
+  leaving.res.destroy();
+  await within(new Promise((resolve) => leaving.res.once('close', resolve)), 'the close');
+  assert.equal(ends, 3);
+  const old = stalled(); old.req.headers['last-event-id'] = 'old-boot.3';
+  handle(old);
+  assert.equal(ends, 4, 'a reload ends it at once');
+  assert.equal(spy.open, 0);
+});
+
 test('closeAll ends every open stream and leaves no subscription', async () => {
   const a = await connect(); const b = await connect();
   assert.equal(spy.open, 2);

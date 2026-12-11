@@ -138,3 +138,10 @@ export const ALERT_NOTICE_OPENS_PER_HOUR = Math.floor(ALERT_OPENS_PER_HOUR / 2);
 
 // Task 20: the watch and reverts
 export const REVERT_MERGE_REFUSALS_MAX = 2; // GitHub refusing a revert's merge this many times at one head ends the revert; a rate limit never counts
+
+// Task 22: the site API
+export const ACCESS_CERTS_REFETCH_MS = 60_000; // an Access token signed by a key the kept certs do not hold fetches them again at most this often
+export const ACCESS_CERTS_TIMEOUT_MS = 10_000; // one fetch of Cloudflare Access's certs gives up after this
+export const STREAM_SESSION_CHECK_MS = 60_000; // how often open event streams are checked for a session that expired; one that ended closes at once
+export const ACCESS_CLOCK_SKEW_S = 60; // an Access token's exp and nbf may be off from this machine's clock by this much
+export const ACCESS_KEYS_MAX_AGE_MS = 60 * 60_000; // kept Access certs older than this are fetched again on their next use
