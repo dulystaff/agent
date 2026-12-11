@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { chmodSync } from 'node:fs';
 import { loadConfig } from '../src/config.ts';
 import { configFixture } from './helpers/config.ts';
+import { email } from './helpers/example.ts';
 
 const { valid, write, without, keyFile, tokenFile, ledgerKeyFile, charterKeyFile } = configFixture();
 
@@ -27,6 +28,16 @@ test('a default can be overridden', () => {
   assert.equal(c.github.apiUrl, 'https://github.example.com/api/v3');
   assert.equal(c.cloudflaredMetrics, 'http://localhost:9999/metrics');
   assert.deepEqual(c.termsPages, ['https://example.com/terms']);
+});
+
+test('the tunnel metrics URL must be plain http on this machine: cloudflared serves it on a loopback address', () => {
+  for (const ok of ['http://localhost:9999/metrics', `http://${['127', '0', '0', '1'].join('.')}:20241/metrics`, 'http://[::1]:20241/metrics']) {
+    assert.equal(loadConfig(write({ ...valid, cloudflaredMetrics: ok })).cloudflaredMetrics, ok);
+  }
+  for (const bad of ['data:text/plain,cloudflared_tunnel_ha_connections 4', 'http://metrics.example.com/metrics', 'https://localhost:20241/metrics',
+    'file:///tmp/metrics', 'http://localhost.example.com/metrics', `http://${email('localhost')}/metrics`]) { // the last: localhost is only the user name
+    assert.throws(() => loadConfig(write({ ...valid, cloudflaredMetrics: bad })), /cloudflaredMetrics/, bad);
+  }
 });
 
 test('a missing field is named', () => assert.throws(() => loadConfig(write(without('github.app.appId'))), /github\.app\.appId/));

@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { SSH_ALIVE_INTERVAL_S, SSH_CONNECT_TIMEOUT_S } from '../src/constants.ts';
 import { git, GitError, gitWithStderr } from '../src/git.ts';
 import { sshHost, sshSchemeUrl } from './helpers/example.ts';
 import { bareRemote, identity, workClone } from './helpers/git-fixtures.ts';
@@ -27,6 +28,12 @@ test('git flushes commits and refs to disk, with fsync, on every command', async
   const work = await workClone((await bareRemote()).url);
   assert.equal((await git(['config', '--get', 'core.fsync'], { cwd: work })).trim(), 'committed');
   assert.equal((await git(['config', '--get', 'core.fsyncMethod'], { cwd: work })).trim(), 'fsync');
+});
+
+test('git never starts its own maintenance: no automatic gc, no background maintenance', async () => {
+  const work = await workClone((await bareRemote()).url);
+  assert.equal((await git(['config', '--get', 'gc.auto'], { cwd: work })).trim(), '0');
+  assert.equal((await git(['config', '--get', 'maintenance.auto'], { cwd: work })).trim(), 'false');
 });
 
 test('stdout comes back as it is, and input goes to stdin', async () => {
@@ -94,9 +101,35 @@ test('the SSH key and the known hosts file go through GIT_SSH_COMMAND, never the
   const url = sshSchemeUrl('alex/site.git');
   await assert.rejects(git(['ls-remote', url], { cwd: bin, sshKey, knownHosts, env: { PATH: `${bin}:${process.env['PATH']}` } }), GitError);
   const args = readFileSync(argsFile, 'utf8').split('\n'); // git adds its own options after ours, then the host
-  assert.deepEqual(args.slice(0, 8), ['-i', sshKey, '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${knownHosts}`]);
+  assert.deepEqual(args.slice(0, 16), ['-i', sshKey, '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${knownHosts}`,
+    '-o', `ConnectTimeout=${SSH_CONNECT_TIMEOUT_S}`, '-o', `ServerAliveInterval=${SSH_ALIVE_INTERVAL_S}`, // a dead server cannot hold a call for ever
+    '-F', '/dev/null', '-o', 'ControlMaster=no']); // no user or system ssh config, and no shared master connection
   assert.ok(args.includes(sshHost));
   assert.equal(args.filter((a) => a.includes(sshKey)).length, 1); // only after -i: not in the host or the repo path ssh is given
+});
+
+test('a call that runs past its timeout is killed, with what it started, and fails', async () => {
+  const bin = tempDir('bin');
+  const pidFile = join(bin, 'pid');
+  writeFileSync(join(bin, 'ssh'), `#!/bin/sh\necho $$ > '${pidFile}'\nexec sleep 20\n`, { mode: 0o755 }); // a server that never answers
+  const secrets = tempDir('keys');
+  const started = performance.now();
+  const err = await git(['ls-remote', sshSchemeUrl('alex/site.git')], { cwd: bin, sshKey: join(secrets, 'k'), knownHosts: join(secrets, 'kh'),
+    env: { PATH: `${bin}:${process.env['PATH']}` }, timeoutMs: 1_000 }).catch((e: unknown) => e);
+  assert.ok(err instanceof GitError, String(err));
+  assert.equal(err.code, -1);
+  assert.match(err.message, /no answer in 1000 ms/);
+  assert.ok(performance.now() - started < 5_000, 'it did not wait for the server');
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  let alive = true;
+  for (let i = 0; i < 50 && alive; i++) { // the kill is sent at once; the process table may take a moment to drop it
+    try { process.kill(pid, 0); await new Promise((r) => setTimeout(r, 20)); } catch { alive = false; }
+  }
+  assert.equal(alive, false, 'the ssh that git started is gone too');
+});
+
+test('a call within its timeout is not touched', async () => {
+  assert.equal(await git(['hash-object', '--stdin'], { cwd: tempDir('plain'), input: 'hello\n', timeoutMs: 10_000 }), 'ce013625030ba8dba906f756967f9e9ca394464a\n');
 });
 
 test('an SSH key without a known hosts file is refused, because host checking needs one', async () => {

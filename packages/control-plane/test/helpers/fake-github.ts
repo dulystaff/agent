@@ -45,7 +45,7 @@ import { tempDir } from './tmp.ts';
 const LOOPBACK = ['127', '0', '0', '1'].join('.'); // built from parts, so no address sits in the source
 export const ACTIONS_APP_ID = 15368; // GitHub Actions' real app id: who authors a check run made with fake.checkRun() unless told otherwise
 
-export type Credential = 'otto' | 'installation' | 'jwt' | 'none';
+export type Credential = 'otto' | 'installation' | 'jwt' | 'actions' | 'none';
 export interface FakeCall { method: string; path: string; body: unknown; auth: string; credential: Credential; headers: Record<string, string> }
 export interface FakeRequest {
   method: string; path: string; params: Record<string, string>; query: Record<string, string>; body: Record<string, unknown>;
@@ -98,6 +98,10 @@ export interface AddRepoOptions {
 export interface FakeGitHub {
   url: string; appId: number; appKeyFile: string;
   ottoToken(owner: string): string; issueOttoToken(owner: string): string; setTokenEnd(owner: string, iso: string | null): void;
+  // Accepts `token` as the GITHUB_TOKEN that GitHub Actions gives a workflow run, with the credential 'actions'. No stock route takes
+  // it (each names the credential it takes, and the check-run route wants the App's installation): it passes only the routes a test
+  // adds with fake.route, for the calls the workflow makes.
+  actionsToken(token: string): void;
   calls: FakeCall[]; state: FakeState;
   addRepo(fullName: string, o?: AddRepoOptions): FakeRepo;
   addIssue(repo: string, o: { number: number; authorId: number; title: string; body: string }): void;
@@ -160,7 +164,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   const newSha = () => createHash('sha1').update(`fake-github-${newId()}`).digest('hex');
 
   // Tokens: every one the fake ever made, so a call with an old one is still recorded as Otto's, and answered 401.
-  interface TokenInfo { credential: 'otto' | 'installation'; owner: string | null; installation: number | null; valid: boolean; expiresAt: number }
+  interface TokenInfo { credential: 'otto' | 'installation' | 'actions'; owner: string | null; installation: number | null; valid: boolean; expiresAt: number }
   const tokens = new Map<string, TokenInfo>();
   const currentOtto = new Map<string, string>(); // lowercase owner → token
   const ends = new Map<string, string>(); // lowercase owner → ISO end date
@@ -550,6 +554,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     ottoToken: (owner) => currentOtto.get(lower(owner)) ?? issueOtto(owner),
     issueOttoToken: issueOtto,
     setTokenEnd: (owner, at) => { if (at === null) ends.delete(lower(owner)); else ends.set(lower(owner), at); },
+    actionsToken: (token) => { tokens.set(token, { credential: 'actions', owner: null, installation: null, valid: true, expiresAt: Infinity }); },
     calls, state, addRepo, addIssue, setHead,
     label: labelEvent('labeled'), unlabel: labelEvent('unlabeled'),
     editIssue(repo, n, editor) { const i = issueFor(needRepo(repo), n); i.edits = [...(i.edits ?? []), editor]; },

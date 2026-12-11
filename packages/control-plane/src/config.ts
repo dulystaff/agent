@@ -24,6 +24,7 @@ export interface Config {
 
 const DEFAULT_API_URL = 'https://api.github.com';
 const DEFAULT_METRICS = 'http://localhost:20241/metrics';
+const LOOPBACK = ['localhost', ['127', '0', '0', '1'].join('.'), '[::1]']; // the address built from parts, as the fake GitHub does, so none sits in the source
 const DEFAULT_TERMS = ['https://www.anthropic.com/legal/consumer-terms', 'https://www.anthropic.com/legal/aup', 'https://code.claude.com/docs/en/changelog'];
 
 const isMap = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -108,6 +109,9 @@ export function loadConfig(file: string): Config {
     cloudflaredMetrics: top.url('cloudflaredMetrics', DEFAULT_METRICS),
     termsPages: [...DEFAULT_TERMS],
   };
+  // cloudflared serves its metrics on this machine only: plain http to a loopback name, never a page from elsewhere that could say "connected".
+  const metrics = new URL(config.cloudflaredMetrics);
+  if (metrics.protocol !== 'http:' || !LOOPBACK.includes(metrics.hostname)) problems.push('cloudflaredMetrics must be an http URL on this machine: localhost or a loopback address');
   const pages = raw['termsPages'];
   if (pages !== undefined) {
     if (Array.isArray(pages) && pages.every((p) => typeof p === 'string' && URL.canParse(p))) config.termsPages = pages as string[];

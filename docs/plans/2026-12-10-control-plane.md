@@ -1477,7 +1477,8 @@ git commit -m "The ledger copy in the private ledger repo, and the chain check a
 - Consumes: `LedgerRepo` (Task 12), `Control` (Task 6), `Config`, `Clock` (Task 3).
 - Produces:
   - `createHeartbeat(deps: { db; config; repo: LedgerRepo; control; clock }): { beat(): Promise<void> }`. It writes `heartbeat.json` = `{ at, tunnel: 'connected' | 'down' | 'unknown', tunnelDownSince: Iso | null, paused, lockedDown, claudeSignedIn: boolean | null }`, sets the `tunnel_connected`, `tunnel_down_since` and `heartbeat_at` state keys after a push that worked, and publishes `state`. It runs every `HEARTBEAT_MS`, paused or locked down. It writes no receipt: the heartbeat is housekeeping, not an action.
-  - `heartbeat-check.mjs` (plain JavaScript, no dependencies, runs in GitHub Actions): `export function verdict(hb, nowMs): { title: string; body: string } | null`. Run as a script, it reads `heartbeat.json`, lists open issues labelled `heartbeat`, and opens one only if `verdict` says so and none is open.
+  - `heartbeat-check.mjs` (plain JavaScript, no dependencies, runs in GitHub Actions): `export function verdict(hb, nowMs): { title: string; body: string } | null`. Run as a script, it reads `heartbeat.json` from the `heartbeat` branch through the contents API, and opens an issue only if `verdict` says so and no open issue it opened has the same title.
+  - Review rulings: `heartbeat.json` lives on its own `heartbeat` branch, so main keeps a short history; it also carries `agent` and `tunnelUnknownSince`, and unknown or down for `TUNNEL_DOWN_ALERT_MS` opens the tunnel issue. The check runs hourly at a fixed minute, so it stays well inside GitHub Free's Actions minutes.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1516,7 +1517,7 @@ Expected: FAIL, modules not found.
 name: Heartbeat check
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "23 * * * *"
   workflow_dispatch:
 permissions:
   contents: read
@@ -1524,6 +1525,10 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 2
+    concurrency:
+      group: heartbeat
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:

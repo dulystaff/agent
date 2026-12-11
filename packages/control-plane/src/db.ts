@@ -71,7 +71,8 @@ export function tx<T>(db: Db, fn: () => T): T {
 
 // The only keys any task writes. A new key is added here, by the task that needs it.
 export const STATE_KEYS = ['owner', 'signing_key', 'trusted_charter', 'paused', 'pause_reason', 'locked_down', 'active_ms', 'active_tick_at',
-  'claude_signed_in', 'tunnel_connected', 'tunnel_down_since', 'heartbeat_at', 'plan_usage', 'setup_token', 'webauthn_user_id'] as const;
+  'claude_signed_in', 'tunnel_connected', 'tunnel_down_since', 'heartbeat_at', 'plan_usage', 'setup_token', 'webauthn_user_id',
+  'tunnel_unknown_since'] as const;
 export type StateKey = (typeof STATE_KEYS)[number] | `terms:${string}`; // terms:<url> holds { hash, lines }
 
 function checkKey(key: string): void {

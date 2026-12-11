@@ -1,0 +1,9 @@
+{
+  "agent": "Otto",
+  "at": "2026-12-01T09:00:00.000Z",
+  "tunnel": "connected",
+  "tunnelDownSince": null,
+  "paused": false,
+  "lockedDown": false,
+  "claudeSignedIn": true
+}
