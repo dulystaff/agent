@@ -411,6 +411,8 @@ export function createQueue(deps: QueueDeps): Queue {
     let r: EffectResult;
     try { r = await effects.perform(effect, ctx); } catch { await fail(t, `Could not ${what}.`); return null; }
     if (r.status === 'done') return r;
+    // A check run in a repo without the App: its notice is up, and the gate reads the steps, not check runs. Counted as posted.
+    if (r.status === 'failed' && r.why === 'app_not_installed') return { status: 'done', receipt: r.receipt, data: {} };
     if (r.status !== 'held') await fail(t, `Could not ${what} (${r.status}).`);
     return null;
   }

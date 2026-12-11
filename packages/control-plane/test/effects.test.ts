@@ -6,7 +6,7 @@ import { createBus } from '../src/bus.ts';
 import { canonical, sha256hex } from '../src/canonical.ts';
 import { parseCharter, type Charter } from '../src/charter.ts';
 import { loadConfig, type Config } from '../src/config.ts';
-import { SETTLE_SINCE_SLACK_MS } from '../src/constants.ts';
+import { SETTLE_MAX_PAGES, SETTLE_SINCE_SLACK_MS } from '../src/constants.ts';
 import type { Db } from '../src/db.ts';
 import { createDecisions, type ApprovalRow, type Decisions } from '../src/decisions.ts';
 import { createEffects, MARKER, neutralize, type EffectsDeps, type EffectsModule } from '../src/effects.ts';
@@ -41,9 +41,9 @@ const makeGuard = () => ({
   paused: false, locked: false,
   allows(a: GuardAction) { return this.locked ? a === 'ledger_repo' : this.paused ? a !== 'github_write' && a !== 'start_step' : true; },
 });
-const task = (repo: string, f: { issue?: number | null; pr?: number | null; head?: string | null; branch?: string | null }) => {
-  const id = insertTask(db, { repo, issue: f.issue ?? null, state: 'working' });
-  db.prepare('UPDATE tasks SET pr = ?, head = ?, branch = ? WHERE id = ?').run(f.pr ?? null, f.head ?? null, f.branch ?? null, id);
+const task = (repo: string, f: { issue?: number | null; pr?: number | null; head?: string | null; branch?: string | null; type?: string; revertsMerge?: number }) => {
+  const id = insertTask(db, { repo, issue: f.issue ?? null, state: 'working', type: f.type });
+  db.prepare('UPDATE tasks SET pr = ?, head = ?, branch = ?, reverts_merge = ? WHERE id = ?').run(f.pr ?? null, f.head ?? null, f.branch ?? null, f.revertsMerge ?? null, id);
   return id;
 };
 const make = (o: Partial<EffectsDeps> = {}) => createEffects({ db, gh, ledger, decisions, guard, notices, clock, config, charter: () => charter, publisher, ...o });
@@ -105,6 +105,14 @@ const writes = () => fake.calls.filter((c) => c.method !== 'GET' && !c.path.star
 const approvalRow = (id: number) => db.prepare('SELECT * FROM approvals WHERE id = ?').get(id) as unknown as ApprovalRow;
 const firstMerge = () => db.prepare('UPDATE repos SET merges_total = 0 WHERE full_name = ?').run(R);
 const mergeCards = () => decisions.openCards().filter((c) => c.kind === 'merge_approval');
+const slackPasses = () => clock.advance(SETTLE_SINCE_SLACK_MS); // a write GitHub still shows nothing of is failed from now on
+const now = () => new Date(clock.now()).toISOString();
+// A merge of ours in the merges table, so a revert of it is the agent's own. Its row needs a receipt to point to.
+function ourMerge(pr: number): void {
+  const seq = ledger.append({ task: tasks.pr, kind: 'system', status: 'done', settles: null, body: { what: `Merged PR #${pr}`, whoDecided: 'Rule: merge on evidence',
+    decidedBy: 'rule', repo: R, agent: null, evidence: [], cost: null, undo: `Revert: PR #${pr}`, model: null, charter: null, base: null, head: null } });
+  db.prepare('INSERT INTO merges (repo, task, pr, merge_commit, receipt, watch_ends_active_ms) VALUES (?, ?, ?, ?, ?, 0)').run(R, tasks.pr, pr, 'e'.repeat(40), seq);
+}
 // The first merge in the repo asks: perform opens the card, then Face ID approves it.
 async function approvedMerge(): Promise<{ card: number; approval: number }> {
   firstMerge();
@@ -127,15 +135,17 @@ test('every effect has an intended receipt before its GitHub call, and a done re
   assert.deepEqual([b.what, b.whoDecided, b.decidedBy, b.repo, b.agent, b.charter, b.undo], ['Write on GitHub', 'Rule: comment_on_own_prs is do in rules.yaml', 'rule', R, null, charter.commit, 'Not undone by a revert']);
 });
 
-test('a 4xx settles failed; a write with no answer, while GitHub cannot be read either, settles unknown', async () => {
+test('a 4xx settles failed; a read back that cannot be made settles unknown, or stays open while it may work later', async () => {
   fake.failNext('POST', '/repos/alex/site/issues/9/comments', 422, { message: 'Validation Failed' });
   const r = await fx.perform(comment(), ctx());
   assert.equal(r.status, 'failed'); assert.equal(statusOf(receiptOf(r)), 'failed');
   assert.deepEqual(fake.calls.filter((c) => c.method === 'GET'), [], 'GitHub\'s refusal is its answer: nothing is read back');
-  await fake.close(); // no connection at all: the write and the read back both get no answer
+  fake.failNext('POST', '/repos/alex/site/issues/9/comments', 502); fake.failNext('GET', '/repos/alex/site/issues/9/comments', 404);
   const u = await fx.perform(comment(9, 'Again.'), ctx());
-  assert.equal(u.status, 'failed'); assert.equal(statusOf(receiptOf(u)), 'unknown');
-  assert.deepEqual(ledger.unsettled(), []);
+  assert.equal(u.status, 'failed'); assert.equal(statusOf(receiptOf(u)), 'unknown', 'a 404 on the read back will not change');
+  await fake.close(); // no connection at all: the write and the read back both get no answer, and a later read may work
+  assert.deepEqual(await fx.perform(comment(9, 'Third.'), ctx()), { status: 'held', reason: 'settling' });
+  assert.equal(ledger.unsettled().length, 1);
 });
 
 test('never writes a refused receipt, names the nearest option, and makes no call', async () => {
@@ -172,11 +182,17 @@ test('an approval is marked used in the same transaction as the intended receipt
   fake.failNext('PUT', '/repos/alex/site/pulls/9/merge', 'network');
   const r = await fx.perform(merge(), mergeCtx({ approvalId: approval }));
   assert.ok(approvalRow(approval).used_at);
-  const intended = ledger.get(receiptOf(r))!;
+  const intended = ledger.unsettled()[0]!;
   assert.deepEqual([intended.kind, intended.status, body(intended.seq).data['approval'], body(intended.seq).decidedBy, body(intended.seq).whoDecided],
     ['effect', 'intended', approval, 'owner', 'Alex, with Face ID']);
-  // No answer, so GitHub was read back: the PR is not merged. The receipt is failed, and the card comes back with a new nonce.
-  assert.equal(r.status, 'failed'); assert.equal(statusOf(intended.seq), 'failed');
+  // No answer, so GitHub was read back: the PR is not merged yet. The receipt stays open, and the same merge waits for it.
+  assert.deepEqual(r, { status: 'held', reason: 'settling' });
+  assert.deepEqual(await fx.perform(merge(), mergeCtx({ approvalId: approval })), { status: 'held', reason: 'settling' });
+  assert.deepEqual(mergeCards(), [], 'no card while the merge may still land');
+  // Still not merged once the slack has passed: failed, and the card comes back with a new nonce.
+  slackPasses();
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 1, pending: 0, waiting: 0 });
+  assert.equal(statusOf(intended.seq), 'failed');
   const back = mergeCards();
   assert.equal(back.length, 1); assert.notEqual(back[0]!.id, card); assert.notEqual(back[0]!.nonce, decisions.get(card)!.nonce);
   assert.equal(back[0]!.head, H);
@@ -229,7 +245,7 @@ test('while paused or locked down nothing goes out', async () => {
   assert.deepEqual(await fx.perform(comment(), ctx()), { status: 'held', reason: 'paused' });
   guard.locked = true;
   assert.deepEqual(await fx.perform(comment(), ctx()), { status: 'held', reason: 'locked_down' });
-  assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 0 });
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 0, waiting: 0 });
   assert.deepEqual([fake.calls.length, rows().length], [0, 0]);
 });
 
@@ -252,13 +268,26 @@ test('a check run goes out with the App, and every other effect with Otto\'s tok
   assert.deepEqual(writes().map((c) => `${c.method} ${c.path}`), ['POST /repos/alex/site/issues', 'POST /repos/alex/site/issues/9/comments', 'PATCH /repos/alex/otto-ledger/issues/3',
     'POST /repos/alex/site/pulls', 'PATCH /repos/alex/site/pulls/9', 'POST /repos/alex/site/check-runs', 'PUT /repos/alex/site/pulls/12/update-branch',
     'PUT /repos/alex/site/pulls/9/merge', 'POST /graphql']);
-  assert.deepEqual(writes().find((c) => c.path.endsWith('/merge'))!.body, { sha: H, merge_method: 'squash' }, 'the merge passes the head as sha, with squash');
+  const m9 = writes().find((c) => c.path.endsWith('/merge'))!.body as Record<string, unknown>;
+  assert.deepEqual([m9['sha'], m9['merge_method']], [H, 'squash'], 'the merge passes the head as sha, with squash');
   assert.equal(fake.state.repos[LEDGER]!.issues[3]!.state, 'closed');
+});
+
+test('a merge writes its own commit title and message, and titles are neutralized, so no model text closes an issue', async () => {
+  fake.state.repos[R]!.pulls[9]!.title = 'Fixes #3, thanks @bob'; // what GitHub would put in the squash commit
+  const m = await fx.perform(merge(), mergeCtx());
+  assert.deepEqual(writes().at(-1)!.body, { sha: H, merge_method: 'squash', commit_title: 'Merge PR #9',
+    commit_message: `Merged by the control plane on passing evidence. Receipt ${receiptOf(m)}.` });
+  await fx.perform({ kind: 'open_pr', repo: R, branch: 'agent/task-3', base: 'main', title: 'Fixes #3, thanks @bob', body: 'B.' }, ctx(tasks.prOf));
+  await fx.perform({ kind: 'open_issue', repo: R, title: 'Closes #3 for @bob', body: 'B.' }, ctx(tasks.issue));
+  const pr = Object.values(fake.state.repos[R]!.pulls).find((p) => p.branch === 'agent/task-3')!;
+  const issue = Object.values(fake.state.repos[R]!.issues).find((i) => i.title.startsWith('C'))!;
+  assert.deepEqual([pr.title, issue.title], ['F\u200bixes #3, thanks @\u200bbob', 'C\u200bloses #3 for @\u200bbob']);
 });
 
 test('a repo without the check-run App settles its check run failed, with one notice for the repo', async () => {
   const r = await fx.perform(checkRun({ repo: NO_APP }), ctx(tasks.noApp));
-  assert.equal(r.status, 'failed'); assert.equal(statusOf(receiptOf(r)), 'failed');
+  assert.deepEqual([r.status, (r as { why?: string }).why, statusOf(receiptOf(r))], ['failed', 'app_not_installed', 'failed'], 'the queue may go on after this one');
   await fx.perform(checkRun({ repo: NO_APP, name: 'dulystaff/verifier_2' }), ctx(tasks.noApp));
   assert.deepEqual(notices.open().map((n) => n.kind), ['app_not_installed']);
   assert.match(notices.open()[0]!.text, /alex\/no-app/);
@@ -319,13 +348,17 @@ test('after a crash, unfinished receipts are settled from GitHub; a merge that d
   const k = crashing('during'); void k.fx.perform(checkRun(), ctx()); await k.reached; const kSeq = lastIntended();
   assert.equal(ledger.unsettled().length, 3); assert.ok(approvalRow(approval).used_at);
 
-  assert.deepEqual(await fx.settleUnfinished(), { settled: 3, pending: 0 }); // fx is the process after the restart
-  assert.deepEqual([statusOf(cSeq), statusOf(mSeq), statusOf(kSeq)], ['done', 'failed', 'done']);
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 2, pending: 1, waiting: 1 }); // fx is the process after the restart
+  assert.deepEqual([statusOf(cSeq), statusOf(mSeq), statusOf(kSeq)], ['done', 'unsettled', 'done'], 'GitHub shows no merge yet');
   assert.match(String((body(settling(cSeq)!.seq).data['result'] as { url: string }).url), /issuecomment/);
+  assert.deepEqual(mergeCards(), []);
+  slackPasses();
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 1, pending: 0, waiting: 0 });
+  assert.equal(statusOf(mSeq), 'failed');
   const back = mergeCards();
   assert.equal(back.length, 1, 'the merge card is back for a new approval'); assert.notEqual(back[0]!.id, card);
   assert.deepEqual([back[0]!.head, decisions.get(back[0]!.id)!.action_hash], [H, sha256hex(canonical(merge()))]);
-  assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 0 });
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 0, waiting: 0 });
   assert.equal(writes().filter((w) => w.path.endsWith('/merge')).length, 0);
 });
 
@@ -336,7 +369,12 @@ test('a crash before, during or after the write is settled from what GitHub show
     if (at !== 'before') await c.reached;
     if (at === 'after') await assert.rejects(p, /the process stopped/);
     const seq = lastIntended();
-    assert.deepEqual(await fx.settleUnfinished(), { settled: 1, pending: 0 });
+    if (at === 'before') { // GitHub shows nothing: the receipt stays open, a retry waits for it, and it fails once the slack has passed
+      assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 1, waiting: 1 });
+      assert.deepEqual(await fx.perform(comment(9, text), ctx()), { status: 'held', reason: 'settling' });
+      slackPasses();
+    }
+    assert.deepEqual(await fx.settleUnfinished(), { settled: 1, pending: 0, waiting: 0 });
     assert.equal(statusOf(seq), at === 'before' ? 'failed' : 'done', at);
     const r = await fx.perform(comment(9, text), ctx()); // the caller does it again after the restart
     assert.equal(r.status, 'done');
@@ -352,19 +390,49 @@ test('a write that got no answer is read back from GitHub at once', async () => 
   assert.equal(r.status, 'done'); assert.match(String((r as { data: { url: string } }).data.url), /issuecomment/);
   assert.equal(fake.state.repos[R]!.comments.length, 1);
   drop = false; fake.failNext('POST', '/repos/alex/site/issues/9/comments', 502);
-  const f = await fx2.perform(comment(9, 'Not posted.'), ctx());
-  assert.deepEqual([f.status, statusOf(receiptOf(f))], ['failed', 'failed'], 'a 502 that posted nothing is read back as not done');
+  assert.deepEqual(await fx2.perform(comment(9, 'Not posted.'), ctx()), { status: 'held', reason: 'settling' }, 'a 502 GitHub shows nothing of yet stays open');
+  assert.equal(statusOf(lastIntended()), 'unsettled');
+});
+
+test('a write with no clear answer that GitHub does not show stays open, and fails only once the slack has passed: every kind', async () => {
+  ourMerge(9);
+  fake.state.repos[R]!.branches['agent/task-1'] = { sha: 'f'.repeat(40) }; // the push did not land
+  const fx2 = make({ publisher: { async publish() { throw new Error('the connection dropped'); } } });
+  const cases: [Effect, EffectContext, string, string][] = [
+    [{ kind: 'open_issue', repo: R, title: 'T', body: 'B.' }, ctx(tasks.issue), 'POST', '/repos/alex/site/issues'],
+    [comment(), ctx(), 'POST', '/repos/alex/site/issues/9/comments'],
+    [{ kind: 'close_issue', repo: LEDGER, issue: 3 }, ctx(null), 'PATCH', '/repos/alex/otto-ledger/issues/3'],
+    [{ kind: 'open_pr', repo: R, branch: 'agent/task-3', base: 'main', title: 'T', body: 'B.' }, ctx(tasks.prOf), 'POST', '/repos/alex/site/pulls'],
+    [{ kind: 'update_pr', repo: R, pr: 9, body: 'B.' }, ctx(), 'PATCH', '/repos/alex/site/pulls/9'],
+    [checkRun(), ctx(), 'POST', '/repos/alex/site/check-runs'],
+    [{ kind: 'update_branch', repo: R, pr: 12, expectedHead: H2 }, ctx(tasks.update), 'PUT', '/repos/alex/site/pulls/12/update-branch'],
+    [merge(), mergeCtx(), 'PUT', '/repos/alex/site/pulls/9/merge'],
+    [{ kind: 'revert', repo: R, pr: 9 }, ctx(tasks.pr, { what: 'Revert PR #9' }), 'POST', '/graphql'],
+    [{ kind: 'push_branch', repo: R, ref: 'refs/heads/agent/task-1', force: false }, ctx(tasks.pr, { head: H }), '', ''],
+  ];
+  const seqs: number[] = [];
+  for (const [e, c, method, path] of cases) {
+    if (method) fake.failNext(method, path, 502);
+    assert.deepEqual(await fx2.perform(e, c), { status: 'held', reason: 'settling' }, e.kind);
+    seqs.push(lastIntended());
+  }
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 10, waiting: 10 });
+  slackPasses();
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 10, pending: 0, waiting: 0 });
+  assert.deepEqual(seqs.map(statusOf), Array(10).fill('failed'));
 });
 
 test('settling stops on a GitHub error and reports what is pending', async () => {
   for (const text of ['One.', 'Two.']) { const c = crashing('before'); void c.fx.perform(comment(9, text), ctx()); }
   fake.failNext('GET', '/repos/alex/site/issues/9/comments', 502);
-  assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 2 });
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 2, waiting: 0 });
   assert.equal(ledger.unsettled().length, 2);
   guard.locked = true;
-  assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 2 }, 'locked down, it settles after the release');
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 2, waiting: 0 }, 'locked down, it settles after the release');
   guard.locked = false;
-  assert.deepEqual(await fx.settleUnfinished(), { settled: 2, pending: 0 });
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 2, waiting: 2 }, 'read, and nothing on GitHub yet');
+  slackPasses();
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 2, pending: 0, waiting: 0 });
 });
 
 test('settling reads back each kind: a closed issue, an updated PR, a moved head, a merge and a revert', async () => {
@@ -374,36 +442,92 @@ test('settling reads back each kind: a closed issue, an updated PR, a moved head
   crash({ kind: 'update_pr', repo: R, pr: 9, body: 'B.' }, ctx());
   crash({ kind: 'update_branch', repo: R, pr: 12, expectedHead: H2 }, ctx(tasks.update));
   crash(merge(), mergeCtx());
-  db.prepare("INSERT INTO merges (repo, task, pr, merge_commit, receipt, watch_ends_active_ms) VALUES (?, ?, 9, 'm', 1, 0)").run(R, tasks.pr);
+  ourMerge(9);
   crash({ kind: 'revert', repo: R, pr: 9 }, ctx(tasks.pr, { what: 'Revert PR #9' }));
   crash({ kind: 'open_issue', repo: R, title: 'T', body: 'B.' }, ctx(tasks.issue));
   crash({ kind: 'open_pr', repo: R, branch: 'agent/task-3', base: 'main', title: 'T', body: 'B.' }, ctx(tasks.prOf));
-  // What GitHub shows: the issue closed, the PR's head moved, PR 9 merged; nothing else happened.
+  // What GitHub shows: the issue closed, the PR's head moved, PR 9 merged by Otto at H; nothing else happened.
   fake.state.repos[LEDGER]!.issues[3]!.state = 'closed';
   fake.setHead(R, 12, 'd'.repeat(40));
   Object.assign(fake.state.repos[R]!.pulls[9]!, { merged: true, state: 'closed', mergeCommit: 'e'.repeat(40) });
-  assert.deepEqual(await fx.settleUnfinished(), { settled: 7, pending: 0 });
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 3, pending: 4, waiting: 4 });
+  slackPasses();
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 4, pending: 0, waiting: 0 });
   assert.deepEqual(Object.fromEntries(Object.entries(intended).map(([k, s]) => [k, statusOf(s)])),
     { close_issue: 'done', update_pr: 'failed', update_branch: 'done', merge: 'done', revert: 'failed', open_issue: 'failed', open_pr: 'failed' });
   assert.deepEqual(body(settling(intended['merge']!)!.seq).data['result'], { sha: 'e'.repeat(40) });
+  const since = new Date(Date.parse(ledger.get(intended['open_issue']!)!.at) - SETTLE_SINCE_SLACK_MS).toISOString();
+  assert.ok(fake.calls.some((c) => c.path.startsWith(`/repos/alex/site/issues?state=all&creator=otto-agent&since=${encodeURIComponent(since)}`)),
+    'issues are looked for among Otto\'s since a little before the receipt');
   // And where GitHub shows nothing changed: the issue still open, the head where it was.
   fake.addIssue(LEDGER, { number: 4, authorId: 4242, title: 'Another card', body: '' });
   crash({ kind: 'close_issue', repo: LEDGER, issue: 4 }, ctx(null));
   db.prepare('UPDATE tasks SET head = ? WHERE id = ?').run('d'.repeat(40), tasks.update);
   crash({ kind: 'update_branch', repo: R, pr: 12, expectedHead: 'd'.repeat(40) }, ctx(tasks.update));
-  assert.deepEqual(await fx.settleUnfinished(), { settled: 2, pending: 0 });
-  assert.deepEqual([statusOf(intended['close_issue']!), statusOf(intended['update_branch']!)], ['failed', 'unknown']);
-  assert.ok(fake.calls.some((c) => c.path.startsWith(`/repos/alex/site/issues?state=all&creator=otto-agent&since=${encodeURIComponent(new Date(clock.now() - SETTLE_SINCE_SLACK_MS).toISOString())}`)),
-    'issues are looked for among Otto\'s since a little before the receipt');
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 2, waiting: 2 });
+  slackPasses();
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 2, pending: 0, waiting: 0 });
+  assert.deepEqual([statusOf(intended['close_issue']!), statusOf(intended['update_branch']!)], ['failed', 'failed']);
+});
+
+test('a merge read back counts only at its own head and by Otto: a hand merge after a crash is unknown', async () => {
+  void crashing('before').fx.perform(merge(), mergeCtx()); const byHand = lastIntended();
+  Object.assign(fake.state.repos[R]!.pulls[9]!, { merged: true, state: 'closed', mergeCommit: 'e'.repeat(40), mergedBy: 1 }); // the owner merged it
+  void crashing('before').fx.perform(merge({ pr: 12, sha: H2 }), ctx(tasks.update, { what: 'Merge PR #12', undo: 'Revert: PR #12', merge: { ...passing, head: H2 } }));
+  const moved = lastIntended();
+  Object.assign(fake.state.repos[R]!.pulls[12]!, { merged: true, state: 'closed', mergeCommit: 'f'.repeat(40), head: 'd'.repeat(40) }); // by Otto, at another head
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 2, pending: 0, waiting: 0 });
+  assert.deepEqual([statusOf(byHand), statusOf(moved)], ['unknown', 'unknown']);
 });
 
 test('a post someone else wrote with the marker in it, or a check run another App made with the external_id, does not count', async () => {
   void crashing('before').fx.perform(comment(), ctx()); const seq = lastIntended();
   void crashing('before').fx.perform(checkRun(), ctx()); const run = lastIntended();
-  fake.state.repos[R]!.comments.push({ id: 99, issue: 9, body: `Me too ${MARKER(seq)}`, userId: 1, at: new Date(clock.now()).toISOString() });
-  fake.state.repos[R]!.checkRuns.push({ id: 98, head: H, name: 'dulystaff/verifier_1', conclusion: 'success', appId: 999, at: new Date(clock.now()).toISOString(), output: null, externalId: String(run) });
-  await fx.settleUnfinished();
+  fake.state.repos[R]!.comments.push({ id: 99, issue: 9, body: `Me too\n\n${MARKER(seq)}`, userId: 1, at: now() });
+  fake.state.repos[R]!.checkRuns.push({ id: 98, head: H, name: 'dulystaff/verifier_1', conclusion: 'success', appId: 999, at: now(), output: null, externalId: String(run) });
+  slackPasses(); await fx.settleUnfinished();
   assert.deepEqual([statusOf(seq), statusOf(run)], ['failed', 'failed']);
+});
+
+test('a marker counts only at the end of a post: an Otto post that quotes another receipt\'s marker settles nothing', async () => {
+  void crashing('before').fx.perform(comment(), ctx()); const seq = lastIntended();
+  fake.state.repos[R]!.comments.push({ id: 97, issue: 9, body: `Receipt ${MARKER(seq)} said so.\n\n${MARKER(seq + 100)}`, userId: 4242, at: now() });
+  void crashing('before').fx.perform({ kind: 'update_pr', repo: R, pr: 9, body: 'B.' }, ctx()); const upd = lastIntended();
+  fake.state.repos[R]!.pulls[9]!.body = `Quoting ${MARKER(upd)} here.\n\n${MARKER(upd + 100)}`;
+  slackPasses(); await fx.settleUnfinished();
+  assert.deepEqual([statusOf(seq), statusOf(upd)], ['failed', 'failed']);
+});
+
+test('settling reads at most SETTLE_MAX_PAGES pages of a list: a list with more left settles unknown', async () => {
+  void crashing('before').fx.perform(comment(), ctx()); const seq = lastIntended();
+  for (let i = 0; i <= SETTLE_MAX_PAGES * 100; i++) fake.state.repos[R]!.comments.push({ id: 10_000 + i, issue: 9, body: 'Noise.', userId: 4242, at: now() });
+  fake.calls.length = 0;
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 1, pending: 0, waiting: 0 });
+  assert.equal(statusOf(seq), 'unknown');
+  assert.equal(fake.calls.filter((c) => c.path.startsWith('/repos/alex/site/issues/9/comments')).length, SETTLE_MAX_PAGES);
+});
+
+test('a revert is looked for only among the PRs opened since a little before its receipt', async () => {
+  for (let n = 100; n < 350; n++) fake.addPull(R, { number: n, head: H2, branch: `old-${n}` });
+  clock.advance(2 * SETTLE_SINCE_SLACK_MS);
+  ourMerge(9);
+  void crashing('before').fx.perform({ kind: 'revert', repo: R, pr: 9 }, ctx(tasks.pr, { what: 'Revert PR #9' }));
+  fake.calls.length = 0;
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 1, waiting: 1 });
+  assert.equal(fake.calls.filter((c) => c.path.startsWith('/repos/alex/site/pulls?')).length, 1, 'newest first, and it stops at the first older PR');
+});
+
+test('an action whose receipt is still open is held: a retry, and two performs at once', async () => {
+  void crashing('before').fx.perform(comment(), ctx());
+  assert.deepEqual(await fx.perform(comment(), ctx()), { status: 'held', reason: 'settling' });
+  assert.equal(writes().length, 0);
+  let release!: () => void; const later = new Promise<void>((r) => { release = r; });
+  const slow: GitHub = { ...gh, request: ((m, p, o) => (m === 'POST' ? later.then(() => gh.request(m, p, o)) : gh.request(m, p, o))) as GitHub['request'] };
+  const fx2 = make({ gh: slow });
+  const first = fx2.perform(comment(9, 'Once.'), ctx());
+  assert.deepEqual(await fx2.perform(comment(9, 'Once.'), ctx()), { status: 'held', reason: 'settling' });
+  release(); assert.equal((await first).status, 'done');
+  assert.equal(fake.state.repos[R]!.comments.filter((c) => c.body.startsWith('Once.')).length, 1);
 });
 
 test('settling leaves alone an effect this process is still sending, and two settles at once settle a receipt once', async () => {
@@ -411,10 +535,11 @@ test('settling leaves alone an effect this process is still sending, and two set
   const slow: GitHub = { ...gh, request: ((m, p, o) => (m === 'POST' ? later.then(() => gh.request(m, p, o)) : gh.request(m, p, o))) as GitHub['request'] };
   const fx2 = make({ gh: slow });
   const p = fx2.perform(comment(), ctx());
-  assert.deepEqual(await fx2.settleUnfinished(), { settled: 0, pending: 0 });
+  assert.deepEqual(await fx2.settleUnfinished(), { settled: 0, pending: 0, waiting: 0 });
   release(); assert.equal((await p).status, 'done');
   assert.deepEqual(rows().map((e) => e.status), ['intended', 'done']);
   void crashing('before').fx.perform(comment(9, 'Two.'), ctx()); const seq = lastIntended();
+  slackPasses();
   await Promise.all([fx.settleUnfinished(), fx.settleUnfinished()]);
   assert.equal(db.prepare('SELECT count(*) n FROM receipts WHERE settles = ?').get(seq)!['n'], 1);
 });
@@ -423,8 +548,49 @@ test('a card does not come back for a task that has ended', async () => {
   const { approval } = await approvedMerge();
   void crashing('before').fx.perform(merge(), mergeCtx({ approvalId: approval })); const seq = lastIntended();
   db.prepare("UPDATE tasks SET state = 'stopped' WHERE id = ?").run(tasks.pr);
-  await fx.settleUnfinished();
+  slackPasses(); await fx.settleUnfinished();
   assert.equal(statusOf(seq), 'failed'); assert.deepEqual(mergeCards(), []);
+});
+
+test('no card for a task that has ended, and no stray card for an approval already used', async () => {
+  db.prepare("UPDATE tasks SET state = 'stopped' WHERE id = ?").run(tasks.update);
+  assert.equal((await fx.perform(comment(11), ctx(tasks.update))).status, 'needs_approval');
+  assert.deepEqual(decisions.openCards(), []);
+  const { approval } = await approvedMerge();
+  assert.equal((await fx.perform(merge(), mergeCtx({ approvalId: approval }))).status, 'done');
+  assert.deepEqual(await fx.perform(merge(), mergeCtx({ approvalId: approval })), { status: 'needs_approval', rule: 'Rule: the first merge in a repo asks' });
+  assert.deepEqual(mergeCards(), [], 'the merge is done: no card asks for it again');
+});
+
+test('an approval for a PR update, a PR or a push is bound to the task\'s head, so it covers the commits it was shown', async () => {
+  const other: Effect = { kind: 'update_pr', repo: R, pr: 12, body: 'B.' }; // not the task's own PR: it asks
+  assert.equal((await fx.perform(other, ctx())).status, 'needs_approval');
+  const card = decisions.openCards()[0]!;
+  assert.equal(card.head, H);
+  const a = approveFaceId(decisions, card.id);
+  db.prepare('UPDATE tasks SET head = ? WHERE id = ?').run(H2, tasks.pr); // new commits since the Face ID
+  assert.equal((await fx.perform(other, ctx(tasks.pr, { approvalId: a }))).status, 'needs_approval');
+  assert.equal(approvalRow(a).used_at, null);
+  db.prepare('UPDATE tasks SET head = ? WHERE id = ?').run(H, tasks.pr);
+  assert.equal((await fx.perform(other, ctx(tasks.pr, { approvalId: a }))).status, 'done', 'the control: at the head it was shown, it goes out');
+  // The action itself names the head: a card whose shown head was moved on still approves only the commits of its action.
+  const again: Effect = { kind: 'update_pr', repo: R, pr: 12, body: 'Again.' };
+  await fx.perform(again, ctx());
+  const card2 = decisions.openCards().find((c) => c.kind === 'unknown_action')!.id;
+  db.prepare('UPDATE tasks SET head = ? WHERE id = ?').run(H2, tasks.pr);
+  decisions.refresh(card2, { head: H2 });
+  const a2 = approveFaceId(decisions, card2);
+  assert.equal((await fx.perform(again, ctx(tasks.pr, { approvalId: a2 }))).status, 'needs_approval');
+  assert.equal(approvalRow(a2).used_at, null);
+});
+
+test('the context is read from one plain copy: a getter is read once, and a function is refused', async () => {
+  let reads = 0;
+  const shifty = { ...ctx(), get taskId() { return reads++ === 0 ? tasks.pr : tasks.noApp; } } as EffectContext;
+  const r = await fx.perform(comment(), shifty);
+  assert.equal(r.status, 'done'); assert.equal(reads, 1);
+  assert.equal(ledger.get(receiptOf(r))!.task, tasks.pr, 'the receipt is for the task the facts were read for');
+  await assert.rejects(fx.perform(comment(9, 'B.'), { ...ctx(), what: (() => 'x') as unknown as string }));
 });
 
 test('a merge goes out only at the head its approval was given for', async () => {
@@ -436,10 +602,13 @@ test('a merge goes out only at the head its approval was given for', async () =>
   assert.deepEqual([approvalRow(approval).used_at, writes().length], [null, 0]);
 });
 
-test('an effect the task already did, word for word, is answered from its receipt and not sent again', async () => {
+test('an effect that adds something, done before for the task word for word, is answered from its receipt; one that sets state goes again', async () => {
   const a = await fx.perform(comment(), ctx()); const b = await fx.perform(comment(), ctx());
   assert.deepEqual(b, a); assert.equal(writes().length, 1);
   assert.equal((await fx.perform(comment(), ctx(tasks.prOf))).status, 'needs_approval', 'another task is judged on its own: PR 9 is not its own');
+  const update: Effect = { kind: 'update_pr', repo: R, pr: 9, body: 'The same body.' };
+  assert.equal((await fx.perform(update, ctx())).status, 'done'); assert.equal((await fx.perform(update, ctx())).status, 'done');
+  assert.equal(writes().filter((c) => c.method === 'PATCH').length, 2, 'someone may have edited the PR between the two');
 });
 
 // ---- rulings 1, 2, 4, 6 and 8 to 10
@@ -480,22 +649,28 @@ test('the call is built from one plain copy: other keys are refused, a getter is
     ['Rule: an action holds only its own fields, as plain data', 'Rule: an action holds only its own fields, as plain data']);
 });
 
-test('no merge after the Charter\'s no_merge_after time, except a clean revert', async () => {
+test('no merge after the Charter\'s no_merge_after time, from that minute on, except a clean revert of a revert task', async () => {
   clock.set('2026-12-11T17:30:00Z'); // Friday 12:30 in America/Toronto
   assert.deepEqual(await fx.perform(merge(), mergeCtx()), { status: 'held', reason: 'no_merge_after' });
   assert.deepEqual([writes().length, rows().length], [0, 0]);
   assert.equal((await fx.perform(comment(), ctx())).status, 'done', 'only merges wait');
+  clock.set('2026-12-11T17:00:00Z'); // 12:00, the minute itself
+  assert.deepEqual(await fx.perform(merge(), mergeCtx()), { status: 'held', reason: 'no_merge_after' });
   clock.set('2026-12-11T16:59:00Z'); // 11:59
   assert.equal((await fx.perform(merge(), mergeCtx())).status, 'done');
-  fake.addPull(R, { number: 14, head: H2, branch: 'revert-9' });
-  const revertTask = task(R, { pr: 14, head: H2 });
   clock.set('2026-12-12T15:00:00Z'); // Saturday is not in the rule
-  assert.equal((await fx.perform(merge({ pr: 14, sha: H2 }), ctx(revertTask, { what: 'Merge the revert', undo: 'Nothing to undo', merge: { ...passing, head: H2 } }))).status, 'done');
-  db.prepare('UPDATE tasks SET pr = 9, head = ? WHERE id = ?').run(H, revertTask);
-  Object.assign(fake.state.repos[R]!.pulls[9]!, { merged: false, state: 'open' });
+  fake.addPull(R, { number: 14, head: H2, branch: 'agent/task-6' });
+  const ordinary = task(R, { pr: 14, head: H2, branch: 'agent/task-6' });
+  const claims = ctx(ordinary, { what: 'Merge PR #14', undo: 'Revert: PR #14', merge: { ...passing, head: H2, cleanRevert: true } }); // an ordinary PR that says it is a clean revert
+  db.prepare('UPDATE repos SET asking_after_revert = 1 WHERE full_name = ?').run(R);
+  assert.equal((await fx.perform(merge({ pr: 14, sha: H2 }), claims)).status, 'needs_approval', 'it asks like any merge after a revert');
   clock.set('2026-12-18T20:00:00Z'); // the next Friday, 15:00
-  assert.equal((await fx.perform(merge(), ctx(revertTask, { what: 'Merge the revert', undo: 'Nothing to undo', merge: { ...passing, cleanRevert: true } }))).status, 'done',
-    'a clean revert merges at once');
+  assert.deepEqual(await fx.perform(merge({ pr: 14, sha: H2 }), claims), { status: 'held', reason: 'no_merge_after' });
+  const D = 'd'.repeat(40);
+  fake.addPull(R, { number: 15, head: D, branch: 'revert-9' });
+  const revertTask = task(R, { pr: 15, head: D, type: 'revert', revertsMerge: 1 });
+  assert.equal((await fx.perform(merge({ pr: 15, sha: D }), ctx(revertTask, { what: 'Merge the revert', undo: 'Nothing to undo', merge: { ...passing, head: D, cleanRevert: true } }))).status,
+    'done', 'a revert task\'s clean revert merges at once, in the window and while the repo asks');
 });
 
 test('during a rate-limit window writes are held', async () => {
@@ -542,24 +717,36 @@ test('a push that crashed is settled from the branch on GitHub', async () => {
   void make({ publisher: hang }).publisher.publish(tasks.pr, 'agent/task-1'); const at = lastIntended();
   void make({ publisher: hang }).publisher.publish(tasks.update, 'agent/task-4'); const elsewhere = lastIntended();
   fake.state.repos[R]!.branches['agent/task-4'] = { sha: 'f'.repeat(40) };
-  assert.deepEqual(await fx.settleUnfinished(), { settled: 2, pending: 0 });
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 1, pending: 1, waiting: 1 });
+  slackPasses();
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 1, pending: 0, waiting: 0 });
   assert.equal(statusOf(at), 'done', 'agent/task-1 is at H on GitHub, the head the task had');
-  assert.equal(statusOf(elsewhere), 'unknown', 'agent/task-4 is somewhere else');
+  assert.equal(statusOf(elsewhere), 'failed', 'agent/task-4 is somewhere else');
 });
 
 // ---- ruling 7: outgoing text
 
-test('outside fenced blocks, mentions and closing keywords are neutralized; fenced text and addresses are left as written', () => {
-  const fenced = quote('@bob fixes #5');
-  const out = neutralize(`Thanks @alex and @larch-org/team, this fixes #12 and Closes alex/site#3.\nResolved: https://github.com/alex/site/issues/4\nWrite to ${email('alex')}.\n${fenced}\n~~~\n@carol\n~~~\n@dave`);
-  assert.equal(out, `Thanks @​alex and @​larch-org/team, this f​ixes #12 and C​loses alex/site#3.\nR​esolved: https://github.com/alex/site/issues/4\nWrite to ${email('alex')}.\n${fenced}\n~~~\n@carol\n~~~\n@​dave`);
-  assert.equal(neutralize('```\n@x\n'), '```\n@x\n', 'an open fence runs to the end, as on GitHub');
-  assert.equal(neutralize('``` a`b\n@x'), '``` a`b\n@​x', 'a backtick line with a backtick after it is no fence');
-  assert.equal(neutralize('The fix is in.'), 'The fix is in.');
+test('every line is neutralized, fenced or not: mentions, the character references that spell @, and closing keywords; addresses stay', () => {
+  const Z = '\u200b';
+  const cases: [string, string][] = [
+    ['Thanks @alex and @larch-org/team', `Thanks @${Z}alex and @${Z}larch-org/team`],
+    ['this fixes #12 and Closes alex/site#3.', `this f${Z}ixes #12 and C${Z}loses alex/site#3.`],
+    ['Resolved: https://github.com/alex/site/issues/4', `R${Z}esolved: https://github.com/alex/site/issues/4`],
+    [quote('@bob fixes #5'), quote(`@${Z}bob f${Z}ixes #5`)],
+    ['```\n- @bob\n```\n@carol', `\`\`\`\n- @${Z}bob\n\`\`\`\n@${Z}carol`], // a list item does not end a fence; neither matters now
+    ['<pre>\n@bob closes #1\n</pre>', `<pre>\n@${Z}bob c${Z}loses #1\n</pre>`],
+    ['&#64;bob &#064;bob &#x40;bob &#X40;bob &commat;bob &#64bob', `@${Z}bob @${Z}bob @${Z}bob @${Z}bob @${Z}bob @${Z}bob`],
+    ['&#640; stays a letter', '&#640; stays a letter'],
+    ['_@bob_ and @&#98;ob', `_@${Z}bob_ and @${Z}&#98;ob`], // markup before the @, and a reference after it that spells a letter
+    ['<b>Fixes</b> #1, _Fixes_ #1 and **closed** #2', `<b>F${Z}ixes</b> #1, _F${Z}ixes_ #1 and **c${Z}losed** #2`],
+    ['The fixture is fine; the fix is in.', `The fixture is fine; the f${Z}ix is in.`],
+    [`Write to ${email('alex')}.`, `Write to ${email('alex')}.`],
+  ];
+  for (const [text, out] of cases) assert.equal(neutralize(text), out, text);
 });
 
-test('a body goes to GitHub with its mentions and closing keywords neutralized', async () => {
+test('a body goes to GitHub with every mention and closing keyword neutralized, its quoted part too', async () => {
   await fx.perform(comment(9, `@bob this fixes #7\n${quote('@carol fixes #7')}`), ctx());
   const posted = fake.state.repos[R]!.comments[0]!.body;
-  assert.ok(posted.startsWith(`@​bob this f​ixes #7\n${quote('@carol fixes #7')}`), posted);
+  assert.ok(posted.startsWith(`@\u200bbob this f\u200bixes #7\n${quote('@\u200bcarol f\u200bixes #7')}`), posted);
 });

@@ -26,8 +26,9 @@ export type EffectResult =
   | { status: 'done'; receipt: number; data: { number?: number; url?: string; sha?: string; nodeId?: string } }
   | { status: 'needs_approval'; rule: string }
   | { status: 'refused'; receipt: number; rule: string; nearest: string }
-  | { status: 'failed'; receipt: number; error: string }
-  | { status: 'held'; reason: 'paused' | 'locked_down' | 'rate_limited' | 'no_merge_after' }; // nothing was sent: try again later
+  | { status: 'failed'; receipt: number; error: string; why?: 'app_not_installed' } // why: a failure the caller may go on after
+  // Try again later. settling: a write got no clear answer and GitHub does not show it yet, or the same action's receipt is still open.
+  | { status: 'held'; reason: 'paused' | 'locked_down' | 'rate_limited' | 'no_merge_after' | 'settling' };
 export interface Effects { perform(effect: Effect, ctx: EffectContext): Promise<EffectResult> }
 
 // The runner-link plan adds model, effort, tools, the inbound bundle and the policy table to StartStep.

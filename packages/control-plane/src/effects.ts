@@ -1,16 +1,16 @@
 // Effects: the one way out to GitHub (docs/design.md, "Autonomy and approvals", "The hash chain" and "Operations"). Each write:
 //   1. asks the guard, and holds while paused or locked down, in a rate-limit window, or in the Charter's no_merge_after window;
-//   2. is copied once to plain data, and judged by the policy on one snapshot of the database, in the transaction that writes its intended
-//      receipt and, when an approval carries it, marks that approval used;
+//   2. is copied once to plain data, with its context, and judged by the policy on one snapshot of the database, in the transaction that
+//      writes its intended receipt and, when an approval carries it, marks that approval used;
 //   3. goes out built from that same copy, with Otto's token (the check-run App's for a check run), its body marked with its receipt;
-//   4. is settled by a done, failed or unknown receipt. With no clear answer (no connection, a 5xx, a crash) GitHub is read back first,
-//      and an effect the task already did, word for word, is answered from its receipt: nothing is done twice.
-// It writes no log: a body may hold text from outside.
+//   4. is settled by a done, failed or unknown receipt. With no clear answer (no connection, a 5xx, a crash) GitHub is read back. What GitHub
+//      does not show yet stays open, and holds the same action, until SETTLE_SINCE_SLACK_MS has passed; only then has it failed.
+// So nothing is done twice. It writes no log: a body may hold text from outside.
 import type { Sha } from '@dulystaff/contract';
 import { canonical, sha256hex } from './canonical.ts';
 import type { Charter, Weekday } from './charter.ts';
 import type { Config } from './config.ts';
-import { GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, SETTLE_SINCE_SLACK_MS } from './constants.ts';
+import { GITHUB_PAGE_SIZE, SETTLE_MAX_PAGES, SETTLE_SINCE_SLACK_MS } from './constants.ts';
 import { tx, type Db } from './db.ts';
 import type { ApprovalRow, Decisions, Shows } from './decisions.ts';
 import { StaleError } from './errors.ts';
@@ -18,7 +18,7 @@ import { AppNotInstalled, GitHubError, GuardRefused, NoToken, TokenRevoked, Wron
 import type { Ledger, ReceiptBody, ReceiptRow } from './ledger.ts';
 import type { Notices } from './notices.ts';
 import { CHANGES_CODE, decide, SHAPE, type PolicyAnswer, type PolicyFacts } from './policy.ts';
-import type { BranchPublisher, Clock, Effect, EffectContext, EffectResult, Effects, Guard, MergeFacts } from './ports.ts';
+import type { BranchPublisher, Clock, Effect, EffectContext, EffectResult, Effects, Guard } from './ports.ts';
 
 export const MARKER = (seq: number): string => `<!-- dulystaff:receipt:${seq} -->`;
 
@@ -29,39 +29,28 @@ export interface EffectsDeps {
   publisher: BranchPublisher; // the runner link's push from a verified bundle: the call a push_branch effect makes
 }
 export interface EffectsModule extends Effects {
-  settleUnfinished(): Promise<{ settled: number; pending: number }>; // pending: left for the next try, after a GitHub error
+  // pending: receipts still open after this call; waiting: those of them GitHub was read for and shows nothing of yet (the same action
+  // holds meanwhile). Call it on start and again on a timer: a receipt that waits fails once SETTLE_SINCE_SLACK_MS has passed.
+  settleUnfinished(): Promise<{ settled: number; pending: number; waiting: number }>;
   publisher: BranchPublisher; // the queue's publisher: each push passes the policy as a push_branch effect, with its receipts
 }
 
 type Data = Extract<EffectResult, { status: 'done' }>['data'];
-type Outcome = { status: 'done'; data: Data } | { status: 'failed' | 'unknown'; error: string; held?: boolean };
+type Outcome = { status: 'done'; data: Data } | { status: 'failed' | 'unknown'; error: string; held?: boolean; why?: 'app_not_installed' } | { status: 'wait' };
+type Seen = Outcome | null; // what a read back found; null: GitHub shows nothing of it
 // The fields of GitHub's answers that settling reads.
-interface Item { body?: unknown; user?: { login?: unknown }; state?: unknown; merged?: unknown; merge_commit_sha?: unknown; head?: { sha?: unknown };
-  commit?: { sha?: unknown }; external_id?: unknown; app?: { id?: unknown } }
+interface Item { body?: unknown; user?: { login?: unknown }; state?: unknown; merged?: unknown; merge_commit_sha?: unknown; merged_by?: { login?: unknown } | null;
+  head?: { sha?: unknown }; commit?: { sha?: unknown }; external_id?: unknown; app?: { id?: unknown }; created_at?: unknown }
 
 // ---- outgoing text
 
-// Outside fenced blocks, a mention and a closing keyword before an issue reference get a zero-width space, so GitHub neither notifies
-// anyone nor closes an issue. Text in a fence is shown as written and does neither (queue.ts quotes model text that way). A line taken
-// for a fence follows CommonMark; one that is not is neutralized like any other, so a doubt costs a zero-width space, never a mention.
-const ZWSP = '​';
-const FENCE_OPEN = /^ {0,3}(?:(`{3,})(?!.*`)|(~{3,}))/;
-const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
-const MENTION = /(?<![\w@])@(?=[A-Za-z0-9])/g; // an @ after a letter or digit is an address, and is left alone
-const CLOSING = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b(?=[^\w\n]*(?:(?:[\w.-]+\/[\w.-]+)?#\d|gh-\d|https?:\/\/))/gi;
-export function neutralize(text: string): string {
-  let open: string | null = null;
-  return text.split('\n').map((line) => {
-    if (open !== null) {
-      const close = FENCE_CLOSE.exec(line)?.[1];
-      if (close !== undefined && close[0] === open[0] && close.length >= open.length) open = null;
-      return line;
-    }
-    const f = FENCE_OPEN.exec(line);
-    if (f) { open = f[1] ?? f[2]!; return line; }
-    return line.replace(MENTION, `@${ZWSP}`).replace(CLOSING, (k) => `${k[0]}${ZWSP}${k.slice(1)}`);
-  }).join('\n');
-}
+// Every line, fenced or not: a zero-width space after each @ that an address does not hold (and in place of the character references that
+// spell one), and inside each closing keyword, wherever it stands. GitHub then neither notifies anyone nor closes an issue. A code sample
+// may show a zero-width space; that is the price.
+const ZWSP = '\u200b';
+const AT = /(?<![A-Za-z0-9])@|&(?:#0*64(?![0-9])|#x0*40(?![0-9a-f])|commat);?/gi;
+const CLOSING = /(?<![A-Za-z0-9])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?![A-Za-z0-9])/gi;
+export const neutralize = (text: string): string => text.replace(AT, `@${ZWSP}`).replace(CLOSING, (k) => `${k[0]}${ZWSP}${k.slice(1)}`);
 
 // ---- the checks around the policy
 
@@ -88,8 +77,13 @@ function stricter(e: Effect, ledgerRepo: string): PolicyAnswer | null {
     return never('Rule: a check run is one of the verdicts the queue posts', 'post the verdict under its own name');
   return null;
 }
+// Effects that add something: done once for a task, word for word, they are answered from their receipt. The rest set a state, which may
+// be set again. An effect with no task is never answered from an old receipt.
+const ADDS = new Set<Effect['kind']>(['open_issue', 'comment', 'open_pr', 'revert']);
+// Effects whose approval covers the commits the task had when it was given: the task's head is part of their action.
+const AT_HEAD = new Set<Effect['kind']>(['push_branch', 'open_pr', 'update_pr']);
 
-// The Charter's no_merge_after: on that weekday, from that time on, in the Charter's time zone. An error holds.
+// The Charter's no_merge_after: on that weekday, from that minute on, in the Charter's time zone. An error holds.
 function noMergeNow(c: Charter, now: number): boolean {
   try {
     const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: c.rules.timezone, weekday: 'long', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
@@ -107,44 +101,45 @@ const pick = (d: unknown): Data => {
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 // Errors that come before anything is sent, or GitHub's own refusal: the write did not happen.
 const notSent = (e: unknown) => e instanceof TokenRevoked || e instanceof NoToken || e instanceof WrongCredential || (e instanceof GitHubError && e.status > 0 && e.status < 500);
-// A read that may work later: settling stops there and reports what is pending. Any other error settles unknown, so it cannot block for good.
+// A read that may work later: the receipt stays open. Any other read error settles unknown, so it cannot block for good.
 const transient = (e: unknown) => e instanceof GuardRefused || e instanceof TokenRevoked
   || (e instanceof GitHubError && (e.status === 0 || e.status === 429 || e.status >= 500 || (e.status === 403 && /rate limit/i.test(e.message))));
 const FINAL = new Set(['done', 'stopped', 'failed']);
 const REVERT = 'mutation Revert($id: ID!, $title: String!, $body: String!) { revertPullRequest(input: { pullRequestId: $id, title: $title, body: $body }) { revertPullRequest { id number url } } }';
+const settling = (): EffectResult => ({ status: 'held', reason: 'settling' });
 
-interface TaskRow { repo: string; issue: number | null; pr: number | null; head: Sha | null; branch: string | null; state: string }
+interface TaskRow { repo: string; issue: number | null; pr: number | null; head: Sha | null; branch: string | null; state: string; type: string; reverts_merge: number | null }
 type Approval = ApprovalRow & { card: string };
 
 export function createEffects(deps: EffectsDeps): EffectsModule {
   const { db, gh, ledger, decisions, guard, notices, clock, config } = deps;
   const otto = config.github.account.toLowerCase();
-  const taskQ = db.prepare('SELECT repo, issue, pr, head, branch, state FROM tasks WHERE id = ?');
+  const taskQ = db.prepare('SELECT repo, issue, pr, head, branch, state, type, reverts_merge FROM tasks WHERE id = ?');
   const repoQ = db.prepare('SELECT merge_mode, asking_after_revert, merges_total FROM repos WHERE lower(full_name) = lower(?)');
   const ownMergeQ = db.prepare('SELECT repo, pr FROM merges WHERE repo = ? AND pr = ? AND reverted_by IS NULL LIMIT 1');
   const approvalQ = db.prepare('SELECT a.*, d.kind AS card FROM approvals a JOIN decisions d ON d.id = a.decision WHERE a.id = ?');
-  const doneQ = db.prepare(`SELECT i.seq, d.body FROM receipts i JOIN receipts d ON d.settles = i.seq AND d.status = 'done'
-    WHERE i.task = ? AND i.kind = 'effect' AND i.status = 'intended' AND json_extract(i.body, '$.data.hash') = ? ORDER BY i.seq DESC LIMIT 1`);
+  const sameAction = "i.kind = 'effect' AND i.status = 'intended' AND i.task IS ? AND json_extract(i.body, '$.data.hash') = ?";
+  const openQ = db.prepare(`SELECT 1 FROM receipts i WHERE ${sameAction} AND NOT EXISTS (SELECT 1 FROM receipts s WHERE s.settles = i.seq) LIMIT 1`);
+  const doneQ = db.prepare(`SELECT i.seq, d.body FROM receipts i JOIN receipts d ON d.settles = i.seq AND d.status = 'done' WHERE ${sameAction} ORDER BY i.seq DESC LIMIT 1`);
   const settledQ = db.prepare('SELECT 1 FROM receipts WHERE settles = ?');
 
   const held = (): EffectResult => ({ status: 'held', reason: guard.allows('github_read') ? 'paused' : 'locked_down' });
   const card = (e: Effect) => (e.kind === 'merge' ? 'merge_approval' : 'unknown_action'); // both Face ID; never a tap's plan_ok or question
 
   // Every fact from one snapshot: the caller runs this inside the transaction that also writes the receipt. A fact that is missing asks
-  // or denies. The gate's merge evidence is cloned, and the repo's own row wins where it is stricter (the policy already takes the stricter
-  // of the gate's merge mode and repoMode).
-  function factsFor(e: Effect, ctx: EffectContext, charter: Charter | null): PolicyFacts {
-    const t = ctx.taskId === null ? undefined : taskQ.get(ctx.taskId) as unknown as TaskRow | undefined;
+  // or denies. The repo's own row wins where it is stricter (the policy already takes the stricter of the gate's merge mode and repoMode),
+  // and a clean revert counts only for a revert task that names the merge it reverts.
+  function factsFor(e: Effect, ctx: EffectContext, charter: Charter | null, t: TaskRow | undefined): PolicyFacts {
     const r = repoQ.get(e.repo) as { merge_mode: string; asking_after_revert: number; merges_total: number } | undefined;
     const repoMode = r?.merge_mode === 'do' ? 'do' : 'ask';
     const own = e.kind === 'revert' ? ownMergeQ.get(e.repo, e.pr) as { repo: string; pr: number } | undefined : undefined;
-    let m: MergeFacts | undefined;
-    try { m = e.kind === 'merge' && ctx.merge !== undefined ? structuredClone(ctx.merge) : undefined; } catch { m = undefined; }
+    const m = e.kind === 'merge' ? ctx.merge : undefined;
     return {
       charter: charter as Charter, repoMode, ledgerRepo: config.ledgerRepo.fullName, // no Charter: the policy answers never
       task: t ? { repo: t.repo, issue: t.issue, pr: t.pr, head: t.head, branch: t.branch } : null,
       ...(own ? { ownMerge: { repo: own.repo, pr: own.pr } } : {}),
-      ...(m ? { merge: { ...m, firstMerge: m.firstMerge !== false || !r || r.merges_total === 0, askingAfterRevert: m.askingAfterRevert !== false || !r || r.asking_after_revert !== 0 } } : {}),
+      ...(m ? { merge: { ...m, cleanRevert: m.cleanRevert === true && t?.type === 'revert' && t.reverts_merge !== null,
+        firstMerge: m.firstMerge !== false || !r || r.merges_total === 0, askingAfterRevert: m.askingAfterRevert !== false || !r || r.asking_after_revert !== 0 } } : {}),
     };
   }
 
@@ -160,9 +155,10 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
       body: bodyOf(e, ctx, c, { whoDecided: a.rule, decidedBy: 'rule' }, { ...(e ? { effect: target(e) } : {}), rule: a.rule, nearest }) });
     return { status: 'refused', receipt: seq, rule: a.rule, nearest };
   }
-  // An ask opens (or finds) one Face ID card bound to the exact action and, for a merge, its head.
-  function needs(e: Effect, ctx: EffectContext, a: PolicyAnswer): EffectResult {
-    if (a.level === 'ask') decisions.open({ kind: card(e), taskId: ctx.taskId, head: e.kind === 'merge' ? e.sha : null, action: e,
+  // An ask opens (or finds) one Face ID card bound to the exact action and its head, unless its task has ended or the approval given was
+  // used already (its own action is under way or done, and a failure brings its card back).
+  function needs(e: Effect, action: unknown, head: Sha | null, ctx: EffectContext, t: TaskRow | undefined, a: PolicyAnswer, open = true): EffectResult {
+    if (open && a.level === 'ask' && !(t && FINAL.has(t.state))) decisions.open({ kind: card(e), taskId: ctx.taskId, head, action,
       shows: { title: ctx.what, why: a.rule, options: [], evidence: [], risk: [], cost: null, undo: ctx.undo, links: [], githubReviewNeeded: false,
         repo: e.repo, pr: 'pr' in e ? e.pr : null, passkeyChange: null } });
     return { status: 'needs_approval', rule: a.rule };
@@ -171,12 +167,16 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
   // Inside one transaction: the facts, the policy, the approval and the intended receipt. Returns a result, or the receipt to go on with.
   function judge(e: Effect | null, ctx: EffectContext, c: Charter | null): EffectResult | { go: number; e: Effect } {
     if (e === null) return refuse(null, ctx, c, PLAIN);
-    const facts = factsFor(e, ctx, c);
+    const t = ctx.taskId === null ? undefined : taskQ.get(ctx.taskId) as unknown as TaskRow | undefined;
+    const facts = factsFor(e, ctx, c, t);
     const policy = decide(e, facts);
     const a = policy.level === 'never' ? policy : stricter(e, config.ledgerRepo.fullName) ?? policy;
     if (a.level === 'never') return refuse(e, ctx, c, a);
-    const hash = sha256hex(canonical(e));
-    if (ctx.taskId !== null && e.kind !== 'push_branch') { // a push of the same branch later carries new commits
+    const head = AT_HEAD.has(e.kind) ? t?.head ?? null : e.kind === 'merge' ? e.sha : null; // the head the card shows and its approval binds
+    const action = AT_HEAD.has(e.kind) ? { ...e, head } : e;
+    const hash = sha256hex(canonical(action));
+    if (openQ.get(ctx.taskId, hash)) return settling(); // the same action is on its way, or GitHub does not show it yet
+    if (ctx.taskId !== null && ADDS.has(e.kind)) {
       const prior = doneQ.get(ctx.taskId, hash);
       if (prior) return { status: 'done', receipt: Number(prior['seq']), data: (JSON.parse(String(prior['body'])) as { data?: { result?: Data } }).data?.result ?? {} };
     }
@@ -184,9 +184,10 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
     let approval: Approval | undefined;
     if (ctx.approvalId !== undefined) {
       approval = approvalQ.get(ctx.approvalId) as unknown as Approval | undefined;
-      if (approval?.card !== card(e) || approval.method !== 'face_id' || approval.action_hash !== hash || (e.kind === 'merge' && approval.head !== e.sha)) return needs(e, ctx, a);
-      try { decisions.markUsed(approval.id); } catch (err) { if (err instanceof StaleError) return needs(e, ctx, a); throw err; } // used, or its card changed
-    } else if (a.level === 'ask') return needs(e, ctx, a);
+      if (approval?.used_at) return needs(e, action, head, ctx, t, a, false);
+      if (approval?.card !== card(e) || approval.method !== 'face_id' || approval.action_hash !== hash || approval.head !== head) return needs(e, action, head, ctx, t, a);
+      try { decisions.markUsed(approval.id); } catch (err) { if (err instanceof StaleError) return needs(e, action, head, ctx, t, a); throw err; } // its card changed
+    } else if (a.level === 'ask') return needs(e, action, head, ctx, t, a);
     const seq = ledger.append({ task: ctx.taskId, kind: 'effect', status: 'intended', settles: null, body: bodyOf(e, ctx, c,
       approval ? { whoDecided: `${config.ownerName}, with Face ID`, decidedBy: 'owner' } : { whoDecided: a.rule, decidedBy: 'rule' },
       { hash, effect: target(e), approval: approval?.id ?? null, decision: approval?.decision ?? null }) });
@@ -195,25 +196,27 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
 
   const get = async <T>(path: string, repo: string): Promise<T> => (await gh.request<T>('GET', path, { repo })).data;
 
-  // The GitHub call, from the plain copy only. A body ends with its receipt's marker; a check run carries its receipt as external_id.
+  // The GitHub call, from the plain copy only. Every text is neutralized; a body ends with its receipt's marker; a check run carries its
+  // receipt as external_id; a merge writes its own commit title and message, so no PR title or commit text reaches main.
   async function call(e: Effect, seq: number, ctx: EffectContext): Promise<Data> {
     const r = e.repo;
     const text = (s: string) => `${neutralize(s)}\n\n${MARKER(seq)}`;
     const send = async (method: string, path: string, body: unknown, as: 'otto' | 'app' = 'otto') => pick((await gh.request(method, path, { repo: r, body, as })).data);
     switch (e.kind) {
-      case 'open_issue': return send('POST', `/repos/${r}/issues`, { title: e.title, body: text(e.body) });
+      case 'open_issue': return send('POST', `/repos/${r}/issues`, { title: neutralize(e.title), body: text(e.body) });
       case 'comment': return send('POST', `/repos/${r}/issues/${e.issue}/comments`, { body: text(e.body) });
       case 'close_issue': return send('PATCH', `/repos/${r}/issues/${e.issue}`, { state: 'closed' });
-      case 'open_pr': return send('POST', `/repos/${r}/pulls`, { title: e.title, head: e.branch, base: e.base, body: text(e.body) });
+      case 'open_pr': return send('POST', `/repos/${r}/pulls`, { title: neutralize(e.title), head: e.branch, base: e.base, body: text(e.body) });
       case 'update_pr': return send('PATCH', `/repos/${r}/pulls/${e.pr}`, { body: text(e.body) });
       case 'check_run': return send('POST', `/repos/${r}/check-runs`, { name: e.name, head_sha: e.head, status: 'completed', conclusion: e.conclusion,
         external_id: String(seq), output: { title: e.name, summary: e.summary } }, 'app'); // the one use of the App's token
       case 'update_branch': return send('PUT', `/repos/${r}/pulls/${e.pr}/update-branch`, { expected_head_sha: e.expectedHead });
-      case 'merge': return send('PUT', `/repos/${r}/pulls/${e.pr}/merge`, { sha: e.sha, merge_method: 'squash' });
+      case 'merge': return send('PUT', `/repos/${r}/pulls/${e.pr}/merge`, { sha: e.sha, merge_method: 'squash',
+        commit_title: neutralize(`Merge PR #${e.pr}`), commit_message: neutralize(`Merged by the control plane on passing evidence. Receipt ${seq}.`) });
       case 'revert': {
         const pr = await get<{ node_id: string }>(`/repos/${r}/pulls/${e.pr}`, r);
         const out = await gh.graphql<{ revertPullRequest?: { revertPullRequest?: { id: string; number: number; url: string } | null } | null }>(REVERT,
-          { id: pr.node_id, title: `Revert PR #${e.pr}`, body: text(ctx.what) }, r);
+          { id: pr.node_id, title: neutralize(`Revert PR #${e.pr}`), body: text(ctx.what) }, r);
         const made = out?.revertPullRequest?.revertPullRequest;
         return pick(made && { number: made.number, html_url: made.url, node_id: made.id });
       }
@@ -221,66 +224,73 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
     }
   }
 
-  // Each page of a list until a match, at most GITHUB_MAX_PAGES.
-  async function find(path: string, repo: string, match: (x: Item) => boolean, items: (d: unknown) => unknown = (d) => d): Promise<Item | undefined> {
+  // The pages of a list until a match. Null: none, or `stop` saw an item past the window (lists read newest first). 'cut': more than
+  // SETTLE_MAX_PAGES pages, so it cannot tell.
+  async function find(path: string, repo: string, match: (x: Item) => boolean, o: { items?: (d: unknown) => unknown; stop?: (x: Item) => boolean } = {}): Promise<Item | null | 'cut'> {
     let next: string | null = `${path}&per_page=${GITHUB_PAGE_SIZE}`;
-    for (let n = 0; next !== null && n < GITHUB_MAX_PAGES; n++) {
+    for (let n = 0; next !== null; n++) {
+      if (n === SETTLE_MAX_PAGES) return 'cut';
       const r: { data: unknown; next: string | null } = await gh.request('GET', next, { repo });
-      const list = items(r.data);
-      const hit = Array.isArray(list) ? (list as Item[]).find(match) : undefined;
+      const list = o.items ? o.items(r.data) : r.data;
+      const page = Array.isArray(list) ? (list as Item[]) : [];
+      const hit = page.find(match);
       if (hit) return hit;
+      if (o.stop && page.some(o.stop)) return null;
       next = r.next;
     }
-    return undefined;
+    return null;
   }
 
-  // What GitHub shows of an intended receipt's effect. Throws when GitHub cannot be read.
-  async function lookup(row: ReceiptRow): Promise<Outcome> {
+  // What GitHub shows of an intended receipt's effect: done, unknown, or null for nothing. Throws when GitHub cannot be read.
+  async function lookup(row: ReceiptRow): Promise<Seen> {
     const b = JSON.parse(row.body) as ReceiptBody & { data: { effect: Effect } };
-    const e = b.data.effect; const r = e.repo; const mark = MARKER(row.seq);
-    const since = encodeURIComponent(new Date(Date.parse(row.at) - SETTLE_SINCE_SLACK_MS).toISOString());
-    const ours = (x: Item) => typeof x.body === 'string' && x.body.includes(mark) && String(x.user?.login).toLowerCase() === otto; // a marker someone else posted does not count
-    const gone: Outcome = { status: 'failed', error: 'GitHub shows it did not happen' };
-    const found = (x: Item | undefined): Outcome => (x === undefined ? gone : { status: 'done', data: pick(x) });
+    const e = b.data.effect; const r = e.repo; const tail = `\n\n${MARKER(row.seq)}`;
+    const sinceMs = Date.parse(row.at) - SETTLE_SINCE_SLACK_MS; const since = encodeURIComponent(new Date(sinceMs).toISOString());
+    const marked = (body: unknown) => typeof body === 'string' && body.replace(/\r\n/g, '\n').trimEnd().endsWith(tail); // text() puts the marker last
+    const ours = (x: Item) => marked(x.body) && String(x.user?.login).toLowerCase() === otto; // a marker someone else posted does not count
+    const found = (x: Item | null | 'cut'): Seen => (x === 'cut' ? { status: 'unknown', error: `more than ${SETTLE_MAX_PAGES} pages to read` } : x === null ? null : { status: 'done', data: pick(x) });
     switch (e.kind) {
       case 'open_issue': return found(await find(`/repos/${r}/issues?state=all&creator=${encodeURIComponent(otto)}&since=${since}`, r, ours));
       case 'comment': return found(await find(`/repos/${r}/issues/${e.issue}/comments?since=${since}`, r, ours));
       case 'open_pr': return found(await find(`/repos/${r}/pulls?state=all&head=${encodeURIComponent(`${r.split('/')[0]}:${e.branch}`)}`, r, ours));
-      case 'revert': return found(await find(`/repos/${r}/pulls?state=all&sort=created&direction=desc`, r, ours));
+      case 'revert': return found(await find(`/repos/${r}/pulls?state=all&sort=created&direction=desc`, r, ours, { stop: (x) => Date.parse(String(x.created_at)) < sinceMs }));
       case 'check_run': return found(await find(`/repos/${r}/commits/${e.head}/check-runs?check_name=${encodeURIComponent(e.name)}&filter=all`, r, // read with Otto's token
-        (x) => x.external_id === String(row.seq) && x.app?.id === config.github.app.appId, (d) => (d as { check_runs?: unknown } | null)?.check_runs));
-      case 'update_pr': { const p = await get<Item>(`/repos/${r}/pulls/${e.pr}`, r); return typeof p.body === 'string' && p.body.includes(mark) ? found(p) : gone; }
-      case 'close_issue': { const i = await get<Item>(`/repos/${r}/issues/${e.issue}`, r); return i.state === 'closed' ? found(i) : gone; }
+        (x) => x.external_id === String(row.seq) && x.app?.id === config.github.app.appId, { items: (d) => (d as { check_runs?: unknown } | null)?.check_runs }));
+      case 'update_pr': { const p = await get<Item>(`/repos/${r}/pulls/${e.pr}`, r); return marked(p.body) ? found(p) : null; }
+      case 'close_issue': { const i = await get<Item>(`/repos/${r}/issues/${e.issue}`, r); return i.state === 'closed' ? found(i) : null; }
       case 'merge': {
         const p = await get<Item>(`/repos/${r}/pulls/${e.pr}`, r);
-        return p.merged === true && typeof p.merge_commit_sha === 'string' ? { status: 'done', data: { sha: p.merge_commit_sha } } : gone;
+        if (p.merged !== true) return null;
+        return typeof p.merge_commit_sha === 'string' && p.head?.sha === e.sha && String(p.merged_by?.login).toLowerCase() === otto
+          ? { status: 'done', data: { sha: p.merge_commit_sha } } : { status: 'unknown', error: 'the PR was merged, but not at this head or not by Otto' };
       }
-      case 'update_branch': {
-        const p = await get<Item>(`/repos/${r}/pulls/${e.pr}`, r);
-        return p.head?.sha !== e.expectedHead ? { status: 'done', data: {} } : { status: 'unknown', error: 'the PR\'s head has not moved from the expected head' };
-      }
+      case 'update_branch': { const p = await get<Item>(`/repos/${r}/pulls/${e.pr}`, r); return p.head?.sha !== e.expectedHead ? { status: 'done', data: {} } : null; }
       case 'push_branch': {
         const br = await get<Item>(`/repos/${r}/branches/${e.ref.slice('refs/heads/'.length)}`, r);
-        return b.head !== null && br.commit?.sha === b.head ? { status: 'done', data: { sha: b.head } } : { status: 'unknown', error: 'the branch is not at the task\'s head' };
+        return b.head !== null && br.commit?.sha === b.head ? { status: 'done', data: { sha: b.head } } : null;
       }
     }
   }
+  // Nothing on GitHub: it waits until SETTLE_SINCE_SLACK_MS has passed since its receipt, and then it did not happen.
+  const conclude = (row: ReceiptRow, seen: Seen): Outcome => seen
+    ?? (clock.now() - Date.parse(row.at) >= SETTLE_SINCE_SLACK_MS ? { status: 'failed', error: 'GitHub shows it did not happen' } : { status: 'wait' });
 
-  // After the call. Nothing was sent, or GitHub refused: failed. No clear answer: read GitHub back; if that fails too, unknown.
-  async function attempt(e: Effect, seq: number, ctx: EffectContext): Promise<Outcome> {
-    try { return { status: 'done', data: await call(e, seq, ctx) }; } catch (err) {
+  // After the call. Nothing was sent, or GitHub refused: failed. No clear answer: read GitHub back.
+  async function attempt(e: Effect, row: ReceiptRow, ctx: EffectContext): Promise<Outcome> {
+    try { return { status: 'done', data: await call(e, row.seq, ctx) }; } catch (err) {
       if (err instanceof AppNotInstalled) { // the gate reads the steps, not these check runs, so it is not stopped by this
         notices.raise('app_not_installed', err.repo.toLowerCase(), `The check-run App is not installed on ${err.repo}, so Otto's verdicts are not shown there as check runs. Install the App on the repo to see them.`);
-        return { status: 'failed', error: err.message };
+        return { status: 'failed', error: err.message, why: 'app_not_installed' };
       }
       if (err instanceof GuardRefused) return { status: 'failed', error: err.message, held: true }; // paused or locked down on the way
       if (notSent(err)) return { status: 'failed', error: messageOf(err) };
-      try { return await lookup(ledger.get(seq)!); } catch { return { status: 'unknown', error: messageOf(err) }; }
+      try { return conclude(row, await lookup(row)); } catch (read) { return transient(read) ? { status: 'wait' } : { status: 'unknown', error: messageOf(read) }; }
     }
   }
 
   // The receipt that settles an intended one, once. An effect its approval was used for and that did not happen brings the card back.
   function finish(seq: number, out: Outcome): EffectResult {
+    if (out.status === 'wait') return settling();
     tx(db, () => {
       if (settledQ.get(seq)) return;
       const row = ledger.get(seq)!;
@@ -290,7 +300,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
       if (out.status === 'failed' && typeof b.data['decision'] === 'number') cardBack(b.data['decision'], row.task);
     });
     if (out.status === 'done') return { status: 'done', receipt: seq, data: out.data };
-    return out.held ? held() : { status: 'failed', receipt: seq, error: out.error };
+    return out.held ? held() : { status: 'failed', receipt: seq, error: out.error, ...(out.why ? { why: out.why } : {}) };
   }
   function cardBack(id: number, taskId: number | null): void {
     const d = decisions.get(id);
@@ -300,30 +310,32 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
   }
 
   // Everything up to the call runs without an await, so a caller that has just asked the guard cannot be overtaken by a Pause.
-  async function perform(effect: Effect, ctx: EffectContext): Promise<EffectResult> {
+  async function perform(effect: Effect, context: EffectContext): Promise<EffectResult> {
     if (!guard.allows('github_write')) return held();
+    const ctx = structuredClone(context); // the context is read from one plain copy too; a proxy or a function throws
     const e = plainCopy(effect);
     if (e?.kind !== 'push_branch' && !gh.pollAllowed()) return { status: 'held', reason: 'rate_limited' }; // a git push is not an API call
     const c = deps.charter();
     const step = tx(db, () => judge(e, ctx, c));
     if (!('go' in step)) return step;
     sending.add(step.go);
-    try { return finish(step.go, await attempt(step.e, step.go, ctx)); } finally { sending.delete(step.go); }
+    try { return finish(step.go, await attempt(step.e, ledger.get(step.go)!, ctx)); } finally { sending.delete(step.go); }
   }
 
   const sending = new Set<number>(); // intended receipts this process is still sending: their own perform settles them
-  async function settleUnfinished(): Promise<{ settled: number; pending: number }> {
+  async function settleUnfinished(): Promise<{ settled: number; pending: number; waiting: number }> {
     const rows = ledger.unsettled().filter((r) => !sending.has(r.seq));
-    let settled = 0;
+    let settled = 0, waiting = 0;
     for (const row of rows) {
       let out: Outcome;
-      try { out = await lookup(row); } catch (err) {
-        if (transient(err)) return { settled, pending: rows.length - settled };
+      try { out = conclude(row, await lookup(row)); } catch (err) {
+        if (transient(err)) break; // the rest wait for the next call
         out = { status: 'unknown', error: messageOf(err) };
       }
+      if (out.status === 'wait') { waiting++; continue; }
       finish(row.seq, out); settled++;
     }
-    return { settled, pending: 0 };
+    return { settled, pending: rows.length - settled, waiting };
   }
 
   const publisher: BranchPublisher = {

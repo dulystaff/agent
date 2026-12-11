@@ -866,6 +866,16 @@ test('a check run that fails fails the task with a fixed reason, and cleans up',
   assert.deepEqual(runner.cleaned, [t.id]);
 });
 
+test('a check run that failed because the App is not installed on the repo does not fail the task: the gate reads the steps', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  effects.reply = (e) => (e.kind === 'check_run' ? { status: 'failed', receipt: 9, error: 'no App here', why: 'app_not_installed' } : null);
+  await passReviews(t, H1);
+  assert.deepEqual([q.summary(t.id).state, taskRow(t.id).stop_reason], ['merging', null]);
+  assert.equal(effects.calls.filter((c) => c.kind === 'check_run').length, 3, 'each verdict was tried once');
+  await q.tick();
+  assert.equal(effects.calls.filter((c) => c.kind === 'check_run').length, 3, 'and not again');
+});
+
 // ---- model text on GitHub (I4)
 
 test('model text reaches GitHub only inside a fence, and the issue title is cut', async () => {
