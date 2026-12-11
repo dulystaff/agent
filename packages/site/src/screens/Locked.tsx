@@ -13,6 +13,7 @@ import { Today } from './Today';
 export function Locked() {
   const { api, today, reloadToday } = useApp();
   const name = agentName(today);
+  const first = agentName(today, 'start'); // where the name starts a sentence
   const label = passkeyLabel(navigator.userAgent, navigator.maxTouchPoints);
   const titleId = useId();
   const [busy, setBusy] = useState(false); // the release card is being opened
@@ -41,8 +42,8 @@ export function Locked() {
         <div className="mark"><Mark /></div>
         <h1 id={titleId}>Locked down.</h1>
         <Slip tone="heavy" stub={<b>Locked down</b>}>
-          <h2>{`${name} runs nothing.`}</h2>
-          <p>{`Every session stopped. ${name} does not poll GitHub and uses no token except the key for the ledger copy.`}</p>
+          <h2>{`${first} runs nothing.`}</h2>
+          <p>{`Every session stopped. ${first} does not poll GitHub and uses no token except the key for the ledger copy.`}</p>
           <div className="acts">
             <span className="flag">Sign here</span>
             {/* aria-disabled, not disabled: a disabled button drops keyboard focus, so the sheet could not give it back */}

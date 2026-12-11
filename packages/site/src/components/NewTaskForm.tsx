@@ -10,6 +10,7 @@ import { failed } from './Sheet';
 export function NewTaskForm() {
   const { api, today, reloadToday } = useApp();
   const name = agentName(today);
+  const first = agentName(today, 'start'); // where the name starts a sentence
   const paused = today?.state.paused;
   const week = today?.state.planWeek;
   const [repos, setRepos] = useState<RepoView[]>();
@@ -35,7 +36,7 @@ export function NewTaskForm() {
       ? <p className="note" role="alert">Could not load the repos. <button type="button" className="btn" onClick={load}>Try again</button></p>
       : <p className="fine" role="status">Loading repos.</p>;
   }
-  if (repos.length === 0) return <p className="calm">{`${name}'s GitHub account cannot write to any repo yet.`}</p>;
+  if (repos.length === 0) return <p className="calm">{`${first}'s GitHub account cannot write to any repo yet.`}</p>;
 
   const chosen = repo || repos[0]!.fullName;
   const isPublic = repos.find((r) => r.fullName === chosen)?.private === false;
@@ -61,7 +62,7 @@ export function NewTaskForm() {
       // A refusal means nothing started. With no answer, or a server error, it may have: the retry says so, and is safe.
       const refused = err instanceof ApiError && ['refused', 'signed-out', 'access'].includes(err.kind);
       if (refused) void reloadToday(); // a 423 or a 401 changes what the whole site shows
-      setProblem(refused ? failed(err, 'The task was not started.') : `${name} did not answer. Try again; the task will not start twice.`);
+      setProblem(refused ? failed(err, 'The task was not started.') : `${first} did not answer. Try again; the task will not start twice.`);
     }
     setBusy(false);
   }

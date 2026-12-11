@@ -604,7 +604,8 @@ describe('Lock down', () => {
   });
   it('names no agent before Today has loaded', () => {
     renderWithApp(<LockSheet onClose={vi.fn()} />, { api: fakeApi({ today: () => new Promise(() => {}) }) });
-    expect(screen.getByText('Locking is one tap. Release needs Face ID, and leaves the agent paused.')).toBeTruthy();
+    expect(screen.getByText('Locking is one tap. Release needs Face ID, and leaves the agent paused.')).toBeTruthy(); // mid-sentence: lowercase
+    expect(screen.getByText(/^Every session stops\. The agent stops polling GitHub and uses no token/)).toBeTruthy(); // a sentence start: capital
     expect(screen.queryByText(/Otto/)).toBeNull();
   });
   it('uses the agent name from Today', async () => {

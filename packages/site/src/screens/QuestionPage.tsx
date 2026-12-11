@@ -17,6 +17,7 @@ import { useApp } from '../store';
 function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDecided(line: string): void }) {
   const { api, today, reloadToday } = useApp();
   const name = agentName(today);
+  const first = agentName(today, 'start'); // where the name starts a sentence or a line
   const [pick, setPick] = useState<string>();
   const [note, setNote] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -62,7 +63,7 @@ function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDe
     <Slip tone="wait" stub={<><b>{ref(d)}</b><span>{`asked ${clock(d.openedAt)}`}</span></>}>
       <h1>{d.title}</h1>
       <div className="msg">
-        <span className="who">{`${name}, ${clock(d.openedAt)}`}</span>
+        <span className="who">{`${first}, ${clock(d.openedAt)}`}</span>
         {d.why && <p>{d.why}</p>}
         {sources.length > 0 && (
           <p className="fine">
@@ -76,7 +77,7 @@ function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDe
       {readOnly ? (
         <>
           {d.options.length > 0 && <dl className="opts">{d.options.map((o) => <div key={o.id}><dt>{o.id}</dt><dd>{o.label}</dd></div>)}</dl>}
-          {locked && <p className="fine">{readOnlyNote(name)}</p>}
+          {locked && <p className="fine">{readOnlyNote(first)}</p>}
         </>
       ) : (
         <>

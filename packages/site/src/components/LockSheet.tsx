@@ -8,6 +8,7 @@ import { failed, Sheet } from './Sheet';
 export function LockSheet({ onClose }: { onClose(): void }) {
   const { api, today, reloadToday } = useApp();
   const name = agentName(today);
+  const first = agentName(today, 'start'); // where the name starts a sentence
   const titleId = useId();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string>();
@@ -42,7 +43,7 @@ export function LockSheet({ onClose }: { onClose(): void }) {
       }
     >
       <h2 id={titleId}>Lock down now?</h2>
-      <p>Every session stops. {name} stops polling GitHub and uses no token except the key for the ledger copy. Every browser signed in to this site is signed out, this one too.</p>
+      <p>Every session stops. {first} stops polling GitHub and uses no token except the key for the ledger copy. Every browser signed in to this site is signed out, this one too.</p>
       <p>Locking is one tap. Release needs Face ID, and leaves {name} paused.</p>
     </Sheet>
   );
