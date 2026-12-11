@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
-  EVENT_NAMES, OWN_SESSION_GONE_MS, OWN_SESSION_QUIET_MS, REDACTED, REPORTED_BATCH_MAX, REPORTED_BODY_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_COUNT_MAX,
+  EVENT_NAMES, GITHUB_APP_SETUP_MS, OWN_SESSION_GONE_MS, OWN_SESSION_QUIET_MS, REDACTED, REPORTED_BATCH_MAX, REPORTED_BODY_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_COUNT_MAX,
   REPORTED_DEVICE_MAX, REPORTED_DEVICE_PATTERN, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_FOLDER_PATTERN, REPORTED_ID_PATTERN,
   REPORTED_KINDS, REPORTED_PATH, REPORTED_REPO_PATTERN, REPORTED_SESSION_PATTERN, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, REPORTED_TIME_PATTERN, ROUTES,
   SITE_CSP, STATUS, isReportedCount, isReportedTime, paths, redact,
@@ -143,6 +143,7 @@ test('statuses and paths the site acts on', () => {
   assert.equal(paths.task(3), '/tasks/3');
   assert.equal(paths.setup, '/setup');
   assert.equal(paths.githubApp, '/setup/github-app');
+  assert.equal(GITHUB_APP_SETUP_MS, 15 * 60_000, 'how long the App setup waits for GitHub: the page says it, the control plane holds to it');
 });
 // The one exception to 'self' and 'none': the GitHub App's setup form posts its manifest to github.com (own-sessions plan, Task 15).
 // A form post loads nothing into the site, so the site still loads nothing from another origin.

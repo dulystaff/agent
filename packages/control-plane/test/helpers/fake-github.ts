@@ -17,7 +17,8 @@
 //   once it is uninstalled (uninstallApp); the JWT and every installation token do once the App is deleted (deleteApp).
 //   GET /app names the App's owner, `fake.state.app.owner` ('alex' unless a test changes it), with that account's ID.
 //   POST /app-manifests/{code}/conversions takes no credential, as GitHub's does: a code from fake.manifestCode() answers once with the
-//   fake's own App (its ID, slug and key), and any other code, or one used before, gets 404.
+//   fake's own App (its ID, slug, key and owner, and the permissions and events the site's manifest asks for), and any other code, or one
+//   used before, gets 404.
 // What it sends: ETag (a matching If-None-Match gets 304), x-ratelimit-* (they never count down: set them with setRateLimit),
 //   and github-authentication-token-expiration for Otto's token once setTokenEnd has been called. Paged routes (per_page, page) send a
 //   Link header with rel="next", "last", "prev" and "first" when there is more than one page; a client must follow rel="next".
@@ -312,7 +313,8 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     m.used = true;
     const [webhookSecret, clientSecret] = m.secrets;
     return { status: 201, body: { id: appId, slug: appSlug, node_id: `A_${appId}`, name: appSlug, owner: { login: state.app.owner, id: accountId(state.app.owner), type: 'User' },
-      html_url: `https://github.com/apps/${appSlug}`, client_id: `Iv1.${appId}`, client_secret: clientSecret, webhook_secret: webhookSecret, pem: appKey().privatePem } };
+      html_url: `https://github.com/apps/${appSlug}`, client_id: `Iv1.${appId}`, client_secret: clientSecret, webhook_secret: webhookSecret, pem: appKey().privatePem,
+      permissions: { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }, events: [] } }; // the manifest's, as asked
   });
   add('GET', '/installation/repositories', 'installation', (req) => {
     const list = Object.values(state.repos).filter((r) => r.installation === req.installation);

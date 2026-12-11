@@ -16,11 +16,13 @@ export type ApiErrorKind = 'signed-out' | 'access' | 'stale' | 'down' | 'refused
 export class ApiError extends Error {
   kind: ApiErrorKind;
   status: number; // 0 when there was no HTTP answer
-  constructor(kind: ApiErrorKind, status: number) {
+  text?: string; // a 409's own words from the control plane: fixed text, for a page that shows them as they are
+  constructor(kind: ApiErrorKind, status: number, text?: string) {
     super(`${kind} (${status})`);
     this.name = 'ApiError';
     this.kind = kind;
     this.status = status;
+    this.text = text;
   }
 }
 
@@ -82,8 +84,8 @@ export function httpApi(fetchImpl: typeof fetch = fetch): Api {
     if (res.type === 'opaqueredirect') throw new ApiError('access', res.status);
     if (!res.ok) {
       // Only a 409 needs its error code: 'refused' and 'stale' share the status. A body that cannot be read counts as stale.
-      const code = res.status === 409 ? await res.json().then((b: { error?: unknown } | null) => b?.error, () => undefined) : undefined;
-      throw new ApiError(kindOf(res.status, code), res.status);
+      const body = res.status === 409 ? await res.json().then((b: { error?: unknown; message?: unknown } | null) => b, () => null) : null;
+      throw new ApiError(kindOf(res.status, body?.error), res.status, typeof body?.message === 'string' ? body.message : undefined);
     }
     if (res.status === 204) return undefined as T;
     try {

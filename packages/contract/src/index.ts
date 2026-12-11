@@ -109,7 +109,9 @@ export interface Opened { decisionId: number }
 // code for the App's key, which never reaches the browser. The control plane then restarts, and starts with the App.
 export interface AppManifestForm { action: string; manifest: string; state: string }
 export interface AppSetupRequest { code: string; state: string }
-export interface AppMade { slug: string; installUrl: string } // installUrl: where the owner installs the App on the repos it may work on
+// owner: the login of the account or organization that owns the App. installUrl: where the owner installs it on the repos it may work on.
+export interface AppMade { slug: string; owner: string; installUrl: string }
+export const GITHUB_APP_SETUP_MS = 15 * 60_000; // how long a form's state waits for GitHub to send the owner back; the page says so
 // stale: the card moved, reload it. refused: the action was refused for another reason, and nothing happened (Resume while the record is
 // broken, or a start before Otto has settled after a restart). server: something failed on the machine, and the action may have run.
 export type ErrorCode = 'bad_request' | 'session' | 'access' | 'origin' | 'proof' | 'not_found' | 'stale' | 'refused' | 'too_large' | 'locked_down' | 'server';

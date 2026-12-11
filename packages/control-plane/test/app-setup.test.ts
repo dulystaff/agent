@@ -1,24 +1,37 @@
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
+import { generateKeyPairSync } from 'node:crypto';
+import fs, { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { GITHUB_APP_SETUP_MS } from '@dulystaff/contract';
 import { createAppSetup, type AppSetup } from '../src/app-setup.ts';
+import { createBus } from '../src/bus.ts';
 import { appFiles, loadConfig, type Config } from '../src/config.ts';
-import { SETUP_LINK_MS } from '../src/constants.ts';
+import type { Db } from '../src/db.ts';
 import { BadRequestError, RefusedError } from '../src/errors.ts';
 import { createGitHub, GitHubError } from '../src/github.ts';
+import { createLedger } from '../src/ledger.ts';
 import { createLog } from '../src/log.ts';
 import { fakeClock, type FakeClock } from './helpers/clock.ts';
 import { appConfig, configFixture } from './helpers/config.ts';
 import { tempDb } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub, type FakeResponse } from './helpers/fake-github.ts';
 
-let fake: FakeGitHub, clock: FakeClock, config: Config, cfgFile: string, logFile: string, setup: AppSetup, restarts: number;
+let fake: FakeGitHub, clock: FakeClock, config: Config, cfgFile: string, logFile: string, db: Db, setup: AppSetup, restarts: number;
 
-const make = (c: Config) => createAppSetup({ db: tempDb(), config: c, clock, log: createLog(logFile, () => []), restart: () => { restarts++; } });
+const make = (c: Config, o: { fetch?: typeof fetch } = {}) => {
+  db = tempDb();
+  return createAppSetup({ db, config: c, clock, log: createLog(logFile, () => []), ledger: createLedger(db, createBus(), clock), restart: () => { restarts++; }, ...o });
+};
 const conversions = () => fake.calls.filter((c) => c.path.startsWith('/app-manifests/'));
 const logged = () => (existsSync(logFile) ? readFileSync(logFile, 'utf8') : '');
 const there = (p: string) => { try { lstatSync(p); return true; } catch { return false; } };
+const stateFiles = () => readdirSync(config.stateDir).sort();
+const PERMISSIONS = { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' };
+const MADE = 'The App is made. Install it on the repos Otto may work on.';
+// The fake's App as GitHub's conversion answers it, with one field changed or taken out.
+const whole = (o: Record<string, unknown> = {}) => ({ id: 5, slug: 'otto', pem: readFileSync(fake.appKeyFile, 'utf8'), owner: { login: 'alex' }, permissions: PERMISSIONS, events: [], ...o });
 
 beforeEach(async () => {
   clock = fakeClock(); restarts = 0;
@@ -38,8 +51,7 @@ test('the form holds the manifest for this origin, with no administration and no
   // The whole manifest, so nothing else can creep in: no administration, no workflows, no webhook, not public.
   assert.deepEqual(JSON.parse(f.manifest), {
     name: 'Otto (Dulystaff)', url: 'https://otto.example.com', redirect_url: 'https://otto.example.com/setup/github-app',
-    description: 'Otto, an AI agent run by Alex with Dulystaff.', public: false,
-    default_permissions: { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }, default_events: [],
+    description: 'Otto, an AI agent run by Alex with Dulystaff.', public: false, default_permissions: PERMISSIONS, default_events: [],
   });
   assert.match(f.state, /^[\w-]{43}$/, '32 random bytes');
   assert.notEqual(setup.form(null).state, f.state);
@@ -51,15 +63,16 @@ test('finish trades the code once, writes the key only to a 0600 file, never log
   const f = setup.form(null);
   const { code, secrets } = fake.manifestCode();
   const made = await setup.finish({ code, state: f.state });
-  assert.deepEqual(made, { slug: fake.appSlug, installUrl: `https://github.com/apps/${fake.appSlug}/installations/new` });
+  assert.deepEqual(made, { slug: fake.appSlug, owner: 'alex', installUrl: `https://github.com/apps/${fake.appSlug}/installations/new` });
   const files = appFiles(config.stateDir);
-  for (const p of [files.pem, files.json]) assert.equal(lstatSync(p).mode & 0o777, 0o600, p);
+  assert.deepEqual(stateFiles(), ['github-app.json', 'github-app.pem'], 'the two files, and no file of the writing left beside them');
+  for (const p of [files.pem, files.json]) assert.deepEqual([lstatSync(p).mode & 0o777, lstatSync(p).nlink], [0o600, 1], p);
   const pem = readFileSync(fake.appKeyFile, 'utf8'); // the fake answers with its App's own key
   assert.equal(readFileSync(files.pem, 'utf8'), pem);
   assert.deepEqual(JSON.parse(readFileSync(files.json, 'utf8')), { appId: fake.appId, slug: fake.appSlug });
   assert.deepEqual(conversions().map((c) => [c.method, c.path, c.credential, c.auth]), [['POST', `/app-manifests/${code}/conversions`, 'none', '']], 'once, with no credential');
   assert.equal(restarts, 1);
-  assert.match(logged(), new RegExp(`"msg":"github app made","appId":${fake.appId},"slug":"${fake.appSlug}"`));
+  assert.match(logged(), new RegExp(`"msg":"github app made","appId":${fake.appId},"slug":"${fake.appSlug}","owner":"alex"`));
   const lines = pem.split('\n').filter((l) => l !== '' && !l.startsWith('-----'));
   for (const s of [...lines, code, ...secrets]) {
     assert.ok(!logged().includes(s), `the log holds ${s.slice(0, 6)}`);
@@ -71,11 +84,22 @@ test('finish trades the code once, writes the key only to a 0600 file, never log
   fake.oneApp = true; fake.addRepo('alex/site', { installation: 7 });
   const gh = createGitHub({ config: next, clock, guard: { allows: () => true }, log: createLog(null, () => []), onRevoked: async () => {}, onAppSuspended: () => {} });
   assert.deepEqual((await gh.installations()).map((i) => i.id), [7]);
-  // Made once: until the restart, the form and a second finish are refused, and nothing more goes to GitHub.
-  assert.throws(() => setup.form(null), RefusedError);
+  // Made once: until the restart, the form and a second finish are refused in words that say it is made, and nothing more goes to GitHub.
+  assert.throws(() => setup.form(null), (e: unknown) => e instanceof RefusedError && e.message === MADE);
   await assert.rejects(setup.finish({ code, state: f.state }), RefusedError);
   assert.equal(conversions().length, 1);
   assert.equal(readFileSync(files.pem, 'utf8'), pem);
+});
+
+test('the App made is on the record: an owner entry that names the App, its owner and who made it', async () => {
+  const f = setup.form(null);
+  await setup.finish({ code: fake.manifestCode().code, state: f.state });
+  const rows = db.prepare('SELECT kind, status, body FROM receipts').all();
+  assert.equal(rows.length, 1);
+  const body = JSON.parse(String(rows[0]!['body'])) as Record<string, unknown>;
+  assert.deepEqual([rows[0]!['kind'], rows[0]!['status'], body['what'], body['whoDecided'], body['decidedBy'], body['agent'], body['undo'], body['data']],
+    ['owner', 'done', `GitHub App made: ${fake.appSlug}, owned by alex`, 'Alex, signed in on the site', 'owner', null, 'Delete the App in its GitHub settings',
+      { appId: fake.appId, slug: fake.appSlug, owner: 'alex' }]);
 });
 
 test('a wrong, expired or reused state is refused, and GitHub is not called', async () => {
@@ -83,7 +107,7 @@ test('a wrong, expired or reused state is refused, and GitHub is not called', as
   setup.form(null);
   await assert.rejects(setup.finish({ code, state: 'not-the-state' }), RefusedError, 'wrong');
   const late = setup.form(null);
-  clock.advance(SETUP_LINK_MS + 1);
+  clock.advance(GITHUB_APP_SETUP_MS + 1);
   await assert.rejects(setup.finish({ code, state: late.state }), RefusedError, 'expired');
   const guessed = setup.form(null);
   await assert.rejects(setup.finish({ code, state: 'a-guess' }), RefusedError);
@@ -103,39 +127,116 @@ test('a wrong, expired or reused state is refused, and GitHub is not called', as
   assert.equal(there(appFiles(config.stateDir).pem), false);
 });
 
+test('an empty or missing state is refused with 400 before the state is spent, so the real one still works', async () => {
+  const f = setup.form(null);
+  const { code } = fake.manifestCode();
+  for (const state of ['', undefined]) await assert.rejects(setup.finish({ code, state: state as string }), BadRequestError, String(state));
+  assert.deepEqual(conversions(), []);
+  assert.equal((await setup.finish({ code, state: f.state })).slug, fake.appSlug);
+});
+
 test('once Otto has an identity, the form and finish are refused, so a stolen session cannot swap it', async () => {
   const { code } = fake.manifestCode();
   const pathB = configFixture();
-  for (const c of [appConfig(fake), loadConfig(pathB.write(pathB.valid))]) {
+  for (const [c, words] of [[appConfig(fake), MADE], [loadConfig(pathB.write(pathB.valid)), 'Otto already has a GitHub identity: its own account. The site cannot change it.']] as const) {
     const s = make(c);
-    assert.throws(() => s.form(null), (e: unknown) => e instanceof RefusedError && e.status === 409 && e.message === 'Otto already has a GitHub identity. The site cannot change it.');
+    assert.throws(() => s.form(null), (e: unknown) => e instanceof RefusedError && e.status === 409 && e.message === words);
     await assert.rejects(s.finish({ code, state: 'any' }), RefusedError);
   }
-  // A file where the key goes, even a link to nowhere, counts as made: it is never followed or replaced.
-  symlinkSync(join(config.stateDir, 'elsewhere.pem'), appFiles(config.stateDir).pem);
-  assert.throws(() => setup.form(null), RefusedError);
-  assert.equal(there(join(config.stateDir, 'elsewhere.pem')), false);
   assert.deepEqual(conversions(), []);
   assert.equal(restarts, 0);
 });
 
+test('one file left from an unfinished setup is refused in words that name it, so the page and Today agree; a link there is never followed', async () => {
+  const files = appFiles(config.stateDir);
+  for (const [left, other] of [[files.pem, files.json], [files.json, files.pem]] as const) {
+    writeFileSync(left, 'x', { mode: 0o600 });
+    const words = `A file from an unfinished setup is on the machine: ${left}. Remove it, then start again.`;
+    assert.throws(() => setup.form(null), (e: unknown) => e instanceof RefusedError && e.message === words, left);
+    await assert.rejects(setup.finish({ code: 'c0de', state: 'any' }), (e: unknown) => e instanceof RefusedError && e.message === words);
+    assert.equal(there(other), false);
+    fs.rmSync(left);
+  }
+  symlinkSync(join(config.stateDir, 'elsewhere.pem'), files.pem); // a link to nowhere counts as a file
+  assert.throws(() => setup.form(null), (e: unknown) => e instanceof RefusedError && e.message.includes(files.pem));
+  assert.equal(there(join(config.stateDir, 'elsewhere.pem')), false);
+  assert.deepEqual(conversions(), []);
+});
+
 test('a redirect, a refusal, or an answer without an ID, slug or key writes nothing and does not restart', async () => {
-  const pem = readFileSync(fake.appKeyFile, 'utf8');
   // A redirect that keeps the POST, to a place that would answer with a whole App: followed, it would write the key.
   const answers: FakeResponse[] = [
     { status: 307, headers: { location: `${fake.url}/app-manifests/followed/conversions` } }, { status: 422, body: { message: 'Validation failed' } },
-    { status: 201, body: { id: 5, slug: 'otto', pem: 'not a key' } }, { status: 201, body: { id: '5', slug: 'otto', pem } },
-    { status: 201, body: { id: 5, slug: '../otto', pem } }, { status: 201, body: { id: 5, pem } }, { status: 201, body: 'not JSON' },
+    { status: 201, body: whole({ pem: 'not a key' }) }, { status: 201, body: whole({ id: '5' }) }, { status: 201, body: whole({ slug: '../otto' }) },
+    { status: 201, body: whole({ slug: undefined }) }, { status: 201, body: 'not JSON' },
   ];
   let answer = answers[0]!;
-  fake.route('POST', '/app-manifests/:code/conversions', (req) => (req.params['code'] === 'followed' ? { status: 201, body: { id: 5, slug: 'otto', pem } } : answer));
+  fake.route('POST', '/app-manifests/:code/conversions', (req) => (req.params['code'] === 'followed' ? { status: 201, body: whole() } : answer));
   for (answer of answers) {
     const f = setup.form(null);
     await assert.rejects(setup.finish({ code: 'c0de', state: f.state }), GitHubError, JSON.stringify(answer).slice(0, 60));
   }
   assert.equal(conversions().length, answers.length);
-  const files = appFiles(config.stateDir);
-  assert.deepEqual([there(files.pem), there(files.json), restarts], [false, false, 0]);
-  const lines = pem.split('\n').filter((l) => l !== '' && !l.startsWith('-----'));
+  assert.deepEqual([stateFiles(), restarts], [[], 0]);
+  const lines = whole().pem.split('\n').filter((l) => l !== '' && !l.startsWith('-----'));
   for (const s of lines) assert.ok(!logged().includes(s));
+});
+
+test('a key with the right header and a broken body, or a key that is not RSA, writes nothing and does not restart', async () => {
+  const ec = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+  for (const pem of ['-----BEGIN RSA PRIVATE KEY-----\nbroken\n-----END RSA PRIVATE KEY-----\n', '-----BEGIN junk', ec]) {
+    fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body: whole({ pem }) }));
+    await assert.rejects(setup.finish({ code: 'c0de', state: setup.form(null).state }), GitHubError, pem.slice(0, 30));
+  }
+  assert.deepEqual([stateFiles(), restarts], [[], 0]);
+});
+
+test('an App unlike the form is not saved: other permissions, any event, or an owner other than the organization chosen', async () => {
+  const unlike = [whole({ permissions: { ...PERMISSIONS, administration: 'write' } }), whole({ permissions: { ...PERMISSIONS, contents: 'read' } }),
+    whole({ permissions: undefined }), whole({ events: ['push'] }), whole({ events: undefined })];
+  for (const body of unlike) {
+    fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body }));
+    await assert.rejects(setup.finish({ code: 'c0de', state: setup.form(null).state }), GitHubError, JSON.stringify(body).slice(-120));
+  }
+  fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body: whole({ owner: { login: 'mallory' } }) }));
+  await assert.rejects(setup.finish({ code: 'c0de', state: setup.form('larch-org').state }), GitHubError, 'another owner');
+  assert.deepEqual([stateFiles(), restarts], [[], 0]);
+  // The organization's own login, in any case, is the owner asked for.
+  fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body: whole({ owner: { login: 'Larch-Org' } }) }));
+  assert.deepEqual(await setup.finish({ code: 'c0de', state: setup.form('larch-org').state }), { slug: 'otto', owner: 'Larch-Org', installUrl: 'https://github.com/apps/otto/installations/new' });
+});
+
+test('a refusal from GitHub keeps its status, even when its body is not JSON', async () => {
+  const s = make(config, { fetch: async () => new Response('nope', { status: 404 }) });
+  await assert.rejects(s.finish({ code: 'c0de', state: s.form(null).state }), (e: unknown) => e instanceof GitHubError && e.status === 404);
+});
+
+test('two finishes at once: one writes the App, the other is refused and writes nothing', async () => {
+  const first = setup.form(null);
+  const a = setup.finish({ code: fake.manifestCode().code, state: first.state }); // spends its state before it waits on GitHub
+  const b = setup.finish({ code: fake.manifestCode().code, state: setup.form(null).state });
+  const [ra, rb] = await Promise.allSettled([a, b]);
+  assert.deepEqual([ra.status, rb.status].sort(), ['fulfilled', 'rejected']);
+  const refused = [ra, rb].find((r) => r.status === 'rejected') as PromiseRejectedResult;
+  assert.ok(refused.reason instanceof RefusedError && refused.reason.message === MADE);
+  assert.deepEqual([stateFiles(), restarts], [['github-app.json', 'github-app.pem'], 1]);
+  assert.equal(db.prepare('SELECT count(*) n FROM receipts').get()!['n'], 1);
+});
+
+test('a write that fails half way removes what it made, so no half App is left', async () => {
+  const mutable = fs as unknown as { linkSync: typeof fs.linkSync };
+  const real = mutable.linkSync;
+  mutable.linkSync = (from, to) => {
+    if (String(to).endsWith('.json')) throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    real(from, to);
+  };
+  syncBuiltinESMExports(); // the module's named import sees the stand-in
+  try {
+    await assert.rejects(setup.finish({ code: fake.manifestCode().code, state: setup.form(null).state }), /no space left/);
+  } finally {
+    mutable.linkSync = real; syncBuiltinESMExports();
+  }
+  assert.deepEqual([stateFiles(), restarts], [[], 0]);
+  assert.equal(db.prepare('SELECT count(*) n FROM receipts').get()!['n'], 0);
+  assert.equal(setup.form(null).action, 'https://github.com/settings/apps/new', 'and the setup can start again');
 });

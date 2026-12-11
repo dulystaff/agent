@@ -949,8 +949,9 @@ test('the App made on the site: the answer reaches the browser, then the process
   assert.equal(form.status, 200);
   const { code } = fake.manifestCode();
   const made = await api('POST', '/api/setup/github-app', { code, state: form.json.state });
-  assert.deepEqual([made.status, made.json], [200, { slug: fake.appSlug, installUrl: `https://github.com/apps/${fake.appSlug}/installations/new` }]);
+  assert.deepEqual([made.status, made.json], [200, { slug: fake.appSlug, owner: 'alex', installUrl: `https://github.com/apps/${fake.appSlug}/installations/new` }]);
   await until(() => exits.length > 0, 'the restart');
+  assert.ok(whats().includes(`GitHub App made: ${fake.appSlug}, owned by alex`), 'on the record');
   assert.deepEqual(exits, [0], 'launchd starts it again');
   await assert.rejects(api('GET', '/api/today'), 'the socket is closed');
   cp = null;

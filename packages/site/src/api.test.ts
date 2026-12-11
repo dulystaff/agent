@@ -75,6 +75,12 @@ it('a 409 that says refused is refused, so the site says nothing happened; a 409
   const { fetch } = fakeFetch(() => new Response('not json', { status: 409 }));
   await expect(httpApi(fetch).resume()).rejects.toMatchObject({ kind: 'stale', status: 409 });
 });
+it("a 409 keeps the control plane's own words, for a page that shows them as they are", async () => {
+  const { fetch } = fakeFetch(() => json(409, { error: 'refused', message: 'The App is made.' }));
+  await expect(httpApi(fetch).appForm(null)).rejects.toMatchObject({ kind: 'refused', status: 409, text: 'The App is made.' });
+  const other = fakeFetch(() => json(409, { error: 'refused', message: 7 }));
+  await expect(httpApi(other.fetch).appForm(null)).rejects.toMatchObject({ kind: 'refused', status: 409, text: undefined });
+});
 it('a redirect to the Access login is access', async () => {
   const fetch = async () => ({ type: 'opaqueredirect', status: 0, ok: false }) as Response;
   await expect(httpApi(fetch).today()).rejects.toMatchObject({ kind: 'access' });

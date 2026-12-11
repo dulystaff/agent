@@ -319,7 +319,7 @@ const appForm: AppManifestForm = {
     description: 'Otto, an AI agent run by Alex with Dulystaff.', public: false,
     default_permissions: { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }, default_events: [] }),
 };
-const appMade: AppMade = { slug: 'otto-dulystaff', installUrl: 'https://github.com/apps/otto-dulystaff/installations/new' };
+const appMade: AppMade = { slug: 'otto-dulystaff', owner: 'alex', installUrl: 'https://github.com/apps/otto-dulystaff/installations/new' };
 
 export const fixtures = {
   today, ownLarch, ownQuiet, reportedMerge, reportedSummary, statePaused, stateLocked, approval12, question14, planOk16, resumeMerges, task13, task15, revertTask, repos, ledgerPage, passkeys,

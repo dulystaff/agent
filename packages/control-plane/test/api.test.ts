@@ -108,7 +108,7 @@ beforeEach(async () => {
   const access = createAccess({ config, ownerEmail: () => ALEX_EMAIL, fetch: signer.fetch, clock });
   db.prepare("INSERT INTO repos (full_name, gh_id, installation, private) VALUES (?, ?, 7, 0)").run(R, fake.state.repos[R]!.id);
   const reported = createReported({ db, ledger, bus, clock, log, control });
-  const appSetup = createAppSetup({ db, config, clock, log, restart: () => { throw new Error('path B never restarts for an App'); } });
+  const appSetup = createAppSetup({ db, config, clock, log, ledger, restart: () => { throw new Error('path B never restarts for an App'); } });
   deps = { config, db, bus, log, clock, access, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch, reported, appSetup,
     charter: () => charter, budget: () => BUDGET, ready: () => true };
   server = createSiteServer(deps);
@@ -612,7 +612,7 @@ test('the setup routes need a session, and POST gets 423 while locked down', asy
   const asked: unknown[] = [];
   deps.appSetup = {
     form: (org) => { asked.push(org); return { action: 'https://github.com/settings/apps/new', manifest: '{}', state: 's' }; },
-    finish: async (r) => { asked.push(r); return { slug: 'x', installUrl: 'https://github.com/apps/x/installations/new' }; },
+    finish: async (r) => { asked.push(r); return { slug: 'x', owner: 'alex', installUrl: 'https://github.com/apps/x/installations/new' }; },
   };
   for (const [method, body] of [['GET', undefined], ['POST', { code: 'c0de', state: 's' }]] as const)
     assert.deepEqual(pick(await call(method, '/api/setup/github-app', { body })), { status: 401, error: 'session' }, method);
@@ -622,12 +622,14 @@ test('the setup routes need a session, and POST gets 423 while locked down', asy
   assert.equal((await call('GET', '/api/setup/github-app?org=larch-org', { session: cookie })).status, 200);
   assert.equal((await call('GET', '/api/setup/github-app', { session: cookie })).status, 200);
   assert.deepEqual((await call('POST', '/api/setup/github-app', { session: cookie, body: { code: 'c0de', state: 's' } })).json,
-    { slug: 'x', installUrl: 'https://github.com/apps/x/installations/new' });
+    { slug: 'x', owner: 'alex', installUrl: 'https://github.com/apps/x/installations/new' });
   assert.deepEqual(asked, ['larch-org', null, { code: 'c0de', state: 's' }]);
   await control.lockDown();
   const s = await signIn();
   assert.deepEqual(pick(await call('POST', '/api/setup/github-app', { session: s, body: { code: 'c0de', state: 's' } })), { status: 423, error: 'locked_down' });
-  assert.equal(asked.length, 3);
+  // The form is a read and still loads; what it is for, the POST, waits for release.
+  assert.equal((await call('GET', '/api/setup/github-app', { session: s })).status, 200);
+  assert.deepEqual(asked.slice(3), [null]);
 });
 
 // ---- Pause, Lock down, Resume and Release

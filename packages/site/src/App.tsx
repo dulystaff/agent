@@ -163,7 +163,8 @@ export function App({ reload = reloadPage }: { reload?: () => void }) {
     );
   } else if (!today) shown = error && <>{banner}<Today /></>; // Today says it could not load, with Try again
   else if (today.state.lockedDown) [place, shown] = ['Locked down', <Locked />];
-  else shown = <><TopBar />{banner}<PageBoundary key={JSON.stringify(route)}>{screenFor(route)}</PageBoundary></>;
+  // The GitHub App's page takes the code and state out of the address once it has them, and stays the same page.
+  else shown = <><TopBar />{banner}<PageBoundary key={route.name === 'github_app' ? route.name : JSON.stringify(route)}>{screenFor(route)}</PageBoundary></>;
 
   const title = place ? `${place}, ${name ?? 'Dulystaff'}` : name ?? 'Dulystaff';
   useEffect(() => { document.title = title; }, [title]);

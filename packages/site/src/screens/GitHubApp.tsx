@@ -1,20 +1,22 @@
 // The GitHub App's page: where the owner makes the agent's GitHub App (path A), with GitHub's manifest flow. The control plane writes
 // the manifest; the page posts it to GitHub in a real form, as GitHub's docs show it, with the state in the action's query. GitHub makes
-// the App and sends the owner back here with ?code=...&state=..., which the page sends once to the control plane. The App's key is
-// traded on the machine and never reaches the browser. Then the agent restarts with the App, and the owner installs it on GitHub.
-import { paths, type AppMade, type AppManifestForm } from '@dulystaff/contract';
+// the App and sends the owner back here with ?code=...&state=..., which the page sends once to the control plane and takes out of the
+// address. The App's key is traded on the machine and never reaches the browser. Then the agent restarts with the App, and the owner
+// installs it on GitHub.
+import { GITHUB_APP_SETUP_MS, paths, type AppMade, type AppManifestForm } from '@dulystaff/contract';
 import { useEffect, useId, useRef, useState } from 'react';
-import { ApiError, type ApiErrorKind } from '../api';
-import { Link } from '../components/Link';
+import { ApiError } from '../api';
 import { agentName, httpsOnly } from '../format';
-import { useRoute } from '../routes';
+import { navigate, useRoute } from '../routes';
 import { useApp } from '../store';
 
 const BAD_ORG = 'GitHub names an organization with letters, digits and hyphens. Check the name.';
 
 export function GitHubApp() {
   const route = useRoute();
-  return route.name === 'github_app' && route.code !== undefined ? <Back code={route.code} state={route.state ?? ''} /> : <Make />;
+  // Kept from the first address: the page takes the code and state out of it, and stays the page that sent them (App keeps it mounted).
+  const [back, setBack] = useState(() => (route.name === 'github_app' && route.code !== undefined ? { code: route.code, state: route.state } : undefined));
+  return back ? <Back {...back} again={() => setBack(undefined)} /> : <Make />;
 }
 
 // Before GitHub: who owns the App, then the form that posts its manifest there.
@@ -25,7 +27,7 @@ function Make() {
   const [org, setOrg] = useState('');
   const [loaded, setLoaded] = useState<{ org: string | null; form: AppManifestForm }>();
   const [loading, setLoading] = useState(false);
-  const [failed, setFailed] = useState<number>(); // the status of a form that did not load: 0 with no answer
+  const [failed, setFailed] = useState<ApiError>();
   const newest = useRef(0);
   const orgId = useId();
 
@@ -36,7 +38,7 @@ function Make() {
       const form = await api.appForm(forOrg);
       if (mine === newest.current) setLoaded({ org: forOrg, form });
     } catch (e) {
-      if (mine === newest.current) setFailed(e instanceof ApiError ? e.status : 0);
+      if (mine === newest.current) setFailed(e instanceof ApiError ? e : new ApiError('server', 0));
     } finally {
       if (mine === newest.current) setLoading(false);
     }
@@ -46,8 +48,6 @@ function Make() {
   // The form goes out only for what is chosen now: an organization's name changed since its form loaded needs its own.
   const wanted = owner === 'account' ? null : org.trim();
   const form = loaded && loaded.org === wanted ? loaded.form : undefined;
-  const problem = failed === undefined ? undefined : failed === 409 ? `${agentName(today, 'start')} already has a GitHub identity. There is nothing to make.`
-    : failed === 400 ? BAD_ORG : 'The form could not be loaded. Try again.';
 
   return (
     <main className="page narrow">
@@ -77,7 +77,9 @@ function Make() {
         </form>
       )}
       {loading && <p className="fine" role="status">Loading the form.</p>}
-      {problem && <p className="note" role="alert">{problem}</p>}
+      {/* A 409 is the control plane saying there is nothing to make here, in its own words: the App is made, or a file is in the way. */}
+      {failed?.status === 409 && failed.text ? <p className="note" role="status">{failed.text}</p>
+        : failed && <p className="note" role="alert">{failed.status === 400 ? BAD_ORG : 'The form could not be loaded. Try again.'}</p>}
       {form && (
         <form method="post" action={`${form.action}?state=${encodeURIComponent(form.state)}`} className="sec">
           <input type="hidden" name="manifest" value={form.manifest} />
@@ -88,42 +90,58 @@ function Make() {
   );
 }
 
-// Back from GitHub: the code and state go to the control plane once, and the answer is the App's install link.
-function Back({ code, state }: { code: string; state: string }) {
+// Back from GitHub: the code and state go to the control plane once, and the answer is the App and its install link. A 409 may be a
+// reload of this page after the App was made, so the page asks for a form: refused, it shows the control plane's words, never advice to
+// delete the App that works. The advice to delete is only for a failure where nothing was saved.
+type Failure = 'no_state' | 'expired' | 'bad' | 'server' | 'down'; // down: the machine did not answer, so the App may be saved
+const CAUSE: Record<Exclude<Failure, 'down'>, string> = {
+  no_state: 'The address GitHub sent you back to has no state, so it was not sent.',
+  expired: `GitHub sent you back more than ${GITHUB_APP_SETUP_MS / 60_000} minutes after you started, or this page was opened twice.`,
+  bad: 'The address GitHub sent you back to could not be used.',
+  server: 'GitHub did not answer, gave an App other than the one asked for, or something failed on the machine.',
+};
+const failureOf = (e: unknown): Failure => (!(e instanceof ApiError) ? 'server' : e.kind === 'down' ? 'down' : e.status >= 400 && e.status < 500 ? 'bad' : 'server');
+
+function Back({ code, state, again }: { code: string; state?: string; again(): void }) {
   const { api, today } = useApp();
   const name = agentName(today);
   const [made, setMade] = useState<AppMade>();
-  const [failed, setFailed] = useState<ApiErrorKind>();
+  const [saved, setSaved] = useState<string>(); // the control plane's words: the App is made, or a file is in the way
+  const [failed, setFailed] = useState<Failure>();
   const sent = useRef(false); // the code works once: a second post would only be refused
 
   useEffect(() => {
     if (sent.current) return;
     sent.current = true;
-    api.finishApp({ code, state }).then(setMade, (e: unknown) => setFailed(e instanceof ApiError ? e.kind : 'server'));
+    navigate(paths.githubApp, { replace: true }); // the code and state leave the address and the history
+    if (!state) return setFailed('no_state');
+    api.finishApp({ code, state }).then(setMade, async (e: unknown) => {
+      if (!(e instanceof ApiError && e.status === 409)) return setFailed(failureOf(e));
+      try { await api.appForm(null); setFailed('expired'); } catch (f) { // a form means nothing was saved
+        if (f instanceof ApiError && f.status === 409 && f.text) setSaved(f.text); else setFailed('down');
+      }
+    });
   }, [api, code, state]);
-
-  const cause = failed === 'down' ? 'The machine did not answer.'
-    : failed === 'refused' || failed === 'stale' ? `GitHub sent you back more than 15 minutes after you started, the page was opened twice, or ${name} already has an App.`
-    : 'GitHub did not answer, or something went wrong on the machine.';
-  const problem = failed && `${cause} GitHub made the App, but ${name} cannot use it. Delete it in your GitHub settings, then start again.`;
 
   const install = httpsOnly(made?.installUrl);
   const line = `Install it on the repos ${name} may work on`;
   return (
     <main className="page narrow">
       <header className="hello"><h1>{`${agentName(today, 'start')}'s GitHub App`}</h1></header>
-      {!made && !problem && <p className="fine" role="status">Saving the App on the machine.</p>}
+      {!made && !saved && !failed && <p className="fine" role="status">Saving the App on the machine.</p>}
       {made && (
         <section className="sec">
-          <p role="status">The App is made.</p>
+          <p role="status">{`Made ${made.slug}, owned by ${made.owner}.`}</p>
           <p>{install ? <a href={install} target="_blank" rel="noopener noreferrer">{line}</a> : `${line}.`}</p>
           <p className="fine">{`${agentName(today, 'start')} restarts to use the App.`}</p>
         </section>
       )}
-      {problem && (
+      {saved && <p className="note" role="status">{saved}</p>}
+      {failed === 'down' && <p className="note" role="alert">The machine did not answer. Reload this page in a minute to see whether the App was saved.</p>}
+      {failed && failed !== 'down' && (
         <section className="sec">
-          <p className="note" role="alert">{problem}</p>
-          <div className="acts"><Link to={paths.githubApp} className="btn">Start again</Link></div>
+          <p className="note" role="alert">{`${CAUSE[failed]} GitHub made the App, but ${name} cannot use it. Delete it in your GitHub settings, then start again.`}</p>
+          <div className="acts"><button type="button" className="btn" onClick={again}>Start again</button></div>
         </section>
       )}
     </main>

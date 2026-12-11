@@ -1,19 +1,23 @@
 // Path A's setup: the owner makes the agent's GitHub App from the site, with GitHub's manifest flow (docs/design.md, "Its identity on
-// GitHub"). form() gives the manifest to post to GitHub and a one-time state, kept as its hash for SETUP_LINK_MS; a newer form replaces
-// it. GitHub makes the App and sends the owner back with a code and that state. finish() spends the state, right or wrong, then trades
-// the code for the App's ID, slug and private key, with no credential. The key goes straight into a new file, mode 0600, as config.ts
-// and the GitHub client check it. It is never returned or logged, and the App's other secrets are dropped. Then the control plane
-// restarts: nothing switches to the App while it runs. Once the agent has a GitHub identity, or the App's files are in the state folder,
-// both are refused, so a stolen session cannot swap the identity.
-import { randomBytes } from 'node:crypto';
-import { lstatSync, rmSync, writeFileSync } from 'node:fs';
-import { paths, type AppMade, type AppManifestForm, type AppSetupRequest } from '@dulystaff/contract';
+// GitHub"). form() gives the manifest to post to GitHub and a one-time state, kept as its hash with the organization asked for, for
+// GITHUB_APP_SETUP_MS; a newer form replaces it. GitHub makes the App and sends the owner back with a code and that state. finish()
+// spends the state, right or wrong, then trades the code for the App, with no credential. The App must be the one the form asked for:
+// the same permissions, no events, the organization chosen as its owner, and an RSA key. The key goes into a new file, mode 0600, as
+// config.ts and the GitHub client check it. It is never returned or logged, and the App's other secrets are dropped. Both files are written
+// under names of their own first and linked into place, the App's file last, with its owner entry in the ledger: a failure on the way
+// removes what this call made. Then the control plane restarts, as nothing switches to the App while it runs. Once the agent has a GitHub
+// identity, or the App's files are in the state folder, both are refused, so a stolen session cannot swap the identity.
+import { createPrivateKey, randomBytes } from 'node:crypto';
+import { closeSync, fsyncSync, linkSync, lstatSync, openSync, rmSync, writeSync } from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { GITHUB_APP_SETUP_MS, paths, type AppMade, type AppManifestForm, type AppSetupRequest } from '@dulystaff/contract';
 import { sha256hex } from './canonical.ts';
 import { APP_SLUG, appFiles, hasIdentity, LOGIN, type Config } from './config.ts';
-import { GITHUB_FETCH_TIMEOUT_MS, SETUP_LINK_MS } from './constants.ts';
+import { GITHUB_FETCH_TIMEOUT_MS } from './constants.ts';
 import { getState, setState, tx, type Db } from './db.ts';
 import { BadRequestError, RefusedError } from './errors.ts';
 import { API_VERSION, GitHubError } from './github.ts';
+import type { Ledger } from './ledger.ts';
 import type { Log } from './log.ts';
 import type { Clock } from './ports.ts';
 
@@ -22,13 +26,23 @@ export interface AppSetup { form(org: string | null): AppManifestForm; finish(re
 const GITHUB = 'https://github.com'; // shortcut: github.com only; build these from the API's own URLs when GitHub Enterprise is supported
 const CODE = /^[A-Za-z0-9_-]{1,100}$/; // GitHub's code is hex: nothing that could change the path it goes into
 const CONVERSION = '/app-manifests/{code}/conversions'; // how errors, and so the log, name the call: never with the code
+const PERMISSIONS = { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }; // no administration, no workflows
 const there = (p: string) => { try { lstatSync(p); return true; } catch { return false; } }; // a link counts, even one to nowhere
+const rsa = (pem: string) => { try { return createPrivateKey(pem).asymmetricKeyType === 'rsa'; } catch { return false; } };
+// A new file only (never through a link or over another file), mode 0600, on the disk before it is linked into place.
+function writeNew(path: string, text: string): void {
+  const fd = openSync(path, 'wx', 0o600);
+  try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
+}
 
-export function createAppSetup(deps: { db: Db; config: Config; clock: Clock; log: Log; fetch?: typeof fetch; restart(): void }): AppSetup {
-  const { db, config, clock, log } = deps;
+export function createAppSetup(deps: { db: Db; config: Config; clock: Clock; log: Log; ledger: Ledger; fetch?: typeof fetch; restart(): void }): AppSetup {
+  const { db, config, clock, log, ledger } = deps;
   const files = appFiles(config.stateDir);
   const notMade = () => {
-    if (hasIdentity(config) || there(files.pem) || there(files.json)) throw new RefusedError(`${config.agentName} already has a GitHub identity. The site cannot change it.`);
+    if (config.github.identity === 'account') throw new RefusedError(`${config.agentName} already has a GitHub identity: its own account. The site cannot change it.`);
+    const [pem, json] = [there(files.pem), there(files.json)];
+    if (hasIdentity(config) || (pem && json)) throw new RefusedError(`The App is made. Install it on the repos ${config.agentName} may work on.`);
+    if (pem || json) throw new RefusedError(`A file from an unfinished setup is on the machine: ${pem ? files.pem : files.json}. Remove it, then start again.`);
   };
 
   return {
@@ -36,44 +50,63 @@ export function createAppSetup(deps: { db: Db; config: Config; clock: Clock; log
       notMade();
       if (org !== null && !LOGIN.test(org)) throw new BadRequestError('An organization is named by its GitHub login: letters, digits and hyphens.');
       const state = randomBytes(32).toString('base64url');
-      setState(db, 'github_app_setup', { hash: sha256hex(state), expiresAt: clock.now() + SETUP_LINK_MS });
+      setState(db, 'github_app_setup', { hash: sha256hex(state), org, expiresAt: clock.now() + GITHUB_APP_SETUP_MS });
       const manifest = {
         name: `${config.agentName} (Dulystaff)`, url: config.origin, redirect_url: `${config.origin}${paths.githubApp}`,
-        description: `${config.agentName}, an AI agent run by ${config.ownerName} with Dulystaff.`, public: false,
-        default_permissions: { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }, default_events: [],
+        description: `${config.agentName}, an AI agent run by ${config.ownerName} with Dulystaff.`, public: false, default_permissions: PERMISSIONS, default_events: [],
       };
       return { action: org === null ? `${GITHUB}/settings/apps/new` : `${GITHUB}/organizations/${org}/settings/apps/new`, manifest: JSON.stringify(manifest), state };
     },
 
     async finish({ code, state }) {
       notMade();
-      if (typeof code !== 'string' || !CODE.test(code) || typeof state !== 'string') throw new BadRequestError('GitHub sends back a code and the state.');
-      const fresh = tx(db, () => {
-        const kept = getState<{ hash: string; expiresAt: number }>(db, 'github_app_setup');
+      if (typeof code !== 'string' || !CODE.test(code) || typeof state !== 'string' || state === '') throw new BadRequestError('GitHub sends back a code and the state.');
+      const kept = tx(db, () => {
+        const k = getState<{ hash: string; org: string | null; expiresAt: number }>(db, 'github_app_setup');
         setState(db, 'github_app_setup', null); // one try, right or wrong
-        return kept !== null && kept.hash === sha256hex(state) && clock.now() <= kept.expiresAt;
+        return k !== null && k.hash === sha256hex(state) && clock.now() <= k.expiresAt ? k : null;
       });
-      if (!fresh) throw new RefusedError('This answer from GitHub is too old, was used already, or is not for the newest setup page. Start again.');
-      let res: Response, answer: unknown;
+      if (!kept) throw new RefusedError('This answer from GitHub is too old, was used already, or is not for the newest setup page. Start again.');
+      let res: Response;
       try {
         res = await (deps.fetch ?? fetch)(`${config.github.apiUrl.replace(/\/+$/, '')}/app-manifests/${code}/conversions`, {
           method: 'POST', redirect: 'error', signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
           headers: { accept: 'application/vnd.github+json', 'x-github-api-version': API_VERSION, 'user-agent': 'dulystaff' },
         });
-        answer = await res.json();
       } catch {
-        throw new GitHubError('POST', CONVERSION, 0, null, 'got no answer it could read: no connection, too slow, a redirect (never followed), or not JSON');
+        throw new GitHubError('POST', CONVERSION, 0, null, 'got no answer: no connection, too slow, or a redirect, which is never followed');
       }
-      if (!res.ok) throw new GitHubError('POST', CONVERSION, res.status, null); // GitHub's words are left out: nothing from outside reaches the log
-      const { id, slug, pem } = (answer ?? {}) as { id?: unknown; slug?: unknown; pem?: unknown };
-      if (!Number.isSafeInteger(id) || (id as number) <= 0 || typeof slug !== 'string' || !APP_SLUG.test(slug) || typeof pem !== 'string' || !pem.startsWith('-----BEGIN'))
-        throw new GitHubError('POST', CONVERSION, res.status, null, `answered ${res.status} without the App's ID, slug and key`);
-      // wx: a new file only, never through a link or over another file.
-      writeFileSync(files.pem, pem, { flag: 'wx', mode: 0o600 });
-      try { writeFileSync(files.json, JSON.stringify({ appId: id, slug }), { flag: 'wx', mode: 0o600 }); } catch (e) { rmSync(files.pem, { force: true }); throw e; }
-      log.info('github app made', { appId: id, slug });
+      const app = (await res.json().catch(() => null) ?? {}) as { id?: unknown; slug?: unknown; pem?: unknown; owner?: { login?: unknown }; permissions?: unknown; events?: unknown };
+      const { id, slug, pem } = app;
+      const owner = app.owner?.login;
+      if (!Number.isSafeInteger(id) || (id as number) <= 0 || typeof slug !== 'string' || !APP_SLUG.test(slug) || typeof pem !== 'string' || !rsa(pem)
+        || typeof owner !== 'string' || !LOGIN.test(owner))
+        throw new GitHubError('POST', CONVERSION, res.status, null, `answered ${res.status} without the App's ID, slug, owner and RSA key`); // GitHub's words stay out of the log
+      if (!isDeepStrictEqual(app.permissions, PERMISSIONS) || !isDeepStrictEqual(app.events, []) || (kept.org !== null && owner.toLowerCase() !== kept.org.toLowerCase()))
+        throw new GitHubError('POST', CONVERSION, res.status, null, 'answered with an App unlike the form: other permissions, events, or owner');
+      notMade(); // again: another finish may have made the App while this one waited on GitHub
+
+      const made: string[] = []; // what this call made, removed again if a step fails
+      const tmp = (p: string) => `${p}.${randomBytes(6).toString('hex')}.new`;
+      const [pemTmp, jsonTmp] = [tmp(files.pem), tmp(files.json)];
+      try {
+        writeNew(pemTmp, pem); made.push(pemTmp);
+        writeNew(jsonTmp, JSON.stringify({ appId: id, slug })); made.push(jsonTmp);
+        linkSync(pemTmp, files.pem); made.push(files.pem);
+        tx(db, () => { // the App's file last, and its entry with it: the App is made when both are there
+          ledger.append({ task: null, kind: 'owner', status: 'done', settles: null, body: { what: `GitHub App made: ${slug}, owned by ${owner}`,
+            whoDecided: `${config.ownerName}, signed in on the site`, decidedBy: 'owner', repo: null, agent: null, evidence: [], cost: null,
+            undo: 'Delete the App in its GitHub settings', model: null, charter: null, base: null, head: null, data: { appId: id, slug, owner } } });
+          linkSync(jsonTmp, files.json); made.push(files.json);
+        });
+      } catch (e) {
+        for (const p of made) rmSync(p, { force: true });
+        throw e;
+      }
+      for (const p of [pemTmp, jsonTmp]) rmSync(p, { force: true });
+      log.info('github app made', { appId: id, slug, owner });
       deps.restart(); // main stops once this answer has gone out, and launchd starts it again, with the App
-      return { slug, installUrl: `${GITHUB}/apps/${slug}/installations/new` };
+      return { slug, owner, installUrl: `${GITHUB}/apps/${slug}/installations/new` };
     },
   };
 }
