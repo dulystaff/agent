@@ -167,7 +167,9 @@ export const SITE_CSP = "default-src 'none'; script-src 'self'; style-src 'self'
 
 // The site's own pages. Alert issues in the ledger repo link to `${origin}${paths.decision(id)}` for a card,
 // and to `${origin}${paths.today}` for a notice. The server answers every path outside /api/ with the site.
-export const paths = { today: '/', decision: (id: number) => `/decisions/${id}`, task: (id: number) => `/tasks/${id}`, setup: '/setup' } as const;
+// githubApp: where the owner makes the agent's GitHub App, and where GitHub sends them back.
+export const paths = { today: '/', decision: (id: number) => `/decisions/${id}`, task: (id: number) => `/tasks/${id}`, setup: '/setup',
+  githubApp: '/setup/github-app' } as const;
 
 // Passkeys. The one-time setup link is `${origin}/setup#token=<token>`: a fragment never reaches a server or a log.
 // The site reads it and sends it as `setupToken` to POST /api/passkeys/options, then to POST /api/passkeys.

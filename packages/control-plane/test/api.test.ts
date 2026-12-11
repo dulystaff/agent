@@ -17,7 +17,7 @@ import type { Db } from '../src/db.ts';
 import { createDecisions, type Decisions, type Shows } from '../src/decisions.ts';
 import { createEffects } from '../src/effects.ts';
 import { createGate } from '../src/gate.ts';
-import { createGitHub, type GitHub } from '../src/github.ts';
+import { createGitHub, NoIdentity, type GitHub } from '../src/github.ts';
 import { createLedger, type Ledger, type ReceiptBody } from '../src/ledger.ts';
 import { createLog } from '../src/log.ts';
 import { createNotices, type Notices } from '../src/notices.ts';
@@ -572,6 +572,13 @@ test('Undo calls the watch, and its refusals keep their words and are never a 50
   deps.watch = { undo: async (seq) => { seen.push(seq); return queue.summary(revert); } };
   const ok = await call('POST', `/api/receipts/${done}/undo`, { session: cookie });
   assert.deepEqual([ok.status, ok.json.id, seen], [200, revert, [done]]);
+});
+
+test('a route that reaches GitHub with no identity is refused in plain words, never a 500', async () => {
+  const done = mergeReceipt(9);
+  deps.watch = { undo: async () => { throw new NoIdentity(); } };
+  const r = await call('POST', `/api/receipts/${done}/undo`, { session: cookie });
+  assert.deepEqual([r.status, r.json], [409, { error: 'refused', message: 'Otto has no GitHub identity yet. Set it up.' }]);
 });
 
 test('Undo on a reported entry is 400 and opens nothing, even when it names a merge and says Revert:', async () => {

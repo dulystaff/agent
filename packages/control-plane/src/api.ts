@@ -8,14 +8,14 @@ import type {
 import type { Access } from './access.ts';
 import type { Bus } from './bus.ts';
 import type { Charter } from './charter.ts';
-import type { Config } from './config.ts';
+import { hasIdentity, type Config } from './config.ts';
 import { DAY_MS, LEDGER_PAGE_MAX, STEPS } from './constants.ts';
 import type { Control } from './control.ts';
 import type { Db } from './db.ts';
 import type { Decisions } from './decisions.ts';
 import { BadRequestError, RefusedError } from './errors.ts';
 import type { Gate } from './gate.ts';
-import { GuardRefused } from './github.ts';
+import { GuardRefused, NO_IDENTITY } from './github.ts';
 import type { Ledger, ReceiptRow } from './ledger.ts';
 import type { Log } from './log.ts';
 import type { Notices } from './notices.ts';
@@ -30,7 +30,8 @@ import type { StepUp } from './stepup.ts';
 import type { Watch } from './watch.ts';
 
 export interface SiteDeps {
-  config: Pick<Config, 'origin' | 'siteDist' | 'ledgerRepo' | 'agentName' | 'reported'>; // the ledger repo is never offered for a task; reported null: that path is off
+  // the ledger repo is never offered for a task; reported null: that path is off; github: no identity yet refuses a new task
+  config: Pick<Config, 'origin' | 'siteDist' | 'ledgerRepo' | 'agentName' | 'reported' | 'github'>;
   db: Db; bus: Bus; log: Log; clock: Clock; access: Access; reported: Reported; // reported: POST /api/reported, which server.ts serves on its own
   sessions: Sessions; passkeys: Passkeys; stepUp: StepUp; decisions: Decisions; control: Control; ledger: Ledger; notices: Notices;
   queue: Pick<Queue, 'create' | 'stop' | 'running' | 'detail' | 'summary'>;
@@ -62,7 +63,10 @@ export function headline(waiting: number, running: number): string {
 }
 
 const OK: Ok = { ok: true };
-const settled = (c: Ctx) => { if (!c.d.ready()) throw new RefusedError(`${c.d.config.agentName} is still settling after a restart. Try again in a minute.`); };
+const settled = (c: Ctx) => {
+  if (!hasIdentity(c.d.config)) throw new RefusedError(NO_IDENTITY(c.d.config.agentName)); // it never settles until the App is made
+  if (!c.d.ready()) throw new RefusedError(`${c.d.config.agentName} is still settling after a restart. Try again in a minute.`);
+};
 const sid = (c: Ctx) => c.session!.sessionId; // server.ts lets no other route through without a session
 const views = (d: SiteDeps, rows: unknown[]) => (rows as ReceiptRow[]).map((r) => d.ledger.toView(r));
 

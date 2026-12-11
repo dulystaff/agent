@@ -8,7 +8,8 @@ import {
   APP_JWT_BACKDATE_S, APP_JWT_LIFETIME_S, GITHUB_ETAG_CACHE_MAX, GITHUB_MAX_PAGES, GITHUB_RATE_LIMIT_WAIT_MS, RATE_LIMIT_FLOOR, TOKEN_RENEW_BEFORE_MS,
 } from '../src/constants.ts';
 import {
-  AppNotInstalled, createGitHub, GitHubError, GuardRefused, NoToken, TokenRevoked, WrongCredential, type CutCause, type GitHub, type KnownInstallation,
+  AppNotInstalled, createGitHub, GitHubError, GuardRefused, idleGitHub, NoIdentity, NoToken, TokenRevoked, WrongCredential, type CutCause, type GitHub,
+  type KnownInstallation,
 } from '../src/github.ts';
 import { createLog, type Log } from '../src/log.ts';
 import type { GuardAction } from '../src/ports.ts';
@@ -1093,5 +1094,20 @@ test('path A: an installation the call reads as gone twice pauses, but Resume do
   assert.deepEqual(gh.rearm(), []);
   assert.deepEqual((await gh.repos()).map((r) => r.fullName), ['alex/site', 'larch-org/shop'], 'listed: it was never gone');
   assert.deepEqual(kept.list.map((k) => k.id), [7, 8]);
+});
+
+test('idleGitHub never sends a request, and never holds a secret', async () => {
+  const sent: string[] = []; const real = globalThis.fetch;
+  globalThis.fetch = ((u: string | URL | Request, init?: RequestInit) => { sent.push(String(u)); return real(u, init); }) as typeof fetch;
+  try {
+    const idle = idleGitHub();
+    await assert.rejects(idle.request('GET', '/repos/alex/site', { repo: 'alex/site' }), NoIdentity);
+    await assert.rejects(idle.request('POST', '/repos/alex/site/check-runs', { repo: 'alex/site', as: 'app', body: {} }), NoIdentity);
+    await assert.rejects(idle.graphql('query { viewer { login } }', {}, 'alex/site'), NoIdentity);
+    await assert.rejects(idle.repos(), NoIdentity);
+    await assert.rejects(idle.installations(), NoIdentity);
+    assert.deepEqual([idle.pollAllowed(), idle.tokenEnds(), idle.secrets(), idle.rearm(), idle.appSuspended()], [false, [], [], [], false]);
+  } finally { globalThis.fetch = real; }
+  assert.deepEqual(sent, []);
 });
 
