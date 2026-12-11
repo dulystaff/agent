@@ -102,12 +102,32 @@ async function setup(o: { remote?: Remote; url?: string; empty?: boolean; dir?: 
   const notices = createNotices(db, () => {}, clock);
   const guard = makeGuard();
   const config = withUrl(o.url ?? remote.url);
-  const dir = o.dir ?? join(tempDir('clone'), 'ledger'); // the folder the module owns: the clone is `clone` inside it
+  const dir = o.dir ?? join(tempDir('clone'), 'ledger'); // the folder the module owns: every call runs in a new folder inside it, removed after
   const repo = makeRepo(config, guard, dir);
   const copy = createLedgerCopy({ ledger, repo, notices, clock });
+  // `clone`: where an earlier version kept the clone its writes reused. An install that upgrades still has it, so tests plant things there.
   return { remote, db, bus, clock, ledger, notices, guard, config, dir, clone: join(dir, 'clone'), repo, copy };
 }
 type Env = Awaited<ReturnType<typeof setup>>;
+// The clone an earlier version left in the module's folder: a bare clone of the remote, with every object of main.
+const leftoverClone = async (e: Env): Promise<string> => {
+  mkdirSync(e.dir, { recursive: true });
+  await git(['clone', '-q', '--bare', e.remote.url, e.clone], { cwd: e.dir });
+  return e.clone;
+};
+// A git on PATH that runs the real one, then the shell lines in `after` when its arguments hold `when`. Returns the PATH to use.
+const wrapGit = (when: string, after: string, before = ''): string => {
+  const real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+  const bin = tempDir('bin');
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\nhit=no\nfor a in "$@"; do [ "$a" = ${when} ] && hit=yes; done\nREAL='${real}'\n`
+    + `[ $hit = yes ] && { ${before || ':'}; }\n"$REAL" "$@" || exit $?\n[ $hit = yes ] && { ${after || ':'}; }\nexit 0\n`, { mode: 0o755 });
+  return `${bin}:${process.env['PATH']}`;
+};
+const withPath = async <T>(path: string, fn: () => Promise<T>): Promise<T> => {
+  const saved = process.env['PATH'];
+  process.env['PATH'] = path;
+  try { return await fn(); } finally { process.env['PATH'] = saved; }
+};
 // A new run of the control plane: the same database, a new clone and a new copy that remembers nothing.
 const restart = (e: Env) => createLedgerCopy({ ledger: e.ledger, repo: makeRepo(e.config, e.guard), notices: e.notices, clock: e.clock });
 const noticeKinds = (e: { notices: { open(): { kind: string }[] } }) => e.notices.open().map((n) => n.kind);
@@ -168,17 +188,17 @@ test('a failed push loses nothing and repeats nothing', async () => {
   await assertNoForce(e.remote);
 });
 
-test('a commit that never landed is finished by the next run, whether its clone survived or not', async () => {
+test('a commit that never landed is finished by the next run, in the same folder or a new one', async () => {
   for (const clone of ['kept', 'lost'] as const) {
     const e = await setup();
     const first = await commitCount(e.remote);
     rejectPushes(e.remote);
     add(e.ledger, 2);
     await e.copy.push(); // the commit is made here, and the push is refused: the state a crash between the two leaves
-    assert.equal((await git(['for-each-ref'], { cwd: e.clone })).trim(), '', 'no ref in the clone counts that commit as done');
+    assert.deepEqual(readdirSync(e.dir), [], 'no folder is left that could count that commit as done');
     assert.equal(await commitCount(e.remote), first);
     allowPushes(e.remote);
-    // A new run: same database, and the clone is either still there or gone.
+    // A new run: same database, and the module's folder is either the same one or a new one.
     const repo = makeRepo(e.config, e.guard, clone === 'kept' ? e.dir : join(tempDir('clone'), 'ledger'));
     const copy = createLedgerCopy({ ledger: e.ledger, repo, notices: e.notices });
     await copy.push();
@@ -878,7 +898,7 @@ test('an enclosing repo cannot redirect ls-remote with its url.insteadOf', async
   await assertNoForce(remote);
 });
 
-// The same folder named three other ways. Each must find the clone in the same place and keep git from reaching the enclosing repo.
+// The same folder named three other ways. Each must work in the real folder and keep git from reaching the enclosing repo.
 const sameDir: [string, (d: string) => string][] = [
   ['<d>/.', (d) => `${d}/.`],
   ['<d>/x/..', (d) => `${d}/x/..`],
@@ -897,13 +917,13 @@ for (const [label, name] of sameDir) {
     await e.copy.push(); // ls-remote must reach the real remote to see that it has no main yet
     assert.deepEqual(await remoteSeqs(remote), [1, 2]);
     assert.deepEqual(await e.copy.check(), { ok: true });
-    assert.equal(existsSync(join(d, 'clone', 'HEAD')), true, 'the clone is in the real folder');
+    assert.deepEqual(readdirSync(d), ['x'], 'the folders it worked in were in the real folder, and are gone');
     assert.equal(existsSync(join(outer, '.git', 'FETCH_HEAD')), false, 'nothing was fetched into the enclosing repo');
     await assertNoForce(remote);
   });
 }
 
-test('a url.insteadOf in a global config, or in the kept clone’s own config, redirects nothing', async () => {
+test('a url.insteadOf in a global config, or in a clone an earlier version left, redirects nothing', async () => {
   const e = await setup();
   add(e.ledger, 1); await e.copy.push();
   const elsewhere = await newRemote(); // where a redirect would send every fetch and push
@@ -917,11 +937,11 @@ test('a url.insteadOf in a global config, or in the kept clone’s own config, r
   try {
     add(e.ledger, 1, 'Opened PR'); await e.copy.push();
     assert.deepEqual(await remoteSeqs(e.remote), [1, 2], 'a global config');
+    await leftoverClone(e);
     writeFileSync(join(e.clone, 'config'), readFileSync(join(e.clone, 'config'), 'utf8') + redirect);
     add(e.ledger, 1, 'Closed PR');
-    await e.copy.push(); // the clone is not the one the module made: it is removed and this push does not land
-    await e.copy.push();
-    assert.deepEqual(await remoteSeqs(e.remote), [1, 2, 3], 'the clone’s own config');
+    await e.copy.push(); // writes never use a clone they did not just make: this push lands
+    assert.deepEqual(await remoteSeqs(e.remote), [1, 2, 3], 'the left clone’s own config');
     assert.deepEqual(await e.copy.check(), { ok: true });
     assert.equal(await e.repo.read('README.md'), '# Larch site\n');
   } finally {
@@ -931,7 +951,7 @@ test('a url.insteadOf in a global config, or in the kept clone’s own config, r
   assert.deepEqual(noticeKinds(e), []);
 });
 
-test('a repo planted in the module’s own folder, or a .git file planted in the kept clone, redirects nothing', async () => {
+test('a repo planted in the module’s own folder, or a .git file planted in a clone an earlier version left, redirects nothing', async () => {
   const e = await setup();
   add(e.ledger, 1); await e.copy.push();
   const elsewhere = await newRemote();
@@ -940,6 +960,7 @@ test('a repo planted in the module’s own folder, or a .git file planted in the
   const other = join(tempDir('other'), 'other.git'); // a clone a .git file points git at, with the same redirect
   await git(['init', '--bare', '-b', 'main', other], { cwd: e.dir });
   await git(['config', `url.${elsewhere.url}.insteadOf`, e.remote.url], { cwd: other });
+  await leftoverClone(e);
   writeFileSync(join(e.clone, '.git'), `gitdir: ${other}\n`);
   add(e.ledger, 1, 'Opened PR'); await e.copy.push();
   assert.deepEqual(await remoteSeqs(e.remote), [1, 2]);
@@ -948,13 +969,14 @@ test('a repo planted in the module’s own folder, or a .git file planted in the
 });
 
 for (const file of ['info/grafts', 'shallow']) {
-  test(`a ${file} file planted in the kept clone does not hide a cut from check(), which reads from a new clone`, async () => {
+  test(`a ${file} file planted in a clone an earlier version left does not hide a cut from check(), which reads from a new clone`, async () => {
     const e = await setup();
     add(e.ledger, 3); await e.copy.push();
     const lines = await remoteLines(e.remote);
     await ownerCommits(e.remote, { 'ledger.jsonl': lines.slice(0, 2).join('\n') + '\n' });
     const cut = await tip(e.remote);
     await ownerCommits(e.remote, { 'ledger.jsonl': lines.join('\n') + '\n' }); // filled in again: the file on main is whole
+    await leftoverClone(e);
     writeFileSync(join(e.clone, file), `${await tip(e.remote)}\n`); // git would take the tip for a commit with no parent
     const r = await e.copy.check();
     assert.equal(r.ok, false);
@@ -1015,27 +1037,32 @@ test('a folder that is not absolute, or has a colon in its name, is refused', ()
   }
 });
 
-test('a replace ref in the clone does not change what is read', async () => {
+test('a replace ref in a clone an earlier version left does not change what is read or written', async () => {
   const e = await setup();
   assert.equal(await e.repo.write(() => ({ 'f.txt': 'real' }), 'One'), true);
   const real = (await git(['rev-parse', 'refs/heads/main'], { cwd: e.remote.dir })).trim();
+  await leftoverClone(e);
   const blob = (await git(['hash-object', '-w', '--stdin'], { cwd: e.clone, input: 'decoy' })).trim();
   const tree = (await git(['mktree'], { cwd: e.clone, input: `100644 blob ${blob}\tf.txt\n` })).trim();
   const decoy = (await git(['commit-tree', tree, '-m', 'Decoy'], { cwd: e.clone, env: identity })).trim();
   await git(['replace', '-f', real, decoy], { cwd: e.clone }); // git now shows the decoy wherever it is asked for the real commit
   assert.equal(await e.repo.read('f.txt'), 'real');
+  assert.equal(await e.repo.write((read) => ({ 'g.txt': `${read('f.txt')}+` }), 'Two'), true);
+  assert.equal(await show(e.remote, 'g.txt'), 'real+', 'the write built on the real commit');
+  assert.equal((await git(['rev-parse', 'refs/heads/main~1'], { cwd: e.remote.dir })).trim(), real);
 });
 
-test('a damaged clone never makes git write into a repo above it', async () => {
+test('a damaged clone an earlier version left never makes git write into a repo above it', async () => {
   const outer = tempDir('outer');
   await git(['init', '-b', 'main', '.'], { cwd: outer }); // a work tree that holds the module's folder, as a state folder in a repo would
   const e = await setup({ dir: join(outer, 'state', 'ledger') });
   assert.equal(await e.repo.write(() => ({ 'f.txt': '1' }), 'One'), true);
-  writeFileSync(join(e.clone, 'HEAD'), 'garbage\n'); // git no longer takes the clone for a repo, and looks in the folders above it
-  assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), false);
+  await leftoverClone(e);
+  writeFileSync(join(e.clone, 'HEAD'), 'garbage\n'); // git no longer takes it for a repo, and would look in the folders above it
+  assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), true, 'writes never use it');
   assert.equal(existsSync(join(outer, '.git', 'FETCH_HEAD')), false, 'nothing was fetched into the outer repo');
   assert.equal((await git(['count-objects'], { cwd: outer })).startsWith('0 objects'), true, 'and no object was written to it');
-  assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), true);
+  assert.equal(await show(e.remote, 'f.txt'), '2');
 });
 
 // ---- a push that keeps failing is not silent
@@ -1086,9 +1113,50 @@ test('a push that finds a disagreement does not count as behind: the notice says
   assert.equal(e.copy.behindSince(), null);
 });
 
-// ---- the clone is disposable
+// ---- every call runs in a new folder, removed after it
 
-test('a clone that git cannot use is removed, and the next write starts a new one', async () => {
+test('a write fetches only the tip of the branch, however long its history', async () => {
+  const e = await setup();
+  for (let i = 1; i <= 5; i++) assert.equal(await e.repo.write(() => ({ 'f.txt': `${i}` }), `Write ${i}`), true);
+  const log = join(tempDir('log'), 'fetched');
+  // After the write's fetch: how many commits it can reach, and how many objects it holds.
+  const after = `echo "$("$REAL" rev-list --count FETCH_HEAD) $("$REAL" count-objects -v | awk '/^(count|in-pack):/ {n += $2} END {print n}')" >> '${log}'`;
+  assert.equal(await withPath(wrapGit('fetch', after), () => e.repo.write(() => ({ 'f.txt': '6' }), 'Write 6')), true);
+  assert.equal(readFileSync(log, 'utf8'), '1 4\n', 'one commit, and its tree and two files: nothing of the five commits before it');
+  assert.equal(await show(e.remote, 'f.txt'), '6');
+  assert.equal(await commitCount(e.remote), 7);
+  await assertNoForce(e.remote);
+});
+
+test('no folder is left after a write: one that lands, one that is refused, one that throws', async () => {
+  const e = await setup();
+  assert.equal(await e.repo.write(() => ({ 'f.txt': '1' }), 'One'), true);
+  assert.deepEqual(readdirSync(e.dir), [], 'it landed');
+  rejectPushes(e.remote);
+  assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), false);
+  assert.deepEqual(readdirSync(e.dir), [], 'the push was refused');
+  allowPushes(e.remote);
+  await assert.rejects(e.repo.write(() => ({ '../f.txt': '3' }), 'Three'), /not a path inside the repo/);
+  assert.deepEqual(readdirSync(e.dir), [], 'the change was refused before any commit');
+  await e.repo.read('f.txt'); await e.repo.history('f.txt');
+  assert.deepEqual(readdirSync(e.dir), [], 'nor after a read');
+});
+
+test('a remote that hangs fails the write within the timeout, leaves no folder, and pushes nothing', async () => {
+  const e = await setup();
+  assert.equal(await e.repo.write(() => ({ 'f.txt': '1' }), 'One'), true);
+  const before = await tip(e.remote);
+  const repo = createLedgerRepo({ config: e.config, guard: e.guard, log: createLog(null, () => []), dir: e.dir, gitTimeoutMs: 1_000 });
+  const started = performance.now();
+  const landed = await withPath(wrapGit('push', '', 'exec sleep 20'), () => repo.write(() => ({ 'f.txt': '2' }), 'Two')); // the push never answers
+  assert.equal(landed, false);
+  assert.ok(performance.now() - started < 5_000, 'it did not wait for the remote');
+  assert.deepEqual(readdirSync(e.dir), []);
+  assert.equal(await tip(e.remote), before);
+  assert.equal(await repo.write(() => ({ 'f.txt': '2' }), 'Two'), true, 'and the next write lands');
+});
+
+test('a clone an earlier version left is never used, however broken, and is left alone', async () => {
   const breaks: [string, (clone: string) => void][] = [
     ['HEAD is garbage', (dir) => writeFileSync(join(dir, 'HEAD'), 'garbage\n')],
     ['its config is corrupt, which also breaks any git call made inside it', (dir) => writeFileSync(join(dir, 'config'), '[core\n\tbare = \n')],
@@ -1103,27 +1171,25 @@ test('a clone that git cannot use is removed, and the next write starts a new on
     const e = await setup();
     assert.equal(await e.repo.write(() => ({ 'f.txt': '1' }), 'One'), true, name);
     writeFileSync(join(e.dir, 'keep.txt'), 'the module’s folder holds more than the clone');
-    breakIt(e.clone);
-    assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), false, name);
-    assert.equal(existsSync(e.clone), false, `${name}: the clone is removed`);
-    assert.equal(readFileSync(join(e.dir, 'keep.txt'), 'utf8').startsWith('the module'), true, `${name}: and nothing else in the folder`);
+    breakIt(await leftoverClone(e));
     assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), true, name);
+    assert.equal(existsSync(e.clone), true, `${name}: it is not this module's to remove`);
+    assert.equal(readFileSync(join(e.dir, 'keep.txt'), 'utf8').startsWith('the module'), true, `${name}: and nothing else in the folder is touched`);
+    assert.deepEqual(readdirSync(e.dir).sort(), ['clone', 'keep.txt'], name);
     assert.equal(await show(e.remote, 'f.txt'), '2', name);
     assert.equal(await e.repo.read('f.txt'), '2');
     await assertNoForce(e.remote);
   }
 });
 
-test('a file the clone cannot read back removes the clone, and the next write starts a new one', async () => {
+test('a file an earlier clone cannot read back does not stop a write that reads it', async () => {
   const e = await setup();
   assert.equal(await e.repo.write(() => ({ 'f.txt': '1' }), 'One'), true);
   const sha = (await git(['rev-parse', 'main:f.txt'], { cwd: e.remote.dir })).trim();
-  const object = join(e.clone, 'objects', sha.slice(0, 2), sha.slice(2));
-  chmodSync(object, 0o644);
-  writeFileSync(object, 'garbage'); // the fetch does not read blobs, so it gets through, and the first read of this one fails
+  const object = join(await leftoverClone(e), 'objects', sha.slice(0, 2), sha.slice(2));
+  if (existsSync(object)) { chmodSync(object, 0o644); writeFileSync(object, 'garbage'); } // a clone of a small repo may keep it loose
+  else for (const p of readdirSync(join(e.clone, 'objects', 'pack'))) { chmodSync(join(e.clone, 'objects', 'pack', p), 0o644); writeFileSync(join(e.clone, 'objects', 'pack', p), 'garbage'); }
   const append = (read: (p: string) => string | null) => ({ 'f.txt': `${read('f.txt') ?? ''}+` });
-  assert.equal(await e.repo.write(append, 'Two'), false);
-  assert.equal(existsSync(e.clone), false, 'the clone is removed');
   assert.equal(await e.repo.write(append, 'Two'), true);
   assert.equal(await show(e.remote, 'f.txt'), '1+');
   await assertNoForce(e.remote);
@@ -1147,13 +1213,13 @@ test('a history that cannot be read stops the check, even when the copy itself c
   assert.deepEqual(noticeKinds(e), [], 'not being able to read is not a difference');
 });
 
-test('a clone is kept when the remote is the problem: there is nothing to rebuild', async () => {
+test('the remote out of reach: the write fails, leaves no folder, and the next one after it is back lands', async () => {
   const e = await setup();
   assert.equal(await e.repo.write(() => ({ 'f.txt': '1' }), 'One'), true);
   const gone = `${e.remote.dir}.away`;
   renameSync(e.remote.dir, gone);
   assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), false);
-  assert.equal(existsSync(join(e.clone, 'HEAD')), true, 'the clone is still there');
+  assert.deepEqual(readdirSync(e.dir), [], 'no folder is left');
   renameSync(gone, e.remote.dir);
   assert.equal(await e.repo.write(() => ({ 'f.txt': '2' }), 'Two'), true);
   assert.equal(await show(e.remote, 'f.txt'), '2');

@@ -30,6 +30,12 @@ test('git flushes commits and refs to disk, with fsync, on every command', async
   assert.equal((await git(['config', '--get', 'core.fsyncMethod'], { cwd: work })).trim(), 'fsync');
 });
 
+test('git never starts its own maintenance: no automatic gc, no background maintenance', async () => {
+  const work = await workClone((await bareRemote()).url);
+  assert.equal((await git(['config', '--get', 'gc.auto'], { cwd: work })).trim(), '0');
+  assert.equal((await git(['config', '--get', 'maintenance.auto'], { cwd: work })).trim(), 'false');
+});
+
 test('stdout comes back as it is, and input goes to stdin', async () => {
   const dir = tempDir('plain');
   assert.equal(await git(['hash-object', '--stdin'], { cwd: dir, input: 'hello\n' }), 'ce013625030ba8dba906f756967f9e9ca394464a\n');
@@ -95,8 +101,9 @@ test('the SSH key and the known hosts file go through GIT_SSH_COMMAND, never the
   const url = sshSchemeUrl('alex/site.git');
   await assert.rejects(git(['ls-remote', url], { cwd: bin, sshKey, knownHosts, env: { PATH: `${bin}:${process.env['PATH']}` } }), GitError);
   const args = readFileSync(argsFile, 'utf8').split('\n'); // git adds its own options after ours, then the host
-  assert.deepEqual(args.slice(0, 12), ['-i', sshKey, '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${knownHosts}`,
-    '-o', `ConnectTimeout=${SSH_CONNECT_TIMEOUT_S}`, '-o', `ServerAliveInterval=${SSH_ALIVE_INTERVAL_S}`]); // a dead server cannot hold a call for ever
+  assert.deepEqual(args.slice(0, 16), ['-i', sshKey, '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes', '-o', `UserKnownHostsFile=${knownHosts}`,
+    '-o', `ConnectTimeout=${SSH_CONNECT_TIMEOUT_S}`, '-o', `ServerAliveInterval=${SSH_ALIVE_INTERVAL_S}`, // a dead server cannot hold a call for ever
+    '-F', '/dev/null', '-o', 'ControlMaster=no']); // no user or system ssh config, and no shared master connection
   assert.ok(args.includes(sshHost));
   assert.equal(args.filter((a) => a.includes(sshKey)).length, 1); // only after -i: not in the host or the repo path ssh is given
 });

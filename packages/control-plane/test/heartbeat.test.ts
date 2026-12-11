@@ -290,7 +290,7 @@ test('the hour counts from the last heartbeat that landed, across a restart', as
 });
 
 test('a push that never finishes cannot hold the notice back: it comes at the next beat after the hour', async () => {
-  const e = await setup({ repo: { read: async () => null, history: async () => null, write: never } });
+  const e = await setup({ repo: { branch: HEARTBEAT_BRANCH, read: async () => null, history: async () => null, write: never } });
   void e.hb.beat(); // never settles
   e.run(HEARTBEAT_STALE_MS - 1);
   void e.hb.beat();
@@ -320,8 +320,15 @@ test('the guard refuses: nothing is pushed, and a refusal that lasts an hour rai
   assert.equal(await e.tip(), '');
 });
 
+test('the heartbeat takes only a ledger repo on its own branch', async () => {
+  const e = await setup();
+  assert.throws(() => createHeartbeat({ db: e.db, config: e.config, repo: e.mainRepo, control: e.control, clock: e.clock, notices: e.notices }), /heartbeat branch/);
+  assert.equal(e.repo.branch, HEARTBEAT_BRANCH);
+  assert.equal(e.mainRepo.branch, 'main');
+});
+
 test('nothing throws out of a beat, whatever the ledger repo does', async () => {
-  const broken: LedgerRepo = { read: async () => null, history: async () => null, write: async () => { throw new Error('the disk is full'); } };
+  const broken: LedgerRepo = { branch: HEARTBEAT_BRANCH, read: async () => null, history: async () => null, write: async () => { throw new Error('the disk is full'); } };
   const e = await setup({ repo: broken });
   await e.hb.beat();
   e.run(HEARTBEAT_STALE_MS); await e.hb.beat();
@@ -424,12 +431,19 @@ test('the workflow: hourly at a fixed minute, read-only but for issues, a pinned
   assert.doesNotMatch(text, /pull_request/);
 });
 
+test('the plan shows the same workflow as heartbeat.yml, word for word', () => {
+  const plan = readFileSync(join(import.meta.dirname, '../../../docs/plans/2026-12-10-control-plane.md'), 'utf8');
+  const shown = /```yaml\n(name: Heartbeat check\n[^]*?)```/.exec(plan)?.[1];
+  assert.equal(shown, readFileSync(join(LEDGER_REPO_DIR, 'heartbeat.yml'), 'utf8'));
+});
+
 // GitHub as an Actions run sees it. The run's token passes only these routes, which list and open issues as GitHub does
 // (filters by state, creator and label; sets labels) and read a file at a ref.
 const BOT_ID = 41898282; // github-actions[bot]
 const OWNER_ID = 7;
 const loginOf = (id: number) => (id === BOT_ID ? 'github-actions[bot]' : `user-${id}`);
-async function actionsGitHub(): Promise<FakeGitHub> {
+// ignoreCreator: answer as if GitHub had dropped the creator filter, so the check cannot rest on it.
+async function actionsGitHub(o: { ignoreCreator?: boolean } = {}): Promise<FakeGitHub> {
   const fake = await startFakeGitHub();
   fake.addRepo('alex/otto-ledger', { private: true });
   fake.actionsToken('CANARY-T13-x');
@@ -439,7 +453,7 @@ async function actionsGitHub(): Promise<FakeGitHub> {
     if (!r) return { status: 404, body: { message: 'Not Found' } };
     const { labels, creator } = req.query;
     const list = Object.values(r.issues).filter((i) => i.state === (req.query['state'] ?? 'open')
-      && (labels === undefined || i.labels.includes(labels)) && (creator === undefined || loginOf(i.authorId) === creator));
+      && (labels === undefined || i.labels.includes(labels)) && (creator === undefined || o.ignoreCreator || loginOf(i.authorId) === creator));
     return { status: 200, body: list.slice(0, Number(req.query['per_page']) || 30)
       .map((i) => ({ number: i.number, title: i.title, user: { login: loginOf(i.authorId) }, labels: i.labels.map((name) => ({ name })) })) };
   });
@@ -452,7 +466,7 @@ async function actionsGitHub(): Promise<FakeGitHub> {
     return { status: 201, body: { number } };
   });
   fake.route('GET', '/repos/:o/:r/contents/*path', (req) => {
-    const text = repoOf(req.params)?.contents[req.query['ref'] ?? 'main']?.[req.params['path']!];
+    const text = repoOf(req.params)?.contents[(req.query['ref'] ?? 'main').replace(/^refs\/heads\//, '')]?.[req.params['path']!]; // a branch by its full ref or its name
     if (text === undefined) return { status: 404, body: { message: 'Not Found' } };
     return { status: 200, body: { type: 'file', encoding: 'base64', content: `${Buffer.from(text).toString('base64').replace(/(.{60})/g, '$1\n')}\n` } };
   });
@@ -496,7 +510,8 @@ test('against a fixture of the ledger repo, the outside check opens one issue', 
   assert.equal(issue.title, STALE_TITLE);
   assert.deepEqual(issue.labels, ['heartbeat']);
   assert.ok(fake.calls.every((c) => c.auth === 'Bearer CANARY-T13-x'), 'every call carries the run token');
-  assert.ok(fake.calls.some((c) => c.path === `/repos/alex/otto-ledger/contents/heartbeat.json?ref=${HEARTBEAT_BRANCH}`), 'the heartbeat is read from its branch');
+  assert.ok(fake.calls.some((c) => c.path === `/repos/alex/otto-ledger/contents/heartbeat.json?ref=refs/heads/${HEARTBEAT_BRANCH}`),
+    'the heartbeat is read from its branch, by its full ref, so a tag of the same name cannot stand in');
   assert.ok(fake.calls.every((c) => /^\/repos\/alex\/otto-ledger\/(issues|contents\/heartbeat\.json)\b/.test(c.path)), 'it calls nothing else');
   assert.doesNotMatch(first.out + second.out, /CANARY-T13/, 'the token is never printed');
 });
@@ -537,6 +552,16 @@ test('the outside check: only its own open issue with the same title counts, lab
   issueBy(fake2, BOT_ID, STALE_TITLE, []); // the check's, with its label dropped
   await runCheck(fake2);
   assert.equal(posts(fake2).length, 0);
+});
+
+test('the outside check does not rest on GitHub honouring the creator filter', async () => {
+  const fake = await actionsGitHub({ ignoreCreator: true });
+  pushHeartbeat(fake, readFileSync(OLD_FIXTURE, 'utf8'));
+  issueBy(fake, OWNER_ID, STALE_TITLE, ['heartbeat']); // listed although someone else opened it
+  await runCheck(fake);
+  assert.equal(posts(fake).length, 1, 'the owner’s issue does not count');
+  await runCheck(fake);
+  assert.equal(posts(fake).length, 1, 'its own does');
 });
 
 test('the outside check fails the run when GitHub answers with an error, and opens nothing', async () => {

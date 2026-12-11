@@ -38,6 +38,7 @@ async function tunnelState(url: string): Promise<Tunnel> {
 export function createHeartbeat(deps: { db: Db; config: Config; repo: LedgerRepo; control: Pick<Control, 'allows' | 'state' | 'publishState'>;
   clock: Clock; notices: Notices }): Heartbeat {
   const { db, config, repo, control, clock, notices } = deps;
+  if (repo.branch !== HEARTBEAT_BRANCH) throw new Error(`heartbeat: the ledger repo must be on the heartbeat branch, not ${repo.branch}`);
   const iso = (ms: number) => new Date(ms).toISOString();
   const startedAt = clock.now();
   // When the last heartbeat landed, from the database, so a restart keeps it; the start of this run when none has, or it cannot be read.

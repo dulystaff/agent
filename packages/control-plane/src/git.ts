@@ -15,8 +15,10 @@ export class GitError extends Error {
   }
 }
 
-// Set first on every call: no hook runs, no fsmonitor command runs, and objects and refs are flushed to disk with fsync.
-const SETTINGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.fsync=committed', '-c', 'core.fsyncMethod=fsync'];
+// Set first on every call: no hook runs, no fsmonitor command runs, objects and refs are flushed to disk with fsync, and git starts no
+// gc or maintenance of its own (one could outlive the call, or run past a timeout).
+const SETTINGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.fsync=committed', '-c', 'core.fsyncMethod=fsync',
+  '-c', 'gc.auto=0', '-c', 'maintenance.auto=false'];
 const SAFE_PATH = /^[\w@%+=:,./-]+$/; // a key or known hosts path goes into a shell command line, so it holds no space, quote or metacharacter
 
 // timeoutMs: the call fails after this long, and git and everything it started (ssh) are killed. None by default.
@@ -44,7 +46,8 @@ export function gitWithStderr(args: string[], o: GitOptions): Promise<{ stdout: 
     if (o.sshKey !== undefined && o.knownHosts !== undefined) {
       for (const p of [o.sshKey, o.knownHosts]) if (!SAFE_PATH.test(p)) throw new Error('git: the ssh key and known hosts paths may not hold spaces, quotes or shell characters');
       ssh['GIT_SSH_COMMAND'] = `ssh -i ${o.sshKey} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${o.knownHosts}`
-        + ` -o ConnectTimeout=${SSH_CONNECT_TIMEOUT_S} -o ServerAliveInterval=${SSH_ALIVE_INTERVAL_S}`;
+        + ` -o ConnectTimeout=${SSH_CONNECT_TIMEOUT_S} -o ServerAliveInterval=${SSH_ALIVE_INTERVAL_S}`
+        + ' -F /dev/null -o ControlMaster=no'; // no user or system ssh config, and no master connection shared with anything else
     }
     const env = {
       ...(process.env['PATH'] ? { PATH: process.env['PATH'] } : {}), LC_ALL: 'C', // C: git's messages stay in English

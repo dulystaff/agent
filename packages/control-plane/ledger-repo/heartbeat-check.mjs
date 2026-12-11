@@ -62,15 +62,16 @@ async function main(env) {
     if (!res.ok) throw new Error(`GitHub answered ${res.status} to ${method} ${path.split('?')[0]}`);
     return res.json();
   };
-  const file = await call('GET', `/contents/heartbeat.json?ref=${BRANCH}`, undefined, true);
+  const file = await call('GET', `/contents/heartbeat.json?ref=refs/heads/${BRANCH}`, undefined, true); // the full ref: a tag of the same name cannot stand in
   let hb = null;
   try { if (file?.encoding === 'base64') hb = JSON.parse(Buffer.from(file.content, 'base64').toString('utf8')); } catch { /* not JSON: no heartbeat */ }
   const v = verdict(hb, Date.now());
   if (v === null) { console.log('The heartbeat is fresh.'); return; }
-  // One issue per kind: the same title, opened by this check (GitHub filters by creator). The label is not trusted to be there, as GitHub may drop it.
+  // One issue per kind: the same title, opened by this check. GitHub filters by creator, and each issue's author is checked here too. The
+  // label is not trusted to be there, as GitHub may drop it.
   // shortcut: one page of 100; only this check opens issues as the bot here, at most one per kind. Page through if that changes.
   const open = await call('GET', `/issues?state=open&creator=${encodeURIComponent(BOT)}&per_page=100`);
-  if (Array.isArray(open) && open.some((i) => i?.title === v.title)) { console.log(`Already open: ${v.title}`); return; }
+  if (Array.isArray(open) && open.some((i) => i?.title === v.title && i?.user?.login === BOT)) { console.log(`Already open: ${v.title}`); return; }
   await call('POST', '/issues', { title: v.title, body: v.body, labels: [LABEL] });
   console.log(`Opened an issue: ${v.title}`);
 }
