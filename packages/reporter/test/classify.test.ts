@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { REDACTED, REPORTED_FILE_PATH_MAX, REPORTED_KINDS, REPORTED_TEXT_MAX } from '@dulystaff/contract';
 import { classifyBash, classifyMcp, classifyWrite, countOf, repoFromRemote, segments, shortForm } from '../src/classify.ts';
 import { COMMAND_MAX, OUTWARD_PER_COMMAND_MAX } from '../src/constants.ts';
+import { linearity } from '../../../tests/linear.ts';
 
 const kinds = (c: string) => classifyBash(c).map((o) => o.kind);
 const each = (cases: string[], want: string[]) => { for (const c of cases) assert.deepEqual(kinds(c), want, c); };
@@ -240,32 +241,32 @@ test('past COMMAND_MAX characters, the record says the command was not fully rea
   assert.deepEqual(classifyBash(`git push --dry-run; echo ${'a'.repeat(COMMAND_MAX)}`), [
     { kind: 'push', command: 'git push --dry-run (from a command not fully read)', target: null }, { kind: 'api_write', command: over, target: null }]);
 });
-// The fastest of three runs, so a busy machine does not fail the bound.
-const fastest = (c: string) => Math.min(...[0, 1, 2].map(() => { const t = performance.now(); classifyBash(c); return performance.now() - t; }));
-test('a 1.6 MB hostile nesting is read well under a second', () => {
+// Each shape at half its size and at its size, timed as tests/linear.ts says, with the times in the test's diagnostics.
+const linear = (t: { diagnostic(s: string): void }, shapes: ((k: number) => string)[]) => {
+  for (const make of shapes) {
+    const r = linearity(make, (c) => classifyBash(c), 0.5, 1);
+    t.diagnostic(`${(make(1).length / 1e6).toFixed(2)} MB: half ${r.small.toFixed(1)} ms, whole ${r.large.toFixed(1)} ms, ratio ${r.ratio.toFixed(2)}`);
+    assert.equal(r.problem, null, `${make(1).slice(0, 40)}...`);
+  }
+};
+test('a 1.6 MB hostile nesting is read in linear time', (t) => {
   // About 120 ms here; reading each nested word whole again at every level took about 800 ms.
   // A long run of (( or $(( that never closes: looking for each one's ) again would take minutes.
-  for (const c of ['git push $('.repeat(145_000) + 'x' + ')'.repeat(145_000), 'git push "$('.repeat(133_000), 'git push $('.repeat(49) + 'a'.repeat(1_600_000) + ')'.repeat(49),
-    `${'(('.repeat(400_000)}git push`, `echo ${'$(('.repeat(300_000)}git push`, `echo "${'$(('.repeat(300_000)}`]) {
-    const ms = fastest(c);
-    assert.ok(ms < 400, `${ms.toFixed(0)} ms`);
-  }
+  linear(t, [(k) => 'git push $('.repeat(145_000 * k) + 'x' + ')'.repeat(145_000 * k), (k) => 'git push "$('.repeat(133_000 * k),
+    (k) => 'git push $('.repeat(49) + 'a'.repeat(1_600_000 * k) + ')'.repeat(49), (k) => `${'(('.repeat(400_000 * k)}git push`,
+    (k) => `echo ${'$(('.repeat(300_000 * k)}git push`, (k) => `echo "${'$(('.repeat(300_000 * k)}`]);
 });
-test('arithmetic is found in one pass: a long run of (( around a $( or a backtick stays fast', () => {
+test('arithmetic is found in one pass: a long run of (( around a $( or a backtick stays linear', (t) => {
   // Checking each (( for a $( or a backtick inside it took 4.4 s on the first shape.
-  const k = 249_000;
-  for (const c of [`${'(('.repeat(k)}\`x\`${'))'.repeat(k)}; git push`, `${'(('.repeat(k)}$(x)${'))'.repeat(k)}; git push`,
-    `echo ${'$(('.repeat(199_000)}\`x\`${'))'.repeat(199_000)}; git push`, `ssh h "${'((x)) '.repeat(10_000)}"; `.repeat(16)]) {
-    const ms = fastest(c);
-    assert.ok(ms < 400, `${ms.toFixed(0)} ms for ${c.length} characters`);
-  }
+  const n = 249_000;
+  linear(t, [(k) => `${'(('.repeat(n * k)}\`x\`${'))'.repeat(n * k)}; git push`, (k) => `${'(('.repeat(n * k)}$(x)${'))'.repeat(n * k)}; git push`,
+    (k) => `echo ${'$(('.repeat(199_000 * k)}\`x\`${'))'.repeat(199_000 * k)}; git push`, (k) => `ssh h "${'((x)) '.repeat(10_000 * k)}"; `.repeat(16)]);
 });
-test('a budget bounds the text read again for nested shell strings, and the record says when it ran out', () => {
+test('a budget bounds the text read again for nested shell strings, and the record says when it ran out', (t) => {
   // A $( ) in each of 10 layers of bash -c with eval eval ... in it read 900 KB again at every level: about 1 s.
   const mix = (k: number, inner: string) => { let s = inner; for (let i = 0; i < k; i++) s = `bash -c "eval eval eval eval eval eval eval eval x $(${s})"`; return s; };
+  linear(t, [(k) => mix(10, `ls ${'a'.repeat(900_000 * k)}`)]);
   const c = mix(10, `ls ${'a'.repeat(900_000)}`);
-  const ms = fastest(c);
-  assert.ok(ms < 400, `${ms.toFixed(0)} ms`);
   assert.deepEqual(classifyBash(c).at(-1), { kind: 'api_write', command: '… and the command nests more text than the reporter reads, so it was not fully read', target: null });
   assert.deepEqual(classifyBash(`bash -c "eval eval git push" ${'a'.repeat(900_000)}`).map((o) => o.kind), ['push'], 'an ordinary large command is read whole');
   assert.equal(classifyBash(`git push; ${c}`)[0]!.command, 'git push (from a command not fully read)', 'an action in it gets the note');
@@ -274,11 +275,8 @@ const layered = (k: number, inner: string) => { let s = inner; for (let i = 0; i
 test('a $( ) in a shell string is read once, so a push in it counts once', () => {
   each(['eval "$(git push)"', 'bash -c "echo $(git push)"', 'eval $(git push)', 'sh -c "x $(sh -c "y $(git push)")"', 'echo "$(git push)"', layered(5, 'git push')], ['push']);
 });
-test('layers of $( ) in shell strings are read fast', () => {
-  for (const c of [layered(40, 'git push'), layered(12, `git push ${'a'.repeat(80_000)}`), layered(40, 'ls')]) {
-    const ms = fastest(c);
-    assert.ok(ms < 400, `${ms.toFixed(0)} ms for ${c.length} characters`);
-  }
+test('layers of $( ) in shell strings are read in linear time', (t) => {
+  linear(t, [(k) => layered(40 * k, 'git push'), (k) => layered(12, `git push ${'a'.repeat(80_000 * k)}`), (k) => layered(40 * k, 'ls')]);
 });
 test('a ) inside a shell string does not end it', () => {
   each([`bash -c 'case "$1" in a) echo a;; esac; git push'`, `eval 'case x in a) ;; esac; git push'`, `bash -c 'x=")"; git push'`, `sh -c "(cd x); git push"`], ['push']);
