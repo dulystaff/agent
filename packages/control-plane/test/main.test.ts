@@ -311,7 +311,7 @@ test('a fresh start shows an empty Today: no card, no session, no receipt', asyn
   await signIn(); // the one receipt below is this sign-in's own: the first passkey
   const t = (await api('GET', '/api/today')).json as { headline: string; waiting: unknown[]; running: unknown[]; ownSessions: unknown[]; doneToday: { what: string }[];
     state: { notices: { kind: string }[] } };
-  assert.equal(t.headline, 'Nothing needs you. No agents are working.');
+  assert.equal(t.headline, 'Nothing needs you. Otto is not working.');
   assert.deepEqual([t.waiting, t.running, t.ownSessions], [[], [], []]);
   // This config's terms page is not https, so the terms watch raises its one notice. Any other would be one nothing happened to raise.
   assert.deepEqual(t.state.notices.map((n) => n.kind), ['terms_fetch_failed']);
@@ -782,7 +782,7 @@ test('a revoked token pauses with its reason, a new token does not resume, and R
 
 // Path A: Otto is the fake's App, which alex owns, and larch-org is listed as an owner too. The ledger repo is in alex's installation.
 function asApp(): void {
-  writeAppFiles(cfg.stateDir, { appId: fake.appId, slug: fake.appSlug, pem: readFileSync(fake.appKeyFile, 'utf8') });
+  writeAppFiles(cfg.stateDir, { appId: fake.appId, slug: fake.appSlug, botId: fake.state.otto.id, pem: readFileSync(fake.appKeyFile, 'utf8') });
   writeFileSync(cfgFile, JSON.stringify({ ...cfg, github: { apiUrl: fake.url, owners: ['larch-org'] } })); // identity app is the default
   fake.oneApp = true; fake.installApp(LEDGER, 7);
 }
@@ -938,7 +938,7 @@ test('with no GitHub identity: Today, the ledger copy and reported batches work,
   assert.ok(!(await noticeKinds()).includes('github_missing'));
   assert.ok(fake.calls.length > 0);
   const bot = `${fake.appSlug}[bot]`;
-  assert.equal(await lastAuthor(HEARTBEAT_BRANCH), `${bot} <${address(`${fake.appId}+${bot}`, 'users.noreply.github.com')}>`);
+  assert.equal(await lastAuthor(HEARTBEAT_BRANCH), `${bot} <${address(`${fake.state.otto.id}+${bot}`, 'users.noreply.github.com')}>`, "the bot user's ID, not the App's");
 });
 
 test('the App made on the site: the answer reaches the browser, then the process stops and exits 0, and the next start works as the App', async () => {

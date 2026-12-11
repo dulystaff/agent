@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   EVENT_NAMES, GITHUB_APP_SETUP_MS, OWN_SESSION_GONE_MS, OWN_SESSION_QUIET_MS, REDACTED, REPORTED_BATCH_MAX, REPORTED_BODY_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_COUNT_MAX,
   REPORTED_DEVICE_MAX, REPORTED_DEVICE_PATTERN, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_FOLDER_PATTERN, REPORTED_ID_PATTERN,
   REPORTED_KINDS, REPORTED_PATH, REPORTED_REPO_PATTERN, REPORTED_SESSION_PATTERN, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, REPORTED_TIME_PATTERN, ROUTES,
-  SITE_CSP, STATUS, isReportedCount, isReportedTime, paths, redact,
+  SITE_CSP, STATUS, CONTROL_CHARS, LOOPBACK_HOSTS, REPORTED_CLIENT_ID_PATTERN, cut, isReportedCount, isReportedTime, paths, redact, redactAndCut,
 } from '@dulystaff/contract';
 import type {
   Agent, AgentState, DecisionCard, ErrorCode, Iso, LedgerQuery, OwnSessionView, ReceiptView, ReportedBatch, ReportedItem, ReportedKind, RunningRow, Signal,
@@ -243,6 +243,21 @@ test('redact hides secret values in a URL query and the value of a cookie header
   assert.equal(redact('https://b/k?X-Amz-Date=1&X-Amz-Signature=f0f0&x=1'), `https://b/k?X-Amz-Date=1&X-Amz-Signature=${REDACTED}&x=1`);
   assert.equal(redact('https://b/k?X-Goog-Signature=a0a0'), `https://b/k?X-Goog-Signature=${REDACTED}`);
 });
+// curl -u with a user alone is hidden by the reporter's short form, which knows the tool (packages/reporter/test/classify.test.ts).
+test('redact hides the forms the final review found: an authorization query, escaped JSON, curl -u with no user, -b attached, PWD inside a name, --pass', () => {
+  assert.equal(redact('curl "https://x/y?authorization=abc123&a=1"'), `curl "https://x/y?authorization=${REDACTED}&a=1"`);
+  assert.equal(redact('curl -d "{\\"Authorization\\": \\"Bearer abc123\\", \\"x\\": 1}" u'), `curl -d "{\\"Authorization\\": \\"Bearer ${REDACTED}\\", \\"x\\": 1}" u`);
+  assert.equal(redact("'{\\\"authorization\\\":\\\"raw-key-abc\\\"}'"), `'{\\"authorization\\":\\"${REDACTED}\\"}'`);
+  assert.equal(redact('curl -u :hunter22 https://x'), `curl -u :${REDACTED} https://x`);
+  assert.equal(redact('curl -u:hunter22 https://x'), `curl -u:${REDACTED} https://x`);
+  assert.equal(redact('curl -bsid=abc123 https://x'), `curl -b${REDACTED} https://x`);
+  assert.equal(redact('set DB_PWD_PROD=v4lue end'), `set DB_PWD_PROD=${REDACTED} end`);
+  assert.equal(redact('curl --pass hunter22 --cert c.pem https://x'), `curl --pass ${REDACTED} --cert c.pem https://x`);
+  assert.equal(redact('curl --pass=hunter22 https://x'), `curl --pass=${REDACTED} https://x`);
+  assert.equal(redact("curl --pass 'correct horse' https://x"), `curl --pass '${REDACTED}' https://x`);
+  // and still left alone: git's -u, a -b with no =, a name that only ends in PWD
+  for (const text of ['git push -u origin main', 'git checkout -bfix-footer', 'echo $OLDPWD', 'git push -u origin feature && curl https://x']) assert.equal(redact(text), text);
+});
 test('redact never throws: a run too long for a pattern to scan is hidden with the rest of its text', () => {
   const run = 'a'.repeat(8_000_000); // past V8's regex backtrack stack for the GitHub token pattern (git's stderr may hold 64 MB)
   const out = redact(`fatal: ${part('gh', 'p_')}${run} end`);
@@ -257,4 +272,28 @@ test('redact leaves ordinary text alone', () => {
     'git checkout -b fix-footer-links', 'curl -b cookies.txt https://x', 'echo $OLDPWD', 'git checkout -b "feature/x"', "git checkout -b 'fix/x'",
     'curl -b "cookies.txt" https://x', 'curl -b sid = abc https://x', 'make -b VAR = 1'])
     assert.equal(redact(text), text);
+});
+
+// Final review, M5: a rule both sides need lives here once, and no package keeps a copy of its own.
+test('the shared pieces: the loopback names, the control characters, the cut, redact then cut, and the Client ID pattern', () => {
+  assert.deepEqual(LOOPBACK_HOSTS, ['localhost', ['127', '0', '0', '1'].join('.'), '[::1]']);
+  const control = new RegExp(`[${CONTROL_CHARS}]`);
+  for (const c of ['\u0000', '\u001f', '\u007f', '\u009f']) assert.ok(control.test(c), JSON.stringify(c));
+  for (const c of [' ', '~', ' ', 'é']) assert.ok(!control.test(c), JSON.stringify(c));
+  const face = '\u{1F600}'; // two UTF-16 units
+  assert.deepEqual([cut('abc', 5), cut('abcdef', 3), cut(`ab${face}`, 3), cut(`ab${face}`, 4)], ['abc', 'abc', 'ab', `ab${face}`]);
+  assert.equal(redactAndCut(`x ${part('gh', 'p_', 'a'.repeat(36))}`, 5), `x ${REDACTED}`.slice(0, 5));
+  for (const id of ['4f1c2b9e0a7d3c6b5e8f1a2d4c7b9e0a.access', 'abc-123_x']) assert.ok(REPORTED_CLIENT_ID_PATTERN.test(id), id);
+  for (const id of ['', 'a b', 'a+b', 'a"b', 'x'.repeat(201)]) assert.ok(!REPORTED_CLIENT_ID_PATTERN.test(id), id);
+});
+test('each rule both sides share is defined once: no package keeps its own copy', () => {
+  const root = join(import.meta.dirname, '../..');
+  const sources = ['control-plane', 'reporter', 'site'].flatMap((p) => (readdirSync(join(root, p, 'src'), { recursive: true }) as string[])
+    .filter((f) => /\.tsx?$/.test(f)).map((f) => [`${p}/src/${f}`, readFileSync(join(root, p, 'src', f), 'utf8')] as const));
+  const holding = (re: RegExp) => sources.filter(([, text]) => re.test(text)).map(([file]) => file);
+  assert.deepEqual(holding(/\['127', '0', '0', '1'\]/), [], 'the loopback names');
+  assert.deepEqual(holding(/\\u0000-\\u001f/), [], 'the control characters');
+  assert.deepEqual(holding(/\[\\uD800-\\uDBFF\]/), [], 'the cut that never splits a character');
+  assert.deepEqual(holding(/\\x21-\\x7e/), [], 'the Client ID pattern');
+  assert.deepEqual(holding(/20241/), ['control-plane/src/constants.ts'], "cloudflared's metrics port, in the control plane's constants");
 });

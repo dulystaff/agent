@@ -119,12 +119,13 @@ export function createAppSetup(deps: { db: Db; config: Config; clock: Clock; log
     if (!asked(app.permissions, app.events) || (org !== null && owner.toLowerCase() !== org.toLowerCase()))
       throw new GitHubError('POST', CONVERSION, res.status, null, 'answered with an App unlike the form: other permissions, events, or owner');
 
+    const botId = await botIdOf(slug);
     const made: string[] = []; // what this call made, removed again if a step fails
     const tmp = (p: string) => `${p}.${randomBytes(6).toString('hex')}.new`;
     const [pemTmp, jsonTmp] = [tmp(files.pem), tmp(files.json)];
     try {
       writeNew(pemTmp, pem); made.push(pemTmp);
-      writeNew(jsonTmp, JSON.stringify({ appId: id, slug })); made.push(jsonTmp);
+      writeNew(jsonTmp, JSON.stringify({ appId: id, slug, ...(botId === null ? {} : { botId }) })); made.push(jsonTmp);
       linkSync(pemTmp, files.pem); made.push(files.pem);
       tx(db, () => { // the App's file last, and its entry with it: the App is made when both are there
         ledger.append({ task: null, kind: 'owner', status: 'done', settles: null, body: { what: `GitHub App made: ${slug}, owned by ${owner}`,
@@ -140,5 +141,21 @@ export function createAppSetup(deps: { db: Db; config: Config; clock: Clock; log
     log.info('github app made', { appId: id, slug, owner });
     deps.restart(); // main stops once this answer has gone out, and launchd starts it again, with the App
     return { slug, owner, installUrl: `${GITHUB}/apps/${slug}/installations/new` };
+  }
+
+  // The App's bot user's ID, for GitHub's noreply address of the commits it makes. A public read, with no credential. null when it cannot
+  // be read: the App is made all the same, and the address is the bot's login alone.
+  async function botIdOf(slug: string): Promise<number | null> {
+    const login = `${slug}[bot]`;
+    try {
+      const res = await (deps.fetch ?? fetch)(`${config.github.apiUrl.replace(/\/+$/, '')}/users/${encodeURIComponent(login)}`, {
+        redirect: 'error', signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
+        headers: { accept: 'application/vnd.github+json', 'x-github-api-version': API_VERSION, 'user-agent': 'dulystaff' },
+      });
+      const u = (await res.json()) as { id?: unknown; login?: unknown };
+      if (res.ok && Number.isSafeInteger(u.id) && (u.id as number) > 0 && u.login === login) return u.id as number;
+    } catch { /* below */ }
+    log.warn('github app bot id not read', { slug });
+    return null;
   }
 }

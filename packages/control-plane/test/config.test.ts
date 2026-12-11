@@ -140,6 +140,11 @@ test('on identity app, the App and its account come from its two files in the st
       writeFileSync(f.json, bad);
       assert.throws(() => loadConfig(write(appOnly())), /github-app\.json must hold the App's ID and slug/, bad);
     }
+    // the bot user's ID, when setup could read it, for the commits' address; one that is not a whole number is left out
+    writeFileSync(f.json, JSON.stringify({ appId: 4242, slug: 'otto-larch', botId: 777 }));
+    assert.deepEqual(loadConfig(write(appOnly())).github.app, { appId: 4242, privateKeyFile: f.pem, botId: 777 });
+    writeFileSync(f.json, JSON.stringify({ appId: 4242, slug: 'otto-larch', botId: 'x' }));
+    assert.deepEqual(loadConfig(write(appOnly())).github.app, { appId: 4242, privateKeyFile: f.pem });
     rmSync(f.json);
     assert.equal(loadConfig(write(appOnly())).github.app, null, 'the key alone: the App is not made yet');
   } finally { rmSync(valid.stateDir, { recursive: true, force: true }); }

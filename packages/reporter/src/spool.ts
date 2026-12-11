@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { REPORTED_DEVICE_PATTERN, REPORTED_SESSION_PATTERN, redact, type Iso, type OwnSubagent, type ReportedItem } from '@dulystaff/contract';
+import { LOOPBACK_HOSTS, REPORTED_CLIENT_ID_PATTERN, REPORTED_DEVICE_PATTERN, REPORTED_SESSION_PATTERN, redact, type Iso, type OwnSubagent, type ReportedItem } from '@dulystaff/contract';
 import { LOCK_STALE_MS } from './constants.ts';
 
 export const supportDir = (home: string): string => join(home, 'Library', 'Application Support', 'dulystaff', 'reporter');
@@ -12,14 +12,13 @@ export const UNNAMED = 'a folder with no name'; // the folder of a session at th
 // reporter.json, written by the installer. The Client ID is not a secret; the secret is in the Keychain. The URL is https, or plain http to
 // this machine only, as the secret goes out in a header.
 export interface ReporterConfig { url: string; clientId: string; device: string }
-const LOOPBACK = ['localhost', ['127', '0', '0', '1'].join('.'), '[::1]']; // the address built from parts, so none sits in the source
 export const readConfig = (dir: string): ReporterConfig => checkConfig(JSON.parse(readFileSync(join(dir, 'reporter.json'), 'utf8')) as Partial<ReporterConfig>);
 // The installer runs the same check before it writes reporter.json.
 export function checkConfig(c: Partial<ReporterConfig>): ReporterConfig {
   const url = new URL(String(c.url));
-  if (!(url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK.includes(url.hostname)))) throw new Error('reporter.json: the url must be https');
-  // It goes in a header and is the Keychain item's account name: visible ASCII only, as Cloudflare's IDs are.
-  if (typeof c.clientId !== 'string' || !/^[\x21-\x7e]+$/.test(c.clientId)) throw new Error('reporter.json: the clientId must be visible ASCII, with no spaces');
+  if (!(url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.includes(url.hostname)))) throw new Error('reporter.json: the url must be https');
+  // It goes in a header and is the Keychain item's account name: the pattern the agent's machine takes it with too.
+  if (typeof c.clientId !== 'string' || !REPORTED_CLIENT_ID_PATTERN.test(c.clientId)) throw new Error('reporter.json: the clientId must be letters, digits, dots, hyphens and underscores, as Cloudflare makes it');
   // A bad device name would get every batch refused, and its items set aside, so it stops the sender instead.
   if (typeof c.device !== 'string' || !REPORTED_DEVICE_PATTERN.test(c.device)) throw new Error('reporter.json: the device must be set, as the control plane takes it');
   return { url: String(c.url), clientId: c.clientId, device: c.device };

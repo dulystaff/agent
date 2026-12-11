@@ -1,9 +1,10 @@
-import type { RepoView } from '@dulystaff/contract';
+import { paths, type RepoView } from '@dulystaff/contract';
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { ApiError } from '../api';
 import { agentName, percent } from '../format';
 import { href, navigate } from '../routes';
 import { useApp } from '../store';
+import { Link } from './Link';
 import { failed } from './Sheet';
 
 // The console on Today, where the owner starts work: what to do, in which repo, and Start or Plan first. The task page takes over from there.
@@ -36,7 +37,12 @@ export function NewTaskForm() {
       ? <p className="note" role="alert">Could not load the repos. <button type="button" className="btn" onClick={load}>Try again</button></p>
       : <p className="fine" role="status">Loading repos.</p>;
   }
-  if (repos.length === 0) return <p className="calm">{`${first}'s GitHub account cannot write to any repo yet.`}</p>;
+  if (repos.length === 0) {
+    // Before the App is made the control plane raises this notice (main.ts), and no repo can be listed.
+    return today?.state.notices.some((n) => n.kind === 'github_missing')
+      ? <p className="calm">{`${first} has no GitHub identity yet. `}<Link to={paths.githubApp}>{`Make ${name}'s GitHub App`}</Link>.</p>
+      : <p className="calm">{`${first}'s GitHub account cannot write to any repo yet.`}</p>;
+  }
 
   const chosen = repo || repos[0]!.fullName;
   const isPublic = repos.find((r) => r.fullName === chosen)?.private === false;

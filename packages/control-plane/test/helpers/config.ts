@@ -55,10 +55,11 @@ export function configFixture() {
 }
 
 // Path A: the App's two files in the state folder, as setup writes them, each mode 0600. Returns their paths.
-export function writeAppFiles(stateDir: string, app: { appId: number; slug: string; pem: string }) {
+export function writeAppFiles(stateDir: string, app: { appId: number; slug: string; botId?: number; pem: string }) {
   const f = appFiles(stateDir);
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  writeFileSync(f.pem, app.pem); writeFileSync(f.json, JSON.stringify({ appId: app.appId, slug: app.slug }));
+  const { pem, ...json } = app;
+  writeFileSync(f.pem, pem); writeFileSync(f.json, JSON.stringify(json));
   chmodSync(f.pem, 0o600); chmodSync(f.json, 0o600);
   return f;
 }

@@ -56,10 +56,11 @@ export type Handler<R extends Route = Route> = (c: Ctx) => Answer<R> | Promise<A
 
 const WORDS = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine'];
 const said = (n: number) => WORDS[n] ?? String(n);
-// Today's sentence: one to nine as words, larger numbers as digits.
-export function headline(waiting: number, running: number): string {
+// Today's sentence: one to nine as words, larger numbers as digits. It counts the agent's own steps only, and with none it names the agent,
+// as "No agents" would read wrong beside your own sessions at work.
+export function headline(waiting: number, running: number, agentName: string): string {
   const need = waiting === 0 ? 'Nothing needs you.' : `${said(waiting)} ${waiting === 1 ? 'thing needs' : 'things need'} you.`;
-  const work = running === 0 ? 'No agents are working.' : `${said(running)} ${running === 1 ? 'agent is' : 'agents are'} working.`;
+  const work = running === 0 ? `${agentName} is not working.` : `${said(running)} ${running === 1 ? 'agent is' : 'agents are'} working.`;
   return `${need} ${work}`;
 }
 
@@ -78,7 +79,7 @@ function today(d: SiteDeps): Today {
   const now = d.clock.now(); const day = date.format(now);
   // A day in any time zone began less than two days ago: the query is bounded by that, and the zone's own date decides.
   const recent = d.db.prepare("SELECT * FROM receipts WHERE at >= ? AND status <> 'intended' ORDER BY seq DESC").all(new Date(now - 2 * DAY_MS).toISOString());
-  return { headline: headline(waiting.length, running.length), state: d.control.state(), waiting, running, ownSessions: d.reported.ownSessions(),
+  return { headline: headline(waiting.length, running.length, d.config.agentName), state: d.control.state(), waiting, running, ownSessions: d.reported.ownSessions(),
     doneToday: views(d, recent.filter((r) => date.format(Date.parse(String(r['at']))) === day)) };
 }
 

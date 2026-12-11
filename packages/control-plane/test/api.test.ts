@@ -358,11 +358,12 @@ test('every contract route is served', () => assert.deepEqual(Object.keys(routes
 // ---- Today
 
 test('Today: the headline, cards oldest first, running sessions, and today in the owner\'s time zone', async () => {
-  assert.equal(headline(2, 3), 'Two things need you. Three agents are working.');
-  assert.equal(headline(1, 1), 'One thing needs you. One agent is working.');
-  assert.equal(headline(0, 0), 'Nothing needs you. No agents are working.');
-  assert.equal(headline(12, 0), '12 things need you. No agents are working.');
-  assert.equal(headline(9, 10), 'Nine things need you. 10 agents are working.');
+  assert.equal(headline(2, 3, 'Otto'), 'Two things need you. Three agents are working.');
+  assert.equal(headline(1, 1, 'Otto'), 'One thing needs you. One agent is working.');
+  // with nothing of its own running, it names the agent: "No agents" would read wrong beside your own sessions at work
+  assert.equal(headline(0, 0, 'Otto'), 'Nothing needs you. Otto is not working.');
+  assert.equal(headline(12, 0, 'Wren'), '12 things need you. Wren is not working.');
+  assert.equal(headline(9, 10, 'Otto'), 'Nine things need you. 10 agents are working.');
 
   const first = openQuestionCard(); const second = openMergeCard();
   const t = insertTask(db, { repo: R, issue: null, state: 'working' });
@@ -921,7 +922,7 @@ test('locked down, Today still lists your sessions', async () => {
   assert.equal((await reportedCall(reportedBatch(during))).status, 200, 'a report still comes in');
   const today = await call('GET', '/api/today', { session: await signIn() });
   assert.equal(today.status, 200);
-  assert.equal(today.json.headline, 'Nothing needs you. No agents are working.', 'your sessions are not Otto\'s: the headline does not count them');
+  assert.equal(today.json.headline, 'Nothing needs you. Otto is not working.', 'your sessions are not Otto\'s: the headline does not count them, and names Otto');
   assert.deepEqual(today.json.ownSessions, [
     { id: during.session, device: "Alex's Mac", folder: 'larch-site', repo: 'alex/larch-site', startedAt: during.startedAt, lastAt: during.at, state: 'working', subagents: during.subagents },
     { id: before.session, device: "Alex's Mac", folder: 'larch-site', repo: 'alex/larch-site', startedAt: before.startedAt, lastAt: before.at, state: 'working', subagents: before.subagents },

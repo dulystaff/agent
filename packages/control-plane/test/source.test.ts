@@ -6,8 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { stripComments, stripSqlComments, TEST_IMPORT } from '../../../tests/source-scan.ts';
 
 const PACKAGES = fileURLToPath(new URL('../../', import.meta.url));
-// What an owner runs: the control plane's source and its schema, and the contract's source, which the site and the control plane share.
-const FOLDERS = ['control-plane/src', 'contract/src'];
+// What an owner runs: the control plane's source and its schema, the contract's source, which the site and the control plane share, and the
+// reporter's source, which runs on the owner's Mac.
+const FOLDERS = ['control-plane/src', 'contract/src', 'reporter/src'];
 interface Source { file: string; text: string; code: string } // code: the text without its comments
 const sources = (): Source[] => FOLDERS.flatMap((d) => readdirSync(join(PACKAGES, d)).filter((f) => /\.(ts|sql)$/.test(f)).map((f) => {
   const text = readFileSync(join(PACKAGES, d, f), 'utf8');
@@ -56,7 +57,7 @@ test('the patterns catch what they are for', () => {
   assert.deepEqual(ottoWords('control-plane/src/config.ts', "const ottos = new Map(); as === 'otto'"), ['ottos', 'otto']);
 });
 
-test('no control plane or contract source imports from test/ or e2e/, and none holds an example name', () => {
+test('no control plane, contract or reporter source imports from test/ or e2e/, and none holds an example name', () => {
   const all = sources();
   assert.ok(all.length > 20 && all.some((s) => s.file === 'control-plane/src/main.ts') && all.some((s) => s.file === 'contract/src/index.ts')
     && all.some((s) => s.file === 'control-plane/src/schema.sql'), 'the scan sees the source files');
@@ -64,7 +65,7 @@ test('no control plane or contract source imports from test/ or e2e/, and none h
   assert.deepEqual(found(EXAMPLE_NAMES, (s) => s.text), []); // comments too: a doc comment may show the example owner's name no more than code does
 });
 
-test('no control plane code names the example agent: its name is the config\'s agentName', () => {
+test('no control plane or reporter code names the example agent: its name is the config\'s agentName', () => {
   const stray = sources().flatMap((s) => ottoWords(s.file, s.code).map((w) => `${s.file}: ${w}`));
   assert.deepEqual(stray, []);
 });

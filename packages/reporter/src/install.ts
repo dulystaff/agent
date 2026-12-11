@@ -25,7 +25,7 @@ const BREW_NODE = ['/opt/homebrew/opt/node/bin/node', '/usr/local/opt/node/bin/n
 // The ends of a command that runs this reporter's hook: hook-entry.ts now, hook.ts before it. A reinstall replaces either.
 const OURS = ["/packages/reporter/src/hook-entry.ts'", "/packages/reporter/src/hook.ts'"];
 const TUNNEL_DOWN = [502, 503, 504, 530]; // what Cloudflare answers when it cannot reach the origin through the tunnel
-const USAGE = 'Usage: node packages/reporter/src/install.ts --url https://otto.example.com --client-id <id> [--device "Alex\'s Mac"]';
+const USAGE = 'Usage: node packages/reporter/src/install.ts --url https://agent.example.com --client-id <id> [--device "Work laptop"]';
 const REACHES = 'Your Mac reaches the control plane through the service token.';
 const REFUSES = 'Without the token, Cloudflare Access refuses the path, as it should.';
 
