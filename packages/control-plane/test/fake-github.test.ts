@@ -75,6 +75,50 @@ test('each credential works on its own routes only', async () => {
   assert.equal((await call('GET', '/installation/repositories', { token: fake.ottoToken('alex') })).status, 403);
 });
 
+test('with one App for both jobs (path A), its installation token does Otto\'s work on its own installation\'s repos only', async () => {
+  fake.oneApp = true;
+  const inst = await installationToken(7);
+  assert.equal((await call('GET', `/repos/${R}`, { token: inst })).status, 200);
+  assert.equal((await call('POST', `/repos/${R}/issues`, { token: inst, body: { title: 't' } })).status, 201);
+  assert.equal((await call('GET', '/repos/larch-org/shop', { token: inst })).status, 404); // another installation's repo
+  assert.equal((await call('GET', '/user/repos', { token: inst })).status, 403); // no user behind an App
+  assert.deepEqual(fake.calls.filter((c) => c.path.startsWith('/repos/')).map((c) => c.installation), [7, 7, 7]);
+});
+
+test('with one App for both jobs, what Otto makes shows as the App\'s bot, as GitHub shows a write made with an installation token', async () => {
+  fake.oneApp = true;
+  const inst = await installationToken(7);
+  const made = await call('POST', `/repos/${R}/issues`, { token: inst, body: { title: 't' } });
+  assert.deepEqual([made.body.user.login, made.body.user.type], [`${fake.appSlug}[bot]`, 'Bot']);
+  fake.addPull(R, { number: 9, head: H1, branch: 'agent/task-1' });
+  assert.equal((await call('PUT', `/repos/${R}/pulls/9/merge`, { token: inst, body: { sha: H1 } })).status, 200);
+  const pr = (await call('GET', `/repos/${R}/pulls/9`, { token: inst })).body;
+  assert.deepEqual([pr.user.login, pr.merged_by.login], [`${fake.appSlug}[bot]`, `${fake.appSlug}[bot]`]);
+});
+
+test('GET /app names the App and its owner\'s account; a deleted App\'s JWT and installation tokens get 401', async () => {
+  const inst = await installationToken(7);
+  const app = (await call('GET', '/app', { token: jwt({}) })).body;
+  assert.deepEqual([app.id, app.slug, app.owner.login], [fake.appId, fake.appSlug, 'alex']);
+  const listed = (await call('GET', '/app/installations', { token: jwt({}) })).body as { account: { login: string; id: number } }[];
+  assert.equal(listed.find((i) => i.account.login === 'alex')!.account.id, app.owner.id, 'the same account ID');
+  fake.deleteApp();
+  assert.equal((await call('GET', '/app', { token: jwt({}) })).status, 401);
+  assert.equal((await call('GET', '/installation/repositories', { token: inst })).status, 401);
+});
+
+test('an uninstalled App\'s tokens get 401 and it makes no more; installing it again makes a new installation', async () => {
+  fake.oneApp = true;
+  const inst = await installationToken(7);
+  fake.uninstallApp(7);
+  assert.equal((await call('GET', `/repos/${R}`, { token: inst })).status, 401);
+  assert.equal((await call('POST', '/app/installations/7/access_tokens', { token: jwt({}) })).status, 404);
+  assert.equal(fake.state.repos[R]!.installation, null);
+  fake.installApp(R, 9);
+  assert.deepEqual([fake.state.installations[9]!.account, fake.state.repos[R]!.installation], ['alex', 9]);
+  assert.equal((await call('GET', `/repos/${R}`, { token: await installationToken(9) })).status, 200);
+});
+
 test('a check run needs an installation token of the repo\'s installation: a user token gets 403, as on GitHub', async () => {
   const body = { name: 'dulystaff', head_sha: H1, conclusion: 'success' };
   const user = await call('POST', `/repos/${R}/check-runs`, { token: fake.ottoToken('alex'), body });

@@ -281,7 +281,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
       case 'open_pr': return found(await find(`/repos/${r}/pulls?state=all&head=${encodeURIComponent(`${r.split('/')[0]}:${e.branch}`)}`, r, ours));
       case 'revert': return found(await find(`/repos/${r}/pulls?state=all&sort=created&direction=desc`, r, ours, { stop: (x) => Date.parse(String(x.created_at)) < sinceMs }));
       case 'check_run': return found(await find(`/repos/${r}/commits/${e.head}/check-runs?check_name=${encodeURIComponent(e.name)}&filter=all`, r, // read with Otto's token
-        (x) => x.external_id === String(row.seq) && x.app?.id === config.github.app.appId, { items: (d) => (d as { check_runs?: unknown } | null)?.check_runs }));
+        (x) => x.external_id === String(row.seq) && config.github.app !== null && x.app?.id === config.github.app.appId, { items: (d) => (d as { check_runs?: unknown } | null)?.check_runs }));
       case 'update_pr': { const p = await get<Item>(`/repos/${r}/pulls/${e.pr}`, r); return marked(p.body) ? found(p) : null; }
       case 'close_issue': { const i = await get<Item>(`/repos/${r}/issues/${e.issue}`, r); return i.state === 'closed' ? found(i) : null; }
       case 'merge': {
