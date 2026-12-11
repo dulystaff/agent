@@ -4,10 +4,13 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
-  EVENT_NAMES, OWN_SESSION_GONE_MS, REDACTED, REPORTED_BATCH_MAX, REPORTED_BODY_MAX, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX,
-  REPORTED_PATH, REPORTED_SESSION_PATTERN, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, ROUTES, SITE_CSP, STATUS, paths, redact,
+  EVENT_NAMES, OWN_SESSION_GONE_MS, REDACTED, REPORTED_BATCH_MAX, REPORTED_BODY_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_DEVICE_MAX,
+  REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_FOLDER_PATTERN, REPORTED_ID_PATTERN, REPORTED_PATH, REPORTED_REPO_PATTERN,
+  REPORTED_SESSION_PATTERN, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, REPORTED_TIME_PATTERN, ROUTES, SITE_CSP, STATUS, paths, redact,
 } from '@dulystaff/contract';
-import type { Agent, AgentState, DecisionCard, ErrorCode, Iso, LedgerQuery, OwnSessionView, ReceiptView, RunningRow, Signal, TaskDetail, Today } from '@dulystaff/contract';
+import type {
+  Agent, AgentState, DecisionCard, ErrorCode, Iso, LedgerQuery, OwnSessionView, ReceiptView, ReportedBatch, ReportedItem, RunningRow, Signal, TaskDetail, Today,
+} from '@dulystaff/contract';
 
 // The binding spec: the route table and the event list in docs/design.md, "The site's API".
 const designDoc = readFileSync(join(import.meta.dirname, '../../../docs/design.md'), 'utf8');
@@ -37,10 +40,45 @@ test('the reported path is not a site route', () => {
 });
 test('the limits the Mac and the control plane share', () => {
   assert.deepEqual(
-    [REPORTED_BATCH_MAX, REPORTED_TEXT_MAX, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_SUBAGENTS_MAX, REPORTED_BODY_MAX, OWN_SESSION_GONE_MS],
-    [100, 200, 50, 200, 100, 20, 64 * 1024, 12 * 3_600_000]);
-  for (const id of [randomUUID(), 'a'.repeat(100), 'A_b-9']) assert.ok(REPORTED_SESSION_PATTERN.test(id), id);
-  for (const id of ['', 'a'.repeat(101), '../x', 'a/b', 'a b', 'a\n']) assert.ok(!REPORTED_SESSION_PATTERN.test(id), JSON.stringify(id));
+    [REPORTED_BATCH_MAX, REPORTED_TEXT_MAX, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_SUBAGENTS_MAX, REPORTED_DEVICE_MAX,
+      REPORTED_COMMITS_MAX, REPORTED_BODY_MAX, OWN_SESSION_GONE_MS],
+    [100, 200, 50, 200, 100, 20, 64, 50, 64 * 1024, 12 * 3_600_000]);
+  const rules: [RegExp, string[], string[]][] = [
+    [REPORTED_SESSION_PATTERN, [randomUUID(), 'a'.repeat(100), 'a_b-9'], ['', 'a'.repeat(101), '../x', 'a/b', 'a b', 'a\n', '-rf', 'ABC']],
+    [REPORTED_ID_PATTERN, [randomUUID()], ['', randomUUID().toUpperCase(), randomUUID() + 'a', 'not-a-uuid', randomUUID().replaceAll('-', '')]],
+    [REPORTED_TIME_PATTERN, [new Date(0).toISOString(), '2026-12-11T09:30:00.000Z'],
+      ['2026-12-11', '2026-12-11T09:30:00Z', '2026-12-11T09:30:00.000+01:00', ' 2026-12-11T09:30:00.000Z']],
+    [REPORTED_REPO_PATTERN, ['alex/larch-site', `${'a'.repeat(100)}/${'b'.repeat(100)}`, 'a.b/c_d'], ['larch-site', 'alex/larch/site', `${'a'.repeat(101)}/b`, 'alex/ larch', '/larch']],
+    [REPORTED_COMMIT_PATTERN, ['5d7e0b2', 'f'.repeat(40)], ['5d7e0b', 'f'.repeat(41), '5D7E0B2', 'g'.repeat(7)]],
+    [REPORTED_FOLDER_PATTERN, ['larch-site', 'x'.repeat(100), 'a b'], ['', 'x'.repeat(101), 'a/b', '/']],
+  ];
+  for (const [re, good, bad] of rules) {
+    assert.equal(re.flags, '', `${re} has no flags, so test() keeps no state between calls`);
+    for (const s of good) assert.ok(re.test(s), `${re} takes ${JSON.stringify(s)}`);
+    for (const s of bad) assert.ok(!re.test(s), `${re} refuses ${JSON.stringify(s)}`);
+  }
+});
+test('one item of each type, at every limit and with every character escaped, fits in a batch body', () => {
+  const esc = (n: number) => '\u0001'.repeat(n); // JSON writes it as \u0001: 6 bytes, the most one character can take
+  const when = new Date(0).toISOString();
+  const most = Number.MAX_VALUE; // the longest whole number in JSON
+  const sha = 'f'.repeat(40);
+  const base = { id: randomUUID(), at: when, session: 'a'.repeat(100), folder: esc(REPORTED_FOLDER_MAX), repo: `${'a'.repeat(100)}/${'a'.repeat(100)}` };
+  for (const [re, s] of [[REPORTED_ID_PATTERN, base.id], [REPORTED_TIME_PATTERN, when], [REPORTED_SESSION_PATTERN, base.session],
+    [REPORTED_FOLDER_PATTERN, base.folder], [REPORTED_REPO_PATTERN, base.repo], [REPORTED_COMMIT_PATTERN, sha]] as const)
+    assert.ok(re.test(s), `${re} takes the value at its limit`);
+  const items: ReportedItem[] = [
+    { ...base, type: 'action', kind: 'issue_comment', command: esc(REPORTED_TEXT_MAX), target: esc(REPORTED_FILE_PATH_MAX), subagent: esc(REPORTED_TEXT_MAX) },
+    { ...base, type: 'summary', startedAt: when, ended: 'no_end_seen', toolCalls: most, reads: most, edits: most,
+      files: Array<string>(REPORTED_FILES_MAX).fill(esc(REPORTED_FILE_PATH_MAX)), moreFiles: most, commits: Array<string>(REPORTED_COMMITS_MAX).fill(sha), moreCommits: most },
+    { ...base, type: 'session', startedAt: when, state: 'working',
+      subagents: Array.from({ length: REPORTED_SUBAGENTS_MAX }, () => ({ id: esc(REPORTED_TEXT_MAX), type: esc(REPORTED_TEXT_MAX) })) },
+  ];
+  for (const item of items) {
+    const body: ReportedBatch = { v: 1, device: esc(REPORTED_DEVICE_MAX), items: [item] };
+    const bytes = Buffer.byteLength(JSON.stringify(body));
+    assert.ok(bytes <= REPORTED_BODY_MAX, `one ${item.type} is ${bytes} bytes, over ${REPORTED_BODY_MAX}`);
+  }
 });
 test('the routes are the ones in docs/design.md, plus notice dismissal', () => {
   const fromDesign = tableRows.flatMap((cells) => spans(cells[1] ?? ''))
@@ -106,19 +144,44 @@ const part = (...p: string[]) => p.join(''); // canaries from parts: no token-sh
 const at = '@'; // from parts too, so no address sits in the source
 test('redact removes every known kind of token, and keeps the words around it', () => {
   const canaries = [part('gh', 'p_', 'a'.repeat(36)), part('github', '_pat_', 'b'.repeat(40)), part('sk', '-ant-', 'c'.repeat(30)), part('sk', '-', 'd'.repeat(40)),
-    part('AK', 'IA', 'E'.repeat(16)), part('xo', 'xb-', 'f'.repeat(20)), part('np', 'm_', 'g'.repeat(36)), part('sk', '_live_', 'h'.repeat(24)),
-    part('rk', '_test_', 'i'.repeat(24))];
-  for (const c of canaries) assert.equal(redact(`git push ${c} origin`), `git push ${REDACTED} origin`);
+    part('sk', '-proj-', 'D'.repeat(40)), part('AK', 'IA', 'E'.repeat(16)), part('AS', 'IA', 'E'.repeat(16)), part('xo', 'xb-', 'f'.repeat(20)),
+    part('xa', 'pp-1-', 'F'.repeat(20)), part('np', 'm_', 'g'.repeat(36)), part('sk', '_live_', 'h'.repeat(24)), part('rk', '_test_', 'i'.repeat(24)),
+    part('wh', 'sec_', 'j'.repeat(32)), part('AI', 'za', 'k'.repeat(35)), part('gl', 'pat-', 'l'.repeat(20)), part('hf', '_', 'm'.repeat(34))];
+  for (const c of canaries) assert.equal(redact(`git push ${c} origin`), `git push ${REDACTED} origin`, c.slice(0, 6));
   assert.equal(redact(`curl https://alex:pw${at}example.com/x`), `curl https://${REDACTED}${at}example.com/x`); // before the email pattern
   assert.equal(redact('deploy --api-key=abc123 --verbose'), `deploy --api-key=${REDACTED} --verbose`);
   assert.equal(redact('Authorization: Bearer ' + 'z'.repeat(30)), `Authorization: Bearer ${REDACTED}`);
+  const hook = part('https://hooks.', 'slack.com/services/');
+  assert.equal(redact(`curl -X POST ${hook}T000/B000/${'X'.repeat(24)} -d x`), `curl -X POST ${hook}${REDACTED} -d x`);
+  assert.equal(redact('a -----BEGIN PGP PRIVATE KEY BLOCK-----\nlQ\n-----END PGP PRIVATE KEY BLOCK----- b'), `a ${REDACTED} b`);
 });
 test('redact keeps the name of a secret setting and hides its value', () => {
-  for (const name of ['GITHUB_TOKEN', 'client_secret', 'Password', 'passwd', 'api_key', 'x-api-key'])
+  for (const name of ['GITHUB_TOKEN', 'client_secret', 'Password', 'passwd', 'api_key', 'x-api-key', 'STRIPE_APIKEY', 'passphrase', 'PRIVATE_KEY', 'ACCESS_KEY',
+    'GOOGLE_CREDENTIALS'])
     for (const sep of ['=', ': ', '="', '": "']) assert.equal(redact(`set ${name}${sep}v4lue end`), `set ${name}${sep}${REDACTED} end`, `${name}${sep}`);
+});
+test('redact hides a secret written after a space: a flag, a set, a .netrc line', () => {
+  for (const [before, after] of [['mysql --password', '-h db'], ['vercel deploy --token', ''], ['gh auth login --with-token', ''], ['deploy --api-key', '--verbose'],
+    ['aws configure set aws_secret_access_key', ''], ['machine h login a password', '']])
+    assert.equal(redact(`${before} v4lue ${after}`), `${before} ${REDACTED} ${after}`, before);
+});
+test('redact hides a quoted value whole, every word of it', () => {
+  assert.equal(redact('export DB_PASSWORD="correct horse battery staple"'), `export DB_PASSWORD="${REDACTED}"`);
+  assert.equal(redact('{"password": "correct horse"}'), `{"password": "${REDACTED}"}`);
+  assert.equal(redact("mysql --password 'correct horse' -h db"), `mysql --password '${REDACTED}' -h db`);
+});
+test('redact hides Authorization credentials, a bearer token in any case, and the password of curl -u', () => {
+  const basic = btoa(part('alex:', 'hunter22'));
+  assert.equal(redact(`Authorization: Basic ${basic}`), `Authorization: Basic ${REDACTED}`);
+  assert.equal(redact('curl -H "authorization: bearer abc123" x'), `curl -H "authorization: bearer ${REDACTED}" x`);
+  assert.equal(redact('AUTHORIZATION:\ttoken  abc123'), `AUTHORIZATION:\ttoken  ${REDACTED}`);
+  assert.equal(redact(`X-Upstream: BEARER\t\t${'z'.repeat(30)}`), `X-Upstream: BEARER\t\t${REDACTED}`);
+  assert.equal(redact('curl -u alex:hunter22 https://x'), `curl -u alex:${REDACTED} https://x`);
+  assert.equal(redact('curl --user alex:hunter22 https://x'), `curl --user alex:${REDACTED} https://x`);
 });
 test('redact leaves ordinary text alone', () => {
   for (const text of ['git push origin task-1234-fix-the-footer-links-now', 'the token is in the Keychain', 'Bearer of bad news', 'https://example.com/a:b',
-    'npm_config_cache=/tmp/npm', 'the risk-assessment-for-the-larch-shop-release'])
+    'npm_config_cache=/tmp/npm', 'the risk-assessment-for-the-larch-shop-release', 'git push origin sk-learn-upgrade-for-the-pipeline',
+    'git checkout -b sk-1234-fix-the-footer-links-on-mobile', 'cd ~/code/sk-website-redesign-for-larch-shop', 'deploy --token --verbose', 'git push -u origin main'])
     assert.equal(redact(text), text);
 });
