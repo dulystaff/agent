@@ -1,5 +1,5 @@
 import type { Today } from '@dulystaff/contract';
-import { act, fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import page from '../index.html?raw';
 import { ApiError } from './api';
@@ -25,6 +25,7 @@ afterEach(() => {
 });
 
 const withToday = (today: () => Promise<Today>) => fakeApi({ today });
+const STALE = 'Could not refresh Today. What you see may be out of date.';
 const todayCalls = (api: { calls: { name: string }[] }) => api.calls.filter((c) => c.name === 'today').length;
 const ACCESS_LINE = 'Cloudflare Access did not let this browser in. Open the site again to sign in to Access.';
 const banner = () => document.querySelector('p.note[role="status"]')!;
@@ -301,4 +302,42 @@ it('the page holds the root and the head the brief gives', () => {
     '<link rel="icon" href="../../brand/dulystaff-favicon.svg" type="image/svg+xml">', '<link rel="apple-touch-icon" href="../../site/apple-touch-icon.png">',
     '<div id="root"></div>',
   ]) expect(page).toContain(tag);
+});
+
+// ---- a kept Today that could not be refreshed
+it('a kept Today that cannot be refreshed says it may be out of date, with Try again, on every page', async () => {
+  let fail = true;
+  const api = goodThen(() => (fail ? Promise.reject(new ApiError('server', 500)) : Promise.resolve(structuredClone(fixtures.today))));
+  renderWithApp(<App />, { api, route: '/ledger' });
+  await screen.findByRole('heading', { level: 1, name: 'Ledger' });
+  await act(async () => { await grabApp().reloadToday(); });
+  const line = await screen.findByText(STALE);
+  expect(line.closest('[role="alert"]')).toBeTruthy();
+  fail = false;
+  fireEvent.click(within(line.closest('p')!).getByRole('button', { name: 'Try again' }));
+  await waitFor(() => expect(screen.queryByText(STALE)).toBeNull());
+});
+it('while Otto does not answer, the banner says so, and not the out-of-date line', async () => {
+  const api = goodThen(() => Promise.reject(new ApiError('down', 502)));
+  renderWithApp(<App />, { api });
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
+  await act(async () => { await grabApp().reloadToday(); });
+  await waitFor(() => expect(banner().textContent).toMatch(/is not answering/));
+  expect(screen.queryByText(STALE)).toBeNull();
+});
+
+// ---- moving between pages
+it('a move to another page puts focus on its heading and says which page it is; the first load moves nothing', async () => {
+  renderWithApp(<App />);
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
+  expect(document.activeElement).toBe(document.body);
+  const said = () => document.querySelector('[data-announce]')!.textContent;
+  expect(said()).toBe('');
+  act(() => navigate('/ledger'));
+  const ledger = await screen.findByRole('heading', { level: 1, name: 'Ledger' });
+  await waitFor(() => expect(document.activeElement).toBe(ledger));
+  expect(said()).toBe('Ledger, Otto');
+  act(() => navigate('/'));
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('heading', { level: 1, name: fixtures.today.headline })));
+  expect(said()).toBe('Otto');
 });

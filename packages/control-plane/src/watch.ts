@@ -13,7 +13,7 @@ import type { Control } from './control.ts';
 import { tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
 import { MARKER } from './effects.ts';
-import { BadRequestError } from './errors.ts';
+import { BadRequestError, NotFoundError } from './errors.ts';
 import type { Gate } from './gate.ts';
 import type { GitHub } from './github.ts';
 import type { Ledger, ReceiptBody } from './ledger.ts';
@@ -160,7 +160,8 @@ export function createWatch(deps: WatchDeps): Watch {
     if (read.strict) { if (acting()) stopMerges(m.repo, 'revert_by_hand', BY_HAND(m.repo, m.pr)); return null; }
     if (!acting()) return null;
     const what = `Revert PR #${m.pr}: ${reason}`;
-    const r = await effects.perform({ kind: 'revert', repo: m.repo, pr: m.pr }, { taskId: m.task, what, undo: 'Not undone by a revert' });
+    const r = await effects.perform({ kind: 'revert', repo: m.repo, pr: m.pr }, { taskId: m.task, what, undo: 'Not undone by a revert',
+      ...(source === 'undo' ? { byOwner: 'by Undo' } : {}) }); // your tap on Undo: its receipts name you
     if (r.status === 'held') return null; // paused, rate limited, or its answer is still being read back: the next call goes on
     if (r.status !== 'done') { stopMerges(m.repo, 'revert_failed', unknownRevertQ.get(m.repo, m.pr) ? UNKNOWN(m.repo, m.pr) : NOT_OPENED(m.repo, m.pr)); return null; }
     const pr = r.data.number;
@@ -217,7 +218,7 @@ export function createWatch(deps: WatchDeps): Watch {
       if (r.asking_after_revert === 0 || r.clean_merges_since < c.rules.merge.cleanMergesToResume) return;
       decisions.open({ kind: 'end_return_to_asking', taskId: null, head: null, action: { kind: 'end_return_to_asking', repo }, shows: card(repo, {
         title: `End asking after the revert in ${repo}`, undo: `The next revert sends ${repo} back to asking`,
-        why: `${r.clean_merges_since} merges in ${repo} passed their watch with none reverted. Since a revert, every merge there asks you first. Ending it goes back to the repo's merge mode.` }) });
+        why: `${r.clean_merges_since} merges in ${repo} passed their watch with none reverted. Since a revert, every merge there asks you first. Ending it goes back to the repo's merge mode in the Charter.` }) });
     });
   }
 
@@ -281,7 +282,8 @@ export function createWatch(deps: WatchDeps): Watch {
     async undo(seq) {
       const row = ledger.get(seq);
       const m = row?.kind === 'effect' && row.settles !== null ? byReceiptQ.get(row.settles) as unknown as MergeRow | undefined : undefined;
-      if (!row || !m) throw new BadRequestError('Undo opens a revert only for a merge the agent made.');
+      if (!row) throw new NotFoundError('There is no such entry in the ledger.');
+      if (!m) throw new BadRequestError('Undo opens a revert only for a merge the agent made.');
       if (ledger.toView(row).reverted || m.reverted_by !== null) throw new BadRequestError('This merge was reverted already.');
       const no = refusal(m); // the same guard attempt() keeps for every caller; here it gives Undo its words
       if (no !== null) throw new BadRequestError(no);

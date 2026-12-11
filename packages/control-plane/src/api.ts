@@ -2,7 +2,7 @@
 // session, Lock down, the body's size) and maps errors; a handler here only does its route. Every module it calls checks its own input.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
-  AddPasskeyRequest, Agent, AnswerRequest, ApproveRequest, DecidedBy, EvidenceItem, LedgerPage, LedgerQuery, Link, Ok, Opened, PasskeyOptionsRequest,
+  AddPasskeyRequest, Agent, AnswerRequest, Api, ApproveRequest, DecidedBy, EvidenceItem, LedgerPage, LedgerQuery, Link, Ok, Opened, PasskeyOptionsRequest,
   PlanView, RepoView, Route, Signal, SignInRequest, StepName, TaskDetail, TaskSummary, Today,
 } from '@dulystaff/contract';
 import type { Access } from './access.ts';
@@ -13,7 +13,7 @@ import { DAY_MS, LEDGER_PAGE_MAX, STEPS } from './constants.ts';
 import type { Control } from './control.ts';
 import type { Db } from './db.ts';
 import type { Decisions } from './decisions.ts';
-import { BadRequestError } from './errors.ts';
+import { BadRequestError, RefusedError } from './errors.ts';
 import type { Gate } from './gate.ts';
 import { GuardRefused } from './github.ts';
 import type { Ledger, ReceiptRow } from './ledger.ts';
@@ -29,13 +29,14 @@ import type { StepUp } from './stepup.ts';
 import type { Watch } from './watch.ts';
 
 export interface SiteDeps {
-  config: Pick<Config, 'origin' | 'siteDist'>;
+  config: Pick<Config, 'origin' | 'siteDist' | 'ledgerRepo' | 'agentName'>; // the ledger repo is never offered for a task
   db: Db; bus: Bus; log: Log; clock: Clock; access: Access;
   sessions: Sessions; passkeys: Passkeys; stepUp: StepUp; decisions: Decisions; control: Control; ledger: Ledger; notices: Notices;
   queue: Pick<Queue, 'create' | 'stop' | 'running' | 'detail' | 'summary'>;
   gate: Pick<Gate, 'evidence'>; watch: Pick<Watch, 'undo'>;
   charter: () => Charter | null; // the trusted Charter: its time zone says what today is, and the task page's plan view needs it
   budget: QueueSettings['budget']; // each step's budget, for the plan view's cost estimate
+  ready(): boolean; // main has settled after its start: until then a new task and Undo are refused, as their writes would wait on settling
 }
 export interface Ctx {
   d: SiteDeps; req: IncomingMessage; res: ServerResponse;
@@ -45,8 +46,10 @@ export interface Ctx {
   stream(): void; // hands the response to the event stream
   closeStreams(): void;
 }
-export type Handler = (c: Ctx) => unknown;
 export const STREAMED = Symbol('streamed'); // a handler's answer when the response is the event stream's, not JSON
+// Each handler answers its route's `res` from the contract, so tsc checks every one against it. The event stream answers STREAMED.
+type Answer<R extends Route> = R extends 'GET /api/events' ? typeof STREAMED : Api[R]['res'];
+export type Handler<R extends Route = Route> = (c: Ctx) => Answer<R> | Promise<Answer<R>>;
 
 const WORDS = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine'];
 const said = (n: number) => WORDS[n] ?? String(n);
@@ -58,6 +61,7 @@ export function headline(waiting: number, running: number): string {
 }
 
 const OK: Ok = { ok: true };
+const settled = (c: Ctx) => { if (!c.d.ready()) throw new RefusedError(`${c.d.config.agentName} is still settling after a restart. Try again in a minute.`); };
 const sid = (c: Ctx) => c.session!.sessionId; // server.ts lets no other route through without a session
 const views = (d: SiteDeps, rows: unknown[]) => (rows as ReceiptRow[]).map((r) => d.ledger.toView(r));
 
@@ -73,12 +77,13 @@ function today(d: SiteDeps): Today {
 }
 
 function startTask(c: Ctx): TaskSummary {
+  settled(c);
   const { repo, text, mode, requestId } = c.body;
   if (typeof repo !== 'string' || typeof text !== 'string' || text.trim() === '' || (mode !== 'start' && mode !== 'plan_first') || typeof requestId !== 'string' || requestId === '')
     throw new BadRequestError('A task needs a repo, what to do, a mode (start or plan_first) and a request ID.');
   const made = c.d.db.prepare('SELECT id FROM tasks WHERE request_id = ?').get(requestId);
   if (made) return c.d.queue.summary(Number(made['id'])); // a retry gets the task it made, even if the repo was lost since
-  const row = c.d.db.prepare('SELECT lost_at FROM repos WHERE full_name = ?').get(repo);
+  const row = c.d.db.prepare('SELECT lost_at FROM repos WHERE full_name = ? AND lower(full_name) <> lower(?)').get(repo, c.d.config.ledgerRepo.fullName);
   if (!row || row['lost_at'] !== null) throw new BadRequestError('Otto cannot write to that repo. Pick one from the list.'); // fixed words: nothing from the request
   return c.d.queue.create({ repo, source: 'site', mode, text, requestId })!; // null is only for a task on an issue
 }
@@ -91,13 +96,13 @@ async function taskDetail(d: SiteDeps, id: number): Promise<TaskDetail> {
   const base = d.queue.detail(id); // a task that does not exist is a 404
   const t = base.task;
   const planText = d.db.prepare('SELECT plan FROM tasks WHERE id = ?').get(id)?.['plan'];
-  const repo = d.db.prepare('SELECT merge_mode, merges_total, asking_after_revert FROM repos WHERE full_name = ?').get(t.repo);
+  const repo = d.db.prepare('SELECT merges_total, asking_after_revert FROM repos WHERE full_name = ?').get(t.repo);
   const charter = d.charter();
   let plan: PlanView | null = null;
   if (typeof planText === 'string' && repo && charter) {
     const p = JSON.parse(planText) as PlanReport;
     plan = { approach: p.approach, acceptance: p.acceptance, refactor: p.refactor, ...planView(t.type, { charter, repo: t.repo,
-      mergeMode: repo['merge_mode'] === 'do' ? 'do' : 'ask', firstMerge: Number(repo['merges_total']) === 0, askingAfterRevert: Number(repo['asking_after_revert']) === 1,
+      firstMerge: Number(repo['merges_total']) === 0, askingAfterRevert: Number(repo['asking_after_revert']) === 1,
       budgets: STEPS[t.type].filter((s) => SESSIONS_AFTER_PLAN.has(s)).map((s) => d.budget(s as StepName)) }) };
   }
   let evidence: EvidenceItem[] = [];
@@ -140,7 +145,7 @@ function ledgerPage(d: SiteDeps, q: URLSearchParams): LedgerPage {
   return { receipts: views(d, rows), nextBefore: more ? last.seq : null };
 }
 
-export const routes: Record<Route, Handler> = {
+export const routes: { [R in Route]: Handler<R> } = {
   'POST /api/session/options': (c) => c.d.sessions.signInOptions(),
   'POST /api/session': async (c) => {
     const s = await c.d.sessions.signIn(c.body as unknown as SignInRequest);
@@ -150,7 +155,8 @@ export const routes: Record<Route, Handler> = {
   'DELETE /api/session': (c) => { c.d.sessions.end(sid(c)); c.res.setHeader('set-cookie', SIGNED_OUT_COOKIE); return OK; },
   'GET /api/today': (c) => today(c.d),
   'GET /api/events': (c) => { c.stream(); return STREAMED; },
-  'GET /api/repos': (c) => c.d.db.prepare('SELECT full_name, private FROM repos WHERE lost_at IS NULL ORDER BY full_name').all()
+  'GET /api/repos': (c) => c.d.db.prepare('SELECT full_name, private FROM repos WHERE lost_at IS NULL AND lower(full_name) <> lower(?) ORDER BY full_name')
+    .all(c.d.config.ledgerRepo.fullName)
     .map((r): RepoView => ({ fullName: String(r['full_name']), private: Number(r['private']) === 1 })),
   'POST /api/tasks': startTask,
   'GET /api/tasks/{id}': (c) => taskDetail(c.d, c.id),
@@ -163,7 +169,7 @@ export const routes: Record<Route, Handler> = {
   'POST /api/decisions/{id}/answer': (c) => { c.d.decisions.answer(c.id, c.body as unknown as AnswerRequest, sid(c)); return OK; },
   'POST /api/decisions/{id}/challenge': (c) => c.d.stepUp.challenge(c.id, sid(c)),
   'POST /api/decisions/{id}/approve': async (c) => { await c.d.stepUp.approve(c.id, c.body as unknown as ApproveRequest, sid(c)); return OK; },
-  'POST /api/receipts/{seq}/undo': (c) => c.d.watch.undo(c.id),
+  'POST /api/receipts/{seq}/undo': (c) => { settled(c); return c.d.watch.undo(c.id); },
   'POST /api/pause': async (c) => { await c.d.control.pause('owner'); return OK; },
   'POST /api/lockdown': async (c) => {
     try { await c.d.control.lockDown(); } finally { c.closeStreams(); } // closed even if the runner could not be told to stop

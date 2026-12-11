@@ -1,5 +1,6 @@
 // The copy of the ledger off the machine: `ledger.jsonl` in the private ledger repo, one `ledger.lineOf(row)` per line. The copy is only
-// ever added to: where it disagrees with the local ledger, nothing is written, a notice is raised, and neither side is changed.
+// ever added to: where it disagrees with the local ledger, nothing is written, a notice is raised, and neither side is changed. At the
+// check, main also pauses for an entry that disagrees (seq above 0), as for a broken record.
 //
 // What shows that the copy was changed is the remote's history, not anything kept here. The database and the deploy key belong to one
 // user, so one actor can change both: cut the copy back and cut the ledger to match, delete the copy, or rewrite lines and re-hash the

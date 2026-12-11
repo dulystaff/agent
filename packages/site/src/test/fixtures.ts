@@ -77,6 +77,15 @@ const planOk16 = card({
   cost: 'about 3% of plan week',
 });
 
+// Merges in a repo stopped after a revert that could not run, land or help: Face ID resumes them, as the control plane's watch opens it.
+const resumeMerges = card({
+  id: 23, kind: 'resume_merges', proof: 'face_id', nonce: 'n23', openedAt: at('09:23'), repo: 'alex/larch-shop',
+  title: 'Resume merges in alex/larch-shop',
+  why: 'A revert in alex/larch-shop could not run, land or help. Resuming lets merges go on, and the watch keeps reverting merges that break main.',
+  evidence: [{ name: 'PR #31', result: 'fail', detail: 'merged since the last green run of main: the watch no longer reverts it once you resume' }],
+  undo: 'Merges in alex/larch-shop stop again at the next revert that cannot run, land or help',
+});
+
 const releaseDecision = card({
   id: 20, kind: 'release', proof: 'face_id', nonce: 'n20', openedAt: at('09:20'),
   title: 'Release Lock down',
@@ -279,6 +288,6 @@ const regResponse: RegistrationResponseJSON = {
 };
 
 export const fixtures = {
-  today, statePaused, stateLocked, approval12, question14, planOk16, task13, task15, revertTask, repos, ledgerPage, passkeys,
+  today, statePaused, stateLocked, approval12, question14, planOk16, resumeMerges, task13, task15, revertTask, repos, ledgerPage, passkeys,
   releaseDecision, passkeyDecision, passkeyAddDecision, requestOptions, creationOptions, authResponse, regResponse,
 };

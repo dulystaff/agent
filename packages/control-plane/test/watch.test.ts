@@ -78,12 +78,12 @@ beforeEach(async () => {
   gh = createGitHub({ config, clock, guard: control, log: createLog(join(f.dir, 'agent.log'), () => gh.secrets()), onRevoked: async () => {}, onAppSuspended: () => {} });
   effects = createEffects({ db, gh, ledger, decisions, guard: control, notices, clock, config, charter: () => doCharter, publisher: fakePublisher(headOf(1)) });
   const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => ({ maxPlanShare: 0.05, maxMinutes: 20 }) };
-  q = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, ownerName: 'Alex',
+  q = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, ownerName: 'Alex', charterCommit: () => null,
     baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); } });
   gate = createGate({ db, gh, effects, decisions, queue: q, notices, control, charter: () => doCharter, clock, appId: fake.appId, ledgerRepo: config.ledgerRepo.fullName,
     account: config.github.account });
   watch = createWatch({ db, gh, gate, effects, queue: q, decisions, control, ledger, notices, charter: () => doCharter, clock, account: config.github.account });
-  db.prepare("INSERT INTO repos (full_name, gh_id, installation, private, merge_mode, merges_total) VALUES (?, ?, 7, 0, 'do', 1)").run(R, fake.state.repos[R]!.id);
+  db.prepare("INSERT INTO repos (full_name, gh_id, installation, private, merges_total) VALUES (?, ?, 7, 0, 1)").run(R, fake.state.repos[R]!.id);
 });
 afterEach(async () => { await fake.close(); });
 
@@ -306,6 +306,25 @@ test('Undo opens a revert for a done merge, and refuses one that a revert cannot
   await assert.rejects(watch.undo(settledSeq(12)), /Not undone by a revert/);
   await assert.rejects(watch.undo(Number(mergeOf(12)!['receipt'])), /only for a merge/, 'the intended receipt is not the one Undo takes');
   assert.deepEqual([revertCalls(), revertTasks().length], [[9], 1]);
+});
+
+test('one Undo tap: every receipt it writes names the owner, by Undo', async () => {
+  await merged(9);
+  const before = Number(db.prepare('SELECT MAX(seq) AS n FROM receipts').get()!['n']);
+  await watch.undo(settledSeq(9));
+  const written = db.prepare('SELECT kind, status, body FROM receipts WHERE seq > ? ORDER BY seq').all(before)
+    .map((r) => { const b = JSON.parse(String(r['body'])) as { what: string; whoDecided: string; decidedBy: string; data?: { effect?: { kind?: string } } };
+      return [`${String(r['kind'])}/${String(r['status'])}`, b.data?.effect?.kind ?? null, b.whoDecided, b.decidedBy]; });
+  assert.deepEqual(written, [
+    ['effect/intended', 'revert', 'Alex, by Undo', 'owner'], ['effect/done', 'revert', 'Alex, by Undo', 'owner'], ['owner/done', null, 'Alex, by Undo', 'owner'],
+  ]);
+});
+
+test('the watch\'s own revert names its rule, not the owner', async () => {
+  await merged(9); mainFails(); await watch.tick();
+  const byWatch = db.prepare("SELECT body FROM receipts WHERE kind = 'effect' AND json_extract(body, '$.data.effect.kind') = 'revert'").all()
+    .map((r) => (JSON.parse(String(r['body'])) as { decidedBy: string; whoDecided: string })).map((b) => [b.decidedBy, b.whoDecided]);
+  assert.deepEqual(byWatch, [['rule', 'Rule: a revert of its own merge'], ['rule', 'Rule: a revert of its own merge']]);
 });
 
 test('Undo and a tick at the same time make one revert PR', async () => {

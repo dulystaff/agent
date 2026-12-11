@@ -38,6 +38,15 @@ export function UndoButton({ receipt, describedBy }: { receipt: ReceiptView; des
   );
 }
 
+// What an entry that is not done says, so a failed or unknown action never looks done. Red is a failure; dashed is still under way.
+const STATUS: Partial<Record<ReceiptView['status'], [string, string]>> = {
+  failed: ['Failed', 'st bad'], unknown: ['Outcome not known', 'st line'], intended: ['Not settled yet', 'st live'],
+};
+export function StatusMark({ status }: { status: ReceiptView['status'] }) {
+  const s = STATUS[status];
+  return s ? <span className={s[1]}>{s[0]}</span> : null;
+}
+
 // One line on the tape. What the server sends is text: a receipt never becomes markup.
 export function ReceiptRow({ receipt: r, readOnly }: { receipt: ReceiptView; readOnly?: boolean }) {
   const whatId = useId();
@@ -52,6 +61,7 @@ export function ReceiptRow({ receipt: r, readOnly }: { receipt: ReceiptView; rea
       <div>
         <span className="t-no">{`No. ${r.seq} ${clock(r.at)}`}</span>
         <b id={whatId}>{r.repo ? `${r.what} ${r.repo}` : r.what}</b>
+        <StatusMark status={r.status} />
         {r.reverted
           ? stamp
           : <><span>{r.whoDecided}</span><span>{r.undoable && r.cost ? r.cost : r.undo}</span></>}

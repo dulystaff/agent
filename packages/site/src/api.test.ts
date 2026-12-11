@@ -64,6 +64,14 @@ it.each([
   const { fetch } = fakeFetch(() => json(status, {}));
   await expect(httpApi(fetch).today()).rejects.toMatchObject({ kind, status });
 });
+it('a 409 that says refused is refused, so the site says nothing happened; a 409 with stale, or no code, is stale', async () => {
+  for (const [body, kind] of [[{ error: 'refused', message: 'x' }, 'refused'], [{ error: 'stale', message: 'x' }, 'stale'], [{}, 'stale']] as const) {
+    const { fetch } = fakeFetch(() => json(409, body));
+    await expect(httpApi(fetch).resume()).rejects.toMatchObject({ kind, status: 409 });
+  }
+  const { fetch } = fakeFetch(() => new Response('not json', { status: 409 }));
+  await expect(httpApi(fetch).resume()).rejects.toMatchObject({ kind: 'stale', status: 409 });
+});
 it('a redirect to the Access login is access', async () => {
   const fetch = async () => ({ type: 'opaqueredirect', status: 0, ok: false }) as Response;
   await expect(httpApi(fetch).today()).rejects.toMatchObject({ kind: 'access' });

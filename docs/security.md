@@ -63,6 +63,7 @@ The site is a new way in from the internet. How it works is in the [design](desi
 - **`cloudflared` runs as the control-plane user, next to every token.** A flaw in it could reach them. It is pinned and updated with the rest of the app.
 - **The tunnel token.** Whoever holds it can run a connector for your site's name and receive some of its requests, your session cookie included. That gives them your taps, and the changed-code risk above, but not a passkey. It sits in the control plane's state folder; if in doubt, rotate it in Cloudflare.
 - **The site is down when the machine is,** and when the tunnel or Access is. Then you cannot approve or pause from the site. Revoking Otto's token on GitHub still stops it.
+- **The setup link works while locked down.** Making one needs access to the machine, and it is how you get back in when every passkey is lost. Using it adds a passkey and ends every site session.
 
 ## Otto's GitHub token
 
@@ -92,3 +93,4 @@ Its limits:
 4. **A shared weekly limit.** The agent and your own sessions draw from one limit.
 5. **The machine boundary.** A VM on your own Mac shares its hardware and network; a spare Mac keeps them apart. Some VM apps also keep an empty, read-only shared folder and a screen-sharing port ([what to set](setup.md#the-vms-devices)). Inside either, the sandbox is not yet at version 1.0.
 6. **The front door.** Cloudflare can read the site's traffic, and the site is down whenever the machine is; see [above](#the-front-door).
+7. **The ledger copy's history.** The copy shows a changed or cut entry because the ledger repo's history keeps the commit that changed it. A forced push that rewrites that history takes the evidence with it. Only blocking force pushes on the ledger repo's main stops that, and GitHub Free does not offer it for a private repo in a personal account.

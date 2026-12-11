@@ -22,6 +22,10 @@ const TYPES: Record<string, string> = {
 const LOCKED = 'Locked down: only Release with Face ID works now.';
 const FAILED = 'Something went wrong on the agent\'s machine. The control plane\'s log has the details.';
 const GITHUB_FAILED = 'GitHub did not answer. Try again.';
+// Access refused a page, not an API call: a browser shows this, so it is a page, in the site's own words, with nothing that runs.
+const ACCESS_PAGE = '<!doctype html>\n<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+  + '<title>Sign in to Access</title>\n<h1>Sign in to Access</h1>\n'
+  + '<p>Cloudflare Access did not let this browser in. Open the site again to sign in to Access.</p>\n</html>\n';
 
 // Each contract route as a pattern; its {id} or {seq} is a positive whole number that fits a double exactly.
 const PATTERNS = ROUTES.map((route) => {
@@ -103,6 +107,10 @@ export function createSiteServer(d: SiteDeps): http.Server {
     const token = req.headers['cf-access-jwt-assertion'];
     let allowed = false;
     try { allowed = await d.access.check(typeof token === 'string' ? token : undefined); } catch { /* a check that throws refuses */ }
+    if (!allowed && !path.startsWith('/api/')) {
+      res.writeHead(STATUS.access, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      return void res.end(ACCESS_PAGE);
+    }
     if (!allowed) return refuse(res, STATUS.access, 'access', 'Cloudflare Access did not let this request through. Reload the page to sign in again.');
 
     let route: Route | undefined;
@@ -140,9 +148,8 @@ export function createSiteServer(d: SiteDeps): http.Server {
       if (e instanceof HttpError) return refuse(res, e.status, e.code, e.message);
       if (e instanceof GuardRefused && d.control.state().lockedDown) return refuse(res, STATUS.lockedDown, 'locked_down', LOCKED); // a read that needs GitHub
       d.log.error('site api: a request failed', { route: route ?? 'site', error: e }); // the log redacts
-      // Always 500: the site reads 502, 503, 504 and 520 to 530 as Cloudflare saying the machine is down. The contract has no error code for
-      // a 500, so it carries only its fixed words.
-      json(res, 500, { message: e instanceof GitHubError ? GITHUB_FAILED : FAILED });
+      // Always 500: the site reads 502, 503, 504 and 520 to 530 as Cloudflare saying the machine is down. Fixed words only.
+      refuse(res, STATUS.server, 'server', e instanceof GitHubError ? GITHUB_FAILED : FAILED);
     } finally {
       if (changes && res.statusCode >= 200 && res.statusCode < 300) dropEnded(); // a refused change ended no session
     }

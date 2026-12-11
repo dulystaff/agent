@@ -95,7 +95,7 @@ beforeEach(async () => {
   gh = createGitHub({ config, clock, guard: control, log, onRevoked: async () => {}, onAppSuspended: () => {} });
   const effects = createEffects({ db, gh, ledger, decisions, guard: control, notices, clock, config, charter: () => charter, publisher: fakePublisher(sha('head')) });
   const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => BUDGET };
-  queue = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, ownerName: 'Alex',
+  queue = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, ownerName: 'Alex', charterCommit: () => null,
     baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); } });
   const gate = createGate({ db, gh, effects, decisions, queue, notices, control, charter: () => charter, clock, appId: fake.appId, ledgerRepo: config.ledgerRepo.fullName,
     account: config.github.account });
@@ -104,9 +104,9 @@ beforeEach(async () => {
   sessions = createSessions({ db, config, passkeys, clock });
   const stepUp = createStepUp({ db, config, decisions, passkeys, clock, liveHead: async () => null });
   const access = createAccess({ config, ownerEmail: () => ALEX_EMAIL, fetch: signer.fetch, clock });
-  db.prepare("INSERT INTO repos (full_name, gh_id, installation, private, merge_mode) VALUES (?, ?, 7, 0, 'do')").run(R, fake.state.repos[R]!.id);
+  db.prepare("INSERT INTO repos (full_name, gh_id, installation, private) VALUES (?, ?, 7, 0)").run(R, fake.state.repos[R]!.id);
   deps = { config, db, bus, log, clock, access, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch,
-    charter: () => charter, budget: () => BUDGET };
+    charter: () => charter, budget: () => BUDGET, ready: () => true };
   server = createSiteServer(deps);
   await listenOnSocket(server, config.siteSocket);
 
@@ -249,6 +249,21 @@ test('a request without a valid Access token gets 403, even straight on the sock
   const r = await call('GET', '/api/today', { session: cookie });
   assert.deepEqual(pick(r), { status: 403, error: 'access' });
   assert.ok(!r.text.includes('exploded'));
+});
+
+test('an Access refusal outside /api/ is a small page with fixed words, not JSON, under the same policy', async () => {
+  for (const path of ['/', '/tasks/13', '/assets/app.js']) {
+    const r = await onSocket('GET', path);
+    assert.equal(r.status, 403, path);
+    assert.match(String(r.headers['content-type']), /^text\/html; charset=utf-8$/);
+    assert.equal(r.headers['content-security-policy'], `${SITE_CSP}; frame-ancestors 'none'`);
+    assert.equal(r.headers['cache-control'], 'no-store');
+    assert.match(r.text, /^<!doctype html>/);
+    assert.match(r.text, /<h1>Sign in to Access<\/h1>/);
+    assert.match(r.text, /Cloudflare Access did not let this browser in\. Open the site again to sign in to Access\./);
+    assert.doesNotMatch(r.text, /<script|style=|INDEX|\{"error"/);
+  }
+  assert.deepEqual(pick(await onSocket('GET', '/api/today')), { status: 403, error: 'access' }, 'the API still answers JSON');
 });
 
 test('the built site needs only Access, and is served with a content security policy', async () => {
@@ -402,6 +417,27 @@ test('a task is refused for a repo Otto cannot write to, or one it lost, with fi
   assert.deepEqual((await call('GET', '/api/repos', { session: cookie })).json, [{ fullName: R, private: false }], 'the lost repo is not offered');
 });
 
+test('the ledger repo is not offered for tasks, and a task there is refused', async () => {
+  db.prepare("INSERT INTO repos (full_name, gh_id, installation, private) VALUES ('Alex/Otto-Ledger', 4242, 7, 1)").run(); // the name as GitHub may case it
+  assert.deepEqual((await call('GET', '/api/repos', { session: cookie })).json, [{ fullName: R, private: false }]);
+  const r = await call('POST', '/api/tasks', { session: cookie, body: { repo: 'Alex/Otto-Ledger', text: 'Fix it', mode: 'start', requestId: 'led-1' } });
+  assert.deepEqual(pick(r), { status: 400, error: 'bad_request' });
+  assert.equal(count('tasks'), 0);
+});
+
+test('before Otto has settled after a restart, a new task and Undo are refused with 409 refused, and nothing is made', async () => {
+  const done = mergeReceipt(9);
+  let ready = false; deps.ready = () => ready;
+  const NOT_READY = 'Otto is still settling after a restart. Try again in a minute.';
+  for (const [path, body] of [['/api/tasks', { repo: R, text: 'Fix the footer', mode: 'start', requestId: 'early-1' }], [`/api/receipts/${done}/undo`, undefined]] as const) {
+    const r = await call('POST', path, { session: cookie, ...(body ? { body } : {}) });
+    assert.deepEqual([r.status, r.json], [409, { error: 'refused', message: NOT_READY }], path);
+  }
+  assert.deepEqual([count('tasks'), fake.calls.filter((c) => c.method !== 'GET').length], [0, 0]);
+  ready = true;
+  assert.equal((await call('POST', '/api/tasks', { session: cookie, body: { repo: R, text: 'Fix the footer', mode: 'start', requestId: 'early-1' } })).status, 200);
+});
+
 test('stop a task, with its reason', async () => {
   const id = (await call('POST', '/api/tasks', { session: cookie, body: { repo: R, text: 'Fix the footer', mode: 'start', requestId: 'r-2' } })).json.id as number;
   const r = await call('POST', `/api/tasks/${id}/stop`, { session: cookie, body: { reason: 'Not needed' } });
@@ -475,6 +511,13 @@ test('an answer with a stale nonce gets 409', async () => {
   assert.equal(decisions.get(id)!.state, 'answered');
 });
 
+test('a card that does not exist is 404, on every card route', async () => {
+  for (const [route, body] of [['answer', { nonce: 'n', head: null, choice: 'a' }], ['challenge', undefined], ['approve', { response: {} }]] as const)
+    assert.deepEqual(pick(await call('POST', `/api/decisions/987654/${route}`, { session: cookie, ...(body ? { body } : {}) })), { status: 404, error: 'not_found' }, route);
+  const id = openQuestionCard(); decisions.close(id); // one that closed is stale, not missing
+  assert.deepEqual(pick(await call('POST', `/api/decisions/${id}/answer`, { session: cookie, body: { nonce: 'n', head: null, choice: 'a' } })), { status: 409, error: 'stale' });
+});
+
 test('a Face ID response that is not accepted gets 422', async () => {
   const a = faceIdCard('PeekFile'); const b = faceIdCard('PokeFile');
   assert.equal((await call('POST', `/api/decisions/${a}/challenge`, { session: cookie })).status, 200);
@@ -509,6 +552,16 @@ test('Undo calls the watch, and its refusals keep their words and are never a 50
   deps.watch = { undo: async (seq) => { seen.push(seq); return queue.summary(revert); } };
   const ok = await call('POST', `/api/receipts/${done}/undo`, { session: cookie });
   assert.deepEqual([ok.status, ok.json.id, seen], [200, revert, [done]]);
+});
+
+test('Undo on an entry that does not exist is 404, and on a merge in a repo Otto lost it is refused, never a 500', async () => {
+  assert.deepEqual(pick(await call('POST', '/api/receipts/987654/undo', { session: cookie })), { status: 404, error: 'not_found' });
+  const done = mergeReceipt(9);
+  db.prepare("UPDATE repos SET lost_at = '2026-12-10T14:05:00.000Z' WHERE full_name = ?").run(R);
+  const r = await call('POST', `/api/receipts/${done}/undo`, { session: cookie });
+  assert.deepEqual(pick(r), { status: 409, error: 'refused' });
+  assert.match(r.json.message, /lost access/);
+  assert.equal(count("tasks WHERE type = 'revert'"), 0);
 });
 
 // ---- Pause, Lock down, Resume and Release
@@ -738,6 +791,13 @@ test('the socket is the control plane\'s own, and a stale one is replaced', asyn
   assert.equal(readFileSync(plain, 'utf8'), 'a file, not a socket', 'a file that is not a socket is left alone');
 });
 
+// ---- the routes are typed by the contract
+
+// Each handler answers its route's `res`: a handler with another shape fails `npm run typecheck`, and so does this line once it stops failing.
+// @ts-expect-error: Opened is { decisionId }, not { decision }
+const wrongShape: (typeof routes)['POST /api/release'] = () => ({ decision: 1 });
+void wrongShape;
+
 // ---- errors and secrets
 
 test('an unexpected error is a 500 with a fixed message, and the log has it redacted', async () => {
@@ -745,7 +805,8 @@ test('an unexpected error is a 500 with a fixed message, and the log has it reda
   deps.queue = { ...queue, running: () => { throw new Error(`could not read with ${token}`); } };
   const r = await call('GET', '/api/today', { session: cookie });
   assert.equal(r.status, 500);
-  assert.deepEqual(Object.keys(r.json), ['message']);
+  assert.deepEqual(Object.keys(r.json), ['error', 'message']);
+  assert.equal(r.json.error, 'server');
   assert.ok(!r.text.includes('could not read'));
   const logged = readFileSync(logFile, 'utf8');
   assert.match(logged, /could not read with \[redacted\]/);
@@ -760,7 +821,7 @@ test('a GitHub failure that reaches a route is a 500 with fixed words, logged re
   const token = fake.ottoToken('alex');
   fake.failNext('GET', `/repos/${R}`, 500, { message: `It broke near ${token}` }); // Undo reads main first
   const r = await call('POST', `/api/receipts/${done}/undo`, { session: cookie });
-  assert.deepEqual([r.status, r.json], [500, { message: 'GitHub did not answer. Try again.' }]);
+  assert.deepEqual([r.status, r.json], [500, { error: 'server', message: 'GitHub did not answer. Try again.' }]);
   const logged = readFileSync(logFile, 'utf8');
   assert.match(logged, /It broke near \[redacted\]/);
   assert.ok(!logged.includes(token));

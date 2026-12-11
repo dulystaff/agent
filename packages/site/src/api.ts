@@ -9,7 +9,8 @@ import type {
 } from '@simplewebauthn/browser';
 
 // signed-out: no site session (401). access: only Cloudflare Access refused (403). stale: the card moved (409).
-// down: the machine does not answer. refused: the server said no (for example 423, locked down). server: anything else.
+// down: the machine does not answer. refused: the server said no, so nothing happened (for example 423, locked down, or a 409 whose
+// error is 'refused'). server: anything else.
 export type ApiErrorKind = 'signed-out' | 'access' | 'stale' | 'down' | 'refused' | 'server';
 
 export class ApiError extends Error {
@@ -54,10 +55,10 @@ export interface Api {
 
 // 502, 503, 504 and Cloudflare's own 520 to 530: the tunnel, or the machine behind it, does not answer.
 const isDown = (status: number) => status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 530);
-function kindOf(status: number): ApiErrorKind {
+function kindOf(status: number, code: unknown): ApiErrorKind {
   if (status === 401) return 'signed-out';
   if (status === 403) return 'access';
-  if (status === 409) return 'stale';
+  if (status === 409) return code === 'refused' ? 'refused' : 'stale';
   if (isDown(status)) return 'down';
   return status >= 400 && status < 500 ? 'refused' : 'server';
 }
@@ -77,7 +78,11 @@ export function httpApi(fetchImpl: typeof fetch = fetch): Api {
       throw new ApiError('down', 0);
     }
     if (res.type === 'opaqueredirect') throw new ApiError('access', res.status);
-    if (!res.ok) throw new ApiError(kindOf(res.status), res.status);
+    if (!res.ok) {
+      // Only a 409 needs its error code: 'refused' and 'stale' share the status. A body that cannot be read counts as stale.
+      const code = res.status === 409 ? await res.json().then((b: { error?: unknown } | null) => b?.error, () => undefined) : undefined;
+      throw new ApiError(kindOf(res.status, code), res.status);
+    }
     if (res.status === 204) return undefined as T;
     try {
       return (await res.json()) as T;

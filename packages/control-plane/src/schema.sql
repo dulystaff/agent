@@ -1,9 +1,10 @@
 -- Applied with CREATE ... IF NOT EXISTS on every start. docs/design.md, "Data".
 CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -- JSON values
 CREATE TABLE IF NOT EXISTS repos (full_name TEXT PRIMARY KEY, installation INTEGER, private INTEGER NOT NULL,  -- installation: the check-run App's, null when it is not installed there
-  merge_mode TEXT NOT NULL DEFAULT 'ask', asking_after_revert INTEGER NOT NULL DEFAULT 0, clean_merges_since INTEGER NOT NULL DEFAULT 0,
+  asking_after_revert INTEGER NOT NULL DEFAULT 0, clean_merges_since INTEGER NOT NULL DEFAULT 0,
   merges_total INTEGER NOT NULL DEFAULT 0, last_green_commit TEXT, merges_stopped TEXT, events_cursor INTEGER,
   events_cursor_at TEXT, gh_id INTEGER, lost_at TEXT, main_red INTEGER NOT NULL DEFAULT 0, revert_head TEXT);
+  -- No merge mode here: the trusted Charter's repo file alone sets it, and the policy reads it there.
   -- The poller's columns (no v0.1 database exists yet, so they need no migration). events_cursor_at: when the first poll set the cursor; an
   -- event from before it starts nothing. gh_id: GitHub's numeric repo ID, so a rename keeps the row. lost_at: when Otto's account lost access
   -- to the repo; null while it can push. The row stays, so its merge state is there when access comes back.

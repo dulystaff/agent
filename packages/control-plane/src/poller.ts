@@ -8,6 +8,7 @@ import {
   GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, ISSUE_READ_LIST_MAX, ISSUE_TEXT_MAX_BYTES, OTTO_TOKEN_WARN_MS, POLL_FAIL_NOTICE_MS,
 } from './constants.ts';
 import { tx, type Db } from './db.ts';
+import type { RepoLost } from './control.ts';
 import type { Decisions } from './decisions.ts';
 import { GitHubError, GuardRefused, TokenRevoked, type GitHub, type RepoListing } from './github.ts';
 import type { Notices } from './notices.ts';
@@ -18,10 +19,11 @@ import { cutBytes } from './reports.ts';
 export interface PollerDeps {
   db: Db; gh: Pick<GitHub, 'request' | 'graphql' | 'repos' | 'pollAllowed' | 'tokenEnds'>; queue: Pick<Queue, 'create' | 'headMoved'>;
   decisions: Pick<Decisions, 'refresh' | 'close'>; guard: Guard; notices: Notices; clock: Clock;
-  onRevoked: (owner: string) => Promise<void>; // main pauses with token_revoked
+  onLost: (repo: string, why: RepoLost) => Promise<void>; // main pauses with repo_lost, and its receipt names the repo and why
   gate: { tick(repo: string): Promise<void>; owes(repo: string): boolean }; // owes: the gate has work in the repo with no task in merging
   label: () => string | null; // the label that starts a task; null: none does
   ownerId: () => number; // the owner's GitHub account ID: only a label added by it counts
+  ledgerRepo: string; // config.ledgerRepo.fullName: its issues are alerts, so a label there starts no task
 }
 export interface Poller { pollOnce(): Promise<void>; refreshRepos(): Promise<void> }
 
@@ -114,9 +116,9 @@ export function createPoller(deps: PollerDeps): Poller {
   // A Lock down that landed during an await acts on nothing more: asked again before each write and before the gate.
   const allowed = () => { if (!guard.allows('github_read')) throw new GuardRefused('github_read'); };
   const local = (what: string, fn: () => void) => { try { fn(); } catch (e) { if (e instanceof GuardRefused || e instanceof Skip) throw e; throw new Local(what); } };
-  // Main pauses with token_revoked. A failure is the control plane's own, so its notice says so; the pause is made again next time.
-  const pause = async (owner: string) => {
-    try { await deps.onRevoked(owner); } catch (e) { if (e instanceof GuardRefused) throw e; throw new Local(`Work could not be paused after a repo of ${owner} was lost or stopped matching`); }
+  // Main pauses with repo_lost. A failure is the control plane's own, so its notice says so; the pause is made again next time.
+  const pause = async (repo: string, why: RepoLost) => {
+    try { await deps.onLost(repo, why); } catch (e) { if (e instanceof GuardRefused) throw e; throw new Local(`Work could not be paused after ${repo} was lost or stopped matching`); }
   };
 
   // A failure is lasting once the same thing has failed for POLL_FAIL_NOTICE_MS: one notice then, cleared by the next success. A repo's
@@ -131,7 +133,7 @@ export function createPoller(deps: PollerDeps): Poller {
   const forget = (repo: string) => {
     for (const key of [repo, `${repo}#prs`]) { failingSince.delete(key); for (const kind of ['poll_failed', 'poll_events_cut', 'repo_access_lost']) notices.clear(kind, key); }
   };
-  // A Lock down stops the run and is no failure; a revoked token is the client's to report (onRevoked). Anything else is a failure.
+  // A Lock down stops the run and is no failure; a revoked token is the client's to report (its onRevoked). Anything else is a failure.
   const caught = (e: unknown, key: string, what: string): 'stop' | void => {
     if (e instanceof GuardRefused) return 'stop';
     if (e instanceof Local) failed(key, `${e.what}.`);
@@ -269,7 +271,7 @@ export function createPoller(deps: PollerDeps): Poller {
     const repo = row.full_name;
     allowed();
     if (!live.get(repo, row.gh_id)) return;
-    await pause(repo.split('/')[0]!);
+    await pause(repo, 'moved'); // the name now gives another repo's ID: the repo the agent knew is no longer there
     allowed();
     tx(db, () => { if (markLost.run(iso(), repo, row.gh_id).changes === 1) { forget(repo); notices.raise('repo_access_lost', repo, CONFLICT(repo)); } });
   }
@@ -285,7 +287,7 @@ export function createPoller(deps: PollerDeps): Poller {
       // failure in one never stops the other. The ID check clears no failure, so it never hides one of the labels, which share its key.
       const parts: [string, string, () => Promise<void>, boolean][] = [
         [row.full_name, row.full_name, () => sameName(row), true],
-        [row.full_name, row.full_name, () => (posInt(owner) ? labels(row, want, owner) : Promise.resolve()), false],
+        [row.full_name, row.full_name, () => (posInt(owner) && row.full_name.toLowerCase() !== deps.ledgerRepo.toLowerCase() ? labels(row, want, owner) : Promise.resolve()), false],
         [`${row.full_name}#prs`, `the PRs of ${row.full_name}`, () => heads(row), false],
       ];
       for (const [key, what, run, first] of parts) {
@@ -301,7 +303,7 @@ export function createPoller(deps: PollerDeps): Poller {
 
   // The repos Otto can push to, matched to the rows by GitHub's numeric ID first (match). A listing with a bad name or no valid ID is
   // dropped. A rename keeps the row, its state and its tasks. A row that is gone, or caught in a conflict, means Otto lost access, or
-  // cannot tell which repo it is: onRevoked first (a failed call is made again at the next refresh), then the row is marked lost, kept
+  // cannot tell which repo it is: onLost first (a failed call is made again at the next refresh), then the row is marked lost, kept
   // with its state, and polled no more. A row lost already pauses nothing again, and keeps its notice. A held row is only held, and its
   // notice goes when the hold ends, however it ends.
   async function refresh(): Promise<void> {
@@ -313,7 +315,7 @@ export function createPoller(deps: PollerDeps): Poller {
       const lost = [...m.gone, ...m.conflicts].filter((r) => r.lost_at === null);
       const nowHeld = new Set(m.held.filter((r) => r.lost_at === null).map((r) => r.full_name)); // GitHub's list contradicts itself
       allowed();
-      for (const owner of new Set(lost.map((r) => r.full_name.split('/')[0]!))) await pause(owner);
+      for (const r of lost) await pause(r.full_name, m.conflicts.has(r) ? 'conflict' : 'lost');
       allowed();
       const lose = (r: Row, text: string) => { if (markLost.run(iso(), r.full_name, r.gh_id).changes === 1) { forget(r.full_name); notices.raise('repo_access_lost', r.full_name, text); } };
       tx(db, () => {

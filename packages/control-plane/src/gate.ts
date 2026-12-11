@@ -11,6 +11,7 @@ import type { Control } from './control.ts';
 import { tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
 import { noMergeNow } from './effects.ts';
+import { RefusedError } from './errors.ts';
 import type { GitHub } from './github.ts';
 import type { Notices } from './notices.ts';
 import { decide, IRREVERSIBLE_ASKS, irreversibleFor, type PolicyAnswer } from './policy.ts';
@@ -46,7 +47,7 @@ export interface Gate {
 
 type Json = Record<string, unknown>;
 type Merge = Extract<Effect, { kind: 'merge' }>;
-interface RepoRow { gh_id: number | null; lost_at: string | null; merges_stopped: string | null; merge_mode: string; asking_after_revert: number; merges_total: number }
+interface RepoRow { gh_id: number | null; lost_at: string | null; merges_stopped: string | null; asking_after_revert: number; merges_total: number }
 interface TaskRow { id: number; repo: string; issue: number | null; type: string; plan: string | null; branch: string | null; pr: number | null; head: Sha | null; reverts_merge: number | null }
 interface Pull { head: Sha; base: Sha; baseRef: unknown; open: boolean; merged: boolean; mergeCommit: unknown; mergedBy: unknown; mergedAt: unknown; url: string | null }
 interface Protection { checks: RequiredCheck[]; review: boolean; strict: boolean; head: unknown } // head: the branch's commit, as GitHub gave it
@@ -77,7 +78,7 @@ class Unmatched extends Error { constructor(repo: string) { super(`GitHub gave a
 
 export function createGate(deps: GateDeps): Gate {
   const { db, gh, effects, decisions, queue, notices, control, clock } = deps;
-  const repoQ = db.prepare('SELECT gh_id, lost_at, merges_stopped, merge_mode, asking_after_revert, merges_total FROM repos WHERE full_name = ?');
+  const repoQ = db.prepare('SELECT gh_id, lost_at, merges_stopped, asking_after_revert, merges_total FROM repos WHERE full_name = ?');
   const COLS = 'id, repo, issue, type, plan, branch, pr, head, reverts_merge';
   const mergingQ = db.prepare(`SELECT ${COLS} FROM tasks WHERE repo = ? AND state = 'merging' ORDER BY id`);
   const taskQ = db.prepare(`SELECT ${COLS}, state FROM tasks WHERE id = ?`);
@@ -157,9 +158,11 @@ export function createGate(deps: GateDeps): Gate {
     throw new Unmatched(repo);
   }
   const sameName = async (repo: string, row: RepoRow) => same(repo, row, obj((await get(`/repos/${repo}`, repo)).data)['id']);
+  // Typed, so an Undo in such a repo answers 409 'refused' and never a 500.
+  const unknownRepo = (repo: string) => new RefusedError(`The merge gate does not know ${repo}, or the agent lost access to it, so it reads nothing there now.`);
   async function known(repo: string): Promise<RepoRow> { // for the reads other modules ask for
     const row = rowOf(repo);
-    if (!row || row.lost_at !== null) throw new Error(`the merge gate does not know ${repo}, or the agent lost access to it`);
+    if (!row || row.lost_at !== null) throw unknownRepo(repo);
     await sameName(repo, row);
     return row;
   }
@@ -238,7 +241,7 @@ export function createGate(deps: GateDeps): Gate {
     const files = await diffFiles(gh, t.repo, pull.base, pull.head);
     const at = new Map<string, { state: string; result: string | null }>(); // the newest run of each step on this head
     for (const s of stepsQ.all(t.id, pull.head)) at.set(String(s['step']), { state: String(s['state']), result: s['result'] as string | null });
-    const checks = JSON.parse(at.get('code_checks')?.result ?? '{}') as { testsWeakened?: unknown; ui?: unknown };
+    const checks = JSON.parse(at.get('code_checks')?.result ?? '{}') as { testsWeakened?: unknown; ui?: unknown; docs?: unknown };
     const k = classify(files, rf, (JSON.parse(t.plan ?? '{}') as { refactor?: unknown }).refactor === true);
     const ui = k.ui || checks.ui === true;
     const names = t.type === 'revert' ? ['ci'] : k.kind === 'docs' ? ['code_checks', 'ci'] : ['code_checks', 'ci', 'verifier_1', 'verifier_2', ...(ui ? ['designer_review'] : [])];
@@ -249,8 +252,10 @@ export function createGate(deps: GateDeps): Gate {
           : ci.failing.length > 0 ? `failing on ${on}: ${ci.failing.join(', ')}` : `no required checks on ${BASE_BRANCH}` };
       }
       const s = at.get(name);
-      const result: Signal = s?.state === 'done' ? 'pass' : !s || ['queued', 'running', 'interrupted'].includes(s.state) ? 'pending' : 'fail';
-      return { name, result, detail: `${result === 'pass' ? 'passed' : result === 'fail' ? 'failed' : s ? 'running' : 'not run'} on ${on}` };
+      const skipped = !s && checks.docs === true; // the code checks found docs only, so the queue ran no review; this diff needs one
+      const result: Signal = s?.state === 'done' ? 'pass' : skipped ? 'fail' : !s || ['queued', 'running', 'interrupted'].includes(s.state) ? 'pending' : 'fail';
+      return { name, result, detail: skipped ? `not run on ${on}: the code checks found docs only, and the PR's diff is not`
+        : `${result === 'pass' ? 'passed' : result === 'fail' ? 'failed' : s ? 'running' : 'not run'} on ${on}` };
     });
     const failing = items.filter((i) => i.result === 'fail').map((i) => i.name);
     const irreversible = irreversibleFor(k, c.rules);
@@ -373,8 +378,8 @@ export function createGate(deps: GateDeps): Gate {
   async function merge(t: TaskRow, head: Sha, row: RepoRow, c: Charter, p: Protection, pull: Pull, pack: Pack, clean: boolean): Promise<boolean> {
     const effect = mergeOf(t, head);
     const facts: MergeFacts = { evidencePass: pack.pass, failing: pack.failing, irreversible: pack.irreversible, testsWeakened: pack.testsWeakened,
-      firstMerge: row.merges_total === 0, askingAfterRevert: row.asking_after_revert !== 0, mergeMode: row.merge_mode === 'do' ? 'do' : 'ask', cleanRevert: clean, head };
-    const answer = decide(effect, { charter: c, repoMode: facts.mergeMode, ledgerRepo: deps.ledgerRepo, merge: facts,
+      firstMerge: row.merges_total === 0, askingAfterRevert: row.asking_after_revert !== 0, cleanRevert: clean, head };
+    const answer = decide(effect, { charter: c, ledgerRepo: deps.ledgerRepo, merge: facts,
       task: { repo: t.repo, issue: t.issue, pr: t.pr, head, branch: t.branch } });
     if (answer.level === 'never') { await stop(t, 'The policy does not allow this merge. Merge it yourself on GitHub, or change the rule in your Charter.'); return false; }
     const title = titleOf(t, head);
@@ -526,7 +531,7 @@ export function createGate(deps: GateDeps): Gate {
     },
     async liveHead(repo, pr) {
       const row = rowOf(repo);
-      if (!row || row.lost_at !== null) throw new Error(`the merge gate does not know ${repo}, or the agent lost access to it`);
+      if (!row || row.lost_at !== null) throw unknownRepo(repo);
       return (await readPull(repo, pr, row)).head;
     },
     async main(repo) {

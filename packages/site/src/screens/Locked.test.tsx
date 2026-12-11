@@ -31,6 +31,20 @@ function releasingApi(overrides: Parameters<typeof fakeApi>[0] = {}) {
   });
 }
 
+it('locked with a broken record: the line does not promise that Resume works after release', async () => {
+  renderWithApp(<Locked />, { api: withToday({ state: { ...fixtures.stateLocked, pauseReason: 'ledger_broken' } }) });
+  expect(await screen.findByText('No deadline. After release Otto stays paused: the record on this machine does not verify, so Resume works only once it is repaired and the control plane restarted.')).toBeTruthy();
+  expect(screen.queryByText(/until you tap Resume/)).toBeNull();
+});
+it('Release opened the card but Today could not load it: no sheet that says the card closed, and a line that says so', async () => {
+  let n = 0;
+  const api = releasingApi({ today: () => (n++ === 0 ? Promise.resolve({ ...fixtures.today, state: fixtures.stateLocked }) : Promise.reject(new ApiError('down', 502))) });
+  renderWithApp(<Locked />, { api });
+  fireEvent.click(await screen.findByRole('button', { name: /^Release with/ }));
+  expect((await screen.findByRole('alert')).textContent).toBe('The release card is open, but Today could not be loaded, so it cannot be shown yet. Tap Release again in a moment.');
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.queryByText('This card has closed.')).toBeNull();
+});
 it('shows Today read-only, and only Release with Face ID does anything', async () => {
   const { container } = renderWithApp(<Locked />, { api: lockedApi() });
   expect(await screen.findByText(fixtures.today.headline)).toBeTruthy();

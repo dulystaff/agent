@@ -4,7 +4,7 @@ import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { CHALLENGE_MS, QUESTION_DEADLINE_MAX_MS, QUESTION_DEADLINE_MIN_MS } from './constants.ts';
 import { afterCommit, tx, type Db } from './db.ts';
-import { BadRequestError, ProofError, StaleError } from './errors.ts';
+import { BadRequestError, NotFoundError, ProofError, StaleError } from './errors.ts';
 import type { Ledger } from './ledger.ts';
 import type { Clock } from './ports.ts';
 
@@ -112,7 +112,8 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
   const publishCard = (id: number) => { const c = decisions.card(get(id)!); afterCommit(db, () => bus.publish('decision', c)); };
   const openRow = (id: number): DecisionRow => {
     const row = get(id);
-    if (row?.state !== 'open') throw new StaleError('this card is no longer open: reload it');
+    if (!row) throw new NotFoundError('there is no such card');
+    if (row.state !== 'open') throw new StaleError('this card is no longer open: reload it');
     return row;
   };
 

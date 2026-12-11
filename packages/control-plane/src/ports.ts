@@ -17,14 +17,17 @@ export type Effect =
   | { kind: 'revert'; repo: string; pr: number }
   | { kind: 'push_branch'; repo: string; ref: string; force: boolean }; // judged by policy here; pushed by the runner-link plan
 export interface MergeFacts { evidencePass: boolean; failing: string[]; irreversible: string[]; testsWeakened: boolean;
-  firstMerge: boolean; askingAfterRevert: boolean; mergeMode: 'do' | 'ask'; cleanRevert: boolean; head: Sha } // head: the commit the evidence is for
+  firstMerge: boolean; askingAfterRevert: boolean; cleanRevert: boolean; head: Sha } // head: the commit the evidence is for
 // approvalId: an approval row's id (decisions.unusedApproval). merge: the gate's evidence for a merge, `irreversible` from policy's
-// irreversibleFor; effects reads firstMerge, askingAfterRevert and the merge mode again from the repos table, and the stricter wins.
+// irreversibleFor; effects reads firstMerge and askingAfterRevert again from the repos table, and the stricter wins. The merge mode is
+// the Charter's alone, and the policy reads it there.
+// byOwner: the owner asked for this write with a tap, as in "by Undo". Its receipts then name the owner ("Alex, by Undo") where a rule
+// would stand. It is attribution only: the policy still decides, and no approval is made or used.
 export interface EffectContext { taskId: number | null; what: string; undo: string; evidence?: string[]; approvalId?: number;
-  merge?: MergeFacts; model?: string | null; base?: Sha | null; head?: Sha | null }
+  merge?: MergeFacts; model?: string | null; base?: Sha | null; head?: Sha | null; byOwner?: string }
 export type EffectResult =
   | { status: 'done'; receipt: number; data: { number?: number; url?: string; sha?: string; nodeId?: string } }
-  | { status: 'needs_approval'; rule: string }
+  | { status: 'needs_approval'; rule: string; decision?: number } // decision: the Face ID card it opened or found; none once its task has ended
   | { status: 'refused'; receipt: number; rule: string; nearest: string }
   | { status: 'failed'; receipt: number; error: string; why?: 'app_not_installed'; httpStatus?: number } // why: a failure the caller may go on after; httpStatus: what GitHub answered, when it did
   // Try again later. settling: a write got no clear answer and GitHub does not show it yet, or the same action's receipt is still open.
@@ -71,4 +74,6 @@ export interface RunnerEvents {
   checksEnded(e: { taskId: number; head: Sha; checks: CheckResult[]; testsWeakened: boolean; files: string[] }): void;
   login(signedIn: boolean, until: string | null): void;
 }
-export interface BranchPublisher { publish(taskId: number, branch: string): Promise<{ head: Sha }> } // push from a verified bundle
+// A push from a verified bundle. Null: held (paused, or waiting on a Face ID card), so try again later; only the queue's publisher, which
+// goes through effects, answers it. The runner link's pushes or throws.
+export interface BranchPublisher { publish(taskId: number, branch: string): Promise<{ head: Sha } | null> }

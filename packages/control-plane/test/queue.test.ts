@@ -29,16 +29,17 @@ const repoFile: RepoFile = { test: 'npm test', newTests: null, docsBuild: null, 
 let db: Db, clock: FakeClock, bus: Bus, events: BusEvent[], ledger: Ledger, notices: Notices, decisions: Decisions, control: Control;
 let runner: FakeRunner, effects: FakeEffects, publisher: FakePublisher, q: Queue, settings: QueueSettings;
 let baseOf: (repo: string) => Promise<Sha>; // main's head on GitHub, as the queue asks for it
+let trusted: Sha | null; // the trusted Charter commit, as main reads it from the Charter loader
 
 const makeQueue = () => {
-  const queue = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher, settings: () => settings, clock, ownerName: 'Alex',
+  const queue = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher, settings: () => settings, clock, ownerName: 'Alex', charterCommit: () => trusted,
     baseOf: (r) => baseOf(r), repoFile: async () => repoFile });
   runner.attach(queue.events);
   return queue;
 };
 
 beforeEach(() => {
-  db = tempDb(); clock = fakeClock(); bus = createBus(); events = []; baseOf = async () => B0;
+  db = tempDb(); clock = fakeClock(); bus = createBus(); events = []; baseOf = async () => B0; trusted = C1;
   bus.subscribe((e) => events.push(e));
   settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: (step) => ({ maxPlanShare: 0.05, maxMinutes: step === 'plan' ? 20 : 60 }) };
   ledger = createLedger(db, bus, clock);
@@ -568,6 +569,20 @@ test('verifiers run in parallel after the code checks; the PR opens after both p
   assert.deepEqual([q.summary(t.id).state, q.summary(t.id).pr, q.summary(t.id).head], ['merging', 2, H1]);
 });
 
+test('a docs-only change runs no verifier: the PR opens after the code checks, with their one check run', async () => {
+  const t = q.create(siteTask(0))!; await startCoder(); await finishCoder(t);
+  runner.checksEnded(t.id, H1, true, { files: ['docs/setup.md', 'docs/guide/faq.md'] }); await q.tick();
+  assert.deepEqual(stepNames(t.id), ['plan', 'coder', 'code_checks']);
+  assert.deepEqual(effects.calls.filter((c) => c.kind === 'check_run').map((c) => (c as { name: string }).name), ['dulystaff/code_checks']);
+  assert.equal(q.summary(t.id).state, 'merging');
+  for (const [i, files] of [[1, ['docs/a.md', 'src/a.ts']], [2, ['docs/../src/a.ts']], [3, []], [4, ['README.md']]] as const) { // not docs only: both verifiers run
+    const other = q.create(siteTask(i))!; await q.tick(); runner.end(lastStarted().stepId, 'done', planReport()); await q.tick(); await finishCoder(other);
+    runner.checksEnded(other.id, H1, true, { files: [...files] }); await q.tick();
+    assert.deepEqual(stepNames(other.id).slice(3), ['verifier_1', 'verifier_2'], JSON.stringify(files));
+    for (const v of q.steps(other.id).filter((x) => x.state === 'running')) runner.end(v.id, 'done', verdict()); // under the session cap for the next
+  }
+});
+
 test('a UI change has four signals, the designer\'s included', async () => {
   const t = q.create(siteTask())!; await startCoder(); await finishCoder(t); await passReviews(t, H1, { files: ['web/footer.css'] });
   assert.deepEqual(effects.calls.filter((c) => c.kind === 'check_run').map((c) => (c as { name: string }).name),
@@ -729,6 +744,30 @@ test('stop ends running steps, closes the task\'s cards, and writes a receipt wi
   runner.end(plan, 'stopped', ''); await q.tick();
   assert.deepEqual([runner.started.length, q.steps(t.id).length], [1, 1], 'a stopped task starts nothing again');
   assert.equal((await q.stop(t.id, null)).state, 'stopped');
+});
+
+test('a Stop the runner does not confirm is still a Stop: it answers, and raises a notice that names the task', async () => {
+  const t = q.create(siteTask())!; await q.tick();
+  const stopStep = runner.stopStep;
+  runner.stopStep = async () => { throw new Error('the runner is down'); };
+  const s = await q.stop(t.id, null); // the task is stopped in the database, so the route answers Ok, not a 500
+  assert.equal(s.state, 'stopped');
+  assert.deepEqual(notices.open().map((n) => [n.kind, n.text]), [['runner_stop_unconfirmed',
+    `The runner did not confirm that task #${t.id} stopped, so its session may still run on the machine. Nothing more starts for it. Check the runner on the machine.`]]);
+  runner.stopStep = stopStep;
+  const u = q.create(siteTask(1))!; await q.tick(); await q.stop(u.id, null);
+  assert.equal(notices.open().length, 1, 'another task\'s stop does not clear it');
+});
+
+test('every entry the queue writes records the trusted Charter commit it ran under', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  trusted = C2; // the Charter moved on: entries from now on name the new commit
+  runner.checksEnded(t.id, H1, true); await q.tick();
+  const charters = ledger.page({ limit: 200 }).filter((r) => r.task === t.id && r.kind !== 'decision').reverse().map((r) => (JSON.parse(r.body) as { what: string; charter: string | null }));
+  assert.ok(charters.length >= 4);
+  assert.deepEqual(charters.map((b) => b.charter), charters.map((b) => (b.what.startsWith('The code checks ended') ? C2 : C1)));
+  trusted = null; // no trusted Charter yet: none is named
+  q.create(siteTask(1)); assert.equal((JSON.parse(ledger.page({ limit: 1 })[0]!.body) as { charter: string | null }).charter, null);
 });
 
 test('a stopped task frees its issue for a new task', async () => {

@@ -6,7 +6,7 @@ import { ACTIVE_GAP_MAX_MS, ACTIVE_TICK_MS, DAY_MS, SESSION_CAP_DEFAULT } from '
 import { createControl, type Control, type ControlDeps } from '../src/control.ts';
 import { getState, setState, tx, type Db } from '../src/db.ts';
 import { createDecisions, type Decisions } from '../src/decisions.ts';
-import { BadRequestError, LockedError, ProofError, StaleError } from '../src/errors.ts';
+import { BadRequestError, LockedError, ProofError, RefusedError, StaleError } from '../src/errors.ts';
 import { createLedger, type Ledger } from '../src/ledger.ts';
 import { createNotices, type Notices } from '../src/notices.ts';
 import type { GuardAction } from '../src/ports.ts';
@@ -110,6 +110,35 @@ test('a revoked token pauses with its reason, writes a receipt from a rule, and 
   assert.equal(c.state().paused, true);
 });
 
+test('a lost repo pauses with repo_lost, ranked as a revoked token, and its receipt names the repo and never says a token was revoked', async () => {
+  await c.pause('repo_lost', 'alex/site', 'lost');
+  assert.deepEqual(runner.calls, [['stopAll', 'pause']]);
+  assert.equal(c.state().pauseReason, 'repo_lost');
+  const b = JSON.parse(last().body) as { what: string; repo: string | null; decidedBy: string; whoDecided: string };
+  assert.deepEqual([last().kind, b.what, b.repo, b.decidedBy, b.whoDecided],
+    ['system', 'Paused: Otto lost access to alex/site on GitHub', 'alex/site', 'rule', 'A rule: Otto lost a repo it works in']);
+  assert.doesNotMatch(last().body, /revoked/);
+  assert.equal(stateEvents().at(-1)!.pauseReason, 'repo_lost');
+  const n = entries();
+  await c.pause('token_revoked'); await c.pause('owner'); await c.pause('repo_lost', 'alex/web', 'conflict');
+  assert.equal(entries(), n, 'a revoked token, a tap, or another lost repo after it is a repeat');
+  assert.equal(c.state().pauseReason, 'repo_lost');
+  await c.pause('ledger_broken', 3);
+  assert.equal(c.state().pauseReason, 'ledger_broken', 'a broken record outranks it');
+});
+
+test('a repo lost, moved or caught in a name conflict each has its own fixed words, and a revoked token before it stays the reason', async () => {
+  const said: string[] = [];
+  for (const why of ['lost', 'moved', 'conflict'] as const) {
+    await c.pause('repo_lost', 'alex/site', why); said.push(lastBody().what); await c.resume();
+  }
+  assert.deepEqual(said, ['Paused: Otto lost access to alex/site on GitHub', 'Paused: alex/site on GitHub is now another repo, so the one Otto knew has moved',
+    'Paused: the repos on GitHub no longer match what Otto knew about alex/site']);
+  await c.pause('token_revoked'); const n = entries();
+  await c.pause('repo_lost', 'alex/site', 'lost');
+  assert.deepEqual([c.state().pauseReason, entries()], ['token_revoked', n]);
+});
+
 test('a record that does not verify pauses with its own reason, and a receipt from a rule that names the entry', async () => {
   await c.pause('ledger_broken', 4);
   assert.deepEqual(runner.calls, [['stopAll', 'pause']]);
@@ -128,7 +157,8 @@ test('a record found broken after a revoked token becomes the reason', async () 
 });
 
 const REFUSED = 'The record on this machine does not verify, so Otto cannot resume. Repair the record, then restart the control plane.';
-const refused = (e: unknown) => e instanceof StaleError && e.message === REFUSED;
+const RUNNER_UNCONFIRMED = 'The runner did not confirm the stop, so sessions may still run on the machine. Otto starts nothing new. Check the runner on the machine.';
+const refused = (e: unknown) => e instanceof RefusedError && e.message === REFUSED; // 409 'refused': not a stale card, so the site does not say it may have happened
 
 test('a record that breaks while paused is found at Resume: it pauses for it, raises the notice, and refuses, even after a repair, until a restart', async () => {
   await c.pause('owner');
@@ -261,12 +291,16 @@ test('a pause while locked down asks the runner to stop for the lock down, not f
 });
 
 test('a repeated pause asks the runner again, so a stop that failed the first time is tried again', async () => {
+  const logged: string[] = []; deps.log = { info() {}, warn: (m) => { logged.push(m); }, error: (m) => { logged.push(m); } }; c = make();
   runner.fail = true;
-  await assert.rejects(c.pause('owner'), /the runner is down/);
+  await c.pause('owner'); // the pause is saved, so it answers Ok: a 500 would say it may not have happened
   assert.equal(c.state().paused, true, 'fail closed: the agent is paused even though the runner could not be told');
+  assert.deepEqual(notices.open().map((n) => [n.kind, n.text]), [['runner_stop_unconfirmed', RUNNER_UNCONFIRMED]]);
+  assert.deepEqual(logged, ['control: the runner did not confirm the stop']);
   assert.equal(entries(), 1);
   runner.fail = false;
   await c.pause('owner');
+  assert.deepEqual(notices.open(), [], 'a stop the runner confirms clears it');
   assert.deepEqual(runner.calls, [['stopAll', 'pause'], ['stopAll', 'pause']]);
   assert.equal(entries(), 1, 'and still one receipt');
 });
@@ -312,8 +346,9 @@ test('lock down while locked down is idempotent: no second sweep of sessions, no
 test('lock down with a runner that cannot be reached still locks, ends the sessions and writes the receipt', async () => {
   insertSession(db);
   runner.fail = true;
-  await assert.rejects(c.lockDown(), /the runner is down/);
+  await c.lockDown(); // saved, so Ok, with the notice
   assert.deepEqual([c.state().paused, c.state().lockedDown, openSessions(), entries()], [true, true, 0, 1]);
+  assert.deepEqual(notices.open().map((n) => n.kind), ['runner_stop_unconfirmed']);
 });
 
 // ---- state

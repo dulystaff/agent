@@ -22,6 +22,14 @@ import type { BranchPublisher, Clock, Effect, EffectContext, EffectResult, Effec
 
 export const MARKER = (seq: number): string => `<!-- dulystaff:receipt:${seq} -->`;
 
+// An effect whose card holds an unused Face ID approval goes on with it, as the gate does for a merge: the queue's posts and pushes.
+// Without one, the needs_approval answer comes back and the card stays open.
+export async function performApproved(fx: Effects, decisions: Pick<Decisions, 'unusedApproval'>, e: Effect, ctx: EffectContext): Promise<EffectResult> {
+  const r = await fx.perform(e, ctx);
+  const a = r.status === 'needs_approval' && r.decision !== undefined ? decisions.unusedApproval(r.decision) : null;
+  return a ? fx.perform(e, { ...ctx, approvalId: a.id }) : r;
+}
+
 export interface EffectsDeps {
   db: Db; gh: GitHub; ledger: Ledger; decisions: Decisions; guard: Guard; notices: Notices; clock: Clock;
   config: Pick<Config, 'ownerName' | 'github' | 'ledgerRepo'>; // the owner's name, Otto's login, the App's id, the ledger repo
@@ -127,7 +135,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
   const { db, gh, ledger, decisions, guard, notices, clock, config } = deps;
   const otto = config.github.account.toLowerCase();
   const taskQ = db.prepare('SELECT repo, issue, pr, head, branch, state, type, reverts_merge FROM tasks WHERE id = ?');
-  const repoQ = db.prepare('SELECT merge_mode, asking_after_revert, merges_total FROM repos WHERE lower(full_name) = lower(?)');
+  const repoQ = db.prepare('SELECT asking_after_revert, merges_total FROM repos WHERE lower(full_name) = lower(?)');
   const ownMergeQ = db.prepare('SELECT repo, pr FROM merges WHERE repo = ? AND pr = ? AND reverted_by IS NULL LIMIT 1');
   const approvalQ = db.prepare('SELECT a.*, d.kind AS card FROM approvals a JOIN decisions d ON d.id = a.decision WHERE a.id = ?');
   const sameAction = "i.kind = 'effect' AND i.status = 'intended' AND i.task IS ? AND json_extract(i.body, '$.data.hash') = ?";
@@ -139,15 +147,14 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
   const card = (e: Effect) => (e.kind === 'merge' ? 'merge_approval' : 'unknown_action'); // both Face ID; never a tap's plan_ok or question
 
   // Every fact from one snapshot: the caller runs this inside the transaction that also writes the receipt. A fact that is missing asks
-  // or denies. The repo's own row wins where it is stricter (the policy already takes the stricter of the gate's merge mode and repoMode),
-  // and a clean revert counts only for a revert task that names the merge it reverts.
+  // or denies. The repo's own row wins where it is stricter (the merge mode is the Charter's alone, which the policy reads), and a clean
+  // revert counts only for a revert task that names the merge it reverts.
   function factsFor(e: Effect, ctx: EffectContext, charter: Charter | null, t: TaskRow | undefined): PolicyFacts {
-    const r = repoQ.get(e.repo) as { merge_mode: string; asking_after_revert: number; merges_total: number } | undefined;
-    const repoMode = r?.merge_mode === 'do' ? 'do' : 'ask';
+    const r = repoQ.get(e.repo) as { asking_after_revert: number; merges_total: number } | undefined;
     const own = e.kind === 'revert' ? ownMergeQ.get(e.repo, e.pr) as { repo: string; pr: number } | undefined : undefined;
     const m = e.kind === 'merge' ? ctx.merge : undefined;
     return {
-      charter: charter as Charter, repoMode, ledgerRepo: config.ledgerRepo.fullName, // no Charter: the policy answers never
+      charter: charter as Charter, ledgerRepo: config.ledgerRepo.fullName, // no Charter: the policy answers never
       task: t ? { repo: t.repo, issue: t.issue, pr: t.pr, head: t.head, branch: t.branch } : null,
       ...(own ? { ownMerge: { repo: own.repo, pr: own.pr } } : {}),
       ...(m ? { merge: { ...m, cleanRevert: m.cleanRevert === true && t?.type === 'revert' && t.reverts_merge !== null,
@@ -170,10 +177,10 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
   // An ask opens (or finds) one Face ID card bound to the exact action and its head, unless its task has ended or the approval given was
   // used already (its own action is under way or done, and a failure brings its card back).
   function needs(e: Effect, action: unknown, head: Sha | null, ctx: EffectContext, t: TaskRow | undefined, a: PolicyAnswer, open = true): EffectResult {
-    if (open && a.level === 'ask' && !(t && FINAL.has(t.state))) decisions.open({ kind: card(e), taskId: ctx.taskId, head, action,
+    const decision = open && a.level === 'ask' && !(t && FINAL.has(t.state)) ? decisions.open({ kind: card(e), taskId: ctx.taskId, head, action,
       shows: { title: ctx.what, why: a.rule, options: [], evidence: [], risk: [], cost: null, undo: ctx.undo, links: [], githubReviewNeeded: false,
-        repo: e.repo, pr: 'pr' in e ? e.pr : null, passkeyChange: null } });
-    return { status: 'needs_approval', rule: a.rule };
+        repo: e.repo, pr: 'pr' in e ? e.pr : null, passkeyChange: null } }) : undefined;
+    return { status: 'needs_approval', rule: a.rule, ...(decision === undefined ? {} : { decision }) };
   }
 
   // Inside one transaction: the facts, the policy, the approval and the intended receipt. Returns a result, or the receipt to go on with.
@@ -201,7 +208,8 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
       try { decisions.markUsed(approval.id); } catch (err) { if (err instanceof StaleError) return needs(e, action, head, ctx, t, a); throw err; } // its card changed
     } else if (a.level === 'ask') return needs(e, action, head, ctx, t, a);
     const seq = ledger.append({ task: ctx.taskId, kind: 'effect', status: 'intended', settles: null, body: bodyOf(e, ctx, c,
-      approval ? { whoDecided: `${config.ownerName}, with Face ID`, decidedBy: 'owner' } : { whoDecided: a.rule, decidedBy: 'rule' },
+      approval ? { whoDecided: `${config.ownerName}, with Face ID`, decidedBy: 'owner' }
+        : ctx.byOwner ? { whoDecided: `${config.ownerName}, ${ctx.byOwner}`, decidedBy: 'owner' } : { whoDecided: a.rule, decidedBy: 'rule' },
       { hash, effect: target(e), approval: approval?.id ?? null, decision: approval?.decision ?? null }) });
     onIntended?.(seq);
     return { go: seq, e };
@@ -234,7 +242,11 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
         // sha: the head GitHub made the revert with. The revert task is bound to it, so the gate knows a clean revert from a later push.
         return pick(made && { number: made.number, html_url: made.url, node_id: made.id, sha: made.headRefOid });
       }
-      case 'push_branch': return { sha: (await deps.publisher.publish(ctx.taskId as number, e.ref.slice('refs/heads/'.length))).head }; // the policy bound taskId and ref
+      case 'push_branch': { // the policy bound taskId and ref
+        const pushed = await deps.publisher.publish(ctx.taskId as number, e.ref.slice('refs/heads/'.length));
+        if (pushed === null) throw new Error('the runner link did not push'); // its publisher never holds
+        return { sha: pushed.head };
+      }
     }
   }
 
@@ -357,8 +369,9 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
     async publish(taskId, branch) {
       const t = taskQ.get(taskId) as unknown as TaskRow | undefined;
       if (!t) throw new Error(`there is no task ${taskId}`);
-      const r = await perform({ kind: 'push_branch', repo: t.repo, ref: `refs/heads/${branch}`, force: false },
+      const r = await performApproved({ perform }, decisions, { kind: 'push_branch', repo: t.repo, ref: `refs/heads/${branch}`, force: false },
         { taskId, what: `Push the branch ${branch}`, undo: 'Not undone by a revert', head: t.head });
+      if (r.status === 'held' || r.status === 'needs_approval') return null; // the card stays open; the queue tries again at a later tick
       if (r.status !== 'done' || typeof r.data.sha !== 'string') throw new Error(`the push of ${branch} was ${r.status}`);
       return { head: r.data.sha };
     },
