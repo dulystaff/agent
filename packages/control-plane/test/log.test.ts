@@ -100,6 +100,26 @@ const hostile: [string, string][] = [
   ['a cookie header with 8 tabs and a 1 MB value', 'cookie:' + '\t'.repeat(8) + 'a=b; '.repeat(200_000)],
   ['repeated name endings with no separator', '_pass_auth_pwd'.repeat(70_000)],
   ['repeated name endings and separators with no value', 'DB_PASS = '.repeat(100_000)],
+  // Fix round 3: sk- names, escaped quotes, Authorization of any scheme, curl -u, --auth, PWD_, cookie flags, signed URLs, token shapes.
+  ['repeated named sk- prefixes with no key', [' sk-or-v1-', ' sk-None-', ' sk-lf-'].join('').repeat(40_000)],
+  ['sk- and a 1 MB run of underscores and letters', 'sk-' + 'a_'.repeat(500_000)],
+  ['a quoted secret of escaped quotes with no end', 'token="' + '\\"'.repeat(500_000)],
+  ['repeated quoted secrets of 300 backslashes', ('password="' + '\\'.repeat(300)).repeat(3_000)],
+  ['repeated quoted Authorization headers with no value', '"Authorization: '.repeat(60_000)],
+  ['a quoted Authorization header with a 1 MB value of escapes', '"Authorization: Digest ' + '\\"a'.repeat(330_000)],
+  ['an Authorization header with a 1 MB raw value', 'Authorization: ' + 'a'.repeat(1_000_000)],
+  ['repeated Authorization lines', 'authorization: digest x\n'.repeat(40_000)],
+  ['repeated attached curl -u with no password', ' -ua:'.repeat(200_000)],
+  ['repeated --auth with no value', ' --auth'.repeat(140_000)],
+  ['repeated PWD_ names', 'PWD_'.repeat(250_000)],
+  ['a PWD_ name, a long tail and no separator', 'PWD_' + 'a'.repeat(1_000_000)],
+  ['repeated cookie flags with a name and no value', ' -b a='.repeat(160_000)],
+  ['repeated cookie flags with an open quote', ' --cookie "'.repeat(90_000)],
+  ['repeated signed URL names', '?X-Amz-Signature=&X-Goog-Signature='.repeat(28_000)],
+  ['repeated token prefixes of round 3', ['glpat-', 'xapp-1-', 'AIza'].join(' ').repeat(60_000)],
+  ['xapp- and a 1 MB run of digits and dashes', 'xapp-' + '1-'.repeat(500_000)],
+  ['glpat- and a 1 MB run of hyphenated words', 'glpat-' + 'ab-'.repeat(330_000)],
+  ['AIza and a 1 MB run of key characters', 'AIza' + 'a'.repeat(1_000_000)],
 ];
 for (const [name, text] of hostile) {
   test(`redact stays fast on ${name}`, () => {

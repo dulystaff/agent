@@ -5,14 +5,20 @@ export const REDACTED = '[redacted]';
 // A value whose name holds a secret word. The pieces are bounded, so a lookbehind made of them costs the same at every position.
 // shortcut: a name more than 64 characters past its secret word (32 in a flag), or more than 8 spaces on a side of its = or :, keeps its
 // value; widen the bounds if one shows up.
-const WORD = String.raw`(?:token|secret|passw(?:or)?d|passphrase|api[_-]?key|private[_-]?key|access[_-]?key|credential)`;
+const WORD = String.raw`(?:token|secret|passw(?:or)?d|passphrase|api[_-]?key|private[_-]?key|access[_-]?key|credential|\bpwd_)`; // PWD_ starts a name
 const ENDING = String.raw`_(?:auth|pass|pwd)`; // a name that ends in one of these, such as NPM_AUTH or DB_PASS
 // A setting: the name, then = or :, as in `DB_PASSWORD=` or `"api_key": `.
 const SETTING = String.raw`(?:${WORD}[\w-]{0,64}|${ENDING})["']?[ \t]{0,8}[=:][ \t]{0,8}`;
-// A name, then spaces: a flag (`--with-token `), a set (`aws configure set aws_secret_access_key `) or a .netrc line (`login alex password `).
-const SPACED = String.raw`(?:(?:^|\s)--?|\bset[ \t]{1,8}|\blogin[ \t]{1,8}\S{1,100}[ \t]{1,8})[\w.-]{0,32}(?:${WORD}[\w.-]{0,32}|${ENDING})[ \t]{1,8}`;
-const NAMED = `(?:${SETTING}|${SPACED})`;
+// A name, then spaces: a flag (`--with-token `), a set (`aws configure set aws_secret_access_key `), a .netrc line (`login alex password `),
+// or the flag --auth (`netlify deploy --auth `).
+const SPACED = String.raw`(?:(?:(?:^|\s)--?|\bset[ \t]{1,8}|\blogin[ \t]{1,8}\S{1,100}[ \t]{1,8})[\w.-]{0,32}(?:${WORD}[\w.-]{0,32}|${ENDING})[ \t]{1,8}`
+  + String.raw`|(?:^|\s)--?auth(?:[ \t]{1,8}|=))`;
+const COOKIE_FLAG = String.raw`(?:^|\s)(?:-b|--cookie)(?:[ \t]{1,8}|=)`; // curl's cookie flags
+const NAMED = `(?:${SETTING}|${SPACED}|${COOKIE_FLAG})`;
 const VALUE = String.raw`[^\s'",;&]+`; // an unquoted value ends at a space, a quote, or the , ; & that end one in a list or a URL query
+// An Authorization header's name, and a known scheme, which stays in sight.
+const SCHEME = String.raw`(?:basic|bearer|token|digest)`;
+const AUTHORIZATION = String.raw`authorization["']?[ \t]{0,8}:[ \t]{0,8}["']?(?:${SCHEME}[ \t]{1,8})?`;
 
 const PATTERNS = [
   // PEM and PGP keys, also one cut off before its end line
@@ -20,27 +26,39 @@ const PATTERNS = [
   /gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}/g, // GitHub tokens
   // The ones below start only where a run of their characters starts, or right after a fixed word (the lookbehinds), so a long run is
   // scanned once, not from every position in it: linear time on text that comes from outside.
-  /(?<![\w-])sk-(?:(?:ant|proj|svcacct|admin)-[\w-]{20,}|[A-Za-z0-9]{20,})/g, // Anthropic and OpenAI keys; not a name such as sk-learn-upgrade
+  // sk- keys (Anthropic, OpenAI, OpenRouter, Langfuse and others); not a name such as sk-learn-upgrade
+  /(?<![\w-])sk-(?:(?:ant|proj|svcacct|admin|or-v1|None|lf)-[\w-]{20,}|\w{20,})/g,
   // AWS access key IDs, lasting and temporary. shortcut: a bare AWS secret access key has no prefix to find it by, so it is hidden only
   // after a secret name (aws_secret_access_key=); add a check of its 40-character shape if one is seen bare.
   /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
-  /(?<![\w-])(?:xox[abposr]|xapp)-[A-Za-z0-9-]{10,}/g, // Slack tokens
+  /(?<![\w-])xox[abposr]-[A-Za-z0-9-]{10,}/g, // Slack tokens
+  /(?<![\w-])xapp-\d+-[A-Za-z0-9-]{10,}/g, // Slack app tokens: xapp-, digits, then the key, so a branch such as xapp-config-loader stays
   /(?<=hooks\.slack\.com\/services\/)[\w/]+/g, // the secret path of a Slack webhook URL
   /\bnpm_[A-Za-z0-9]{36}\b/g, // npm tokens
   // Stripe secret, restricted and webhook keys. shortcut: pk_live and pk_test keys are kept, as they are publishable, not secret; add
   // them if a publishable key ever needs hiding.
   /\b(?:[sr]k_(?:live|test)_|whsec_)[A-Za-z0-9]{10,}/g,
-  /\bAIza[\w-]{30,}/g, // Google API keys
-  /\bglpat-[\w-]{20,}/g, // GitLab tokens
+  /\bAIza[\w-]{35}(?![\w-])/g, // Google API keys: AIza and 35 more
+  // GitLab tokens: glpat- and 20 or more, but not hyphenated words, so a branch such as glpat-rotation-script stays
+  /\bglpat-(?![a-z]{2,12}-[a-z]{2,12}-)[\w-]{20,}/g,
   /\bhf_[A-Za-z0-9]{30,}/g, // Hugging Face tokens
-  /(?<=\bauthorization["']?[ \t]{0,8}:[ \t]{0,8}["']?(?:basic|bearer|token)[ \t]{1,8})[\w.~+/-]+=*/gi, // an Authorization header's credentials
+  // The whole value of an Authorization header, whatever its scheme: inside quotes up to the closing one (an escaped quote does not
+  // close it), otherwise to the end of the line.
+  new RegExp(String.raw`(?<="${AUTHORIZATION})(?!${SCHEME}[ \t]|[\s"'])(?:[^"\\\r\n]|\\.)+`, 'gi'),
+  new RegExp(String.raw`(?<='${AUTHORIZATION})(?!${SCHEME}[ \t]|[\s"'])(?:[^'\\\r\n]|\\.)+`, 'gi'),
+  new RegExp(String.raw`(?<=(?:^|[^\w"'])${AUTHORIZATION})(?!${SCHEME}[ \t])[^\s"'][^\r\n]*`, 'gi'),
   /(?<=\bbearer[ \t]{1,8})[\w.~+/-]{20,}=*/gi, // a bearer token anywhere else
   /(?<=:\/\/)[^\s/@:]+:[^\s/@]+(?=@)/g, // a URL's user:password; before the email pattern, which would take password@host
-  /(?<=[?&](?:key|sig|signature|auth|access_token|token|secret|password)=)[^&#\s'"]+/gi, // a secret value in a URL query
+  // a secret value in a URL query, signed S3 and Cloud Storage URLs included
+  /(?<=[?&](?:key|sig|signature|auth|access_token|token|secret|password|x-amz-signature|x-goog-signature)=)[^&#\s'"]+/gi,
   /(?<=\bcookie["']?[ \t]{0,8}:[ \t]{0,8}["']?)[^\s"'][^\r\n"']*/gi, // the whole value of a Cookie or Set-Cookie header, to the end of its line
-  /(?<=(?:^|\s)(?:-u|--user)(?:[ \t]{1,8}|=)["']?[^\s:'"]{1,100}:)[^\s'"]+/g, // the password of curl's -u user:password
-  // A named value; the name stays. A quoted one first, whole up to 256 characters; a longer one is hidden to its first space below.
-  new RegExp(String.raw`(?<=${NAMED}")[^"\n]{1,256}(?=")|(?<=${NAMED}')[^'\n]{1,256}(?=')`, 'gi'),
+  // the password of curl's -u user:password, also attached as -ualex:pw
+  /(?<=(?:^|\s)(?:-u[ \t]{0,8}|--user(?:[ \t]{1,8}|=))["']?[^\s:'"]{1,100}:)[^\s'"]+/g,
+  // A named value; the name stays. A quoted one first, whole up to 256 characters (an escaped quote does not end it); a longer one is
+  // hidden to its first space below.
+  new RegExp(String.raw`(?<=${NAMED}")(?:[^"\\\n]|\\.){1,256}(?=")|(?<=${NAMED}')(?:[^'\\\n]|\\.){1,256}(?=')`, 'gi'),
+  // curl -b or --cookie with name=value pairs; -b with no = is a cookie file, or git checkout -b's branch
+  new RegExp(String.raw`(?<=${COOKIE_FLAG})(?=[\w.-]{1,64}=)[^\s'"]+`, 'g'),
   // A flag's value, never the next flag, as in `--token --verbose`. shortcut: a password attached to -p (mysql -phunter22) is kept, as
   // it looks like -p8080; hide it if a command that takes one shows up in the record.
   new RegExp(String.raw`(?<=${SPACED}["']?)(?!-)${VALUE}`, 'gi'),
@@ -53,6 +71,10 @@ const PATTERNS = [
 export function redact(text: string, secrets: string[] = []): string {
   let out = text;
   for (const s of secrets.filter((x) => x.length > 0).sort((a, b) => b.length - a.length)) out = out.replaceAll(s, REDACTED);
-  for (const p of PATTERNS) out = out.replace(p, REDACTED);
+  try {
+    for (const p of PATTERNS) out = out.replace(p, REDACTED);
+  } catch {
+    return REDACTED; // a run of millions of characters can overflow a pattern's backtrack stack: hide the whole text, never show or throw
+  }
   return out;
 }
