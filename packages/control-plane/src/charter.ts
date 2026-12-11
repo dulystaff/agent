@@ -7,6 +7,7 @@ import type { Sha } from '@dulystaff/contract';
 import { parse } from 'yaml';
 import { PUBLIC_KEY } from './admin.ts';
 import type { Config } from './config.ts';
+import { CHARTER_FETCH_TIMEOUT_MS } from './constants.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
 import { git, GitError, gitWithStderr } from './git.ts';
@@ -197,6 +198,7 @@ export interface CharterLoader { refresh(): Promise<RefreshOutcome>; current(): 
 export interface CharterDeps {
   db: Db; config: Config; decisions: Decisions; notices: Notices; ledger: Ledger; guard: Guard; log: Log;
   sshKeygen?: string; // the absolute path of the ssh-keygen that verifies signatures; looked up on PATH when the loader is made, if not given
+  fetchTimeoutMs?: number; // CHARTER_FETCH_TIMEOUT_MS unless given (tests)
 }
 
 // Fetches the Charter branch into `<stateDir>/charter.git` and trusts its head only when every commit since the trusted one is signed by
@@ -291,7 +293,7 @@ export function createCharterLoader(deps: CharterDeps): CharterLoader {
     if (!existsSync(bare)) await git(['init', '-q', '--bare', bare], { cwd: config.stateDir });
     try { // a fetch, never a push: the deploy key is read-only, and nothing here writes to the Charter repo
       await git(['fetch', '-q', '--no-tags', config.charterRepo.url, `+refs/heads/${config.charterRepo.branch}:${HEAD_REF}`],
-        { ...inBare, sshKey: config.charterRepo.deployKeyFile, knownHosts: config.knownHostsFile });
+        { ...inBare, sshKey: config.charterRepo.deployKeyFile, knownHosts: config.knownHostsFile, timeoutMs: deps.fetchTimeoutMs ?? CHARTER_FETCH_TIMEOUT_MS });
     } finally {
       await useTrusted(trusted); // also when the fetch fails, such as GitHub being down at startup
     }

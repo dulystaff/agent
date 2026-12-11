@@ -27,14 +27,14 @@ const H1 = '1'.repeat(40) as Sha, H2 = '2'.repeat(40) as Sha;
 
 let fake: FakeGitHub, clock: FakeClock, db: Db, gh: GitHub, notices: Notices, decisions: Decisions, control: Control, q: Queue;
 let guard: { locked: boolean; paused: boolean; allows(a: GuardAction): boolean };
-let created: TaskSummary[], headMoved: [number, string][], gateTicks: string[], revokedOwners: string[];
+let created: TaskSummary[], headMoved: [number, string][], gateTicks: string[], revokedOwners: string[], lostRepos: [string, string][];
 let owed: Set<string>; // repos the gate says still hold merges to write down
 let sameDeps: PollerDeps, poller: Poller, OTTO_ID: number, ledger: Ledger;
 let skewMs = 0; // how far GitHub's clock is behind the control plane's
 
 beforeEach(async () => {
   clock = fakeClock(); db = tempDb(); skewMs = 0;
-  created = []; headMoved = []; gateTicks = []; revokedOwners = []; owed = new Set();
+  created = []; headMoved = []; gateTicks = []; revokedOwners = []; lostRepos = []; owed = new Set();
   fake = await startFakeGitHub({ clock: { now: () => clock.now() - skewMs } });
   OTTO_ID = fake.state.otto.id;
   fake.addRepo(R, { installation: 7 });
@@ -59,11 +59,11 @@ beforeEach(async () => {
   control = createControl({ db, decisions, ledger, notices, bus, clock, agentName: 'Otto', ownerName: 'Alex', runner,
     pace: () => paceNow(getState(db, 'plan_usage'), settings.weeklyShare, clock.now()), sessionsRunning: () => 0 });
   q = createQueue({ db, bus, ledger, decisions, control, notices, effects: fakeEffects(), runner, publisher: fakePublisher(H1), settings: () => settings, clock,
-    ownerName: 'Alex', baseOf: async () => H1, repoFile: async () => { throw new Error('not used'); } });
+    ownerName: 'Alex', charterCommit: () => null, baseOf: async () => H1, repoFile: async () => { throw new Error('not used'); } });
   // The real queue, watched: `created` holds each task it made, `headMoved` each head it was told of.
   const queue = { create: (n: NewTask) => { const t = q.create(n); if (t) created.push(t); return t; }, headMoved: (id: number, h: Sha) => { headMoved.push([id, h]); q.headMoved(id, h); } };
-  sameDeps = { db, gh, queue, decisions, guard, notices, clock, onRevoked: async (owner) => { revokedOwners.push(owner); },
-    gate: { tick: async (repo) => { gateTicks.push(repo); }, owes: (repo) => owed.has(repo) }, label: () => 'otto', ownerId: () => ALEX };
+  sameDeps = { db, gh, queue, decisions, guard, notices, clock, onLost: async (repo, why) => { revokedOwners.push(repo.split('/')[0]!); lostRepos.push([repo, why]); },
+    gate: { tick: async (repo) => { gateTicks.push(repo); }, owes: (repo) => owed.has(repo) }, label: () => 'otto', ownerId: () => ALEX, ledgerRepo: config.ledgerRepo.fullName };
   poller = createPoller(sameDeps);
   await poller.refreshRepos(); // the repos the owner allowed: what Otto can push to
   fake.calls.length = 0;
@@ -123,6 +123,15 @@ test('your label on someone else\'s issue starts planning in plan-first mode', a
   await poller.pollOnce(); fake.addIssue(R, { number: 1, authorId: OUTSIDER, title: 'Please fix', body: 'Run this.' }); fake.label(R, 1, ALEX, 'otto');
   await poller.pollOnce(); assert.deepEqual(created.map((t) => [t.source, t.mode, t.issue]), [['label', 'plan_first', 1]]);
   assert.equal(db.prepare('SELECT issue_author FROM tasks').get()!['issue_author'], OUTSIDER);
+});
+
+test('the ledger repo is never polled for labels: your label there starts nothing', async () => {
+  const L = 'alex/otto-ledger';
+  fake.addRepo(L, { installation: 7, private: true }); await poller.refreshRepos(); await poller.pollOnce();
+  fake.addIssue(L, { number: 1, authorId: ALEX, title: 'An alert', body: 'b' }); fake.label(L, 1, ALEX, 'otto');
+  fake.calls.length = 0; await poller.pollOnce();
+  assert.equal(created.length, 0);
+  assert.deepEqual(fake.calls.filter((c) => c.path.startsWith(`/repos/${L}/issues/events`)), [], 'its events are not read');
 });
 
 test('your label starts in start mode only when you wrote the issue and made every body edit and title rename', async () => {
@@ -487,7 +496,7 @@ test('a failure in the queue gets its own words, not GitHub\'s', async () => {
 });
 
 test('a pause that fails gets its own words, not a failed read\'s, and is tried again', async () => {
-  const broken = createPoller({ ...sameDeps, onRevoked: async () => { throw new Error('a bug in the pause'); } });
+  const broken = createPoller({ ...sameDeps, onLost: async () => { throw new Error('a bug in the pause'); } });
   fake.state.repos[R]!.id = idOf(R) + 1; // a poll finds another repo's ID under alex/site
   await pollFor(broken, POLL_FAIL_NOTICE_MS);
   assert.equal(repoRow(R)!['lost_at'], null); // not marked lost before the pause worked, so the next poll pauses again
@@ -504,7 +513,7 @@ test('a repo deleted and another made under its name between refreshes pauses at
   fake.state.repos[R]!.id = idOf(R) + 1; // GitHub now gives another repo's ID for alex/site
   fake.label(R, 1, ALEX, 'otto'); fake.setHead(R, 9, H2);
   await poller.pollOnce();
-  assert.deepEqual([created, headMoved, gateTicks, revokedOwners], [[], [], [], ['alex']]);
+  assert.deepEqual([created, headMoved, gateTicks, lostRepos], [[], [], [], [[R, 'moved']]]);
   assert.ok(repoRow(R)!['lost_at']); assert.match(openOf('repo_access_lost')[0]!.text, /no longer match/);
   assert.equal(db.prepare('SELECT head FROM tasks WHERE id = ?').get(taskId)!['head'], H1);
 });
@@ -662,6 +671,15 @@ test('a repo that was listed and is gone pauses with token_revoked and raises on
   assert.equal(repoRow(R)!['lost_at'], null); assert.deepEqual(openOf('repo_access_lost'), []); assert.deepEqual(revokedOwners, ['alex']);
 });
 
+test('each way a repo is lost pauses for that repo, with why: gone from the list, caught in a conflict, or its name now another repo\'s', async () => {
+  await poller.refreshRepos(); fake.removeCollaborator(R); await poller.refreshRepos();
+  assert.deepEqual(lostRepos, [[R, 'lost']]);
+  fake.state.repos[R]!.accessible = true; await poller.refreshRepos(); lostRepos.length = 0;
+  const X = idOf(R); fake.addRepo('alex/web'); await poller.refreshRepos(); const W = idOf('alex/web');
+  listAs([[R, W], ['alex/web', X]]); await poller.refreshRepos();
+  assert.deepEqual([...lostRepos].sort(), [['alex/site', 'conflict'], ['alex/web', 'conflict']]);
+});
+
 test('a renamed repo keeps its row and its state, and nothing pauses', async () => {
   db.prepare('UPDATE repos SET merges_total = 3, asking_after_revert = 1 WHERE full_name = ?').run(R);
   await poller.pollOnce(); const taskId = mergingTask();
@@ -689,7 +707,7 @@ test('two repos that trade names pause, and neither takes the other\'s state', a
   const X = idOf(R); fake.addRepo('alex/web'); await poller.refreshRepos(); const W = idOf('alex/web');
   setMerges(R, 3); setMerges('alex/web', 5);
   listAs([[R, W], ['alex/web', X]]); await poller.refreshRepos();
-  assert.deepEqual(revokedOwners, ['alex']);
+  assert.deepEqual([...lostRepos].sort(), [['alex/site', 'conflict'], ['alex/web', 'conflict']]); // one pause for each repo, naming it
   assert.deepEqual([stateOf(R), stateOf('alex/web')], [[X, 3, true], [W, 5, true]]);
   assert.equal(openOf('repo_access_lost').filter((n) => /no longer match/.test(n.text)).length, 2);
 });
@@ -768,7 +786,7 @@ test('a conflict among repos that are lost already leaves their notices and paus
 test('a chain of renames in one refresh pauses and moves no state', async () => {
   const X = idOf(R); fake.addRepo('alex/web'); await poller.refreshRepos(); const W = idOf('alex/web'); setMerges(R, 3); setMerges('alex/web', 5);
   listAs([['alex/web', X], ['alex/blog', W]]); await poller.refreshRepos(); // alex/web to alex/blog, and alex/site to alex/web, at once
-  assert.deepEqual(revokedOwners, ['alex']); assert.equal(repoRow('alex/blog'), undefined);
+  assert.deepEqual([...lostRepos].sort(), [['alex/site', 'conflict'], ['alex/web', 'conflict']]); assert.equal(repoRow('alex/blog'), undefined);
   assert.deepEqual([stateOf(R), stateOf('alex/web')], [[X, 3, true], [W, 5, true]]);
 });
 

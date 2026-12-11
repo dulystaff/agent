@@ -79,7 +79,7 @@ beforeEach(async () => {
     update: task(R, { pr: 12, head: H2, branch: 'agent/task-4' }), // 4
     noApp: task(NO_APP, { pr: 5, head: H, branch: 'agent/task-5' }), // 5
   };
-  db.prepare("INSERT INTO repos (full_name, installation, private, merge_mode, merges_total) VALUES (?, 7, 0, 'do', 1)").run(R);
+  db.prepare("INSERT INTO repos (full_name, installation, private, merges_total) VALUES (?, 7, 0, 1)").run(R);
   fx = make();
 });
 afterEach(async () => { await fake.close(); });
@@ -89,7 +89,7 @@ afterEach(async () => { await fake.close(); });
 const ctx = (taskId: number | null = tasks.pr, o: Partial<EffectContext> = {}): EffectContext => ({ taskId, what: 'Write on GitHub', undo: 'Not undone by a revert', ...o });
 const comment = (issue = 9, body = 'The plan, as the coder wrote it.'): Effect => ({ kind: 'comment', repo: R, issue, body });
 const merge = (o: Partial<Extract<Effect, { kind: 'merge' }>> = {}): Effect => ({ kind: 'merge', repo: R, pr: 9, sha: H, ...o });
-const passing: MergeFacts = { evidencePass: true, failing: [], irreversible: [], testsWeakened: false, firstMerge: false, askingAfterRevert: false, mergeMode: 'do', cleanRevert: false, head: H };
+const passing: MergeFacts = { evidencePass: true, failing: [], irreversible: [], testsWeakened: false, firstMerge: false, askingAfterRevert: false, cleanRevert: false, head: H };
 const mergeCtx = (o: Partial<EffectContext> = {}) => ctx(tasks.pr, { what: `Merge PR #9 into main at ${H.slice(0, 7)}`, undo: 'Revert: PR #9', merge: passing, ...o });
 const checkRun = (o: Partial<Extract<Effect, { kind: 'check_run' }>> = {}): Effect =>
   ({ kind: 'check_run', repo: R, head: H, name: 'dulystaff/verifier_1', conclusion: 'success', summary: 'Verifier 1: pass', ...o });
@@ -161,10 +161,11 @@ test('never writes a refused receipt, names the nearest option, and makes no cal
 
 test('an ask without an approval makes no call and no receipt, and opens a Face ID card: merge_approval for a merge, unknown_action for the rest', async () => {
   firstMerge();
-  assert.deepEqual(await fx.perform(merge(), mergeCtx()), { status: 'needs_approval', rule: 'Rule: the first merge in a repo asks' });
-  assert.deepEqual(await fx.perform(comment(11), ctx()), { status: 'needs_approval', rule: 'The policy does not know this action' });
+  const asked = [await fx.perform(merge(), mergeCtx()), await fx.perform(comment(11), ctx())];
   assert.deepEqual([fake.calls.length, rows().length], [0, 0]);
   const cards = decisions.openCards();
+  assert.deepEqual(asked, [{ status: 'needs_approval', rule: 'Rule: the first merge in a repo asks', decision: cards[0]!.id },
+    { status: 'needs_approval', rule: 'The policy does not know this action', decision: cards[1]!.id }], 'each answer names the card it opened');
   assert.deepEqual(cards.map((c) => [c.kind, c.proof, c.head, c.repo, c.pr, c.taskId]),
     [['merge_approval', 'face_id', H, R, 9, tasks.pr], ['unknown_action', 'face_id', null, R, null, tasks.pr]]);
   assert.deepEqual([cards[0]!.title, cards[0]!.why], [`Merge PR #9 into main at ${H.slice(0, 7)}`, 'Rule: the first merge in a repo asks']);
@@ -654,9 +655,10 @@ test('an effect that adds something, done before for the task word for word, is 
 test('the facts come from one snapshot of the database, and the stricter of the gate and the database wins', async () => {
   firstMerge();
   assert.equal((await fx.perform(merge(), mergeCtx())).status, 'needs_approval', 'merges_total 0 is a first merge, whatever the context says');
-  db.prepare("UPDATE repos SET merges_total = 3, merge_mode = 'ask' WHERE full_name = ?").run(R);
-  assert.equal((await fx.perform(merge(), mergeCtx())).status, 'needs_approval', 'the repo\'s mode in the database');
-  db.prepare("UPDATE repos SET merge_mode = 'do', asking_after_revert = 1 WHERE full_name = ?").run(R);
+  db.prepare('UPDATE repos SET merges_total = 3 WHERE full_name = ?').run(R);
+  const asking = make({ charter: () => ({ ...charter, repos: new Map([...charter.repos, [R, { merge: 'ask' }]]) }) });
+  assert.equal((await asking.perform(merge(), mergeCtx())).status, 'needs_approval', 'the repo\'s mode in the Charter');
+  db.prepare('UPDATE repos SET asking_after_revert = 1 WHERE full_name = ?').run(R);
   assert.equal((await fx.perform(merge(), mergeCtx())).status, 'needs_approval', 'asking after a revert');
   db.prepare('UPDATE repos SET asking_after_revert = 0 WHERE full_name = ?').run(R);
   db.prepare('UPDATE tasks SET head = ? WHERE id = ?').run(H2, tasks.pr);
@@ -756,7 +758,7 @@ test('the publisher\'s push goes through the policy as a push_branch effect', as
   await assert.rejects(fx.publisher.publish(tasks.pr, 'main'), /refused/);
   await assert.rejects(fx.publisher.publish(tasks.pr, 'agent/task-4'), /refused/, 'another task\'s branch');
   guard.paused = true;
-  await assert.rejects(fx.publisher.publish(tasks.pr, 'agent/task-1'), /held/);
+  assert.equal(await fx.publisher.publish(tasks.pr, 'agent/task-1'), null, 'held: the queue tries again later, and the task does not fail');
   assert.equal(publisher.calls.length, 2);
 });
 

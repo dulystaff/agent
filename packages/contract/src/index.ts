@@ -27,9 +27,10 @@ export interface PlanWeek { used: number; pace: number; resetsAt: Iso } // share
 // The site's state on load: Today.state from GET /api/today, then every `state` event.
 export interface AgentState {
   agentName: string; // "Otto"
-  // Resume is a tap; release of Lock down is Face ID. ledger_broken: the record on this machine does not verify, and Resume is refused until
-  // it is repaired and the control plane restarted.
-  paused: boolean; lockedDown: boolean; pauseReason: 'owner' | 'token_revoked' | 'ledger_broken' | null;
+  // Resume is a tap; release of Lock down is Face ID. repo_lost: Otto's account lost a repo it works in, or GitHub's repos stopped matching
+  // what it knew; the notice names the repo. ledger_broken: the record on this machine does not verify, or its copy off the machine
+  // disagrees with it, and Resume is refused until it is repaired and the control plane restarted.
+  paused: boolean; lockedDown: boolean; pauseReason: 'owner' | 'token_revoked' | 'repo_lost' | 'ledger_broken' | null;
   sessionsRunning: number;
   sessionCap: number; // the most sessions that may run at once: the Charter's, 5 by default
   claudeSignedIn: boolean | null; tunnelConnected: boolean | null; // null: not known yet
@@ -97,7 +98,9 @@ export interface PasskeyOptionsRequest { setupToken?: string }
 export interface AddPasskeyRequest { name: string; setupToken?: string; response: WebAuthnJSON }
 export interface Ok { ok: true }
 export interface Opened { decisionId: number }
-export type ErrorCode = 'bad_request' | 'session' | 'access' | 'origin' | 'proof' | 'not_found' | 'stale' | 'too_large' | 'locked_down';
+// stale: the card moved, reload it. refused: the action was refused for another reason, and nothing happened (Resume while the record is
+// broken, or a start before Otto has settled after a restart). server: something failed on the machine, and the action may have run.
+export type ErrorCode = 'bad_request' | 'session' | 'access' | 'origin' | 'proof' | 'not_found' | 'stale' | 'refused' | 'too_large' | 'locked_down' | 'server';
 export interface ApiError { error: ErrorCode; message: string }
 
 export interface Api {
@@ -145,9 +148,10 @@ export interface Events {
 export type EventName = keyof Events;
 export const EVENT_NAMES = ['task', 'step', 'progress', 'decision', 'receipt', 'state', 'reload'] as const satisfies readonly EventName[];
 
-// 401: no site session, show sign-in. 403: only Cloudflare Access refused, reload the page. 409: the card is stale, reload it.
-// 422: Face ID was not accepted (or a tap was sent for a Face ID card). 423: locked down.
-export const STATUS = { badRequest: 400, session: 401, access: 403, notFound: 404, stale: 409, tooLarge: 413, proof: 422, lockedDown: 423 } as const;
+// 401: no site session, show sign-in. 403: only Cloudflare Access refused, reload the page. 409: the card is stale, reload it, or, with
+// error 'refused', the action was refused and nothing happened. 422: Face ID was not accepted (or a tap was sent for a Face ID card).
+// 423: locked down. 500: error 'server'.
+export const STATUS = { badRequest: 400, session: 401, access: 403, notFound: 404, stale: 409, refused: 409, tooLarge: 413, proof: 422, lockedDown: 423, server: 500 } as const;
 
 // The site's content security policy, the one place it is written. The control plane's site API (its Task 22) is to send it as a header
 // with "; frame-ancestors 'none'" added (a meta tag cannot carry that); the site's index.html repeats it word for word in its meta tag (the

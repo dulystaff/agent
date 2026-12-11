@@ -82,7 +82,7 @@ beforeEach(async () => {
   gh = createGitHub({ config, clock, guard: control, log: createLog(join(f.dir, 'agent.log'), () => gh.secrets()), onRevoked: async () => {}, onAppSuspended: () => {} });
   effects = createEffects({ db, gh, ledger, decisions, guard: control, notices, clock, config, charter: () => charter, publisher: fakePublisher(H1) });
   const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => ({ maxPlanShare: 0.05, maxMinutes: 20 }) };
-  q = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, ownerName: 'Alex',
+  q = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, ownerName: 'Alex', charterCommit: () => null,
     baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); } });
   gate = createGate({ db, gh, effects, decisions, queue: q, notices, control, charter: () => charter, clock, appId: fake.appId, ledgerRepo: config.ledgerRepo.fullName,
     account: config.github.account });
@@ -93,7 +93,7 @@ afterEach(async () => { await fake.close(); });
 // ---- the world
 
 function addRepoRow(name: string): void {
-  db.prepare("INSERT INTO repos (full_name, gh_id, installation, private, merge_mode, merges_total) VALUES (?, ?, 7, 0, 'do', 1)").run(name, fake.state.repos[name]!.id);
+  db.prepare("INSERT INTO repos (full_name, gh_id, installation, private, merges_total) VALUES (?, ?, 7, 0, 1)").run(name, fake.state.repos[name]!.id);
 }
 const mainSha = (repo = R) => fake.state.repos[repo]!.branches['main']!.sha;
 const file = (filename: string, status = 'modified'): FakeFile => ({ filename, status });
@@ -146,13 +146,13 @@ function mergeThenLose(then: (p: { mergedBy?: number; head: string }) => void = 
   });
 }
 // One poll, as main runs it: the poller with this gate. The owner's account is set, so labels are read and start nothing.
-const pollOnce = () => createPoller({ db, gh, queue: q, decisions, guard: control, notices, clock, onRevoked: async () => {}, gate, label: () => null,
-  ownerId: () => 1001 }).pollOnce();
+const pollOnce = () => createPoller({ db, gh, queue: q, decisions, guard: control, notices, clock, onLost: async () => {}, gate, label: () => null,
+  ownerId: () => 1001, ledgerRepo: 'alex/otto-ledger' }).pollOnce();
 // The merge done through effects, as the gate would have asked for it, and then the control plane stopped before the gate wrote it down.
 async function mergedThenCrashed(t: number) {
   const pack = await gate.evidence(t);
   const r = await effects.perform({ kind: 'merge', repo: R, pr: 9, sha: H1 }, { taskId: t, what: 'Merge PR #9 into main at 1111111', undo: 'Revert: PR #9',
-    merge: { evidencePass: true, failing: [], irreversible: pack.irreversible, testsWeakened: false, firstMerge: false, askingAfterRevert: false, mergeMode: 'do', cleanRevert: false, head: H1 } });
+    merge: { evidencePass: true, failing: [], irreversible: pack.irreversible, testsWeakened: false, firstMerge: false, askingAfterRevert: false, cleanRevert: false, head: H1 } });
   assert.equal(r.status, 'done');
 }
 // Every sentence of a notice says "so" at most once.
@@ -674,6 +674,18 @@ test('a card is opened again on every tick that needs one, and never twice', asy
   assert.equal(mergeCards().length, 1); assert.notEqual(mergeCards()[0]!.id, card);
 });
 
+test('the Charter alone sets the merge mode, whatever the case of the repo\'s name in it', async () => {
+  charter = { ...doCharter, repos: new Map([...example.repos, [R.toUpperCase(), { merge: 'do' }]]) };
+  readyToMerge(9); await gate.tick(R);
+  assert.equal(mergeCalls(), 1); assert.equal(mergeCards().length, 0);
+  charter = { ...doCharter, repos: new Map([...example.repos, [R.toUpperCase(), { merge: 'do' }], [R, { merge: 'ask' }]]) }; // two files for one repo: the stricter
+  readyToMerge(10); await gate.tick(R);
+  assert.equal(mergeCalls(), 1); assert.match(mergeCards()[0]!.why, /merge mode is ask/);
+  charter = { ...doCharter, repos: new Map(example.repos) }; // no file for the repo
+  readyToMerge(11); await gate.tick(R);
+  assert.equal(mergeCalls(), 1); assert.match(mergeCards().find((c) => c.pr === 11)!.why, /no file in the Charter/);
+});
+
 test('a repo set to ask asks every time', async () => {
   charter = { ...doCharter, repos: new Map([...doCharter.repos, [R, { merge: 'ask' }]]) };
   readyToMerge(9); await gate.tick(R);
@@ -891,4 +903,73 @@ test('liveHead reads the PR head from GitHub, for the repo it knows', async () =
   assert.equal(await gate.liveHead(R, 9), H2);
   db.prepare('UPDATE repos SET gh_id = 12345 WHERE full_name = ?').run(R);
   await assert.rejects(gate.liveHead(R, 9));
+});
+
+// ---- docs only
+
+test('a docs-only PR merges on the code checks and CI, with no verifier', async () => {
+  const id = insertTask(db, { repo: R, issue: null, state: 'merging' });
+  db.prepare('UPDATE tasks SET pr = 9, head = ?, branch = ?, base = ? WHERE id = ?').run(H1, `agent/task-${id}`, mainSha(), id);
+  fake.addPull(R, { number: 9, head: H1, branch: `agent/task-${id}` });
+  step(id, 'code_checks', H1, 'done', { findings: [], checks: [], testsWeakened: false, files: ['docs/setup.md'], ui: false, docs: true });
+  fake.checkRun(R, H1, 'test', 'success'); diffs.set(H1, { files: [file('docs/setup.md')], base: mainSha() });
+  await gate.tick(R);
+  assert.deepEqual([mergeCalls(), taskRow(id)['kind']], [1, 'docs']);
+});
+
+test('the code checks found docs only, so no verifier ran, but the PR\'s diff is not docs only: the task stops, and nothing merges', async () => {
+  const id = insertTask(db, { repo: R, issue: null, state: 'merging' });
+  db.prepare('UPDATE tasks SET pr = 9, head = ?, branch = ?, base = ? WHERE id = ?').run(H1, `agent/task-${id}`, mainSha(), id);
+  fake.addPull(R, { number: 9, head: H1, branch: `agent/task-${id}` });
+  step(id, 'code_checks', H1, 'done', { findings: [], checks: [], testsWeakened: false, files: ['docs/a.ts'], ui: false, docs: true });
+  fake.checkRun(R, H1, 'test', 'success'); diffs.set(H1, { files: [{ filename: 'docs/a.ts', status: 'renamed', previous_filename: 'src/a.ts' } as FakeFile], base: mainSha() });
+  await gate.tick(R);
+  assert.deepEqual([mergeCalls(), taskRow(id)['state']], [0, 'failed']);
+  assert.match(String(taskRow(id)['stop_reason']), /did not pass: verifier_1, verifier_2/);
+});
+
+// ---- the queue's own posts, when the Charter makes them ask
+
+const asking = (key: 'comment_on_issues_you_labelled' | 'commit_in_own_worktree'): Charter => ({ ...doCharter, rules: { ...doCharter.rules,
+  autonomy: { ...doCharter.rules.autonomy, [key]: 'ask' } } });
+const openUnknown = () => decisions.openCards().filter((c) => c.kind === 'unknown_action');
+
+test('comment_on_issues_you_labelled: ask holds the plan\'s post on a Face ID card, and the work goes on once it is approved', async () => {
+  charter = asking('comment_on_issues_you_labelled'); runner.attach(q.events);
+  const t = q.create({ repo: R, source: 'site', mode: 'start', text: 'Fix the footer link.', requestId: 'req-ask-1' })!;
+  await q.tick();
+  runner.end(runner.started.at(-1)!.stepId, 'done', { kind: 'plan', title: 'Fix the footer', approach: 'Change the link.', acceptance: ['It links to /about.'], refactor: false, questions: [] });
+  await q.tick(); await q.tick(); // a second try holds as well: no task fails, and no second card opens
+  assert.equal(q.summary(t.id).state, 'working');
+  const cards = openUnknown();
+  assert.deepEqual(cards.map((c) => [c.taskId, c.title, c.proof]), [[t.id, `Post the plan on issue #${q.summary(t.id).issue}`, 'face_id']]);
+  assert.equal(runner.started.some((s) => s.step === 'coder'), false, 'the work waits for the plan on the issue');
+  approveFaceId(decisions, cards[0]!.id);
+  await q.tick();
+  assert.equal(fake.state.repos[R]!.comments.filter((c) => c.issue === q.summary(t.id).issue).length, 1, 'the plan is posted once');
+  assert.ok(runner.started.some((s) => s.step === 'coder'), 'and the coder starts');
+  const posted = db.prepare("SELECT body FROM receipts WHERE kind = 'effect' AND status = 'intended' AND json_extract(body, '$.data.effect.kind') = 'comment'").all()
+    .map((r) => (JSON.parse(String(r['body'])) as { whoDecided: string; decidedBy: string }));
+  assert.deepEqual(posted.map((b) => [b.whoDecided, b.decidedBy]), [['Alex, with Face ID', 'owner']]);
+  assert.equal(openUnknown().length, 0);
+});
+
+test('commit_in_own_worktree: ask holds the push and the PR on Face ID cards, and the task reaches the merge gate after both', async () => {
+  charter = asking('commit_in_own_worktree');
+  const id = insertTask(db, { repo: R, issue: 3, state: 'working' });
+  db.prepare("UPDATE tasks SET head = ?, branch = ?, base = ?, title = 'Fix the footer' WHERE id = ?").run(H1, `agent/task-${id}`, mainSha(), id);
+  step(id, 'code_checks', H1, 'done', { findings: [], checks: [], testsWeakened: false, files: [], ui: false });
+  step(id, 'verifier_1', H1); step(id, 'verifier_2', H1);
+  await q.tick(); await q.tick();
+  assert.equal(q.summary(id).state, 'working', 'waiting on you, not failed');
+  assert.deepEqual(openUnknown().map((c) => c.title), [`Push the branch agent/task-${id}`]);
+  approveFaceId(decisions, openUnknown()[0]!.id);
+  await q.tick();
+  assert.deepEqual(openUnknown().map((c) => c.title), ['Open the PR for: Fix the footer']);
+  assert.equal(q.summary(id).pr, null);
+  approveFaceId(decisions, openUnknown()[0]!.id);
+  await q.tick();
+  assert.equal(q.summary(id).state, 'merging');
+  assert.notEqual(q.summary(id).pr, null);
+  assert.equal(openUnknown().length, 0);
 });

@@ -148,6 +148,8 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
     }
     return files;
   };
+  // shortcut: the copy is read whole, and one git call returns at most GIT_OUTPUT_LIMIT (64 MiB), about 85,000 entries; split the copy
+  // into a file per month before v0.1.
   const textOf = async (repo: string, files: Map<string, Item>, path: string): Promise<string | null> => {
     const f = files.get(path);
     return f?.type === 'blob' ? run(repo, ['cat-file', 'blob', f.sha]) : null;

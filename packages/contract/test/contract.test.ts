@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { EVENT_NAMES, ROUTES, SITE_CSP, STATUS, paths } from '@dulystaff/contract';
-import type { Agent, AgentState, DecisionCard, Iso, LedgerQuery, ReceiptView, RunningRow, Signal, TaskDetail } from '@dulystaff/contract';
+import type { Agent, AgentState, DecisionCard, ErrorCode, Iso, LedgerQuery, ReceiptView, RunningRow, Signal, TaskDetail } from '@dulystaff/contract';
 
 // The binding spec: the route table and the event list in docs/design.md, "The site's API".
 const designDoc = readFileSync(join(import.meta.dirname, '../../../docs/design.md'), 'utf8');
@@ -48,15 +48,18 @@ const pinned: Record<string, true> = {
   'TaskDetail.startedAt': true satisfies Same<TaskDetail['startedAt'], Iso>,
   'TaskDetail.ci': true satisfies Same<TaskDetail['ci'], Signal | null>,
   'TaskDetail.watchUntil': true satisfies Same<TaskDetail['watchUntil'], Iso | null>,
+  'AgentState.pauseReason': true satisfies Same<AgentState['pauseReason'], 'owner' | 'token_revoked' | 'repo_lost' | 'ledger_broken' | null>,
+  ErrorCode: true satisfies Same<ErrorCode, 'bad_request' | 'session' | 'access' | 'origin' | 'proof' | 'not_found' | 'stale' | 'refused' | 'too_large' | 'locked_down' | 'server'>,
 };
 test('the fields the screens needed are in the contract, with their types', () => {
   assert.deepEqual(Object.keys(pinned), [
     'DecisionCard.repo', 'DecisionCard.pr', 'DecisionCard.passkeyChange', 'RunningRow.repo', 'ReceiptView.revertedBy', 'ReceiptView.reverted',
     'LedgerQuery.agent', 'AgentState.sessionCap', 'TaskDetail.text', 'TaskDetail.startedAt', 'TaskDetail.ci', 'TaskDetail.watchUntil',
+    'AgentState.pauseReason', 'ErrorCode',
   ]);
 });
 test('statuses and paths the site acts on', () => {
-  assert.deepEqual(STATUS, { badRequest: 400, session: 401, access: 403, notFound: 404, stale: 409, tooLarge: 413, proof: 422, lockedDown: 423 });
+  assert.deepEqual(STATUS, { badRequest: 400, session: 401, access: 403, notFound: 404, stale: 409, refused: 409, tooLarge: 413, proof: 422, lockedDown: 423, server: 500 });
   assert.equal(paths.today, '/');
   assert.equal(paths.decision(7), '/decisions/7');
   assert.equal(paths.task(3), '/tasks/3');

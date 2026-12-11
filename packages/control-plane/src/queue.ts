@@ -7,12 +7,13 @@ import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, LOGIN_WARN_MS, PACE_SLACK, PLAN_
 import type { Control } from './control.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
+import { performApproved } from './effects.ts';
 import { BadRequestError, NotFoundError, StaleError } from './errors.ts';
 import type { Ledger } from './ledger.ts';
 import type { Notices } from './notices.ts';
 import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, EffectResult, Effects, RepoFile, RunnerEvents, RunnerPort, StepOutcome } from './ports.ts';
 import { buildPrompt, quote, type Answer } from './prompt.ts';
-import { matches, pathTooLong } from './repo-file.ts';
+import { matches, pathOk, pathTooLong } from './repo-file.ts';
 import { cutBytes, parseReport, type ChangeReport, type DirectionsReport, type PlanReport, type Question, type Report } from './reports.ts';
 
 export interface QueueSettings { maxSessions: number; attempts: number; ciReruns: number; weeklyShare: number; budget(step: StepName): { maxPlanShare: number; maxMinutes: number } }
@@ -21,6 +22,7 @@ export interface NewTask { repo: string; source: TaskSource; mode: TaskMode; tex
 export interface QueueDeps {
   db: Db; bus: Bus; ledger: Ledger; decisions: Decisions; control: Control; notices: Notices; effects: Effects; runner: RunnerPort; publisher: BranchPublisher;
   settings: () => QueueSettings; clock: Clock; ownerName: string;
+  charterCommit(): Sha | null; // the trusted Charter's commit, which each entry the queue writes records; null before one is trusted
   baseOf(repo: string): Promise<Sha>; // the head of the repo's main branch: the commit a task starts from
   repoFile(repo: string, base: Sha): Promise<RepoFile>; // .dulystaff/repo.yaml at the base commit (Task 8's readRepoFile), for the code checks
 }
@@ -84,13 +86,15 @@ interface StepRow {
 // every run that follows, a continuation after a question, a Pause, the plan limit or a restart included. A run that ends on it is a
 // failed attempt, so a judged head is never judged again; any other run needs only a head that is not the base.
 export interface StepResult { findings: string[]; failures?: string[]; report?: Report; checks?: CheckResult[]; testsWeakened?: boolean; files?: string[]; ui?: boolean;
-  uiPaths?: string[]; tries?: number; posted?: string[]; fixHead?: Sha }
+  uiPaths?: string[]; docs?: boolean; docsPaths?: string[]; tries?: number; posted?: string[]; fixHead?: Sha }
 // What a question card's action holds, so its answer (or its default) knows what to queue.
 type CardAction = { kind: 'question' | 'directions'; task: number; step: number }
   | { kind: 'cap'; cap: 'attempts' | 'ci'; task: number; step: StepName; from: Sha | null; findings: string[]; fixHead: Sha | null };
 
 const FINAL = new Set<TaskState>(['done', 'stopped', 'failed']);
 const REVIEWS: StepName[] = ['verifier_1', 'verifier_2', 'designer_review'];
+// The reviews a head's code checks call for: none for docs only, the designer too for UI files.
+const reviewsOf = (r: Pick<StepResult, 'ui' | 'docs'>): StepName[] => (r.docs === true ? [] : ['verifier_1', 'verifier_2', ...(r.ui === true ? ['designer_review' as const] : [])]);
 const OUTCOMES = new Set<StepOutcome>(['done', 'question', 'failed', 'stopped', 'over_budget']);
 const AGENT: Record<StepName, Agent> = { plan: 'coder', coder: 'coder', code_checks: 'code_checks', verifier_1: 'verifier', verifier_2: 'verifier', designer_review: 'designer', designer_directions: 'designer' };
 const LABEL: Record<StepName, string> = { plan: 'The plan', coder: 'The coder', code_checks: 'The code checks', verifier_1: 'Verifier 1', verifier_2: 'Verifier 2',
@@ -128,7 +132,8 @@ export function createQueue(deps: QueueDeps): Queue {
   const working = db.prepare("SELECT * FROM tasks WHERE state = 'working' ORDER BY id");
   const answers = db.prepare(`SELECT a.choice, a.instruction, a.method, d.shows FROM approvals a JOIN decisions d ON d.id = a.decision
     WHERE d.task = ? AND d.kind = 'question' AND json_extract(d.action, '$.kind') IN ('question', 'directions') ORDER BY a.id`);
-  const receiptsOf = db.prepare('SELECT seq, body FROM receipts WHERE task = ? ORDER BY seq');
+  // The PR body's receipts: not the answers and approvals, so a Face ID approval of the PR itself does not change the body it approved.
+  const receiptsOf = db.prepare("SELECT seq, body FROM receipts WHERE task = ? AND kind <> 'decision' ORDER BY seq");
 
   const taskRow = (id: number) => taskById.get(id) as unknown as TaskRow | undefined;
   const stepRow = (id: unknown) => (Number.isSafeInteger(id) ? stepById.get(id as number) as unknown as StepRow | undefined : undefined); // an ID from the runner may be anything
@@ -163,7 +168,7 @@ export function createQueue(deps: QueueDeps): Queue {
     const t = taskRow(taskId)!;
     ledger.append({ task: t.id, kind: o.owner ? 'owner' : 'step', status: 'done', settles: null, body: {
       what, whoDecided: o.owner ?? o.rule ?? 'A rule: the task\'s fixed steps', decidedBy: o.owner ? 'owner' : 'rule', repo: t.repo, agent: o.agent ?? null,
-      evidence: [], cost: o.cost ?? null, undo: 'Nothing to undo', model: null, charter: null, base: t.base, head: t.head, ...(o.data ? { data: o.data } : {}),
+      evidence: [], cost: o.cost ?? null, undo: 'Nothing to undo', model: null, charter: deps.charterCommit(), base: t.base, head: t.head, ...(o.data ? { data: o.data } : {}),
     } });
   }
 
@@ -362,13 +367,17 @@ export function createQueue(deps: QueueDeps): Queue {
     // The repo-file matcher in wide mode, dot files included. More files than UI_CHECK_FILES_MAX, or a path too long to check, counts
     // as a UI change unchecked: the designer runs, so a doubt asks for more review, never less.
     const ui = valid && (e.files.length > UI_CHECK_FILES_MAX || e.files.some((f) => pathTooLong(f) || matches(f, given.uiPaths ?? [], true)));
+    // Docs only: every changed path, checked one by one, is strictly a docs path, as classify counts it. Then no verifier runs (design:
+    // "Evidence by kind of change"). The gate classifies the PR's own diff again, and stops a task whose diff is not docs only.
+    const docs = valid && e.files.length > 0 && e.files.length <= UI_CHECK_FILES_MAX
+      && e.files.every((f) => pathOk(f) && !pathTooLong(f) && matches(f, given.docsPaths ?? []));
     const failures = !valid ? ['The code checks sent a result that could not be read.'] : checks.length === 0 ? ['No code check ran.']
       : checks.filter((c) => !c.pass).map((c) => `code_checks: ${c.name}: ${c.detail}`);
     setStep(s.id, { state: pass ? 'done' : 'failed', ended_at: iso(), minutes: (clock.now() - Date.parse(s.started_at!)) / 60_000,
-      result: JSON.stringify({ ...given, checks, testsWeakened: valid && e.testsWeakened, files: valid ? e.files : [], ui, ...(pass ? {} : { failures }) } satisfies StepResult) });
+      result: JSON.stringify({ ...given, checks, testsWeakened: valid && e.testsWeakened, files: valid ? e.files : [], ui, docs, ...(pass ? {} : { failures }) } satisfies StepResult) });
     entry(t.id, `${LABEL.code_checks} ended: ${pass ? 'pass' : 'fail'}`, { agent: 'code_checks' });
     if (!pass) return again(t, 'coder', s.head, failures, { fixHead: s.head! });
-    for (const name of ['verifier_1', 'verifier_2', ...(ui ? ['designer_review'] : [])] as StepName[]) queueStep(t, name, s.head, [], s.head);
+    for (const name of reviewsOf({ ui, docs })) queueStep(t, name, s.head, [], s.head);
   }
 
   // ---- the question handler: an answer, or a default at its deadline, queues what comes next
@@ -415,17 +424,18 @@ export function createQueue(deps: QueueDeps): Queue {
   }
 
   // One write to GitHub for a task. It goes out only while the task is live (in `state`, when given) and writes are allowed, checked right
-  // before the call, so a Stop or a Pause that landed since the last look posts nothing. Done gives the result; held gives null, to try
-  // again at a later tick; anything else, or a throw, fails the task.
+  // before the call, so a Stop or a Pause that landed since the last look posts nothing. Done gives the result; held, or a Face ID card
+  // the Charter's ask opened (it stays open, and its approval is used at a later tick), gives null, to try again at a later tick;
+  // anything else, or a throw, fails the task.
   async function post(t: TaskRow, effect: Effect, ctx: EffectContext, what: string, state?: TaskState): Promise<Extract<EffectResult, { status: 'done' }> | null> {
     const now = taskRow(t.id)!;
     if (FINAL.has(now.state) || (state !== undefined && now.state !== state) || !control.allows('github_write')) return null;
     let r: EffectResult;
-    try { r = await effects.perform(effect, ctx); } catch { await fail(t, `Could not ${what}.`); return null; }
+    try { r = await performApproved(effects, decisions, effect, ctx); } catch { await fail(t, `Could not ${what}.`); return null; }
     if (r.status === 'done') return r;
     // A check run in a repo without the App: its notice is up, and the gate reads the steps, not check runs. Counted as posted.
     if (r.status === 'failed' && r.why === 'app_not_installed') return { status: 'done', receipt: r.receipt, data: {} };
-    if (r.status !== 'held') await fail(t, `Could not ${what} (${r.status}).`);
+    if (r.status !== 'held' && r.status !== 'needs_approval') await fail(t, `Could not ${what} (${r.status}).`);
     return null;
   }
 
@@ -469,7 +479,8 @@ export function createQueue(deps: QueueDeps): Queue {
       answers: answersFor(t.id), lastCommit: from, findings: resultOf(step).findings });
     // The guard again, in the same synchronous block as the start (ruling 3): a Pause or a Stop that landed during the awaits above starts nothing.
     if (!control.allows('start_step') || stepRow(step.id)?.state !== 'queued' || FINAL.has(taskRow(t.id)!.state)) return;
-    tx(db, () => setStep(step.id, { state: 'running', started_at: iso(), from_commit: from, ...(rf ? { result: JSON.stringify({ ...resultOf(step), uiPaths: rf.paths.ui }) } : {}) }));
+    tx(db, () => setStep(step.id, { state: 'running', started_at: iso(), from_commit: from,
+      ...(rf ? { result: JSON.stringify({ ...resultOf(step), uiPaths: rf.paths.ui, docsPaths: rf.paths.docs }) } : {}) }));
     if (!rf) pausesAtStart.set(step.id, pauses);
     try {
       if (rf) await runner.runChecks({ stepId: step.id, taskId: t.id, base: t.base!, head: step.head!, refactor: t.plan ? (JSON.parse(t.plan) as PlanReport).refactor : false,
@@ -488,7 +499,7 @@ export function createQueue(deps: QueueDeps): Queue {
       if (steps.some((s) => s.state === 'queued' || s.state === 'running')) return false;
       const checks = steps.filter((s) => s.step === 'code_checks' && s.head === t.head).at(-1);
       const round = latestReviews(steps, t.head);
-      return checks?.state === 'done' && round.length === (resultOf(checks).ui ? 3 : 2) && round.every((r) => r.state === 'done');
+      return checks?.state === 'done' && round.length === reviewsOf(resultOf(checks)).length && round.every((r) => r.state === 'done');
     });
   }
 
@@ -508,7 +519,7 @@ export function createQueue(deps: QueueDeps): Queue {
 
     if (!posted.has('push')) {
       let pushed: Sha;
-      try { pushed = (await publisher.publish(t.id, t.branch!)).head; } catch { return fail(t, 'Could not push the branch.'); }
+      try { const p = await publisher.publish(t.id, t.branch!); if (p === null) return; pushed = p.head; } catch { return fail(t, 'Could not push the branch.'); } // null: held
       const now = taskRow(t.id)!;
       if (now.state !== 'working' || now.head !== head) return; // stopped, or moved on, while the push ran
       if (pushed !== head) { // what GitHub has is not what was judged: judge that
@@ -545,6 +556,7 @@ export function createQueue(deps: QueueDeps): Queue {
 
   // Every step marked running that the runner no longer runs starts again from its last pushed commit, not as an attempt (the runner
   // resets the worktree there). After a restart that is every step; after a Pause or a Lock down, the code checks (see `blocked`).
+  // While the record is broken it writes no entry: the record then gets only the pause's own receipt and what you do (design: "The hash chain").
   function requeueLost(status: { running: number[] }, only?: StepName): void {
     if (!Array.isArray(status?.running)) return; // an answer that cannot be read changes nothing
     tx(db, () => {
@@ -552,7 +564,7 @@ export function createQueue(deps: QueueDeps): Queue {
       for (const s of runningAll.all() as unknown as StepRow[]) {
         if (known.has(s.id) || (only !== undefined && s.step !== only)) continue;
         setStep(s.id, { state: 'interrupted', ended_at: iso() });
-        entry(s.task, `${LABEL[s.step]} was interrupted and starts again`, { agent: AGENT[s.step] });
+        if (!control.recordBroken()) entry(s.task, `${LABEL[s.step]} was interrupted and starts again`, { agent: AGENT[s.step] });
         pausesAtStart.delete(s.id);
         queueStep(taskRow(s.task)!, s.step, continueFrom(s), resultOf(s).findings, s.head, carried(s));
       }
@@ -669,7 +681,9 @@ export function createQueue(deps: QueueDeps): Queue {
         if (FINAL.has(t.state)) return null;
         return endTask(id, 'stopped', reason, `Stopped: ${t.title}${reason ? `. Reason: ${reason}` : ''}`, true);
       });
-      if (running) await letGo(id, running);
+      // The Stop is saved, so a runner that does not confirm it is a notice, never a 500 (main's runner link logs the error).
+      if (running) await letGo(id, running).catch(() => notices.raise('runner_stop_unconfirmed', `task-${id}`,
+        `The runner did not confirm that task #${id} stopped, so its session may still run on the machine. Nothing more starts for it. Check the runner on the machine.`));
       return queue.summary(id);
     },
     tick() {

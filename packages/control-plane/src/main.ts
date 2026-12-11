@@ -121,6 +121,7 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
   const exit = o.exit ?? ((code: number) => process.exit(code));
   const runner = o.runner ?? nullRunner;
   mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
+  chmodSync(config.stateDir, 0o700); // a folder made before keeps its mode: it holds the database and the log, for this user alone
   const db = openDb(dbFile(config.stateDir));
   let gh: GitHub | undefined;
   const log = createLog(join(config.stateDir, 'control-plane.log'), () => gh?.secrets() ?? []);
@@ -223,6 +224,7 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       return r;
     } };
     queue = createQueue({ db, bus, ledger, decisions, control, notices, effects: sent, runner: link, publisher: effects.publisher, settings, clock, ownerName: config.ownerName,
+      charterCommit: () => charter.current()?.commit ?? null,
       baseOf: async (repo) => { // tried again after a 5xx or no answer; a branch that is not there is not
         for (const wait of BASE_READ_WAITS_MS) {
           try { return await readMain(repo); } catch (e) { if (!(e instanceof GitHubError && (e.status === 0 || e.status >= 500))) throw e; await sleep(wait); }
@@ -233,8 +235,9 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     const gate = createGate({ db, gh: github, effects: sent, decisions, queue, notices, control, charter: () => charter.current(), clock, appId: config.github.app.appId,
       ledgerRepo: config.ledgerRepo.fullName, account: config.github.account });
     const watch = createWatch({ db, gh: github, gate, effects: sent, queue, decisions, control, ledger, notices, charter: () => charter.current(), clock, account: config.github.account });
-    const poller = createPoller({ db, gh: github, queue, decisions, guard: control, notices, clock, gate, onRevoked: () => control.pause('token_revoked'), // a lost repo: the poller raises its own notice
-      label: () => charter.current()?.rules.issueLabel ?? null, ownerId: () => owner()?.githubId ?? 0 });
+    const poller = createPoller({ db, gh: github, queue, decisions, guard: control, notices, clock, gate,
+      onLost: (repo, why) => control.pause('repo_lost', repo, why), // the poller raises the repo's notice itself
+      label: () => charter.current()?.rules.issueLabel ?? null, ownerId: () => owner()?.githubId ?? 0, ledgerRepo: config.ledgerRepo.fullName });
     const alerts = createAlerts({ db, effects: sent, decisions, notices, config, clock, secrets: () => github.secrets() });
     const passkeys = createPasskeys({ db, config, decisions, ledger, clock, notices, log, bus });
     const sessions = createSessions({ db, config, passkeys, clock });
@@ -282,14 +285,21 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     const unlessBroken = (fn: () => unknown) => () => (control.recordBroken() ? undefined : fn());
 
     server = createSiteServer({ config: { ...config, siteDist }, db, bus, log, clock, access, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch,
-      charter: () => charter.current(), budget: (step) => settings().budget(step) });
+      charter: () => charter.current(), budget: (step) => settings().budget(step), ready: () => ready });
     mkdirSync(socketDir, { recursive: true, mode: 0o700 });
     chmodSync(socketDir, 0o700); // a folder made before keeps the mode it had: the socket has the umask's mode until listen's chmod
     await listenOnSocket(server, config.siteSocket);
 
-    // 4. The heartbeat and the ledger copy run whatever the state; the check reads the copy at start and once a day (wall clock).
+    // 4. The heartbeat and the ledger copy run whatever the state; the check reads the copy at start and once a day (wall clock). An entry
+    // of the copy that differs from the record, or one the record lacks (seq above 0), pauses as a broken record does (design: "The hash
+    // chain"). What the copy's history shows (a merge, a ref that could stand in for main, a commit that took lines out) raises its
+    // notice only, until Face ID can accept a copy as it is.
     const checkCopy = async (local: Awaited<ReturnType<Control['checkRecord']>>) => {
-      try { await copy.check(local); notices.clear('ledger_check_failed', 'copy'); } catch (e) { // cannot tell: never counted as fine
+      try {
+        const r = await copy.check(local);
+        notices.clear('ledger_check_failed', 'copy');
+        if (!r.ok && r.seq > 0) await control.pause('ledger_broken', r.seq);
+      } catch (e) { // cannot tell: never counted as fine
         if (dead()) throw e;
         log.warn('main: the ledger copy could not be checked', { error: e });
         notices.raise('ledger_check_failed', 'copy', CHECK_FAILED);
@@ -334,7 +344,8 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     await Promise.all([
       run('heartbeat', () => heartbeat.beat()),
       run('copy-start', async () => { if (chain.ok) await run('copy-push', pushCopy); await checkCopy(chain); }),
-      chain.ok ? run('settle', settle) : undefined,
+      // Broken, nothing settles or works, but the steps left running are marked interrupted, so none shows as working.
+      chain.ok ? run('settle', settle) : run('recover', () => queue.recover()),
     ]);
     return { server, stop };
   } catch (e) {

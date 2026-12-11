@@ -27,7 +27,7 @@ import { ALEX_EMAIL } from './helpers/config.ts';
 import { insertTask, question } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
-import { bareRemote, charterRemote, sshKeyPair } from './helpers/git-fixtures.ts';
+import { bareRemote, charterRemote, commitFiles, identity, sshKeyPair, workClone } from './helpers/git-fixtures.ts';
 import { tempDir } from './helpers/tmp.ts';
 
 const R = 'alex/site';
@@ -61,7 +61,7 @@ after(async () => { await signer.close(); });
 
 let fake: FakeGitHub, clock: FakeClock, sched: Scheduler, runner: FakeRunner, auth: SoftAuthenticator;
 let dir: string, cfgFile: string, cfg: Record<string, unknown> & { stateDir: string; siteSocket: string; siteDist: string };
-let tokenFile: string, ledgerRemote: { dir: string; url: string }, charterUrl: { dir: string };
+let tokenFile: string, ledgerRemote: { dir: string; url: string }, charterUrl: { dir: string; work: string };
 let exits: number[], cookie: string, cp: { server: http.Server; stop(): Promise<void> } | null;
 
 // The runner link's push: GitHub's branch moves to the commit the coder made.
@@ -307,6 +307,37 @@ test('end to end: your label becomes a merged PR with receipts and a copy off th
   await cp!.stop();
 });
 
+test('wiring: a site task under a Charter that says merge: do merges without asking, each write names who decided it, and Undo names you', STREAMED, async () => {
+  await commitFiles(charterUrl.work, { 'repos/site.yaml': 'repo: Alex/Site\nmerge: do\n' }, { signWith: alexKey.file }); // GitHub's names ignore case
+  peek((db) => db.prepare('INSERT INTO repos (full_name, gh_id, installation, private, merges_total) VALUES (?, ?, 7, 0, 1)').run(R, fake.state.repos[R]!.id)); // not its first merge
+  await launch();
+  await signIn();
+  const made = await api('POST', '/api/tasks', { repo: R, text: 'Fix the footer', mode: 'start', requestId: 'wire-1' });
+  assert.equal(made.status, 200);
+  const taskId = made.json.id as number;
+  await tick();
+  runner.end(started('plan'), 'done', planReport());
+  await until(() => runner.started.some((s) => s.step === 'coder'), 'the coder to start');
+  runner.end(started('coder'), 'done', changeReport(), H1); await tick();
+  runner.checksEnded(taskId, H1, true); await tick();
+  runner.end(started('verifier_1'), 'done', pass()); runner.end(started('verifier_2'), 'done', pass()); await tick();
+  fake.checkRun(R, H1, 'test', 'success'); await poll();
+  assert.equal(mergeCalls().length, 1, 'merged at once: the Charter says do');
+  assert.deepEqual((await today()).waiting.map((c) => c.kind), [], 'no card asked');
+  const effectsOf = () => peek((db) => db.prepare("SELECT status, body FROM receipts WHERE kind = 'effect' AND status IN ('intended', 'done') ORDER BY seq").all())
+    .map((r) => { const b = JSON.parse(String(r['body'])) as { whoDecided: string; decidedBy: string; data: { effect: { kind: string } } };
+      return [b.data.effect.kind, String(r['status']), b.decidedBy, b.whoDecided]; });
+  const writes = effectsOf();
+  assert.deepEqual([...new Set(writes.map((w) => w[0]))], ['open_issue', 'comment', 'push_branch', 'open_pr', 'check_run', 'merge']);
+  for (const w of writes) assert.deepEqual([w[2], String(w[3]).startsWith('Rule: ')], ['rule', true], `${w[0]}: decided by a rule the policy names`);
+  assert.equal(writes.find((w) => w[0] === 'merge')![3], 'Rule: merge on evidence');
+  const done = peek((db) => db.prepare(`SELECT d.seq FROM receipts i JOIN receipts d ON d.settles = i.seq AND d.status = 'done'
+    WHERE i.kind = 'effect' AND json_extract(i.body, '$.data.effect.kind') = 'merge'`).get()!['seq']);
+  const undo = await api('POST', `/api/receipts/${String(done)}/undo`);
+  assert.deepEqual([undo.status, undo.json.type, undo.json.source], [200, 'revert', 'undo']);
+  assert.deepEqual(effectsOf().slice(writes.length), [['revert', 'intended', 'owner', 'Alex, by Undo'], ['revert', 'done', 'owner', 'Alex, by Undo']]);
+});
+
 // ---- settling unfinished receipts first
 
 test('after a crash, unfinished receipts are settled before any step starts', async () => {
@@ -345,6 +376,20 @@ test('a receipt GitHub shows nothing of yet does not hold the work, and is settl
   await poll();
   assert.equal(unsettled(), 0, 'settling goes on every poll for as long as the process runs');
   assert.equal(peek((db) => db.prepare('SELECT status FROM receipts WHERE settles = ?').get(seq!)?.['status']), 'failed');
+});
+
+test('until settling ends after a start, a new task is refused with 409 refused; once it ends, it is taken', async () => {
+  fake.addIssue(R, { number: 1, authorId: ALEX, title: 'Fix the footer', body: 'b' });
+  seed([intended({ kind: 'comment', repo: R, issue: 1 }, 'Post the plan on issue #1')]);
+  fake.route('GET', '/repos/:o/:r/issues/:n/comments', () => ({ status: 502, body: { message: 'Bad Gateway' } })); // the receipt cannot be read back yet
+  await launch();
+  await signIn();
+  const task = { repo: R, text: 'Fix the footer', mode: 'start', requestId: 'r-early' };
+  const r = await api('POST', '/api/tasks', task);
+  assert.deepEqual([r.status, r.json], [409, { error: 'refused', message: 'Otto is still settling after a restart. Try again in a minute.' }]);
+  fake.route('GET', '/repos/:o/:r/issues/:n/comments', () => ({ status: 200, body: [] }));
+  await poll();
+  assert.equal((await api('POST', '/api/tasks', task)).status, 200);
 });
 
 test('a control plane that starts locked down stays locked down, and settles only after release', async () => {
@@ -400,11 +445,24 @@ test('a broken local chain pauses, raises one notice, and starts nothing that wr
   const pause = lastPause()!;
   assert.deepEqual([pause.kind, pause.decidedBy, pause.whoDecided], ['system', 'rule', BROKEN_BY], 'a rule paused it, not you');
   const resume = await api('POST', '/api/resume');
-  assert.deepEqual([resume.status, resume.json.error], [409, 'stale']);
+  assert.deepEqual([resume.status, resume.json.error], [409, 'refused']);
   assert.match(resume.json.message, /^The record on this machine does not verify, so Otto cannot resume\. Repair the record, then restart the control plane\.$/);
   assert.equal((await today()).state.paused, true, 'Resume is refused, so it stays paused');
   await poll(); await tick();
   assert.deepEqual(fake.calls, [], 'and still nothing reads or writes GitHub');
+});
+
+test('a start with a broken record still recovers: a step left running is no longer shown as working, and no entry is written for it', async () => {
+  seed([intended({ kind: 'comment', repo: R, issue: 1 }, 'first'), intended({ kind: 'comment', repo: R, issue: 1 }, 'second')], (db) => {
+    const id = insertTask(db, { repo: R, issue: null, state: 'working' });
+    db.prepare("INSERT INTO steps (task, step, state, started_at, result) VALUES (?, 'coder', 'running', '2026-12-10T13:00:00.000Z', ?)").run(id, JSON.stringify({ findings: [] }));
+  });
+  breakChain();
+  const before = allSeqs().length;
+  await launch();
+  assert.deepEqual(stepStates(), ['coder:interrupted', 'coder:queued']);
+  assert.deepEqual(whats().slice(before), ['Paused: the record on this machine does not verify, so Otto starts no new work'], 'only the pause\'s own receipt');
+  assert.deepEqual(runner.started, [], 'and nothing starts');
 });
 
 test('a record repaired in place is still refused at Resume: only a restart clears a broken record', async () => {
@@ -416,7 +474,7 @@ test('a record repaired in place is still refused at Resume: only a restart clea
   assert.deepEqual(ledgerVerify(), { ok: true }, 'the rows verify again');
   fake.calls.length = 0;
   const r = await api('POST', '/api/resume');
-  assert.deepEqual([r.status, r.json.error], [409, 'stale']);
+  assert.deepEqual([r.status, r.json.error], [409, 'refused']);
   const t = await today();
   assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'ledger_broken']);
   await poll(); await tick();
@@ -447,7 +505,7 @@ test('a record that breaks while paused is found at Resume, which pauses for it 
   const newest = allSeqs().at(-1)!;
   breakChain(newest); // written after the check at start: Resume's own check finds it
   const r = await api('POST', '/api/resume');
-  assert.deepEqual([r.status, r.json.error], [409, 'stale']);
+  assert.deepEqual([r.status, r.json.error], [409, 'refused']);
   const t = await today();
   assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'ledger_broken']);
   assert.deepEqual(t.state.notices.filter((n) => n.kind === 'ledger_broken').map((n) => n.text), [`The record on this machine no longer verifies, from entry ${newest}.`]);
@@ -491,6 +549,62 @@ test('the daily check that finds the record broken while running pauses the same
   assert.deepEqual(await remoteSeqs(), copied, 'nothing more goes to the copy off the machine');
 });
 
+// ---- the copy off the machine against the record
+
+// The copy in the ledger repo, changed by hand: `edit` gets its lines and gives the new ones, committed on top of main and pushed as a
+// fast-forward. `merge`: a merge of an unrelated commit with -s ours is pushed instead, which leaves the file as it was.
+async function changeCopy(o: { edit?: (lines: string[]) => string[]; merge?: true }): Promise<void> {
+  const work = await workClone(ledgerRemote.url);
+  const run = (...args: string[]) => git(args, { cwd: work, env: identity });
+  if (o.edit) {
+    const file = join(work, 'ledger.jsonl');
+    writeFileSync(file, o.edit(readFileSync(file, 'utf8').split('\n').filter(Boolean)).map((l) => `${l}\n`).join(''));
+    await run('commit', '-qam', 'Edit the copy');
+  } else {
+    await run('checkout', '-q', '--orphan', 'other'); await run('commit', '-q', '--allow-empty', '-m', 'Unrelated');
+    await run('checkout', '-q', 'main'); await run('merge', '-q', '--no-ff', '-s', 'ours', '--allow-unrelated-histories', 'other', '-m', 'Merge');
+  }
+  await run('push', '-q', 'origin', 'HEAD:refs/heads/main');
+}
+const changedEntry = (lines: string[]) => [lines[0]!.replace('"what":"', '"what":"Changed: '), ...lines.slice(1)];
+
+test('a copy whose entry differs from the record pauses with ledger_broken at the daily check, and Resume is refused', async () => {
+  await launch();
+  await signIn();
+  await flushCopy();
+  await changeCopy({ edit: changedEntry });
+  await sched.fire(DAY_MS);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'ledger_broken']);
+  assert.ok(t.state.notices.some((n) => n.kind === 'ledger_copy_differs' && /disagree at entry 1/.test(n.text)));
+  assert.equal((await api('POST', '/api/resume')).status, 409);
+});
+
+for (const [what, edit] of [
+  ['an entry that differs', changedEntry],
+  ['an entry the record lacks', (lines: string[]) => [...lines, lines.at(-1)!.replace(/"seq":(\d+)/, (_, n: string) => `"seq":${Number(n) + 1000}`)]],
+] as const) {
+  test(`a copy that holds ${what} pauses with ledger_broken at start, and Resume is refused`, async () => {
+    await launch();
+    await signIn(); // entries for the copy to hold
+    await flushCopy();
+    await cp!.stop(); cp = null;
+    await changeCopy({ edit });
+    await launch();
+    assert.deepEqual(peek((db) => [getState(db, 'paused'), getState(db, 'pause_reason')]), [true, 'ledger_broken']);
+    assert.equal((await api('POST', '/api/resume')).status, 409, 'the session from before the restart still holds');
+  });
+}
+
+test('a merge in the copy\'s history only raises the notice: it does not pause', async () => {
+  await launch();
+  await flushCopy();
+  await changeCopy({ merge: true });
+  await sched.fire(DAY_MS);
+  assert.ok(openNotice('ledger_copy_differs'));
+  assert.deepEqual(peek((db) => [getState(db, 'paused') ?? false, getState(db, 'pause_reason') ?? null]), [false, null]);
+});
+
 // ---- Pause, a revoked token and Resume
 
 test('a revoked token pauses with its reason, a new token does not resume, and Resume is a tap', STREAMED, async () => {
@@ -512,6 +626,19 @@ test('a revoked token pauses with its reason, a new token does not resume, and R
   assert.equal((await api('POST', '/api/resume')).status, 200);
   assert.equal((await today()).state.paused, false);
   assert.ok(!(await noticeKinds()).includes('token_revoked'), 'Resume clears it');
+});
+
+test('a repo Otto lost pauses with repo_lost, and its receipt names the repo, not a revoked token', async () => {
+  await launch();
+  await signIn();
+  fake.removeCollaborator(R);
+  await sched.fire(REPOS_REFRESH_MS);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'repo_lost']);
+  assert.ok(t.state.notices.some((n) => n.kind === 'repo_access_lost' && n.text.includes(R)));
+  const p = lastPause()!;
+  assert.deepEqual([p.kind, p.what, p.whoDecided, p.decidedBy], ['system', `Paused: Otto lost access to ${R} on GitHub`, 'A rule: Otto lost a repo it works in', 'rule']);
+  assert.ok(!whats().some((w) => /revoked/.test(w)));
 });
 
 test('Resume before a new token: the next call pauses again, and the notice is back', async () => {
@@ -668,6 +795,12 @@ test('a database that a failed ROLLBACK closed is fatal: the process exits with 
 });
 
 // ---- folders
+
+test('a state folder others can read is made private (0700) at start', async () => {
+  chmodSync(cfg.stateDir, 0o755); // as a folder made by hand, or by an installer with another umask
+  await launch();
+  assert.equal(statSync(cfg.stateDir).mode & 0o777, 0o700);
+});
 
 test('the site socket lives in a private folder of the state folder, made 0700 before it listens', async () => {
   mkdirSync(dirname(cfg.siteSocket), { recursive: true, mode: 0o755 });

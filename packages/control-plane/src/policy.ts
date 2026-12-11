@@ -9,7 +9,7 @@ import type { Classification, RiskField } from './repo-file.ts';
 
 export type { Level } from './charter.ts';
 export interface PolicyFacts {
-  charter: Charter; repoMode: 'do' | 'ask'; ledgerRepo: string; merge?: MergeFacts;
+  charter: Charter; ledgerRepo: string; merge?: MergeFacts;
   task: { repo: string; issue: number | null; pr: number | null; head: Sha | null; branch: string | null } | null; // the task the effect is for, if any
   ownMerge?: { repo: string; pr: number }; // for a revert: the merge the agent made that it names
 }
@@ -45,12 +45,12 @@ const never = (rule: string, nearest: string): PolicyAnswer => ({ level: 'never'
 
 // The merge row for evidence that passes: the stricter of every rule that applies, and the rules that made it ask. A fact that is not
 // exactly false or do counts as asking. The irreversible set asks whatever it holds: it is checked for being empty, never for its kinds.
-type MergeRules = Pick<MergeFacts, 'irreversible' | 'testsWeakened' | 'firstMerge' | 'askingAfterRevert' | 'mergeMode' | 'cleanRevert'>;
-function mergeLevel(m: MergeRules, repoMode: Level, firstMerge: Level): { level: Level; why: string[] } {
+type MergeRules = Pick<MergeFacts, 'irreversible' | 'testsWeakened' | 'firstMerge' | 'askingAfterRevert' | 'cleanRevert'>;
+function mergeLevel(m: MergeRules, repoMode: 'do' | 'ask' | null, firstMerge: Level): { level: Level; why: string[] } {
   const rows: [Level, string][] = [];
   const add = (on: boolean, level: Level, why: string) => { if (on) rows.push([level, why]); };
   if (m.cleanRevert !== true) { // a clean revert with passing CI merges at once (design: "Merge on evidence"); it removes the tests its PR added
-    add(repoMode !== 'do' || m.mergeMode !== 'do', 'ask', 'this repo\'s merge mode is ask');
+    add(repoMode !== 'do', 'ask', repoMode === null ? 'this repo has no file in the Charter, so its merges ask' : 'this repo\'s merge mode is ask');
     add(m.firstMerge !== false, stricter('ask', firstMerge), 'the first merge in a repo asks');
     add(m.askingAfterRevert !== false, 'ask', 'after a revert, merges in this repo ask');
     add(m.testsWeakened !== false, 'ask', 'a PR that deletes, empties or skips a test asks');
@@ -58,8 +58,12 @@ function mergeLevel(m: MergeRules, repoMode: Level, firstMerge: Level): { level:
   add(m.irreversible.length > 0, 'ask', `${IRREVERSIBLE_ASKS}: ${m.irreversible.join(', ')}`);
   return { level: rows.reduce<Level>((l, [r]) => stricter(l, r), 'do'), why: rows.map(([, w]) => w) };
 }
-// The repo's merge mode: the stricter of the mode passed in and the repo's file in the Charter. A repo with no file there asks.
-const repoMode = (c: Charter, repo: string, mode: 'do' | 'ask'): Level => stricter(mode, c.repos.get(repo)?.merge ?? 'ask');
+// The repo's merge mode: its file in the trusted Charter alone (docs/design.md, "Repos in v0.1"), with names compared as GitHub does,
+// ignoring case. Two files for one repo give the stricter; anything but do asks. Null: no file names the repo, so it asks.
+export function mergeModeOf(c: Charter, repo: string): 'do' | 'ask' | null {
+  const modes = [...c.repos].filter(([name]) => name.toLowerCase() === repo.toLowerCase()).map(([, r]) => r.merge);
+  return modes.length === 0 ? null : modes.every((m) => m === 'do') ? 'do' : 'ask';
+}
 
 export function decide(e: Effect, f: PolicyFacts): PolicyAnswer {
   try {
@@ -100,7 +104,7 @@ export function decide(e: Effect, f: PolicyFacts): PolicyAnswer {
         const notPassing = m === undefined ? ['no evidence'] : !t || e.pr !== t.pr || e.sha !== t.head || m.head !== e.sha ? ['the evidence is for another PR or head']
           : m.failing.length > 0 ? m.failing : m.evidencePass === true ? [] : ['the evidence pack']; // any failing signal wins over evidencePass
         if (m === undefined || notPassing.length > 0) return never(`Rule: merge on evidence. Not passing: ${notPassing.join(', ')}`, FIX);
-        const { level, why } = mergeLevel(m, repoMode(f.charter, e.repo, f.repoMode), auto.first_merge_in_a_repo);
+        const { level, why } = mergeLevel(m, mergeModeOf(f.charter, e.repo), auto.first_merge_in_a_repo);
         const rule = why.length > 0 ? why.join('; ') : m.cleanRevert === true ? 'a clean revert with passing CI merges at once' : 'merge on evidence';
         return { level, rule: `Rule: ${rule}`, nearest: level === 'never' ? 'merge it yourself on GitHub' : null };
       }
@@ -122,11 +126,11 @@ export function irreversibleFor(c: Classification, rules: Rules): string[] {
 // Before the diff there is no kind, so the steps are every step of the task type (STEPS). Each can be undone: up to the PR the work is
 // on the agent's own branch, a merge has its revert, and CI and the watch change nothing themselves. A step needs you when its level is
 // not do, or when it waits for your answer (the designer's directions). The plan's own outward step is posting the plan on the issue.
-export function planView(type: TaskType, f: { charter: Charter; repo: string; mergeMode: 'do' | 'ask'; firstMerge: boolean; askingAfterRevert: boolean;
+export function planView(type: TaskType, f: { charter: Charter; repo: string; firstMerge: boolean; askingAfterRevert: boolean;
   budgets: AgentHeader['budget'][] }): Pick<PlanView, 'steps' | 'firstNeedsYou' | 'costEstimate'> {
   const auto = f.charter.rules.autonomy;
-  const merge = mergeLevel({ irreversible: [], testsWeakened: false, firstMerge: f.firstMerge, askingAfterRevert: f.askingAfterRevert, mergeMode: f.mergeMode,
-    cleanRevert: type === 'revert' }, repoMode(f.charter, f.repo, f.mergeMode), auto.first_merge_in_a_repo).level;
+  const merge = mergeLevel({ irreversible: [], testsWeakened: false, firstMerge: f.firstMerge, askingAfterRevert: f.askingAfterRevert,
+    cleanRevert: type === 'revert' }, mergeModeOf(f.charter, f.repo), auto.first_merge_in_a_repo).level;
   const level: Partial<Record<PlanStepName, Level>> = { plan: stricter(auto.comment_on_issues_you_labelled, 'do'), designer_directions: 'ask',
     pr: stricter(auto.commit_in_own_worktree, 'do'), merge };
   const steps = STEPS[type].map((name) => ({ name, undoable: true, needsYou: (level[name] ?? 'do') !== 'do' }));

@@ -2,6 +2,7 @@ import { beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Sha } from '@dulystaff/contract';
@@ -99,7 +100,7 @@ let remote: { dir: string; url: string; work: string; head: string };
 let work: string, trusted: Sha;
 
 const log: Log = { info: (m, f) => logged.push(JSON.stringify([m, f])), warn: (m, f) => logged.push(JSON.stringify([m, f])), error: (m, f) => logged.push(JSON.stringify([m, f])) };
-const make = (o: { sshKeygen?: string } = {}) => createCharterLoader({ db, config, decisions, notices, ledger, guard, log, ...o });
+const make = (o: { sshKeygen?: string; fetchTimeoutMs?: number } = {}) => createCharterLoader({ db, config, decisions, notices, ledger, guard, log, ...o });
 
 beforeEach(async () => {
   remote = await charterRemote(alex.file);
@@ -440,6 +441,20 @@ test('a fetch that fails at startup still leaves the trusted Charter in use', as
   loader = make();
   await assert.rejects(loader.refresh());
   assert.equal(loader.current()!.commit, trusted);
+});
+
+test('a fetch from a remote that never answers gives up after its timeout, and the trusted Charter stays in use', async () => {
+  const held: Socket[] = [];
+  const silent = createServer((s) => { held.push(s); }); // takes the connection, and says nothing
+  await new Promise<void>((done) => silent.listen(0, 'localhost', done));
+  try {
+    config.charterRepo.url = `http://localhost:${(silent.address() as { port: number }).port}/charter.git`;
+    loader = make({ fetchTimeoutMs: 500 });
+    const start = Date.now();
+    await assert.rejects(loader.refresh(), /no answer in 500 ms/);
+    assert.ok(Date.now() - start < 10_000);
+    assert.equal(loader.current()!.commit, trusted);
+  } finally { for (const s of held) s.destroy(); silent.close(); }
 });
 
 test('while locked down the Charter is not fetched', async () => {

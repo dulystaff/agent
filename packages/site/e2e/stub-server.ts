@@ -58,7 +58,8 @@ let world = fresh();
 const streams = new Set<ServerResponse>();
 
 const CODE: Record<keyof typeof STATUS, ErrorCode> = {
-  badRequest: 'bad_request', session: 'session', access: 'access', notFound: 'not_found', stale: 'stale', tooLarge: 'too_large', proof: 'proof', lockedDown: 'locked_down',
+  badRequest: 'bad_request', session: 'session', access: 'access', notFound: 'not_found', stale: 'stale', refused: 'refused', tooLarge: 'too_large', proof: 'proof',
+  lockedDown: 'locked_down', server: 'server',
 };
 class Refusal extends Error {
   key: keyof typeof STATUS;

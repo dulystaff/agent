@@ -186,7 +186,7 @@ const STATUS = new Map<string, DiffFile['status']>([
 ]);
 // A path as git stores it: no empty, . or .. segment (git refuses those, so GitHub never lists one). A path too long to check is
 // read, and classify counts it as irreversible.
-const pathOk = (p: unknown): p is string => typeof p === 'string' && p !== '' && !/(^|\/)\.{0,2}(\/|$)/.test(p);
+export const pathOk = (p: unknown): p is string => typeof p === 'string' && p !== '' && !/(^|\/)\.{0,2}(\/|$)/.test(p);
 function toDiffFile(f: unknown): DiffFile {
   const m = isMap(f) ? f : {} as Record<string, unknown>;
   const path = m['filename']; const status = typeof m['status'] === 'string' ? STATUS.get(m['status']) : undefined; const prev = m['previous_filename'] ?? null;

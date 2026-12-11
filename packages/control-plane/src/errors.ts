@@ -15,5 +15,8 @@ export class BadRequestError extends HttpError { constructor(message: string) { 
 export class OriginError extends HttpError { constructor(message: string) { super(STATUS.badRequest, 'origin', message); } }
 export class NotFoundError extends HttpError { constructor(message: string) { super(STATUS.notFound, 'not_found', message); } }
 export class StaleError extends HttpError { constructor(message: string) { super(STATUS.stale, 'stale', message); } }
+// Refused for a reason other than a stale card, and nothing happened: Resume while the record is broken, an Undo in a repo Otto lost,
+// a start before Otto has settled after a restart.
+export class RefusedError extends HttpError { constructor(message: string) { super(STATUS.refused, 'refused', message); } }
 export class ProofError extends HttpError { constructor(message: string) { super(STATUS.proof, 'proof', message); } }
 export class LockedError extends HttpError { constructor(message: string) { super(STATUS.lockedDown, 'locked_down', message); } }

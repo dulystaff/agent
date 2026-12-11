@@ -20,8 +20,8 @@ const f = (path: string, link = false): DiffFile => ({ path, status: 'modified',
 
 const H = 'a'.repeat(40), OTHER = 'b'.repeat(40), OLD = 'c'.repeat(40);
 const LEDGER = 'alex/otto-ledger';
-const facts: PolicyFacts = { charter, repoMode: 'do', task: { repo: 'alex/site', issue: 7, pr: 9, head: H, branch: 'agent/task-7' }, ledgerRepo: LEDGER };
-const passing: MergeFacts = { evidencePass: true, failing: [], irreversible: [], testsWeakened: false, firstMerge: false, askingAfterRevert: false, mergeMode: 'do', cleanRevert: false, head: H };
+const facts: PolicyFacts = { charter, task: { repo: 'alex/site', issue: 7, pr: 9, head: H, branch: 'agent/task-7' }, ledgerRepo: LEDGER };
+const passing: MergeFacts = { evidencePass: true, failing: [], irreversible: [], testsWeakened: false, firstMerge: false, askingAfterRevert: false, cleanRevert: false, head: H };
 const withMerge = (m: Partial<MergeFacts>): PolicyFacts => ({ ...facts, merge: { ...passing, ...m } });
 const withCharterRules = (r: Rules): Charter => ({ ...charter, rules: r });
 const withRules = (r: { autonomy: Partial<Rules['autonomy']> }, m?: Partial<MergeFacts>): PolicyFacts =>
@@ -100,8 +100,10 @@ const TABLE: [string, Effect, PolicyFacts, Level][] = [
   ['a merge of an older head, on evidence for it, is never once the task has a newer head', { ...merge, sha: OLD } as Effect, withMerge({ head: OLD }), 'never'],
   ['a merge on evidence with no head is never', merge, withMerge({ head: undefined as never }), 'never'],
   ['a merge with no evidence is never', merge, facts, 'never'],
-  ['a merge in a repo with no Charter file asks, whatever repoMode says', merge, { ...withMerge({}), charter: withRepos([]) }, 'ask'],
-  ['a merge in a repo whose Charter file says ask asks, whatever repoMode says', merge, { ...withMerge({}), charter: withRepos([['alex/site', { merge: 'ask' }]]) }, 'ask'],
+  ['a merge in a repo with no Charter file asks', merge, { ...withMerge({}), charter: withRepos([]) }, 'ask'],
+  ['a merge in a repo whose Charter file says ask asks', merge, { ...withMerge({}), charter: withRepos([['alex/site', { merge: 'ask' }]]) }, 'ask'],
+  ['a merge in a repo the Charter names in another case takes its mode', merge, { ...withMerge({}), charter: withRepos([['Alex/Site', { merge: 'do' }]]) }, 'do'],
+  ['a repo with two Charter files, one per case, takes the stricter', merge, { ...withMerge({}), charter: withRepos([['Alex/Site', { merge: 'do' }], ['alex/site', { merge: 'ask' }]]) }, 'ask'],
   // malformed effects are never; facts of the wrong type never match
   ...[bad({ ...comment(9), issue: '9' }), bad({ ...merge, sha: 'HEAD' }), bad({ ...merge, pr: 9.5 }), bad({ ...push('refs/heads/agent/task-7'), ref: 7 }),
     bad({ kind: 'open_issue', title: 't', body: 'b' }), bad({ ...checkRun(H), head: H.toUpperCase() }), bad({ ...revert(), pr: -5 }), bad({ ...openPr('agent/task-7'), base: null })]
@@ -152,26 +154,27 @@ test('a merge without passing evidence is never, and names the nearest option', 
 });
 
 test('each merge rule that asks, and its rule says why', () => {
-  for (const [m, why] of [[{ firstMerge: true }, /first merge in a repo asks/], [{ mergeMode: 'ask' }, /merge mode is ask/], [{ askingAfterRevert: true }, /revert/],
+  for (const [m, why] of [[{ firstMerge: true }, /first merge in a repo asks/], [{ askingAfterRevert: true }, /revert/],
     [{ irreversible: ['migration'] }, /irreversible set.*migration/], [{ testsWeakened: true }, /test/]] as [Partial<MergeFacts>, RegExp][]) {
     const a = decide(merge, withMerge({ ...passing, ...m }));
     assert.equal(a.level, 'ask', JSON.stringify(m)); assert.match(a.rule, why);
   }
   assert.equal(decide(merge, withMerge(passing)).rule, 'Rule: merge on evidence');
   assert.match(decide(merge, withMerge({ firstMerge: true, testsWeakened: true })).rule, /first merge.*; .*test/); // every rule that asked
-  assert.match(decide(merge, { ...withMerge({}), charter: withRepos([]) }).rule, /merge mode is ask/);
+  assert.match(decide(merge, { ...withMerge({}), charter: withRepos([['alex/site', { merge: 'ask' }]]) }).rule, /this repo's merge mode is ask/);
+  assert.match(decide(merge, { ...withMerge({}), charter: withRepos([]) }).rule, /this repo has no file in the Charter, so its merges ask/);
 });
 
 test('a merge fact that is missing or not a boolean asks', () => {
   for (const k of ['firstMerge', 'askingAfterRevert', 'testsWeakened'] as const)
     assert.equal(decide(merge, withMerge({ [k]: undefined })).level, 'ask', k);
-  assert.equal(decide(merge, withMerge({ mergeMode: 'sometimes' as 'do' })).level, 'ask');
+  assert.equal(decide(merge, { ...withMerge({}), charter: withRepos([['alex/site', { merge: 'sometimes' as 'do' }]]) }).level, 'ask');
 });
 
 test('a clean revert with passing CI merges at once', () => {
   assert.equal(decide(merge, withMerge({ ...passing, cleanRevert: true, firstMerge: true })).level, 'do');
   assert.equal(decide(merge, withMerge({ cleanRevert: true })).rule, 'Rule: a clean revert with passing CI merges at once');
-  assert.equal(decide(merge, withMerge({ cleanRevert: true, mergeMode: 'ask', askingAfterRevert: true, testsWeakened: true })).level, 'do'); // a revert removes the tests its PR added
+  assert.equal(decide(merge, { ...withMerge({ cleanRevert: true, askingAfterRevert: true, testsWeakened: true }), charter: withRepos([['alex/site', { merge: 'ask' }]]) }).level, 'do'); // a revert removes the tests its PR added
   assert.equal(decide(merge, withMerge({ cleanRevert: true, evidencePass: false, failing: ['ci'] })).level, 'never');
   assert.equal(decide(merge, withMerge({ cleanRevert: true, irreversible: ['migration'] })).level, 'ask'); // a revert cannot undo a migration that ran
   const almost = decide(merge, withMerge({ cleanRevert: 'yes' as unknown as boolean })); // only true is a clean revert, in the level and in the rule
@@ -189,8 +192,8 @@ test('the Charter tightens but cannot loosen', () => {
 });
 
 test('a repo with no Charter file merges only with Face ID', () => {
-  assert.equal(decide(merge, { ...withMerge(passing), repoMode: 'do', charter: withRepos([['larch-studio/larch-site', { merge: 'do' }]]) }).level, 'ask');
-  assert.equal(decide(merge, { ...withMerge(passing), repoMode: 'ask' }).level, 'ask'); // the cached mode can tighten too
+  assert.equal(decide(merge, { ...withMerge(passing), charter: withRepos([['larch-studio/larch-site', { merge: 'do' }]]) }).level, 'ask');
+  assert.equal(decide(merge, { ...withMerge(passing), charter: withRepos([['alex/sit', { merge: 'do' }]]) }).level, 'ask'); // a name that only looks alike is another repo
   assert.equal(PROOF.merge_approval, 'face_id'); // a merge that asks opens a merge approval
 });
 
@@ -270,7 +273,7 @@ test('policy is pure: it changes no input and reads no clock and no randomness',
   assert.equal(decide(deepFreeze(push('refs/heads/agent/task-7')), fx).level, 'do');
   const c = deepFreeze(classify([f('package.json')], baseFile, false, { now: () => 0 }));
   assert.deepEqual(irreversibleFor(c, deepFreeze({ ...rules, irreversibleSet: [...builtIn, 'dependency'] })), ['dependency']);
-  assert.equal(planView('change', deepFreeze({ charter: fx.charter, repo: 'alex/site', mergeMode: 'do', firstMerge: true, askingAfterRevert: false, budgets: [] })).firstNeedsYou, 'merge');
+  assert.equal(planView('change', deepFreeze({ charter: fx.charter, repo: 'alex/site', firstMerge: true, askingAfterRevert: false, budgets: [] })).firstNeedsYou, 'merge');
 });
 
 test('stricter: never over ask over do, and anything else is an error', () => {
@@ -282,13 +285,14 @@ test('stricter: never over ask over do, and anything else is an error', () => {
 // ---- the plan view
 
 const budgets = ['coder', 'verifier', 'verifier', 'designer'].map((n) => charter.agents.get(n)!.budget);
-const plain = { charter, repo: 'alex/site', mergeMode: 'do' as const, firstMerge: false, askingAfterRevert: false, budgets };
+const plain = { charter, repo: 'alex/site', firstMerge: false, askingAfterRevert: false, budgets };
 const needing = (v: ReturnType<typeof planView>) => v.steps.filter((s) => s.needsYou).map((s) => s.name);
 
 test('the plan view marks the first step that needs you, and the cost', () => {
   assert.equal(planView('change', plain).firstNeedsYou, null);
   assert.equal(planView('change', { ...plain, firstMerge: true }).firstNeedsYou, 'merge');
-  assert.equal(planView('change', { ...plain, mergeMode: 'ask' }).firstNeedsYou, 'merge');
+  assert.equal(planView('change', { ...plain, charter: withRepos([['ALEX/SITE', { merge: 'ask' }], ['alex/site', { merge: 'do' }]]) }).firstNeedsYou, 'merge');
+  assert.equal(planView('change', { ...plain, repo: 'Alex/Site' }).firstNeedsYou, null); // the Charter's name in another case is the same repo
   assert.equal(planView('change', { ...plain, askingAfterRevert: true }).firstNeedsYou, 'merge');
   assert.equal(planView('new_design', plain).firstNeedsYou, 'designer_directions');
   assert.equal(planView('revert', { ...plain, firstMerge: true }).firstNeedsYou, null); // a clean revert merges at once
