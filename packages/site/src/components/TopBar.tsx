@@ -83,7 +83,9 @@ export function TopBar() {
           </div>
           {/* Its own polite live region, always there (empty, it takes no room), so the line is announced when it comes. */}
           <p className="note" aria-live="polite">{state.pauseReason === 'ledger_broken'
-            ? `The record on this machine does not verify, so ${state.agentName} is paused. Repair the record, then restart the control plane.`
+            ? state.ledgerBroken === 'copy' // the record verifies: only the copy off the machine disagrees with it
+              ? `The copy off the machine disagrees with the record, so ${state.agentName} is paused. Check the ledger repo's copy against this machine's record, then restart the control plane.`
+              : `The record on this machine does not verify, so ${state.agentName} is paused. Repair the record, then restart the control plane.`
             : state.pauseReason === 'repo_lost'
               && `${state.agentName} lost a repo it works in, so it is paused. A notice on Today names it. Give the account access again, then tap Resume.`}</p>
           {problem && <p className="note" role="alert">{problem}</p>}

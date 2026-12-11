@@ -123,7 +123,7 @@ test('a lost repo pauses with repo_lost, ranked as a revoked token, and its rece
   await c.pause('token_revoked'); await c.pause('owner'); await c.pause('repo_lost', 'alex/web', 'conflict');
   assert.equal(entries(), n, 'a revoked token, a tap, or another lost repo after it is a repeat');
   assert.equal(c.state().pauseReason, 'repo_lost');
-  await c.pause('ledger_broken', 3);
+  await c.pause('ledger_broken', 3, 'chain');
   assert.equal(c.state().pauseReason, 'ledger_broken', 'a broken record outranks it');
 });
 
@@ -140,19 +140,19 @@ test('a repo lost, moved or caught in a name conflict each has its own fixed wor
 });
 
 test('a record that does not verify pauses with its own reason, and a receipt from a rule that names the entry', async () => {
-  await c.pause('ledger_broken', 4);
+  await c.pause('ledger_broken', 4, 'chain');
   assert.deepEqual(runner.calls, [['stopAll', 'pause']]);
   assert.deepEqual([last().kind, lastBody().decidedBy, lastBody().whoDecided], ['system', 'rule', 'A rule: the record on this machine does not verify from entry 4']);
   assert.equal(c.state().pauseReason, 'ledger_broken');
   const n = entries();
-  await c.pause('token_revoked'); await c.pause('owner'); await c.pause('ledger_broken', 4);
+  await c.pause('token_revoked'); await c.pause('owner'); await c.pause('ledger_broken', 4, 'chain');
   assert.equal(entries(), n, 'a later revocation, a tap, or the same again, is a repeat');
   assert.equal(c.state().pauseReason, 'ledger_broken', 'nothing hides a broken record');
 });
 
 test('a record found broken after a revoked token becomes the reason', async () => {
   await c.pause('token_revoked');
-  await c.pause('ledger_broken', 2);
+  await c.pause('ledger_broken', 2, 'chain');
   assert.equal(c.state().pauseReason, 'ledger_broken');
 });
 
@@ -176,7 +176,7 @@ test('a record that breaks while paused is found at Resume: it pauses for it, ra
 });
 
 test('a pause for a broken record keeps Resume refused, whatever the rows say', async () => {
-  await c.pause('ledger_broken', 3);
+  await c.pause('ledger_broken', 3, 'chain');
   assert.deepEqual(ledger.verify(), { ok: true });
   await assert.rejects(c.resume(), refused);
   assert.equal(c.state().paused, true);
@@ -361,7 +361,7 @@ test('state says the agent is locked down, and paused, so the site shows Today r
 
 test('state reads the name, sessions, sign-in, tunnel, heartbeat, plan week and notices', () => {
   assert.deepEqual(c.state(), {
-    agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 0, sessionCap: 5, claudeSignedIn: null, tunnelConnected: null,
+    agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, ledgerBroken: null, sessionsRunning: 0, sessionCap: 5, claudeSignedIn: null, tunnelConnected: null,
     heartbeatAt: null, planWeek: null, notices: [],
   });
   running = 2; pace = 0.34;
@@ -370,7 +370,7 @@ test('state reads the name, sessions, sign-in, tunnel, heartbeat, plan week and 
   setState(db, 'plan_usage', { used: 0.31, resetsAt: '2026-12-14T00:00:00.000Z' });
   notices.raise('claude_signed_out', 'login', 'Claude is signed out');
   assert.deepEqual(c.state(), {
-    agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 2, sessionCap: 5, claudeSignedIn: true, tunnelConnected: false,
+    agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, ledgerBroken: null, sessionsRunning: 2, sessionCap: 5, claudeSignedIn: true, tunnelConnected: false,
     heartbeatAt: '2026-12-10T13:55:00.000Z', planWeek: { used: 0.31, pace: 0.34, resetsAt: '2026-12-14T00:00:00.000Z' },
     notices: [{ id: 1, kind: 'claude_signed_out', text: 'Claude is signed out', at: '2026-12-10T14:00:00.000Z', link: null }],
   });

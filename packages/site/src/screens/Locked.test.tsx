@@ -36,6 +36,11 @@ it('locked with a broken record: the line does not promise that Resume works aft
   expect(await screen.findByText('No deadline. After release Otto stays paused: the record on this machine does not verify, so Resume works only once it is repaired and the control plane restarted.')).toBeTruthy();
   expect(screen.queryByText(/until you tap Resume/)).toBeNull();
 });
+it('locked with a copy off the machine that disagrees: the line names the copy, not the record', async () => {
+  renderWithApp(<Locked />, { api: withToday({ state: { ...fixtures.stateLocked, pauseReason: 'ledger_broken', ledgerBroken: 'copy' } }) });
+  expect(await screen.findByText('No deadline. After release Otto stays paused: the copy off the machine disagrees with the record, so Resume works only once the copy is checked and the control plane restarted.')).toBeTruthy();
+  expect(screen.queryByText(/does not verify|until you tap Resume/)).toBeNull();
+});
 it('Release opened the card but Today could not load it: no sheet that says the card closed, and a line that says so', async () => {
   let n = 0;
   const api = releasingApi({ today: () => (n++ === 0 ? Promise.resolve({ ...fixtures.today, state: fixtures.stateLocked }) : Promise.reject(new ApiError('down', 502))) });

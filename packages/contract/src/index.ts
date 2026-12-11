@@ -31,6 +31,9 @@ export interface AgentState {
   // what it knew; the notice names the repo. ledger_broken: the record on this machine does not verify, or its copy off the machine
   // disagrees with it, and Resume is refused until it is repaired and the control plane restarted.
   paused: boolean; lockedDown: boolean; pauseReason: 'owner' | 'token_revoked' | 'repo_lost' | 'ledger_broken' | null;
+  // What a check in this run of the control plane found broken: the record on this machine ('chain'), or its copy off the machine
+  // ('copy'), which disagrees with a record that verifies. null when no check in this run found either.
+  ledgerBroken: 'chain' | 'copy' | null;
   sessionsRunning: number;
   sessionCap: number; // the most sessions that may run at once: the Charter's, 5 by default
   claudeSignedIn: boolean | null; tunnelConnected: boolean | null; // null: not known yet

@@ -53,13 +53,14 @@ const pinned: Record<string, true> = {
   'TaskDetail.ci': true satisfies Same<TaskDetail['ci'], Signal | null>,
   'TaskDetail.watchUntil': true satisfies Same<TaskDetail['watchUntil'], Iso | null>,
   'AgentState.pauseReason': true satisfies Same<AgentState['pauseReason'], 'owner' | 'token_revoked' | 'repo_lost' | 'ledger_broken' | null>,
+  'AgentState.ledgerBroken': true satisfies Same<AgentState['ledgerBroken'], 'chain' | 'copy' | null>,
   ErrorCode: true satisfies Same<ErrorCode, 'bad_request' | 'session' | 'access' | 'origin' | 'proof' | 'not_found' | 'stale' | 'refused' | 'too_large' | 'locked_down' | 'server'>,
 };
 test('the fields the screens needed are in the contract, with their types', () => {
   assert.deepEqual(Object.keys(pinned), [
     'DecisionCard.repo', 'DecisionCard.pr', 'DecisionCard.passkeyChange', 'RunningRow.repo', 'ReceiptView.revertedBy', 'ReceiptView.reverted',
     'LedgerQuery.agent', 'AgentState.sessionCap', 'TaskDetail.text', 'TaskDetail.startedAt', 'TaskDetail.ci', 'TaskDetail.watchUntil',
-    'AgentState.pauseReason', 'ErrorCode',
+    'AgentState.pauseReason', 'AgentState.ledgerBroken', 'ErrorCode',
   ]);
 });
 test('statuses and paths the site acts on', () => {

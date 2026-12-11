@@ -50,7 +50,9 @@ export function Locked() {
           </div>
           {problem && <p className="note" role="alert">{problem}</p>}
           <p className="fine">{today?.state.pauseReason === 'ledger_broken'
-            ? `No deadline. After release ${name} stays paused: the record on this machine does not verify, so Resume works only once it is repaired and the control plane restarted.`
+            ? today.state.ledgerBroken === 'copy'
+              ? `No deadline. After release ${name} stays paused: the copy off the machine disagrees with the record, so Resume works only once the copy is checked and the control plane restarted.`
+              : `No deadline. After release ${name} stays paused: the record on this machine does not verify, so Resume works only once it is repaired and the control plane restarted.`
             : `No deadline. After release ${name} stays paused until you tap Resume.`}</p>
         </Slip>
       </section>

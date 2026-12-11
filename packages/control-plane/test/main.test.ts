@@ -142,7 +142,7 @@ const stepStates = () => peek((db) => db.prepare('SELECT step, state FROM steps 
 const whats = () => peek((db) => db.prepare('SELECT body FROM receipts ORDER BY seq').all().map((r) => (JSON.parse(String(r['body'])) as { what: string }).what));
 // The newest pause receipt: its kind, and who decided it, and how.
 const lastPause = () => peek((db) => db.prepare('SELECT kind, body FROM receipts ORDER BY seq DESC').all()
-  .map((r) => ({ kind: String(r['kind']), ...(JSON.parse(String(r['body'])) as { what: string; decidedBy: string; whoDecided: string }) }))
+  .map((r) => ({ kind: String(r['kind']), ...(JSON.parse(String(r['body'])) as { what: string; decidedBy: string; whoDecided: string; undo: string }) }))
   .find((r) => r.what.startsWith('Paused')));
 const openNotice = (kind: string) => peek((db) => db.prepare('SELECT 1 FROM notices WHERE kind = ? AND cleared_at IS NULL').get(kind)) !== undefined;
 // A receipt's words changed in place, past the trigger that refuses it: the local chain no longer verifies from that entry (the first,
@@ -153,6 +153,34 @@ const breakChain = (seq = 1, back = false) => peek((db) => {
   db.prepare('UPDATE receipts SET body = replace(body, ?, ?) WHERE seq = ?').run(from, to, seq);
 });
 const BROKEN_BY = 'A rule: the record on this machine does not verify from entry 1';
+const CHAIN_NOTICE = 'The record on this machine no longer verifies, from entry 1.';
+// What a pause for a copy off the machine that disagrees with entry n says. The record itself verifies, so none of it may say otherwise.
+const copyWords = (n: number) => ({
+  what: `Paused: the copy of the record off the machine disagrees with entry ${n}, so Otto starts no new work`,
+  whoDecided: `A rule: the copy off the machine disagrees with the record from entry ${n}`,
+  undo: 'Check the ledger repo\'s copy against this machine\'s record, then restart the control plane',
+  notice: `The copy of the record off the machine disagrees with entry ${n}. Look at the ledger repo's history to see which side changed.`,
+  refused: 'The copy off the machine disagrees with the record, so Otto cannot resume. Check the ledger repo\'s copy against this machine\'s record, then restart the control plane.',
+});
+const CHAIN_WORDS = /does not verify|no longer verifies|Repair the record/;
+// Every word written about the record: the receipts and the notices, open or closed.
+const allWords = () => peek((db) => [...db.prepare('SELECT body FROM receipts').all().map((r) => String(r['body'])),
+  ...db.prepare('SELECT text FROM notices').all().map((r) => String(r['text']))].join('\n'));
+// The copy's words where the site reads them: the state, the open ledger_broken notice and the Resume refusal.
+async function saysCopy(n: number): Promise<void> {
+  const t = await today();
+  assert.deepEqual(t.state.notices.filter((x) => x.kind === 'ledger_broken').map((x) => x.text), [copyWords(n).notice]);
+  const resume = await api('POST', '/api/resume');
+  assert.deepEqual([resume.status, resume.json.error, resume.json.message], [409, 'refused', copyWords(n).refused]);
+  assert.equal(t.state.ledgerBroken, 'copy');
+}
+// ...and in the record: the pause's own receipt, and no word anywhere that the record does not verify.
+function recordsCopy(n: number): void {
+  const pause = lastPause()!;
+  const w = copyWords(n);
+  assert.deepEqual([pause.kind, pause.decidedBy, pause.what, pause.whoDecided, pause.undo], ['system', 'rule', w.what, w.whoDecided, w.undo]);
+  assert.doesNotMatch(allWords(), CHAIN_WORDS);
+}
 const within = <T>(p: Promise<T>, ms: number, what: string): Promise<T> => {
   let timer: ReturnType<typeof setTimeout>;
   return Promise.race([p, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), ms); })])
@@ -206,8 +234,8 @@ async function faceId(id: number): Promise<Res> {
   assert.equal(options.status, 200);
   return api('POST', `/api/decisions/${id}/approve`, { response: auth.sign(options.json) });
 }
-const today = async () => (await api('GET', '/api/today')).json as { state: { paused: boolean; lockedDown: boolean; pauseReason: string | null; notices: { id: number; kind: string; text: string }[] };
-  waiting: { id: number; kind: string; proof: string }[] };
+const today = async () => (await api('GET', '/api/today')).json as { state: { paused: boolean; lockedDown: boolean; pauseReason: string | null; ledgerBroken: string | null;
+  notices: { id: number; kind: string; text: string }[] }; waiting: { id: number; kind: string; proof: string }[] };
 const noticeKinds = async () => (await today()).state.notices.map((n) => n.kind);
 // The event stream, as the site opens it. Its text so far, for the names of the events it carried.
 function openStream(): Promise<{ text(): string; ended(): boolean; close(): void }> {
@@ -437,7 +465,8 @@ test('a broken local chain pauses, raises one notice, and starts nothing that wr
   await signIn();
   const t = await today();
   assert.equal(t.state.paused, true);
-  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'ledger_broken').map((n) => n.text), ['The record on this machine no longer verifies, from entry 1.']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'ledger_broken').map((n) => n.text), [CHAIN_NOTICE]);
+  assert.equal(t.state.ledgerBroken, 'chain');
   assert.deepEqual(fake.calls, [], 'no poll, no settling, no write');
   assert.equal(await remoteFile('main', 'ledger.jsonl'), null, 'the copy off the machine is left as it was');
   assert.match((await remoteFile('heartbeat', 'heartbeat.json')) ?? '', /"paused": true/, 'the heartbeat still goes out, and says paused');
@@ -544,6 +573,8 @@ test('the daily check that finds the record broken while running pauses the same
   const t = await today();
   assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'ledger_broken']);
   assert.equal(lastPause()?.whoDecided, BROKEN_BY);
+  // The copy disagrees with entry 1 too, but the record is what broke: the chain's words, everywhere.
+  assert.deepEqual([t.state.ledgerBroken, t.state.notices.filter((n) => n.kind === 'ledger_broken').map((n) => n.text)], ['chain', [CHAIN_NOTICE]]);
   assert.equal((await api('POST', '/api/resume')).status, 409);
   await flushCopy(); await poll();
   assert.deepEqual(await remoteSeqs(), copied, 'nothing more goes to the copy off the machine');
@@ -577,24 +608,43 @@ test('a copy whose entry differs from the record pauses with ledger_broken at th
   const t = await today();
   assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'ledger_broken']);
   assert.ok(t.state.notices.some((n) => n.kind === 'ledger_copy_differs' && /disagree at entry 1/.test(n.text)));
-  assert.equal((await api('POST', '/api/resume')).status, 409);
+  assert.deepEqual(ledgerVerify(), { ok: true }, 'the record itself verifies');
+  recordsCopy(1);
+  await saysCopy(1); // Resume is refused, in the copy's words
 });
 
-for (const [what, edit] of [
-  ['an entry that differs', changedEntry],
-  ['an entry the record lacks', (lines: string[]) => [...lines, lines.at(-1)!.replace(/"seq":(\d+)/, (_, n: string) => `"seq":${Number(n) + 1000}`)]],
+for (const [what, edit, at] of [
+  ['an entry that differs', changedEntry, () => 1],
+  ['an entry the record lacks', (lines: string[]) => [...lines, lines.at(-1)!.replace(/"seq":(\d+)/, (_, n: string) => `"seq":${Number(n) + 1000}`)],
+    (copied: number) => copied + 1],
 ] as const) {
   test(`a copy that holds ${what} pauses with ledger_broken at start, and Resume is refused`, async () => {
     await launch();
     await signIn(); // entries for the copy to hold
     await flushCopy();
     await cp!.stop(); cp = null;
+    const n = at((await remoteSeqs()).length);
     await changeCopy({ edit });
     await launch();
     assert.deepEqual(peek((db) => [getState(db, 'paused'), getState(db, 'pause_reason')]), [true, 'ledger_broken']);
-    assert.equal((await api('POST', '/api/resume')).status, 409, 'the session from before the restart still holds');
+    recordsCopy(n);
+    await saysCopy(n); // Resume is refused: the session from before the restart still holds
   });
 }
+
+test('a restart that finds the record repaired but the copy changed gives the copy\'s words, not the notice from before', async () => {
+  await launch();
+  await signIn();
+  await flushCopy();
+  await cp!.stop(); cp = null;
+  breakChain();
+  await launch(); // the record's own notice opens, and stays open past the restart
+  await cp!.stop(); cp = null;
+  breakChain(1, true);
+  await changeCopy({ edit: changedEntry });
+  await launch();
+  await saysCopy(1);
+});
 
 test('a merge in the copy\'s history only raises the notice: it does not pause', async () => {
   await launch();

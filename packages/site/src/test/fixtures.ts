@@ -15,7 +15,7 @@ const sha = (short: string) => `${short}${'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c
 
 // ---- state ----
 const state: AgentState = {
-  agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 2, sessionCap: 5,
+  agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, ledgerBroken: null, sessionsRunning: 2, sessionCap: 5,
   claudeSignedIn: true, tunnelConnected: true, heartbeatAt: at('09:10'),
   planWeek: { used: 0.31, pace: 0.34, resetsAt: at('00:00', '2026-12-14') },
   notices: [
