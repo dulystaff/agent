@@ -364,11 +364,14 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     loop(POLL_MS, 'copy-retry', unlessBroken(retryCopy));
     loop(POLL_MS, 'settle', unlessBroken(settle));
     void run('terms', () => terms.run()); // once at start (the guard decides), then daily; not waited for: the pages may be slow
+    // With an identity, settling loads the Charter, then starts the work. With none, only the Charter loads.
+    const startWork = () => (identity ? run('settle', settle) : run('charter', loadCharter));
+    // Broken, nothing settles or works, but the steps left running are marked interrupted, so none shows as working.
+    const recoverOnly = () => run('recover', () => queue.recover());
     await Promise.all([
       run('heartbeat', () => heartbeat.beat()),
       run('copy-start', async () => { if (chain.ok) await run('copy-push', pushCopy); await checkCopy(chain); }),
-      // Broken, nothing settles or works, but the steps left running are marked interrupted, so none shows as working.
-      !chain.ok ? run('recover', () => queue.recover()) : identity ? run('settle', settle) : run('charter', loadCharter),
+      chain.ok ? startWork() : recoverOnly(),
     ]);
     if (!identity) loop(CHARTER_REFRESH_MS, 'charter', unlessBroken(() => charter.refresh())); // with an identity, settling starts it
     return { server, stop };
