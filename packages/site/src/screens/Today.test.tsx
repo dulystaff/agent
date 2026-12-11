@@ -1,4 +1,4 @@
-import type { ReceiptView, StartTaskRequest, Today as TodayData } from '@dulystaff/contract';
+import { OWN_SESSION_GONE_MS, type ReceiptView, type StartTaskRequest, type Today as TodayData } from '@dulystaff/contract';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ApiError, type SiteEvent } from '../api';
@@ -282,6 +282,21 @@ it('a session that waits for you stays waiting as the clock runs: only working t
   await act(async () => { await vi.advanceTimersByTimeAsync(30 * 60_000); });
   expect(row.querySelector('.r-who')!.textContent).toBe('Waiting for you');
   expect(row.textContent).toContain('last active 31 min ago');
+});
+it('a session silent for 12 hours leaves the list at the minute tick, with no reload, and the timer ends with the last one', async () => {
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  vi.setSystemTime(new Date('2026-12-10T09:12:00Z'));
+  const { api } = renderWithApp(<Today />); // the session was last active at 09:11
+  const row = await ownRow(own.repo!);
+  await act(async () => { await vi.advanceTimersByTimeAsync(OWN_SESSION_GONE_MS - 60_000); }); // 21:11: 12 hours to the minute, which the server still lists
+  expect(row.isConnected).toBe(true);
+  expect(screen.getByRole('heading', { name: /Running 3 sessions/ })).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); }); // 21:12: past it, as the server's next read would say
+  expect(document.querySelector('.rrow.own')).toBeNull();
+  expect(screen.getByRole('heading', { name: /Running 2 sessions/ })).toBeTruthy();
+  expect(api.calls.filter((c) => c.name === 'today')).toHaveLength(1); // no reload
+  expect(vi.getTimerCount()).toBe(0); // none of your sessions shows, so the timer is gone
 });
 it('no timer runs when none of your sessions does', async () => {
   vi.useRealTimers();
