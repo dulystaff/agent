@@ -144,7 +144,8 @@ export function createReported(deps: { db: Db; ledger: Ledger; bus: Bus; clock: 
   const known = db.prepare('SELECT 1 FROM own_sessions WHERE id = ?');
   const kept = db.prepare('SELECT count(*) n FROM own_sessions');
   const prune = db.prepare('DELETE FROM own_sessions WHERE last_at < ?');
-  const listed = db.prepare("SELECT * FROM own_sessions WHERE state <> 'ended' AND last_at >= ? ORDER BY last_at DESC, id"); // the prune's own cut: its `<` keeps the row at exactly 12 hours
+  // The prune's own cut: its `<` keeps the row at exactly 12 hours. The limit is the table's cap, so a read can never be larger than a write allows.
+  const shown = db.prepare(`SELECT * FROM own_sessions WHERE state <> 'ended' AND last_at >= ? ORDER BY last_at DESC, id LIMIT ${OWN_SESSIONS_MAX}`);
   // Only a newer `at` changes a row, so a lost or repeated snapshot does no harm. The first device and the earliest start stay: a later
   // snapshot changes the state, the last activity, the repo, the folder and the subagents.
   const upsert = db.prepare(`INSERT INTO own_sessions (id, device, folder, repo, started_at, last_at, state, subagents) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -155,7 +156,7 @@ export function createReported(deps: { db: Db; ledger: Ledger; bus: Bus; clock: 
   return {
     ownSessions() {
       const now = clock.now();
-      return listed.all(new Date(now - OWN_SESSION_GONE_MS).toISOString()).map((r) => ({ id: String(r['id']), device: String(r['device']), folder: String(r['folder']),
+      return shown.all(new Date(now - OWN_SESSION_GONE_MS).toISOString()).map((r) => ({ id: String(r['id']), device: String(r['device']), folder: String(r['folder']),
         repo: r['repo'] === null ? null : String(r['repo']), startedAt: String(r['started_at']), lastAt: String(r['last_at']),
         state: r['state'] === 'working' && now - Date.parse(String(r['last_at'])) >= OWN_SESSION_QUIET_MS ? 'quiet' : String(r['state']) as 'working' | 'idle',
         subagents: JSON.parse(String(r['subagents'])) as OwnSubagent[] }));

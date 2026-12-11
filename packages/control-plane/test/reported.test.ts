@@ -325,6 +325,22 @@ test('an ended session leaves Today', () => {
   assert.equal(count('own_sessions'), 2, 'the row stays until it is pruned');
 });
 
+test('sessions with the same last activity come back in ID order, whichever came first', () => {
+  const t0 = clock.now();
+  const [early, late, newest] = ['b-session', 'a-session', 'z-session'];
+  reported.take(batch(snapshot({ session: early, at: iso(t0 - MINUTE) }), snapshot({ session: late, at: iso(t0 - MINUTE) }), snapshot({ session: newest, at: iso(t0) })));
+  assert.deepEqual(reported.ownSessions().map((s) => s.id), [newest, late, early]);
+});
+
+test('Today lists at most as many sessions as the table keeps, and drops the one with the oldest activity', () => {
+  const insert = db.prepare("INSERT INTO own_sessions (id, device, folder, repo, started_at, last_at, state, subagents) VALUES (?, ?, 'larch-site', NULL, ?, ?, 'working', '[]')");
+  const t0 = clock.now();
+  for (let i = 0; i <= OWN_SESSIONS_MAX; i++) insert.run(`s${String(i).padStart(4, '0')}`, DEVICE, iso(t0 - HOUR), iso(t0 - i * 1_000));
+  const listed = reported.ownSessions().map((s) => s.id);
+  assert.equal(listed.length, OWN_SESSIONS_MAX);
+  assert.equal(listed.at(-1), `s${String(OWN_SESSIONS_MAX - 1).padStart(4, '0')}`);
+});
+
 // ---- checks
 
 test('an item that fails its checks is dropped and logged without its content; the rest are written', () => {

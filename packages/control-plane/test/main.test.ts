@@ -342,6 +342,7 @@ const serviceToken = () => signer.sign({ type: 'app', iss: `https://${signer.tea
 test('a batch through the socket shows on Today and in the ledger, and is copied off the machine', STREAMED, async () => {
   writeFileSync(cfgFile, JSON.stringify({ ...cfg, reported: { aud: REPORTED_AUD, clientId: CLIENT_ID } }));
   await launch();
+  await flushCopy(); // the push, then the alerts the start raised: they are written and sent before the batch comes
   await signIn();
   const stream = await openStream();
   const at = new Date(clock.now()).toISOString();
@@ -365,7 +366,7 @@ test('a batch through the socket shows on Today and in the ledger, and is copied
   const receipt = peek((db) => Number(db.prepare("SELECT seq FROM receipts WHERE kind = 'reported'").get()!['seq']));
   const copied = await remoteSeqs();
   assert.ok(copied.includes(receipt), 'the reported receipt is in the copy off the machine');
-  assert.deepEqual(copied, allSeqs().slice(0, copied.length), 'the copy is the start of the record: an alert written after the push is not in it yet');
+  assert.deepEqual(copied, allSeqs(), 'every receipt is in the copy off the machine');
   assert.deepEqual(ledgerVerify(), { ok: true });
   await cp!.stop();
 });

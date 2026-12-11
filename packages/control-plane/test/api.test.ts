@@ -883,6 +883,7 @@ test('locked down, Today still lists your sessions', async () => {
   assert.equal((await reportedCall(reportedBatch(during))).status, 200, 'a report still comes in');
   const today = await call('GET', '/api/today', { session: await signIn() });
   assert.equal(today.status, 200);
+  assert.equal(today.json.headline, 'Nothing needs you. No agents are working.', 'your sessions are not Otto\'s: the headline does not count them');
   assert.deepEqual(today.json.ownSessions, [
     { id: during.session, device: "Alex's Mac", folder: 'larch-site', repo: 'alex/larch-site', startedAt: during.startedAt, lastAt: during.at, state: 'working', subagents: during.subagents },
     { id: before.session, device: "Alex's Mac", folder: 'larch-site', repo: 'alex/larch-site', startedAt: before.startedAt, lastAt: before.at, state: 'working', subagents: before.subagents },
