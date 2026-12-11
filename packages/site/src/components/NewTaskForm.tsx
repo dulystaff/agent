@@ -66,19 +66,25 @@ export function NewTaskForm() {
     setBusy(false);
   }
 
-  // Enter sends, as in a chat; Shift+Enter adds a line. An input method's Enter picks a word and never sends: Safari reports
-  // that Enter with isComposing false, so its keyCode 229 counts too. It submits the form, so Start's rules hold for it.
+  // On a computer Enter sends, as in a chat, and Shift+Enter adds a line. A phone's keyboard has no Shift+Enter, so on a touch
+  // screen Return adds a line and Start sends. Cmd+Enter and Ctrl+Enter send everywhere. No matchMedia counts as a fine pointer.
+  const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+  // An input method's Enter picks a word and never sends: Safari reports that Enter with isComposing false, so its keyCode 229
+  // counts too. Enter submits the form, so Start's rules hold for it.
   function enter(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229 || (e.shiftKey && !e.metaKey && !e.ctrlKey)) return;
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (!e.metaKey && !e.ctrlKey && (e.shiftKey || touch)) return;
     e.preventDefault();
-    e.currentTarget.form!.requestSubmit();
+    const form = e.currentTarget.form!;
+    if (typeof form.requestSubmit === 'function') form.requestSubmit();
+    else form.querySelector<HTMLButtonElement>('button[type=submit]')!.click(); // Safari before 16 has no requestSubmit
   }
 
   return (
     <form className="console" onSubmit={(e) => void submit(e)}>
       <label className="c-ask">
         {ask}
-        <textarea name="text" rows={4} required value={text} onChange={(e) => setText(e.target.value)} onKeyDown={enter} aria-describedby={isPublic ? noteId : undefined} />
+        <textarea name="text" rows={4} required value={text} onChange={(e) => setText(e.target.value)} onKeyDown={enter} enterKeyHint={touch ? 'enter' : undefined} aria-describedby={isPublic ? noteId : undefined} />
       </label>
       {isPublic && <p className="fine" id={noteId}>{`${chosen} is public. What you write here becomes a public issue.`}</p>}
       <label className="c-repo">

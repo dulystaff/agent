@@ -326,6 +326,23 @@ test('nothing scrolls sideways on a phone: Setup, sign-in, every route, every sh
   await check('the Release sheet');
 });
 
+test('a long repo name stays inside the console on a 320 px phone', async ({ page }, info) => {
+  phoneOnly(info.project.name);
+  const long = 'a-long-organisation-name/an-even-longer-repository-name-for-the-shop';
+  await page.route('**/api/repos', (r) => r.fulfill({ json: [{ ...fixtures.repos[0]!, fullName: long }, ...fixtures.repos] }));
+  await page.setViewportSize({ width: 320, height: 640 });
+  await ready(page);
+  const form = page.locator('form.console');
+  await expect(form.getByLabel('Repo')).toHaveValue(long);
+  expect(await sideways(page)).toEqual([]);
+  const [f, s] = [(await form.boundingBox())!, (await form.getByLabel('Repo').boundingBox())!];
+  expect(s.x + s.width).toBeLessThanOrEqual(f.x + f.width);
+  expect(f.x + f.width).toBeLessThanOrEqual(320);
+  // Cut with an ellipsis, and free to shrink: WebKit sizes a menu by its longest option.
+  const style = await form.getByLabel('Repo').evaluate((e) => [getComputedStyle(e).textOverflow, getComputedStyle(e).minWidth, getComputedStyle(e.parentElement!).minWidth]);
+  expect(style).toEqual(['ellipsis', '0px', '0px']);
+});
+
 // ---- the phone top bar ----
 
 // The bar's height; each tap target's size; who is hit at a link's centre; who is hit over each kill button, every 2 px inside its

@@ -318,6 +318,50 @@ it.each([
   expect(createCalls(api)).toHaveLength(0);
   expect(location.pathname).toBe('/');
 });
+// A phone's keyboard has no Shift+Enter, so on a touch screen Return adds a line and Start sends. jsdom has no matchMedia, which counts as a fine pointer.
+const pointer = (coarse: boolean) => vi.stubGlobal('matchMedia', (q: string) => ({ matches: coarse && q === '(pointer: coarse)', media: q }));
+it('on a touch screen, Return adds a line and sends nothing, and its key says so; Cmd+Enter still sends', async () => {
+  pointer(true);
+  try {
+    const { api } = renderWithApp(<Today />);
+    const box = await textBox();
+    expect(box.getAttribute('enterkeyhint')).toBe('enter'); // the key reads as a new line, not Send
+    fireEvent.change(box, { target: { value: 'Fix it' } });
+    expect(fireEvent.keyDown(box, { key: 'Enter' })).toBe(true); // a new line, as the key always does
+    await act(async () => {});
+    expect(createCalls(api)).toHaveLength(0);
+    expect(fireEvent.keyDown(box, { key: 'Enter', metaKey: true })).toBe(false);
+    await waitFor(() => expect(createCalls(api)).toHaveLength(1));
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+it('with a fine pointer, Enter sends, and the key has no hint', async () => {
+  pointer(false);
+  try {
+    const { api } = renderWithApp(<Today />);
+    const box = await textBox();
+    expect(box.hasAttribute('enterkeyhint')).toBe(false);
+    fireEvent.change(box, { target: { value: 'Fix it' } });
+    expect(fireEvent.keyDown(box, { key: 'Enter' })).toBe(false);
+    await waitFor(() => expect(createCalls(api)).toHaveLength(1));
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+it('Enter sends through Start where forms have no requestSubmit (Safari before 16)', async () => {
+  const had = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'requestSubmit')!;
+  Object.defineProperty(HTMLFormElement.prototype, 'requestSubmit', { value: undefined, configurable: true });
+  try {
+    const { api } = renderWithApp(<Today />);
+    const box = await textBox();
+    fireEvent.change(box, { target: { value: 'Fix it' } });
+    expect(fireEvent.keyDown(box, { key: 'Enter' })).toBe(false);
+    await waitFor(() => expect(createCalls(api)[0]).toMatchObject({ text: 'Fix it', mode: 'start' }));
+  } finally {
+    Object.defineProperty(HTMLFormElement.prototype, 'requestSubmit', had);
+  }
+});
 it('Enter keeps the rules of Start: blank sends nothing, a second Enter while it sends sends nothing more, a retry reuses the request ID', async () => {
   let n = 0;
   let finish!: () => void;

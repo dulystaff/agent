@@ -36,7 +36,8 @@ test('start a task from Today and land on its page', async ({ page, request }) =
   expect(started.body).toMatchObject({ repo: fixtures.repos[0]!.fullName, text: 'Fix the crash on empty config', mode: 'start', requestId: expect.any(String) });
 });
 
-test('in the prompt, Shift+Enter adds a line and Enter starts the task', async ({ page, request }) => {
+test('in the prompt on a computer, Shift+Enter adds a line and Enter starts the task', async ({ page, request }, info) => {
+  test.skip(info.project.name !== 'desktop-dark', 'a fine pointer');
   await ready(page);
   const box = page.getByLabel('What should Otto do?');
   await box.click();
@@ -49,6 +50,23 @@ test('in the prompt, Shift+Enter adds a line and Enter starts the task', async (
   await expect(page).toHaveURL(/\/tasks\/\d+$/);
   const started = (await log(request)).find((c) => c.path === '/api/tasks')!;
   expect(started.body).toMatchObject({ repo: fixtures.repos[0]!.fullName, text: 'Fix the crash\non empty config', mode: 'start' });
+});
+
+test('in the prompt on a phone, Return adds a line and Start sends', async ({ page, request }, info) => {
+  test.skip(info.project.name !== 'phone-light', 'a touch screen');
+  await ready(page);
+  const box = page.getByLabel('What should Otto do?');
+  await expect(box).toHaveAttribute('enterkeyhint', 'enter'); // the key reads as a new line
+  await box.click();
+  await page.keyboard.type('Fix the crash');
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('on empty config');
+  await expect(box).toHaveValue('Fix the crash\non empty config');
+  expect((await log(request)).some((c) => c.path === '/api/tasks')).toBe(false); // a stray Return sends nothing
+  await page.locator('form.console').getByRole('button', { name: 'Start' }).tap();
+  await expect(page).toHaveURL(/\/tasks\/\d+$/);
+  const started = (await log(request)).find((c) => c.path === '/api/tasks')!;
+  expect(started.body).toMatchObject({ text: 'Fix the crash\non empty config', mode: 'start' });
 });
 
 test('/new, the old New task page, opens Today with its console, and the top bar has Today and Ledger', async ({ page }) => {
