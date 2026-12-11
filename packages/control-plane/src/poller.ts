@@ -245,7 +245,7 @@ export function createPoller(deps: PollerDeps): Poller {
       local(`The new head of a PR in ${repo} could not be recorded`, () => tx(db, () => {
         if (!live.get(repo, row.gh_id)) throw new Skip();
         deps.queue.headMoved(t.id, head);
-        if (headOf.get(t.id)?.['head'] !== head) return; // the queue did not take it (not a SHA, or a revert's PR after its first head): nothing changed
+        if (headOf.get(t.id)?.['head'] !== head) return; // the queue did not take it (not a SHA, or a revert's PR): nothing changed
         for (const c of liveCards.all(t.id)) {
           if (c['head'] === null) deps.decisions.refresh(Number(c['id']), {});
           else deps.decisions.close(Number(c['id']));

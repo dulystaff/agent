@@ -7,6 +7,7 @@ import type { Sha } from '@dulystaff/contract';
 import { createBus } from '../src/bus.ts';
 import { parseCharter, type Charter } from '../src/charter.ts';
 import { loadConfig } from '../src/config.ts';
+import { DESIGNER_PENDING_NOTICE_MS, SETTLE_SINCE_SLACK_MS, UPDATE_BRANCH_WAIT_MS } from '../src/constants.ts';
 import { createControl, type Control } from '../src/control.ts';
 import type { Db } from '../src/db.ts';
 import { createDecisions, type Decisions } from '../src/decisions.ts';
@@ -17,7 +18,7 @@ import { createLedger, type Ledger } from '../src/ledger.ts';
 import { createLog } from '../src/log.ts';
 import { createNotices, type Notices } from '../src/notices.ts';
 import { createQueue, type Queue } from '../src/queue.ts';
-import { fakeClock, type FakeClock } from './helpers/clock.ts';
+import { fakeClock, runActive, type FakeClock } from './helpers/clock.ts';
 import { configFixture } from './helpers/config.ts';
 import { approveFaceId, insertTask, tempDb } from './helpers/db.ts';
 import { ACTIONS_APP_ID, startFakeGitHub, type FakeFile, type FakeGitHub } from './helpers/fake-github.ts';
@@ -82,7 +83,8 @@ beforeEach(async () => {
   const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => ({ maxPlanShare: 0.05, maxMinutes: 20 }) };
   q = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, ownerName: 'Alex',
     baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); } });
-  gate = createGate({ db, gh, effects, decisions, queue: q, notices, control, charter: () => charter, clock, appId: fake.appId, ledgerRepo: config.ledgerRepo.fullName });
+  gate = createGate({ db, gh, effects, decisions, queue: q, notices, control, charter: () => charter, clock, appId: fake.appId, ledgerRepo: config.ledgerRepo.fullName,
+    account: config.github.account });
   addRepoRow(R);
 });
 afterEach(async () => { await fake.close(); });
@@ -121,6 +123,25 @@ function packPassesOnNewHead(pr: number, task: number): Sha {
   passes(task, head);
   db.prepare("UPDATE tasks SET state = 'merging' WHERE id = ?").run(task);
   return head;
+}
+// `fn` runs while the gate reads the repo file, in the middle of a tick's awaits.
+const whileReading = (fn: () => void) => fake.route('GET', '/repos/:o/:r/contents/*path', (req) => {
+  fn(); return { status: 200, body: { type: 'file', path: req.params['path'], encoding: 'base64', content: Buffer.from(REPO_FILE).toString('base64') } };
+});
+// A revert task as the watch makes it: its PR, and the head GitHub made the revert with, from the revert's receipt.
+function revertTask(pr: number, prHead: Sha, recorded: Sha | undefined, ci = 'success'): number {
+  fake.addPull(R, { number: pr, head: prHead, branch: `revert-pull-request-${pr}` });
+  fake.checkRun(R, prHead, 'test', ci); diffs.set(prHead, { files: [file('src/footer.ts')], base: mainSha() });
+  return q.create({ repo: R, source: 'watch', mode: 'start', text: 'Revert PR #9: main failed', type: 'revert', pr, revertsMerge: 1, ...(recorded ? { head: recorded } : {}) })!.id;
+}
+// GitHub merges PR n as asked, then the answer is lost (a 500). `then` runs before the answer goes out.
+function mergeThenLose(then: (p: { mergedBy?: number }) => void = () => {}) {
+  fake.route('PUT', '/repos/:o/:r/pulls/:n/merge', (req) => {
+    const r = fake.state.repos[R]!; const p = r.pulls[Number(req.params['n'])]!;
+    p.merged = true; p.state = 'closed'; p.mergeCommit = sha(`merge of ${p.number}`);
+    then(p);
+    return { status: 500, body: { message: 'Server Error' } };
+  });
 }
 async function askedFor(files: FakeFile[], o: Ready = {}) {
   readyToMerge(9, { files, ...o }); await gate.tick(R);
@@ -197,6 +218,9 @@ test('a repo with no required check fails CI, and the task stops with a notice',
   const t = readyToMerge(9); await gate.tick(R);
   assert.equal(mergeCalls(), 0); assert.equal(taskRow(t)['state'], 'failed');
   assert.deepEqual(noticeKinds(), ['no_required_checks']);
+  fake.state.repos[R]!.protection.checks = [{ context: 'test', app_id: null }]; // a check is required now
+  readyToMerge(10); await gate.tick(R);
+  assert.deepEqual(noticeKinds(), []); assert.equal(mergeCalls(), 1);
 });
 
 // ---- the evidence pack
@@ -210,6 +234,27 @@ test('evidence by kind', async () => {
   assert.deepEqual([ui.kind, names(ui), ui.ui, ui.pass], ['behaviour', ['code_checks', 'ci', 'verifier_1', 'verifier_2', 'designer_review'], true, true]);
   const plain = await gate.evidence(readyToMerge(11));
   assert.deepEqual(names(plain), ['code_checks', 'ci', 'verifier_1', 'verifier_2']);
+});
+
+test('a designer review still pending after DESIGNER_PENDING_NOTICE_MS of active time raises a notice', async () => {
+  const t = readyToMerge(9, { files: [file('web/footer.css')] }); // the designer was never queued for this head
+  await gate.tick(R); assert.deepEqual(noticeKinds(), []);
+  runActive(clock, control, DESIGNER_PENDING_NOTICE_MS); await gate.tick(R);
+  assert.deepEqual(noticeKinds(), ['designer_pending']);
+  step(t, 'designer_review', H1); await gate.tick(R);
+  assert.deepEqual([noticeKinds(), mergeCalls()], [[], 1]);
+});
+
+test('a required check that names the check-run App raises one notice, since it can never pass', async () => {
+  fake.state.repos[R]!.protection.checks.push({ context: 'dulystaff/verifier_1', app_id: fake.appId });
+  readyToMerge(9); await gate.tick(R); await gate.tick(R);
+  assert.deepEqual(noticeKinds(), ['required_check_unpassable']); assert.equal(mergeCalls(), 0);
+});
+
+test('the task gets its kind from the diff', async () => {
+  const t = readyToMerge(9, { files: [file('docs/guide.md')] });
+  await gate.tick(R);
+  assert.equal(q.summary(t).kind, 'docs');
 });
 
 test('a UI path in the diff needs the designer, even when the code checks did not flag it', async () => {
@@ -230,9 +275,7 @@ test('evidence for an older head never counts', async () => {
 
 test('a revert task needs only CI, and a clean revert merges at once, even after a revert', async () => {
   db.prepare('UPDATE repos SET asking_after_revert = 1 WHERE full_name = ?').run(R);
-  fake.addPull(R, { number: 11, head: H2, branch: 'revert-pull-request-9' });
-  const t = q.create({ repo: R, source: 'watch', mode: 'start', text: 'Revert PR #9: main failed', type: 'revert', pr: 11, revertsMerge: 1 })!.id;
-  fake.checkRun(R, H2, 'test', 'success'); diffs.set(H2, { files: [file('src/footer.ts')], base: mainSha() });
+  const t = revertTask(11, H2, H2);
   assert.deepEqual(names(await gate.evidence(t)), ['ci']);
   await gate.tick(R);
   assert.equal(mergeCalls(), 1); assert.equal((mergeCall().body as { sha: string }).sha, H2);
@@ -240,13 +283,30 @@ test('a revert task needs only CI, and a clean revert merges at once, even after
 });
 
 test('a revert whose PR got other commits is not merged', async () => {
-  fake.addPull(R, { number: 11, head: H2, branch: 'revert-pull-request-9' });
-  const t = q.create({ repo: R, source: 'watch', mode: 'start', text: 'Revert PR #9: main failed', type: 'revert', pr: 11, revertsMerge: 1 })!.id;
-  db.prepare('UPDATE tasks SET head = ? WHERE id = ?').run(H0, t); // the head GitHub made; someone pushed H2 since
-  fake.checkRun(R, H2, 'test', 'success'); diffs.set(H2, { files: [file('src/footer.ts')], base: mainSha() });
+  const t = revertTask(11, H2, H0); // GitHub made the revert at H0; someone pushed H2 since
   await gate.tick(R);
   assert.equal(mergeCalls(), 0); assert.equal(taskRow(t)['state'], 'failed'); assert.match(String(taskRow(t)['stop_reason']), /not a clean revert/);
   assert.equal(ledger.rowsAfter(0).filter((r) => r.kind === 'effect').length, 0, 'the gate stopped before it asked effects');
+});
+
+test('a push to the revert branch before the first poll is not merged, and a notice says so', async () => {
+  const t = revertTask(11, sha('pushed before the first poll'), H2); // the revert's receipt says GitHub made H2
+  await gate.tick(R);
+  assert.equal(mergeCalls(), 0); assert.equal(taskRow(t)['state'], 'failed'); assert.deepEqual(noticeKinds(), ['revert_failed']);
+  assert.ok(repoRow()['merges_stopped'], 'main may still be broken: merges stop');
+});
+
+test('a revert with no head recorded from GitHub is not merged', async () => {
+  const t = revertTask(11, H2, undefined);
+  await gate.tick(R);
+  assert.equal(mergeCalls(), 0); assert.equal(taskRow(t)['state'], 'failed'); assert.deepEqual(noticeKinds(), ['revert_failed']);
+});
+
+test('a revert whose CI fails is not sent to a coder: it fails, merges stop, and a notice says so', async () => {
+  const t = revertTask(11, H2, H2, 'failure');
+  await gate.tick(R); // no coder step exists for a revert: this threw on every tick
+  assert.deepEqual([mergeCalls(), taskRow(t)['state'], coderSteps(t).length], [0, 'failed', 0]);
+  assert.ok(repoRow()['merges_stopped']); assert.deepEqual(noticeKinds(), ['revert_failed']);
 });
 
 test('a PR whose base is no longer main is not merged', async () => {
@@ -292,6 +352,73 @@ test('a PR merged or closed outside the gate fails its task', async () => {
   const t = readyToMerge(9); fake.state.repos[R]!.pulls[9]!.state = 'closed';
   await gate.tick(R);
   assert.equal(mergeCalls(), 0); assert.equal(taskRow(t)['state'], 'failed'); assert.equal(mergesRows().length, 0);
+});
+
+test('a merge still settling is this tick\'s merge: the next PR waits', async () => {
+  readyToMerge(9); readyToMerge(10);
+  fake.failNext('PUT', '/repos/alex/site/pulls/9/merge', 500); // no clear answer, and GitHub shows no merge yet: held, settling
+  await gate.tick(R);
+  assert.equal(mergeCalls(), 1, 'PR 10 did not merge while 9 may still be merging');
+});
+
+test('a merge held for any reason is this tick\'s merge, even one that left no receipt', async () => {
+  readyToMerge(9); readyToMerge(10);
+  const reset = Math.floor(clock.now() / 1000) + 3_600; let reads = 0;
+  // GitHub's rate limit runs low while PR 9 is judged (its merge is held, with no receipt) and recovers while PR 10 is.
+  whileReading(() => { fake.setRateLimit(++reads === 1 ? 10 : 4_990, 5_000, reset); });
+  await gate.tick(R);
+  assert.equal(reads, 2); assert.equal(mergeCalls(), 0);
+});
+
+test('a merge receipt opened during a tick\'s reads stops the merge', async () => {
+  readyToMerge(9);
+  whileReading(() => ledger.append({ task: null, kind: 'effect', status: 'intended', settles: null, body: { what: 'Merge PR #8', whoDecided: 'Rule: merge on evidence',
+    decidedBy: 'rule', repo: R, agent: null, evidence: [], cost: null, undo: 'Revert: PR #8', model: null, charter: null, base: null, head: null,
+    data: { hash: 'h', effect: { kind: 'merge', repo: R, pr: 8, sha: H0 } } } }));
+  await gate.tick(R); assert.equal(mergeCalls(), 0);
+});
+
+test('merges stopped, or the repo lost, during a tick\'s reads: nothing merges', async () => {
+  readyToMerge(9);
+  whileReading(() => db.prepare('UPDATE repos SET merges_stopped = ? WHERE full_name = ?').run('2026-12-10T14:00:00.000Z', R));
+  await gate.tick(R); assert.equal(mergeCalls(), 0);
+  db.prepare('UPDATE repos SET merges_stopped = NULL WHERE full_name = ?').run(R);
+  whileReading(() => db.prepare('UPDATE repos SET lost_at = ? WHERE full_name = ?').run('2026-12-10T14:00:00.000Z', R));
+  await gate.tick(R); assert.equal(mergeCalls(), 0);
+  whileReading(() => {}); db.prepare('UPDATE repos SET lost_at = NULL WHERE full_name = ?').run(R);
+  await gate.tick(R); assert.equal(mergeCalls(), 1, 'the test can fail: with nothing stopped, it merges');
+});
+
+test('a merge GitHub made while the task was stopped is still written down', async () => {
+  const t = readyToMerge(9);
+  fake.route('PUT', '/repos/:o/:r/pulls/:n/merge', () => {
+    void q.stop(t, 'Changed my mind'); // the owner's Stop lands while the merge call is out
+    const r = fake.state.repos[R]!; const p = r.pulls[9]!;
+    p.merged = true; p.state = 'closed'; p.mergeCommit = sha('merge of 9'); r.branches['main'] = { sha: p.mergeCommit };
+    return { status: 200, body: { sha: p.mergeCommit, merged: true } };
+  });
+  await gate.tick(R);
+  assert.deepEqual(mergesRows().map((m) => [m['pr'], m['head'], m['merge_commit']]), [[9, H1, sha('merge of 9')]]);
+  assert.equal(taskRow(t)['state'], 'stopped'); assert.equal(repoRow()['merges_total'], 2);
+});
+
+test('a merge that settles unknown is read back later, and written down when Otto made it at that head', async () => {
+  const t = readyToMerge(9);
+  mergeThenLose(() => fake.failNext('GET', '/repos/alex/site/pulls/9', 404)); // and the read back fails: unknown
+  await gate.tick(R);
+  assert.equal(mergesRows().length, 0); assert.equal(taskRow(t)['state'], 'merging', 'not taken as a merge by someone else at once');
+  await gate.tick(R);
+  assert.deepEqual(mergesRows().map((m) => [m['pr'], m['head'], m['merge_commit']]), [[9, H1, sha('merge of 9')]]);
+  assert.equal(taskRow(t)['state'], 'done'); assert.equal(mergeCalls(), 1);
+});
+
+test('a merge that settles unknown and was not Otto\'s at that head fails its task with a notice, and nothing else merges that tick', async () => {
+  const t = readyToMerge(9); readyToMerge(10);
+  mergeThenLose((p) => { p.mergedBy = 999; }); // someone else merged it as the call went out
+  await gate.tick(R);
+  assert.equal(mergeCalls(), 1, 'an unknown merge is this tick\'s merge');
+  await gate.tick(R);
+  assert.deepEqual([taskRow(t)['state'], mergesRows().length], ['failed', 0]); assert.ok(noticeKinds().includes('merge_unknown'));
 });
 
 test('a moved head voids the approval, and the card comes back', async () => {
@@ -391,6 +518,34 @@ test('a weakened test asks, and the card says why', async () => {
   assert.equal(card.why, 'a PR that deletes, empties or skips a test asks'); assert.equal(mergeCalls(), 0);
 });
 
+test('a test deleted in the diff asks, as a weakened test does', async () => {
+  const card = await askedFor([file('src/footer.ts'), file('test/footer.test.ts', 'removed')]); // the code checks did not flag it
+  assert.equal(card.why, 'a PR that deletes, empties or skips a test asks'); assert.equal(mergeCalls(), 0);
+});
+
+test('a kind the Charter adds to the irreversible set stays in why, beside the files', async () => {
+  charter = { ...doCharter, rules: { ...doCharter.rules, irreversibleSet: [...doCharter.rules.irreversibleSet, 'dependency'] } };
+  const card = await askedFor([file('migrations/0042_drop_legacy_token.sql', 'added'), file('package.json')]);
+  assert.match(card.why, /^adds migrations\/0042_drop_legacy_token\.sql: a migration; .*dependency/);
+  assert.deepEqual(card.risk, ['migration', 'dependency']);
+});
+
+test('a write left settling, then settled as never done, is tried again without Face ID', async () => {
+  const t = readyToMerge(9);
+  fake.failNext('PUT', '/repos/alex/site/pulls/9/merge', 'network'); // no answer, and GitHub shows no merge: held, settling
+  await gate.tick(R); assert.equal(mergeCalls(), 1);
+  clock.advance(SETTLE_SINCE_SLACK_MS); await effects.settleUnfinished(); // settled failed: GitHub shows it did not happen
+  await gate.tick(R);
+  assert.deepEqual(mergeCards(), [], 'not "GitHub did not merge": it was never refused');
+  assert.deepEqual([mergeCalls(), taskRow(t)['state']], [2, 'done']);
+});
+
+test('a ruleset that wants a review is on the card too', async () => {
+  fake.state.repos[R]!.rules = [{ type: 'pull_request', parameters: { required_approving_review_count: 1 } }];
+  readyToMerge(9); await gate.tick(R);
+  assert.equal(mergeCards()[0]!.githubReviewNeeded, true); assert.equal(mergeCalls(), 0);
+});
+
 test('a Charter rule that never allows the merge fails the task, and nothing merges', async () => {
   charter = { ...doCharter, rules: { ...doCharter.rules, autonomy: { ...doCharter.rules.autonomy, first_merge_in_a_repo: 'never' } } };
   const t = readyToMerge(9, { firstMerge: true }); await gate.tick(R);
@@ -452,6 +607,22 @@ test('behind is judged against main itself, not the base the PR read gives', asy
   assert.deepEqual([mergeCalls(), updateBranchCalls(9)], [0, 1]);
 });
 
+test('after an update, the gate waits for the head to move before it updates again', async () => {
+  readyToMerge(9); diffs.get(H1)!.base = 'an older main';
+  fake.route('PUT', '/repos/:o/:r/pulls/:n/update-branch', () => ({ status: 202, body: { message: 'Updating pull request branch.' } })); // GitHub moves it later
+  await gate.tick(R); await gate.tick(R);
+  assert.equal(updateBranchCalls(9), 1);
+  clock.advance(UPDATE_BRANCH_WAIT_MS); await gate.tick(R);
+  assert.equal(updateBranchCalls(9), 2, 'the head never moved: tried again after the wait');
+});
+
+test('an update refused because the head moved judges the new head, and does not fail the task', async () => {
+  const t = readyToMerge(9); diffs.get(H1)!.base = 'an older main';
+  fake.route('PUT', '/repos/:o/:r/pulls/:n/update-branch', () => { fake.setHead(R, 9, H2); return { status: 422, body: { message: 'expected head sha didn\'t match current head ref.' } }; });
+  await gate.tick(R);
+  assert.deepEqual([taskRow(t)['state'], taskRow(t)['head']], ['working', H2]);
+});
+
 test('an update that GitHub refuses fails the task', async () => {
   const t = readyToMerge(9); diffs.get(H1)!.base = 'an older main';
   fake.failNext('PUT', '/repos/alex/site/pulls/9/update-branch', 422, { message: 'merge conflict between base and head' });
@@ -472,7 +643,8 @@ test('a repo with a merge still settling merges nothing', async () => {
   ledger.append({ task: null, kind: 'effect', status: 'intended', settles: null, body: { what: 'Merge PR #8', whoDecided: 'Rule: merge on evidence', decidedBy: 'rule',
     repo: R, agent: null, evidence: [], cost: null, undo: 'Revert: PR #8', model: null, charter: null, base: null, head: null,
     data: { hash: 'h', effect: { kind: 'merge', repo: R, pr: 8, sha: H0 } } } });
-  await gate.tick(R); assert.equal(mergeCalls(), 0);
+  fake.calls.length = 0; await gate.tick(R);
+  assert.equal(mergeCalls(), 0); assert.deepEqual(fake.calls, [], 'nothing is even read while a merge may still be landing');
 });
 
 test('a lost repo is skipped', async () => {
@@ -513,6 +685,22 @@ test('a Pause that lands during a tick merges nothing', async () => {
   await gate.tick(R);
   assert.equal(mergeCalls(), 0); assert.deepEqual(writes(), []);
   assert.deepEqual(ledger.rowsAfter(before).map((r) => r.kind), ['owner'], 'only the Pause itself');
+  assert.equal(calls('GET', /\/pulls\/9$/).length, 0, 'not even the PR is read');
+});
+
+test('a Pause during the CI read sends nothing back to the coder', async () => {
+  const t = readyToMerge(9, { ci: null });
+  fake.route('GET', '/repos/:o/:r/commits/:ref/check-runs', () => { void control.pause('owner'); return { status: 200, body: { total_count: 1,
+    check_runs: [{ id: 1, name: 'test', head_sha: H1, status: 'completed', conclusion: 'failure', app: { id: ACTIONS_APP_ID } }] } }; });
+  await gate.tick(R);
+  assert.deepEqual([taskRow(t)['state'], coderSteps(t).length], ['merging', 0]);
+});
+
+test('a Pause during the evidence reads acts on nothing after them', async () => {
+  const t = readyToMerge(9); diffs.get(H1)!.base = 'an older main';
+  whileReading(() => { void control.pause('owner'); });
+  await gate.tick(R);
+  assert.equal(taskRow(t)['kind'], null); assert.equal(calls('GET', /\/compare\/main\.\.\./).length, 0);
 });
 
 test('two ticks of one repo at once merge once', async () => {

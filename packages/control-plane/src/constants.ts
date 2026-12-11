@@ -118,3 +118,7 @@ export const SSH_ALIVE_INTERVAL_S = 15; // ssh -o ServerAliveInterval: seconds b
 // Settling reads back what GitHub lists since a receipt's time, less this, so a clock ahead of GitHub's hides no post (proposed).
 export const SETTLE_SINCE_SLACK_MS = 60 * 60_000; // and a write GitHub shows nothing of settles failed only once this long has passed since its receipt
 export const SETTLE_MAX_PAGES = 10; // proposed: settling reads at most this many pages of one list; a list with more left settles unknown
+
+// Task 19: the merge gate
+export const UPDATE_BRANCH_WAIT_MS = 10 * 60_000; // proposed: after GitHub took an update of a PR's branch, the gate waits this long for the head to move before it asks again
+export const DESIGNER_PENDING_NOTICE_MS = 2 * 3_600_000; // proposed: active time a designer review may stay pending on a head that passed everything else before a notice

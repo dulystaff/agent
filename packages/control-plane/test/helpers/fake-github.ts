@@ -462,7 +462,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     r.branches[branch] = { sha: newSha() };
     const text = (k: string, or: string) => (typeof variables[k] === 'string' ? String(variables[k]) : or); // a title and body the caller sent, as GitHub takes them
     r.pulls[number] = { number, nodeId: `PR_${r.fullName}_${number}`, title: text('title', `Revert "${hit.p.title}"`), body: text('body', ''), state: 'open', merged: false, mergeCommit: null, branch, head: r.branches[branch].sha, base: hit.p.base, approved: false, at: iso(now()) };
-    const made = { id: r.pulls[number].nodeId, number, url: web(r, `pull/${number}`) };
+    const made = { id: r.pulls[number].nodeId, number, url: web(r, `pull/${number}`), headRefOid: r.pulls[number].head };
     return { status: 200, body: { data: { revertPullRequest: { pullRequest: { number: hit.p.number }, revertPullRequest: made } } } };
   });
 

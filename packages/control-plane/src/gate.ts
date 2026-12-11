@@ -6,7 +6,7 @@
 import type { ChangeKind, EvidenceItem, Sha, Signal } from '@dulystaff/contract';
 import { canonical, sha256hex } from './canonical.ts';
 import type { Charter } from './charter.ts';
-import { BASE_BRANCH, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE } from './constants.ts';
+import { BASE_BRANCH, DESIGNER_PENDING_NOTICE_MS, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, UPDATE_BRANCH_WAIT_MS } from './constants.ts';
 import type { Control } from './control.ts';
 import { tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
@@ -24,10 +24,11 @@ export interface EvidencePack {
   irreversible: string[]; why: string[]; testsWeakened: boolean; ui: boolean;
 }
 export interface GateDeps {
-  db: Db; gh: GitHub; effects: Effects; decisions: Decisions; queue: Pick<Queue, 'ciFailed' | 'headMoved' | 'fail' | 'merged'>; notices: Notices;
+  db: Db; gh: GitHub; effects: Effects; decisions: Decisions; queue: Pick<Queue, 'ciFailed' | 'headMoved' | 'fail' | 'merged' | 'setKind'>; notices: Notices;
   control: Pick<Control, 'allows' | 'activeNow'>; charter: () => Charter | null; clock: Clock;
   appId: number; // the check-run App's (config.github.app.appId): its check runs are our own verdicts, never CI
   ledgerRepo: string; // config.ledgerRepo.fullName: a fact the policy's answer needs
+  account: string; // config.github.account, Otto's login: a merge whose answer was lost counts as Otto's only when GitHub says Otto made it
 }
 export interface Gate {
   tick(repo: string): Promise<void>;
@@ -41,9 +42,10 @@ type Json = Record<string, unknown>;
 type Merge = Extract<Effect, { kind: 'merge' }>;
 interface RepoRow { gh_id: number | null; lost_at: string | null; merges_stopped: string | null; merge_mode: string; asking_after_revert: number; merges_total: number }
 interface TaskRow { id: number; repo: string; issue: number | null; type: string; plan: string | null; branch: string | null; pr: number | null; head: Sha | null; reverts_merge: number | null }
-interface Pull { head: Sha; base: Sha; baseRef: unknown; open: boolean; merged: boolean; mergeCommit: unknown; url: string | null }
+interface Pull { head: Sha; base: Sha; baseRef: unknown; open: boolean; merged: boolean; mergeCommit: unknown; mergedBy: unknown; url: string | null }
 interface Protection { checks: RequiredCheck[]; review: boolean }
 interface Ci { result: Signal; failing: string[] }
+type Pack = EvidencePack & { added: string[] }; // added: the kinds the Charter put in the irreversible set, which no file line names
 
 const obj = (v: unknown): Json => (typeof v === 'object' && v !== null ? v as Json : {});
 const isSha = (v: unknown): v is Sha => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
@@ -51,6 +53,10 @@ const short = (s: Sha) => s.slice(0, 7);
 const PASSES = new Set(['success', 'neutral', 'skipped']); // as GitHub's branch protection counts a check run
 const UNMATCHED = (r: string) => `GitHub did not give the repo ID the agent knows for ${r}, so the merge gate merges nothing there. The next repo check finds out which repo it is, and pauses if it cannot.`;
 const NO_CHECKS = (r: string) => `${r} has no required checks on ${BASE_BRANCH}, so CI cannot pass there and its tasks stop before the merge. Make a check required in its branch protection or in a ruleset, then start the task again.`;
+const OWN_APP = (r: string) => `A required check on ${BASE_BRANCH} of ${r} names the agent's check-run App. Those check runs are the agent's own verdicts, never CI, so that check can never pass and nothing merges in ${r}. Require the CI check itself instead.`;
+const REVERT_FAILED = (r: string, pr: number | null, why: string) => `The revert PR #${pr} in ${r} ${why}, so it was not merged. ${BASE_BRANCH} may still be broken, so merges in ${r} stop until a run on ${BASE_BRANCH} passes again. Look at the PR, and fix ${BASE_BRANCH} yourself if it still fails.`;
+const MERGE_UNKNOWN = (r: string, pr: number | null) => `PR #${pr} in ${r} was merged, but not at the head the merge gate asked for, or not by the agent's account. It is not counted as the agent's merge, and the watch does not cover it. Check ${BASE_BRANCH} of ${r}.`;
+const DESIGNER_PENDING = (r: string, pr: number | null, head: Sha) => `PR #${pr} in ${r} has passed everything but the designer's review at ${short(head)}, which has not come for a long while. Check that the designer runs for it, or stop the task.`;
 
 // GitHub gave another repo's ID, or none, for the name the row holds: nothing more is read or done in that repo.
 class Unmatched extends Error { constructor(repo: string) { super(`GitHub gave another repo ID for ${repo}`); this.name = 'Unmatched'; } }
@@ -66,13 +72,25 @@ export function createGate(deps: GateDeps): Gate {
   const MERGES = "i.kind = 'effect' AND i.status = 'intended' AND json_extract(i.body, '$.data.effect.kind') = 'merge'";
   const settlingQ = db.prepare(`SELECT 1 FROM receipts i WHERE ${MERGES} AND json_extract(i.body, '$.data.effect.repo') = ?
     AND NOT EXISTS (SELECT 1 FROM receipts s WHERE s.settles = i.seq) LIMIT 1`);
-  const doneQ = db.prepare(`SELECT i.seq FROM receipts i JOIN receipts d ON d.settles = i.seq AND d.status = 'done' WHERE ${MERGES} AND i.task = ? ORDER BY i.seq DESC LIMIT 1`);
-  const triedQ = db.prepare(`SELECT 1 FROM receipts i JOIN receipts d ON d.settles = i.seq AND d.status <> 'done' WHERE ${MERGES} AND i.task = ?
-    AND json_extract(i.body, '$.data.hash') = ? LIMIT 1`);
-  const receiptQ = db.prepare("SELECT i.body AS intended, d.body AS done, d.at FROM receipts i JOIN receipts d ON d.settles = i.seq AND d.status = 'done' WHERE i.seq = ?");
+  // Merges effects settled done that have no merges row yet (a crash came between), and a task's latest merge settled unknown.
+  const unrecordedQ = db.prepare(`SELECT i.seq FROM receipts i JOIN receipts d ON d.settles = i.seq AND d.status = 'done' WHERE ${MERGES}
+    AND json_extract(i.body, '$.data.effect.repo') = ? AND NOT EXISTS (SELECT 1 FROM merges m WHERE m.receipt = i.seq) ORDER BY i.seq`);
+  const unknownQ = db.prepare(`SELECT i.seq, i.body AS intended, d.at FROM receipts i JOIN receipts d ON d.settles = i.seq AND d.status = 'unknown' WHERE ${MERGES}
+    AND i.task = ? ORDER BY i.seq DESC LIMIT 1`);
+  const settledQ = db.prepare('SELECT status, body, at FROM receipts WHERE settles = ? ORDER BY seq LIMIT 1'); // effects' own; a revert settles it again later
+  const intendedQ = db.prepare('SELECT task, body FROM receipts WHERE seq = ?');
+  const recordedQ = db.prepare('SELECT 1 FROM merges WHERE receipt = ?');
+  // The latest update of a task's PR that GitHub took at this head.
+  const updatedQ = db.prepare(`SELECT d.at FROM receipts i JOIN receipts d ON d.settles = i.seq AND d.status = 'done' WHERE i.kind = 'effect' AND i.status = 'intended'
+    AND i.task = ? AND json_extract(i.body, '$.data.effect.kind') = 'update_branch' AND json_extract(i.body, '$.data.effect.expectedHead') = ? ORDER BY i.seq DESC LIMIT 1`);
   const insertMerge = db.prepare(`INSERT INTO merges (repo, task, pr, head, merge_commit, merged_at, receipt, is_revert, watch_ends_active_ms)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const countMerge = db.prepare('UPDATE repos SET merges_total = merges_total + 1 WHERE full_name = ?');
+  const stopMerges = db.prepare('UPDATE repos SET merges_stopped = COALESCE(merges_stopped, ?) WHERE full_name = ?');
+  // In memory, so a restart tries each once more. Merges GitHub refused, by action hash: the next try asks for Face ID. A merge still
+  // settling, or one that came back held, is not in it.
+  const refused = new Set<string>(); // shortcut: never pruned; refused merges are rare, prune on a merge if it ever grows
+  const designerSince = new Map<number, { head: Sha; since: number }>(); // by task: when the designer's review was first seen pending on this head
 
   const acting = () => control.allows('github_write'); // asked again after every await: a Pause stops the gate, not only its writes
   const rowOf = (repo: string) => repoQ.get(repo) as unknown as RepoRow | undefined;
@@ -80,6 +98,9 @@ export function createGate(deps: GateDeps): Gate {
   const mergeOf = (t: TaskRow, head: Sha): Merge => ({ kind: 'merge', repo: t.repo, pr: t.pr!, sha: head });
   const titleOf = (t: TaskRow, head: Sha) => `Merge PR #${t.pr} into ${BASE_BRANCH} at ${short(head)}`;
   const stop = async (t: TaskRow, reason: string) => { if (acting()) await queue.fail(t.id, reason); };
+  // Right before every write: the repo row again, since a repo refresh or the watch may have changed it during the awaits, and no merge
+  // of the repo may be open.
+  const free = (repo: string) => { const r = rowOf(repo); return r !== undefined && r.lost_at === null && r.merges_stopped === null && !settlingQ.get(repo); };
 
   // ---- reading GitHub
 
@@ -108,7 +129,7 @@ export function createGate(deps: GateDeps): Gate {
   const sameName = async (repo: string, row: RepoRow) => same(repo, row, obj((await get(`/repos/${repo}`, repo)).data)['id']);
   async function known(repo: string): Promise<RepoRow> { // for the reads other modules ask for
     const row = rowOf(repo);
-    if (!row || row.lost_at !== null) throw new Error(`the merge gate does not know ${repo}, or Otto lost access to it`);
+    if (!row || row.lost_at !== null) throw new Error(`the merge gate does not know ${repo}, or the agent lost access to it`);
     await sameName(repo, row);
     return row;
   }
@@ -120,7 +141,7 @@ export function createGate(deps: GateDeps): Gate {
     if (p['number'] !== pr || !isSha(head) || !isSha(base['sha'])) throw new Error(`GitHub did not describe PR #${pr} of ${repo} in full`);
     const url = p['html_url'];
     return { head, base: base['sha'], baseRef: base['ref'], open: p['state'] === 'open', merged: p['merged'] === true, mergeCommit: p['merge_commit_sha'],
-      url: typeof url === 'string' && url.startsWith('https://') ? url : null };
+      mergedBy: obj(p['merged_by'])['login'], url: typeof url === 'string' && url.startsWith('https://') ? url : null };
   }
 
   // The branch's required checks, from classic protection and from rulesets, and whether either wants a review. A check GitHub did not
@@ -179,7 +200,7 @@ export function createGate(deps: GateDeps): Gate {
 
   // The repo file at the PR's base, the diff from GitHub, and the steps' signals for this head only. The steps a kind needs: the design's
   // table; a revert needs CI only. The designer reviews when the diff or the code checks show a UI path.
-  async function packOf(t: TaskRow, pull: Pull, ci: Ci, c: Charter): Promise<EvidencePack> {
+  async function packOf(t: TaskRow, pull: Pull, ci: Ci, c: Charter): Promise<Pack> {
     const rf = await readRepoFile(gh, t.repo, pull.base);
     const files = await diffFiles(gh, t.repo, pull.base, pull.head);
     const at = new Map<string, { state: string; result: string | null }>(); // the newest run of each step on this head
@@ -199,8 +220,10 @@ export function createGate(deps: GateDeps): Gate {
       return { name, result, detail: `${result === 'pass' ? 'passed' : result === 'fail' ? 'failed' : s ? 'running' : 'not run'} on ${on}` };
     });
     const failing = items.filter((i) => i.result === 'fail').map((i) => i.name);
+    const irreversible = irreversibleFor(k, c.rules);
     return { head: pull.head, base: pull.base, kind: k.kind, items, pass: items.every((i) => i.result === 'pass'), pending: failing.length === 0 && items.some((i) => i.result === 'pending'),
-      failing, irreversible: irreversibleFor(k, c.rules), why: k.why, testsWeakened: checks.testsWeakened === true || k.testsRemoved.length > 0, ui };
+      failing, irreversible, why: k.why, testsWeakened: checks.testsWeakened === true || k.testsRemoved.length > 0, ui,
+      added: irreversible.filter((i) => !(k.irreversible as string[]).includes(i)) };
   }
 
   // ---- acting
@@ -231,43 +254,76 @@ export function createGate(deps: GateDeps): Gate {
     });
   }
 
-  // Why the card asks: the policy's reasons, with the irreversible files in place of its line about them, and what GitHub wants too.
-  function whyOf(a: PolicyAnswer, pack: EvidencePack, review: boolean, tried: boolean, t: TaskRow, head: Sha): string {
-    const why = a.level !== 'ask' ? [] : a.rule.replace(/^Rule: /, '').split('; ').flatMap((r) => (r.startsWith(IRREVERSIBLE_ASKS) && pack.why.length > 0 ? pack.why : [r]));
+  // Why the card asks: the policy's reasons, with the irreversible files in place of its line about them (the line stays when the Charter
+  // added a kind no file line names), and what GitHub wants too.
+  function whyOf(a: PolicyAnswer, pack: Pack, review: boolean, tried: boolean, t: TaskRow, head: Sha): string {
+    const files = (r: string) => (pack.added.length > 0 ? [...pack.why, r] : pack.why);
+    const why = a.level !== 'ask' ? [] : a.rule.replace(/^Rule: /, '').split('; ').flatMap((r) => (r.startsWith(IRREVERSIBLE_ASKS) && pack.why.length > 0 ? files(r) : [r]));
     if (review) why.push(`branch protection on ${BASE_BRANCH} also wants your review of the PR on GitHub`);
     if (why.length === 0 && tried) why.push(`GitHub did not merge PR #${t.pr} at ${short(head)} on the last try; its receipt has GitHub's answer`);
     return why.join('; ');
   }
 
-  // The merges row, from the receipt effects settled done: the head from its action, the merge commit from GitHub's answer (or the PR
-  // read back), merged at the done receipt's time. One transaction with the count and the task's end, and only once.
-  async function record(t: TaskRow, seq: number, c: Charter, row: RepoRow): Promise<boolean> {
-    const m = receiptQ.get(seq) as { intended: string; done: string; at: string } | undefined;
-    if (!m) return false;
-    const head = (JSON.parse(m.intended) as { data: { effect: Merge } }).data.effect.sha;
-    let commit = (JSON.parse(m.done) as { data: { result?: { sha?: unknown } } }).data.result?.sha;
-    if (!isSha(commit)) commit = (await readPull(t.repo, t.pr!, row)).mergeCommit;
-    if (!isSha(commit)) throw new Error(`GitHub gave no merge commit for PR #${t.pr} of ${t.repo}`);
-    const merged = commit;
-    return tx(db, () => {
-      if ((taskQ.get(t.id) as { state?: unknown } | undefined)?.state !== 'merging') return false;
-      insertMerge.run(t.repo, t.id, t.pr, head, merged, m.at, seq, t.type === 'revert' ? 1 : 0, control.activeNow() + c.rules.merge.watchMinutes * 60_000);
-      countMerge.run(t.repo);
-      queue.merged(t.id, `Merged PR #${t.pr} into ${BASE_BRANCH} at ${short(head)}`);
-      return true;
+  // The merges row for a merge GitHub made for effects: the head from the receipt's action, merged at the time its receipt settled; the
+  // count; and the task's end, when the task is still live. Whatever the task's state (a Stop during the merge call included), and once.
+  function record(seq: number, commit: Sha, at: string, c: Charter): void {
+    tx(db, () => {
+      if (recordedQ.get(seq)) return;
+      const r = intendedQ.get(seq) as { task: number | null; body: string };
+      const e = (JSON.parse(r.body) as { data: { effect: Merge } }).data.effect;
+      const revert = r.task !== null && (taskQ.get(r.task) as { type?: unknown } | undefined)?.type === 'revert';
+      insertMerge.run(e.repo, r.task, e.pr, e.sha, commit, at, seq, revert ? 1 : 0, control.activeNow() + c.rules.merge.watchMinutes * 60_000);
+      countMerge.run(e.repo);
+      if (r.task !== null) queue.merged(r.task, `Merged PR #${e.pr} into ${BASE_BRANCH} at ${short(e.sha)}`);
+      notices.clear('designer_pending', `${e.repo}#${e.pr}`);
     });
   }
+  // A merge effects settled done: the merge commit from GitHub's answer, or the PR read back.
+  async function recordDone(seq: number, c: Charter, row: RepoRow): Promise<void> {
+    const s = settledQ.get(seq) as { body: string; at: string };
+    let commit = (JSON.parse(s.body) as { data: { result?: { sha?: unknown } } }).data.result?.sha;
+    if (!isSha(commit)) {
+      const e = (JSON.parse((intendedQ.get(seq) as { body: string }).body) as { data: { effect: Merge } }).data.effect;
+      commit = (await readPull(e.repo, e.pr, row)).mergeCommit;
+      if (!isSha(commit)) throw new Error(`GitHub gave no merge commit for PR #${e.pr} of ${e.repo}`);
+    }
+    record(seq, commit, s.at, c);
+  }
 
+  // A merge whose answer was lost and whose read back could not tell (settled unknown), on a PR GitHub now shows merged: it is the agent's
+  // when GitHub made it at the head the gate asked for, by the agent's account. Otherwise a notice, and the task fails.
+  async function unknownMerge(t: TaskRow, pull: Pull, c: Charter): Promise<boolean> {
+    const u = unknownQ.get(t.id) as { seq: number; intended: string; at: string } | undefined;
+    if (!pull.merged || !u) return false;
+    const sha = (JSON.parse(u.intended) as { data: { effect: Merge } }).data.effect.sha;
+    if (pull.head === sha && isSha(pull.mergeCommit) && String(pull.mergedBy).toLowerCase() === deps.account.toLowerCase()) record(u.seq, pull.mergeCommit, u.at, c);
+    else if (acting()) { notices.raise('merge_unknown', `${t.repo}#${t.pr}`, MERGE_UNKNOWN(t.repo, t.pr)); await stop(t, 'The PR was merged, but not as the merge gate asked.'); }
+    return true;
+  }
+
+  // A revert that cannot land: main may still be broken, so merges in the repo stop until the watch sees main pass again, and a notice says why.
+  async function revertFailed(t: TaskRow, why: string): Promise<void> {
+    if (!acting()) return;
+    tx(db, () => { stopMerges.run(new Date(clock.now()).toISOString(), t.repo); notices.raise('revert_failed', t.repo, REVERT_FAILED(t.repo, t.pr, why)); });
+    await queue.fail(t.id, `The revert PR ${why}.`);
+  }
+
+  // The PR brought up to date with main. Read back after: a new head is judged again, even when GitHub refused the update because the head
+  // had moved; else a refusal fails the task, and a taken update waits for GitHub to move the head (UPDATE_BRANCH_WAIT_MS).
   async function update(t: TaskRow, head: Sha, row: RepoRow): Promise<void> {
+    if (!free(t.repo)) return;
     const r = await effects.perform({ kind: 'update_branch', repo: t.repo, pr: t.pr!, expectedHead: head },
       { taskId: t.id, what: `Bring PR #${t.pr} up to date with ${BASE_BRANCH}`, undo: 'Not undone by a revert', head });
-    if (r.status === 'done') { const now = (await readPull(t.repo, t.pr!, row)).head; if (now !== head) moved(t, now); return; } // else the poller sees it move
-    if (r.status !== 'held') await stop(t, `Could not bring PR #${t.pr} up to date with ${BASE_BRANCH}; it may conflict with it. Its receipt has GitHub's answer.`);
+    if (r.status === 'held') return;
+    const now = (await readPull(t.repo, t.pr!, row)).head;
+    if (now !== head) moved(t, now);
+    else if (r.status !== 'done') await stop(t, `Could not bring PR #${t.pr} up to date with ${BASE_BRANCH}; it may conflict with it. Its receipt has GitHub's answer.`);
   }
 
   // The policy's answer, then the merge, or the card. An approval is used only after the head is read again. A merge GitHub refused asks
-  // before it is tried again; one refused with an approval brings its card back (effects).
-  async function merge(t: TaskRow, head: Sha, row: RepoRow, c: Charter, p: Protection, pull: Pull, pack: EvidencePack, clean: boolean): Promise<boolean> {
+  // before it is tried again; one refused with an approval brings its card back (effects). True when a merge went out, or may have: any
+  // result but a clean refusal, so no second merge goes out in the same tick.
+  async function merge(t: TaskRow, head: Sha, row: RepoRow, c: Charter, p: Protection, pull: Pull, pack: Pack, clean: boolean): Promise<boolean> {
     const effect = mergeOf(t, head);
     const facts: MergeFacts = { evidencePass: pack.pass, failing: pack.failing, irreversible: pack.irreversible, testsWeakened: pack.testsWeakened,
       firstMerge: row.merges_total === 0, askingAfterRevert: row.asking_after_revert !== 0, mergeMode: row.merge_mode === 'do' ? 'do' : 'ask', cleanRevert: clean, head };
@@ -276,7 +332,8 @@ export function createGate(deps: GateDeps): Gate {
     if (answer.level === 'never') { await stop(t, 'The policy does not allow this merge. Merge it yourself on GitHub, or change the rule in your Charter.'); return false; }
     const title = titleOf(t, head);
     const undo = pack.irreversible.length > 0 ? 'Not undone by a revert' : `Revert: PR #${t.pr}`;
-    const tried = triedQ.get(t.id, sha256hex(canonical(effect))) !== undefined;
+    const hash = sha256hex(canonical(effect)); // the hash effects gives the action
+    const tried = refused.has(hash);
     let approvalId: number | undefined;
     if (answer.level === 'ask' || p.review || tried) {
       const id = card(t, effect, { title, why: whyOf(answer, pack, p.review, tried, t, head), evidence: pack.items, risk: pack.irreversible, undo,
@@ -289,53 +346,75 @@ export function createGate(deps: GateDeps): Gate {
     }
     const ctx: EffectContext = { taskId: t.id, what: title, undo, evidence: pack.items.map((i) => `${i.name}: ${i.result}`), merge: facts, base: pack.base, head,
       ...(approvalId === undefined ? {} : { approvalId }) };
+    if (!free(t.repo)) return true;
     const r = await effects.perform(effect, ctx);
-    if (r.status === 'done') return record(t, r.receipt, c, row);
+    if (r.status === 'done') { await recordDone(r.receipt, c, row); return true; }
+    if (r.status === 'failed') { // settled failed: GitHub refused it; settled unknown: it may have merged, and a later tick reads it back
+      if ((settledQ.get(r.receipt) as { status?: unknown } | undefined)?.status !== 'failed') return true;
+      refused.add(hash); return false;
+    }
     if (r.status === 'refused') await stop(t, 'The policy refused the merge. Its receipt says why.');
-    return false; // held, an answer still to come, or refused by GitHub
+    return true; // held (settling among them), asking, or refused by the policy: this tick's merge all the same
+  }
+
+  // A designer review still pending on a head that passed everything else: a notice once it has waited DESIGNER_PENDING_NOTICE_MS of
+  // active time, since the queue may never have queued the designer for that head.
+  function designerWait(t: TaskRow, pack: Pack): void {
+    const key = `${t.repo}#${t.pr}`;
+    if (pack.items.find((i) => i.name === 'designer_review')?.result !== 'pending') { designerSince.delete(t.id); notices.clear('designer_pending', key); return; }
+    let seen = designerSince.get(t.id);
+    if (seen?.head !== pack.head) designerSince.set(t.id, seen = { head: pack.head, since: control.activeNow() });
+    if (control.activeNow() - seen.since >= DESIGNER_PENDING_NOTICE_MS) notices.raise('designer_pending', key, DESIGNER_PENDING(t.repo, t.pr, pack.head));
   }
 
   // One task's turn, in the brief's order. True when it merged.
   async function one(t: TaskRow, c: Charter, p: Protection, mergedOne: boolean): Promise<boolean> {
     const row = rowOf(t.repo)!;
-    if (t.pr === null) return false;
+    if (!acting() || t.pr === null) return false;
     const pull = await readPull(t.repo, t.pr, row);
     if (!acting()) return false;
     if (pull.merged || !pull.open) {
-      const seq = doneQ.get(t.id)?.['seq']; // merged by effects before a crash: written down now
-      if (pull.merged && seq !== undefined) return record(t, Number(seq), c, row);
-      await stop(t, 'The PR was merged or closed on GitHub, not by the merge gate.');
+      if (!(await unknownMerge(t, pull, c))) await stop(t, 'The PR was merged or closed on GitHub, not by the merge gate.');
       return false;
     }
     if (pull.baseRef !== BASE_BRANCH) { await stop(t, `The PR no longer goes into ${BASE_BRANCH}, so the merge gate does not merge it.`); return false; }
-    let head = t.head;
-    if (pull.head !== head) {
+    if (pull.head !== t.head) {
       if (t.type !== 'revert') { moved(t, pull.head); return false; }
-      if (head !== null) { await stop(t, 'The revert PR has commits GitHub did not make for the revert, so it is not a clean revert. Merge or close it yourself on GitHub.'); return false; }
-      queue.headMoved(t.id, pull.head); head = pull.head; // the head GitHub made the revert with
+      // A revert is clean only at the head GitHub made it with, which its task holds from the revert's receipt.
+      await revertFailed(t, t.head === null ? 'has no head recorded from GitHub, so the gate cannot tell it is a clean revert'
+        : 'has commits GitHub did not make for the revert, so it is not a clean revert');
+      return false;
     }
+    const head = pull.head;
     if (p.checks.length === 0) {
       notices.raise('no_required_checks', t.repo, NO_CHECKS(t.repo));
       await stop(t, `There are no required checks on ${BASE_BRANCH}, so CI cannot pass.`); return false;
     }
     const ci = await judge(t.repo, head, p.checks);
     if (!acting()) return false;
-    if (ci.result === 'fail') { const h = head; tx(db, () => { for (const id of cardIds(t.id)) decisions.close(id); queue.ciFailed(t.id, h, ci.failing); }); return false; }
+    if (ci.result === 'fail' && t.type === 'revert') { await revertFailed(t, 'failed CI'); return false; } // no coder fixes a revert
+    if (ci.result === 'fail') { tx(db, () => { for (const id of cardIds(t.id)) decisions.close(id); queue.ciFailed(t.id, head, ci.failing); }); return false; }
     if (ci.result !== 'pass') return false;
-    let pack: EvidencePack;
+    let pack: Pack;
     try { pack = await packOf(t, pull, ci, c); } catch (e) {
       if (e instanceof RepoFileError) { await stop(t, 'Could not read .dulystaff/repo.yaml at the base commit.'); return false; }
       if (e instanceof DiffError) { await stop(t, 'Could not read the whole diff of the PR from GitHub.'); return false; }
       throw e;
     }
     if (!acting()) return false;
+    queue.setKind(t.id, pack.kind);
+    designerWait(t, pack);
     if (pack.failing.length > 0) { await stop(t, `The evidence for ${short(head)} did not pass: ${pack.failing.join(', ')}.`); return false; }
     if (pack.pending) return false;
     if (t.type !== 'revert') { // a revert merges as GitHub made it: an update would make it another commit
       // Against the branch, not the PR's base.sha, which GitHub may not have moved to main's newest commit yet.
       const behind = obj((await get(`/repos/${t.repo}/compare/${BASE_BRANCH}...${head}?per_page=1`, t.repo)).data)['behind_by'];
       if (!Number.isSafeInteger(behind)) throw new Error(`GitHub did not say how far PR #${t.pr} of ${t.repo} is behind`);
-      if ((behind as number) > 0) { await update(t, head, row); return false; }
+      if ((behind as number) > 0) {
+        const last = updatedQ.get(t.id, head) as { at: string } | undefined;
+        if (!last || clock.now() - Date.parse(last.at) >= UPDATE_BRANCH_WAIT_MS) await update(t, head, row); // else GitHub has yet to move the head
+        return false;
+      }
     }
     if (mergedOne || !acting()) return false;
     const clean = t.type === 'revert' && t.reverts_merge !== null;
@@ -346,11 +425,16 @@ export function createGate(deps: GateDeps): Gate {
   async function run(repo: string): Promise<void> {
     const row = rowOf(repo); const c = deps.charter();
     if (!acting() || !row || row.lost_at !== null || row.merges_stopped !== null || c === null || settlingQ.get(repo)) return;
-    const tasks = mergingQ.all(repo) as unknown as TaskRow[];
-    if (tasks.length === 0) return;
+    const unrecorded = unrecordedQ.all(repo).map((r) => Number(r['seq']));
+    if (unrecorded.length === 0 && !mergingQ.get(repo)) return;
     try { await sameName(repo, row); } catch (e) { if (e instanceof Unmatched) return; throw e; }
     notices.clear('gate_repo_unmatched', repo);
+    for (const seq of unrecorded) await recordDone(seq, c, row); // merged by effects before a crash: written down now
     const p = await protection(repo, BASE_BRANCH);
+    if (p.checks.length > 0) notices.clear('no_required_checks', repo);
+    if (p.checks.some((x) => x.appId === deps.appId)) notices.raise('required_check_unpassable', repo, OWN_APP(repo));
+    else notices.clear('required_check_unpassable', repo);
+    const tasks = mergingQ.all(repo) as unknown as TaskRow[];
     const errors: unknown[] = [];
     let merged = false;
     for (const t of tasks) {
@@ -374,7 +458,8 @@ export function createGate(deps: GateDeps): Gate {
       if (!t || t.pr === null || c === null) throw new Error(`task ${taskId} has no PR to judge, or there is no trusted Charter`);
       const row = await known(t.repo);
       const pull = await readPull(t.repo, t.pr, row);
-      return packOf(t, pull, await judge(t.repo, pull.head, (await protection(t.repo, BASE_BRANCH)).checks), c);
+      const { added: _, ...pack } = await packOf(t, pull, await judge(t.repo, pull.head, (await protection(t.repo, BASE_BRANCH)).checks), c);
+      return pack;
     },
     async requiredChecks(repo, branch) { await known(repo); return (await protection(repo, branch)).checks; },
     async ci(repo, head) {
@@ -384,7 +469,7 @@ export function createGate(deps: GateDeps): Gate {
     },
     async liveHead(repo, pr) {
       const row = rowOf(repo);
-      if (!row || row.lost_at !== null) throw new Error(`the merge gate does not know ${repo}, or Otto lost access to it`);
+      if (!row || row.lost_at !== null) throw new Error(`the merge gate does not know ${repo}, or the agent lost access to it`);
       return (await readPull(repo, pr, row)).head;
     },
   };
