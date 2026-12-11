@@ -49,9 +49,9 @@ html{-webkit-text-size-adjust:100%;text-size-adjust:100%;scroll-padding-top:76px
 body{margin:0;background:var(--paper);color:var(--ink);font:400 16px/1.55 var(--font-sans);font-stretch:100%;
   -webkit-font-smoothing:antialiased;overflow-wrap:break-word}
 h1,h2,h3{margin:0;font-stretch:88%;text-wrap:balance}
-h1{font-size:clamp(40px,7.4vw,84px);font-weight:800;letter-spacing:-.02em;line-height:1}
+h1{font-size:clamp(34px,6.4vw,72px);font-weight:800;letter-spacing:-.02em;line-height:1}
 h2{font-size:clamp(30px,4.6vw,52px);font-weight:800;letter-spacing:-.015em;line-height:1.05}
-h2>span{display:inline-block} /* one span per sentence: a line breaks between sentences, not inside one */
+h1>span,h2>span{display:inline-block} /* one span per sentence: a line breaks between sentences, not inside one */
 h3{font-size:19px;font-weight:700;font-stretch:92%;line-height:1.25}
 p,ul,ol,dl,dd,figure{margin:0}
 ul,ol{padding:0;list-style:none}
@@ -93,23 +93,14 @@ a:hover{text-decoration-thickness:2px}
 .hero{border-bottom:1px solid var(--rule);background-image:linear-gradient(to bottom,var(--feint) 1px,transparent 1px);background-size:100% 32px}
 .hero .wrap{display:grid;gap:clamp(32px,5vw,56px);padding-block:clamp(36px,6vw,80px) clamp(36px,5vw,64px)}
 .hero-text{display:grid;gap:24px}
-.hero-sub,.hero-sub>div{display:grid;gap:16px;align-content:start}
+.hero-sub{display:grid;gap:24px}
+.hero-sub>div{display:grid;gap:16px;align-content:start}
 .second{font-weight:600;max-width:36em}
 .ticks{display:flex;flex-wrap:wrap;gap:4px 22px;font:500 13px/1.6 var(--font-mono);color:var(--ink-2)}
-@media (min-width:960px){
-  .hero-sub{grid-template-columns:7fr 5fr;gap:56px;align-items:end}
-  .hero-sub>div:last-child{justify-items:end}
+@media (min-width:960px){ /* the four checks take the second column, beside the pitch and the buttons */
+  .hero-sub{grid-template-columns:7fr 5fr;grid-template-rows:auto 1fr;gap:24px 56px}
+  .four{grid-column:2;grid-row:1/span 2}
 }
-
-/* ---------- where it works: three groups, each says what the tools are for ---------- */
-.works{background:var(--sheet);border-bottom:1px solid var(--rule)}
-.works .wrap{display:grid;gap:14px;padding-block:22px}
-.works dl{display:grid;gap:14px 48px}
-.works dl>div{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 0}
-.works dt{flex-basis:100%;font:400 12.5px/1.6 var(--font-mono);color:var(--ink-3)}
-.works dd{margin-right:12px;padding-right:12px;border-right:1px dotted var(--edge);font-weight:700;font-stretch:92%;font-size:17px;line-height:1.3}
-.works dd:last-child{margin-right:0;padding-right:0;border-right:0}
-@media (min-width:900px){.works dl{grid-template-columns:repeat(3,auto);justify-content:start}}
 
 /* ---------- sections ---------- */
 .band{padding-block:clamp(56px,9vw,112px)}
@@ -137,7 +128,7 @@ a:hover{text-decoration-thickness:2px}
 }
 @media (min-width:1100px) and (min-height:860px){.split>:last-child{position:sticky;top:84px}} /* the clip stays in view beside long copy, where it fits */
 
-/* how it works: five steps, a real sequence, so they are numbered */
+/* the four checks, and Otto's five steps: counted things, so they are numbered */
 .steps{counter-reset:step;border-top:2px solid var(--ink)}
 .steps li{counter-increment:step;display:grid;grid-template-columns:28px minmax(0,1fr);gap:4px 8px;padding-block:18px;border-bottom:1px dotted var(--edge)}
 .steps li::before{content:counter(step);grid-row:span 2;font:500 13px/1.85 var(--font-mono);color:var(--ink-3)}
@@ -157,25 +148,20 @@ a:hover{text-decoration-thickness:2px}
 .roles dt{font:500 12px/1.6 var(--font-mono);color:var(--ink-3)}
 .roles dd{margin-bottom:8px;font-size:15px}
 
-/* comparison: a table that scrolls sideways on a phone, with the row names pinned */
-.scroll{overflow-x:auto;border:1px solid var(--rule);border-radius:8px;background:var(--paper)}
-table{width:100%;min-width:980px;table-layout:fixed;border-collapse:separate;border-spacing:0;font-size:14.5px;line-height:1.45}
-th,td{padding:13px 14px;text-align:left;vertical-align:top;border-bottom:1px dotted var(--edge);font-weight:400}
-thead th,thead td{vertical-align:bottom;border-bottom:1px solid var(--ink);font-weight:700;font-stretch:92%;line-height:1.25}
-tbody tr:last-child>*{border-bottom:0}
-tr>:first-child{position:sticky;left:0;z-index:1;width:118px;background:var(--paper);border-right:1px solid var(--rule);font-weight:600}
-tr>:nth-child(2){background:var(--sheet);font-weight:600}
-@media (min-width:720px){tr>:first-child{width:150px}}
-
 /* yours to run */
 .own{display:grid;gap:32px 56px}
-.never{background:var(--sheet);border:1px solid var(--rule);border-radius:8px;padding:20px 20px 16px;display:grid;gap:12px}
-.never>p{color:var(--ink-2);font-size:15px}
-.never ol{counter-reset:n}
-.never li{counter-increment:n;display:grid;grid-template-columns:26px minmax(0,1fr);padding-block:8px;border-top:1px dotted var(--edge);font-size:15px}
-.never li:first-child{border-top:1px solid var(--ink)}
-.never li::before{content:counter(n);font:500 12px/1.9 var(--font-mono);color:var(--ink-3)}
 @media (min-width:960px){.own{grid-template-columns:7fr 5fr;align-items:start}}
+
+/* a slip: a short numbered list on its own sheet. The four checks in the hero, and what it never does */
+.slip{background:var(--sheet);border:1px solid var(--rule);border-radius:8px;padding:20px 20px 16px;display:grid;gap:12px}
+.slip>p{color:var(--ink-2);font-size:15px}
+.slip h2{font-size:19px;font-weight:700;font-stretch:92%;letter-spacing:0;line-height:1.25}
+.slip ol{counter-reset:n}
+.slip li{counter-increment:n;display:grid;grid-template-columns:26px minmax(0,1fr);padding-block:8px;border-top:1px dotted var(--edge);font-size:15px}
+.slip li:first-child{border-top:1px solid var(--ink)}
+.slip li::before{content:counter(n);font:500 12px/1.9 var(--font-mono);color:var(--ink-3)}
+.four li span span{color:var(--ink-2)}
+@media (max-width:719px){.four li span span{display:none}} /* on a phone the four names fit the first screen; the checks section has the rest */
 
 /* questions */
 .faq details{border-top:1px dotted var(--edge)}
@@ -221,7 +207,7 @@ video.stage{padding:0;height:auto}
 #clip-desk .stage{--t:76;--dur:18s}
 #clip-brief .stage{--t:50;--dur:21s}
 #clip-staff .stage{--t:65;--dur:20s}
-#clip-ledger .stage{--t:58;--dur:22s}
+#clip-ledger .stage{--t:92;--dur:22s}
 #clip-learn .stage{--t:62;--dur:22s}
 @media (min-width:720px){.stage{padding:20px}}
 @media (prefers-reduced-motion:no-preference){
@@ -250,6 +236,7 @@ video.stage{padding:0;height:auto}
 .rev>:not(.r-foot,.swap,.stamp),.struck{text-decoration:line-through color-mix(in srgb,currentColor calc(var(--late,1)*100%),transparent)}
 #clip-evidence .rev{--late:clamp(0,var(--t) - 79,1)}
 .stamp{padding:3px 8px;margin-block:6px 2px;background:var(--pink);color:#5E1830;font:500 11px/1.5 var(--font-mono)}
+.stamp.rep{background:var(--blue-wash);color:var(--blue)} /* reported by your own session: blue is you */
 
 /* scenes: the layout follows the width of the stage, not the page */
 .scene,.col{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;align-items:start}
@@ -339,6 +326,11 @@ video.stage{padding:0;height:auto}
 .c-pink{background:var(--pink);transform:rotate(1.8deg) translate(9px,2px)}
 .c-flag{background:var(--flag);transform:rotate(3.6deg) translate(-9px,10px)}
 .book .rcpt{transform:rotate(-1.2deg);font-size:13px;padding:16px 16px 10px}
+/* two receipts side by side: one from Otto's desk, one reported by your own session */
+.books{display:grid;gap:24px 8px;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));align-items:start}
+.books .book:nth-child(2) .rcpt{transform:rotate(1deg)}
+.book>.fine{margin:0 0 10px 6px}
+.books>.note{grid-column:1/-1;margin-inline:auto}
 
 /* the phone */
 .ph{position:relative;display:flex;flex-direction:column;width:min(100%,264px);height:572px;margin-inline:auto;overflow:hidden;
@@ -423,14 +415,13 @@ video.stage{padding:0;height:auto}
 .chip{padding:2px 9px;border:1px solid var(--edge);border-radius:4px;background:var(--sheet);color:var(--ink);font:500 11px/1.5 var(--font-mono);white-space:nowrap}
 .chip.on{background:var(--ink);border-color:var(--ink);color:var(--sheet)}
 .chips .swap{justify-items:start}
-.s-ledger{--f1:clamp(0,min(var(--t) - 35,71 - var(--t)),1);--f2:clamp(0,min(var(--t) - 74,89 - var(--t)),1)} /* 1 while the workspace filter, the agent filter is on */
-.lrow{--g:calc(1 - max(var(--f1),var(--f2)));display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px;padding:7px 12px;border-top:1px dotted var(--edge);font:400 11.5px/1.5 var(--font-mono)}
-.lrow.wb{--g:calc(1 - var(--f2))}
-.lrow.ar{--g:calc(1 - var(--f1))}
+.s-ledger{--f1:clamp(0,min(var(--t) - 44,86 - var(--t)),1)} /* 1 while the source filter is on */
+.lrow{--g:calc(1 - var(--f1));display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px;padding:7px 12px;border-top:1px dotted var(--edge);font:400 11.5px/1.5 var(--font-mono)}
+.lrow.mac{--g:1} /* rows reported by your Mac stay when the filter is on */
 .lrow>*{min-width:0;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .lrow b{font-weight:500}
 .lrow>:nth-child(5){flex-basis:100%}
-.lrow>:nth-child(7){color:var(--ink-2)}
+.lrow>:nth-child(7){flex:1 1 0;color:var(--ink-2)} /* on a narrow stage a long undo line is cut short, so it does not wrap to a fourth line */
 .lrow.hd{display:none;--g:1;border-top:0;font:500 10px/1.6 var(--font-mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3)}
 .lrows{--h:72px;height:calc(9*var(--h) + 20px);overflow:hidden}
 .k.lrow.fold{padding-block:calc(var(--on)*7px);transition:opacity .2s ease-out,max-height .2s ease-out,padding .2s ease-out}
@@ -441,14 +432,14 @@ video.stage{padding:0;height:auto}
 .rw{display:grid;grid-template-columns:92px minmax(0,1fr);gap:8px;padding-block:1px}
 .faint{color:var(--ink-3)}
 @container (min-width:640px){
-  .lrow,.lrow.hd{display:grid;grid-template-columns:40px 100px 108px minmax(0,1fr) 170px}
-  .lrow>:nth-child(2),.lrow>:nth-child(6){display:none}
+  .lrow,.lrow.hd{display:grid;grid-template-columns:40px 92px minmax(0,1fr) 104px 170px} /* a mid-width stage drops the time and the agent, and keeps who decided */
+  .lrow>:nth-child(2),.lrow>:nth-child(4){display:none}
   .lrows{--h:34px}
   .dcols{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}
 }
 @container (min-width:900px){
-  .lrow,.lrow.hd{grid-template-columns:40px 44px 100px 108px minmax(0,1fr) 112px 170px}
-  .lrow>:nth-child(2),.lrow>:nth-child(6){display:block}
+  .lrow,.lrow.hd{grid-template-columns:40px 44px 92px 100px minmax(0,1fr) 112px 224px}
+  .lrow>:nth-child(2),.lrow>:nth-child(4){display:block}
 }
 
 /* ---------- print ---------- */
