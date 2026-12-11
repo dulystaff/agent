@@ -19,15 +19,17 @@ export interface ControlDeps {
 }
 
 export type RepoLost = 'lost' | 'moved' | 'conflict'; // gone from GitHub's list; its name now gives another repo; GitHub's list contradicts the rows
+export type Broken = NonNullable<AgentState['ledgerBroken']>; // the local chain does not verify, or the copy off the machine disagrees with it
 export interface Control extends Guard {
   pause(by: 'owner' | 'token_revoked'): Promise<void>;
   pause(by: 'repo_lost', repo: string, why: RepoLost): Promise<void>; // the poller's: its notice names the repo too
-  // from: the entry where the local chain stops verifying. Raises the ledger_broken notice too, and from then on Resume is refused in this
-  // process, whatever the rows say later: only a restart clears it.
-  pause(by: 'ledger_broken', from: number): Promise<void>;
+  // from: the entry where the record broke; cause: what broke, which picks the words. Raises the ledger_broken notice too, and from then
+  // on Resume is refused in this process, whatever the rows say later: only a restart clears it. The first break in a process is the one told.
+  pause(by: 'ledger_broken', from: number, cause: Broken): Promise<void>;
   lockDown(): Promise<void>;
   resume(): Promise<void>; // a tap, no Face ID. It first checks the entries written since the last check, and a break there pauses for it
-  checkRecord(): Promise<{ ok: true } | { ok: false; seq: number }>; // the whole chain, at start and daily; a break pauses for it
+  // The whole chain, at start and daily; a break pauses for it. Broken in this process, by the chain or the copy, it answers so unchecked.
+  checkRecord(): Promise<{ ok: true } | { ok: false; seq: number }>;
   recordBroken(): boolean; // a pause for a broken record happened in this process
   openRelease(): number; // the Face ID card that ends Lock down
   state(): AgentState;
@@ -50,7 +52,22 @@ const LOST: Record<RepoLost, (agent: string, repo: string) => string> = {
 // A Pause or a Lock down is saved before the runner is told, so one the runner does not confirm still answers Ok, with this notice. The next
 // stop the runner confirms clears it.
 const UNCONFIRMED = (agent: string) => `The runner did not confirm the stop, so sessions may still run on the machine. ${agent} starts nothing new. Check the runner on the machine.`;
-const RESUME_REFUSED = (agent: string) => `The record on this machine does not verify, so ${agent} cannot resume. Repair the record, then restart the control plane.`;
+// What a broken record says, by what broke. When the copy disagrees, the record verifies, so the copy's words never say it does not.
+const BROKEN: Record<Broken, { notice(seq: number): string; paused(agent: string, seq: number): string; rule(seq: number): string; why: string; repair: string }> = {
+  chain: {
+    notice: RECORD_BROKEN,
+    paused: (agent) => `Paused: the record on this machine does not verify, so ${agent} starts no new work`,
+    rule: (seq) => `A rule: the record on this machine does not verify from entry ${seq}`,
+    why: 'The record on this machine does not verify', repair: 'Repair the record, then restart the control plane',
+  },
+  copy: {
+    notice: (seq) => `The copy of the record off the machine disagrees with entry ${seq}. Look at the ledger repo's history to see which side changed.`,
+    paused: (agent, seq) => `Paused: the copy of the record off the machine disagrees with entry ${seq}, so ${agent} starts no new work`,
+    rule: (seq) => `A rule: the copy off the machine disagrees with the record from entry ${seq}`,
+    why: 'The copy off the machine disagrees with the record', repair: 'Check the ledger repo\'s copy against this machine\'s record, then restart the control plane',
+  },
+};
+const RESUME_REFUSED = (agent: string, cause: Broken) => `${BROKEN[cause].why}, so ${agent} cannot resume. ${BROKEN[cause].repair}.`;
 // The kill paths table (docs/design.md, "The front door"): the strictest level at which each action still runs. A Record, so a new action must be placed here.
 const OPEN_UNTIL: Record<GuardAction, Level> = {
   start_step: 0, github_write: 0,
@@ -64,7 +81,7 @@ export function createControl(deps: ControlDeps): Control {
   const { db, decisions, ledger, bus, clock, notices, runner } = deps;
   const iso = () => new Date(clock.now()).toISOString();
   const level = (): Level => (getState<boolean>(db, 'locked_down') ? 2 : getState<boolean>(db, 'paused') ? 1 : 0);
-  let brokenAt: number | null = null; // where the record broke, in memory: a restart is what clears it
+  let broken: { seq: number; cause: Broken } | null = null; // where the record broke and what broke, in memory: a restart is what clears it
   let mark: Mark | null = null; // the last entry a check found good; null: none checked yet in this process
 
   // Time is counted from the last tick, only while running. A new control starts from now, so the time the process was down is never counted.
@@ -99,16 +116,16 @@ export function createControl(deps: ControlDeps): Control {
   // The pause, saved. A repeat is not an error and changes nothing. A higher-ranked reason while paused or locked down is not a repeat: it
   // is a new fact, so it sets the reason and writes its receipt.
   type Lost = { repo: string; why: RepoLost };
-  const hold = (by: Reason, from?: number, lost?: Lost) => tx(db, () => {
-    if (by === 'ledger_broken') { brokenAt ??= from!; notices.raise('ledger_broken', 'chain', RECORD_BROKEN(from!)); } // the ledger copy raises the same: one notice
+  const hold = (by: Reason, from?: { seq: number; cause: Broken }, lost?: Lost) => tx(db, () => {
+    // One notice, key 'chain', whatever broke: the ledger copy raises the chain's words under it too, which does nothing while it is open.
+    if (by === 'ledger_broken') { broken ??= from!; notices.raise('ledger_broken', 'chain', BROKEN[broken.cause].notice(broken.seq)); }
     if (level() > 0 && RANK[by] <= RANK[getState<Reason>(db, 'pause_reason') ?? 'owner']) return;
     if (level() === 0) { tick(); setState(db, 'paused', true); } // tick counts the time up to now, before the clock stops
     setState(db, 'pause_reason', by);
     if (by === 'owner') receipt(`Paused: ${deps.agentName} starts no new work`, 'Resume with a tap');
     else if (by === 'token_revoked') receipt(`Paused: ${deps.agentName}'s GitHub access was revoked`, 'Resume with a tap, once access is back', 'A rule: GitHub access was revoked');
     else if (by === 'repo_lost') receipt(LOST[lost!.why](deps.agentName, lost!.repo), 'Resume with a tap, once the repo is back', `A rule: ${deps.agentName} lost a repo it works in`, lost!.repo);
-    else receipt(`Paused: the record on this machine does not verify, so ${deps.agentName} starts no new work`, 'Repair the record, then restart the control plane',
-      `A rule: the record on this machine does not verify from entry ${from}`);
+    else { const w = BROKEN[broken!.cause]; receipt(w.paused(deps.agentName, broken!.seq), w.repair, w.rule(broken!.seq)); }
     publishState();
   });
   // After the state is saved: if the runner cannot be reached, the agent is paused anyway. Locked down, the lock down is the reason it stops.
@@ -124,15 +141,16 @@ export function createControl(deps: ControlDeps): Control {
   // For a broken record, a runner that is down is logged, never thrown: at start it would make launchd restart the process in a loop, and
   // at Resume it would hide the refusal. Only the runner's error is caught; one from the database throws, as anywhere.
   const pauseForRecord = async (seq: number) => {
-    hold('ledger_broken', seq);
+    hold('ledger_broken', { seq, cause: 'chain' });
     try { await stopRunner('ledger_broken'); } catch (e) { deps.log?.warn('control: the runner did not stop for a broken record', { error: e }); }
   };
 
   const control: Control = {
     allows: (action) => OPEN_UNTIL[action] >= level(),
     // A repeat asks the runner again: a stop that failed the first time is then tried again.
-    async pause(by: Reason, from?: number | string, why?: RepoLost) {
-      if (by === 'repo_lost') hold(by, undefined, { repo: String(from), why: why! }); else hold(by, from as number | undefined);
+    async pause(by: Reason, from?: number | string, why?: RepoLost | Broken) {
+      if (by === 'repo_lost') hold(by, undefined, { repo: String(from), why: why as RepoLost });
+      else hold(by, by === 'ledger_broken' ? { seq: from as number, cause: why as Broken } : undefined);
       await toldRunner(by);
     },
     async lockDown() {
@@ -149,9 +167,9 @@ export function createControl(deps: ControlDeps): Control {
     },
     async resume() {
       if (level() === 1) { // only the entries since the last check: the whole chain is checked at start and daily
-        if (brokenAt !== null) throw new RefusedError(RESUME_REFUSED(deps.agentName));
+        if (broken !== null) throw new RefusedError(RESUME_REFUSED(deps.agentName, broken.cause));
         const v = ledger.verifyAfter(mark);
-        if (!v.ok) { await pauseForRecord(v.seq); throw new RefusedError(RESUME_REFUSED(deps.agentName)); }
+        if (!v.ok) { await pauseForRecord(v.seq); throw new RefusedError(RESUME_REFUSED(deps.agentName, 'chain')); }
         mark = v.mark;
       }
       tx(db, () => {
@@ -182,22 +200,24 @@ export function createControl(deps: ControlDeps): Control {
       const pace = deps.pace();
       return {
         agentName: deps.agentName, paused: lv > 0, lockedDown: lv === 2, pauseReason: lv > 0 ? getState<Reason>(db, 'pause_reason') : null,
+        ledgerBroken: broken?.cause ?? null,
         sessionsRunning: deps.sessionsRunning(), sessionCap: deps.sessionCap?.() ?? SESSION_CAP_DEFAULT, claudeSignedIn: getState<boolean>(db, 'claude_signed_in'), tunnelConnected: getState<boolean>(db, 'tunnel_connected'),
         heartbeatAt: getState<string>(db, 'heartbeat_at'), planWeek: usage && pace !== null ? { used: usage.used, pace, resetsAt: usage.resetsAt } : null,
         notices: notices.open(),
       };
     },
     async checkRecord() {
-      if (brokenAt !== null) { // broken in this process: a repair in place does not count until a restart
-        notices.raise('ledger_broken', 'chain', RECORD_BROKEN(brokenAt));
-        return { ok: false, seq: brokenAt };
+      if (broken !== null) { // broken in this process: a repair in place does not count until a restart
+        notices.raise('ledger_broken', 'chain', BROKEN[broken.cause].notice(broken.seq));
+        return { ok: false, seq: broken.seq };
       }
       const v = ledger.verifyAfter(null);
-      if (v.ok) { mark = v.mark; return { ok: true }; }
+      // A notice left open from before a restart is no longer true: if the copy still disagrees, its check opens one in the copy's words.
+      if (v.ok) { mark = v.mark; notices.clear('ledger_broken', 'chain'); return { ok: true }; }
       await pauseForRecord(v.seq);
       return { ok: false, seq: v.seq };
     },
-    recordBroken: () => brokenAt !== null,
+    recordBroken: () => broken !== null,
     publishState, tick, activeNow,
   };
   return control;

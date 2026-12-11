@@ -10,7 +10,7 @@ import { EVENT_BUFFER, KEEPALIVE_MS, SSE_BACKLOG_MAX_BYTES } from '../src/consta
 import { createEventStream, type EventStream } from '../src/sse.ts';
 
 const st: AgentState = {
-  agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, sessionsRunning: 0, sessionCap: 5,
+  agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, ledgerBroken: null, sessionsRunning: 0, sessionCap: 5,
   claudeSignedIn: true, tunnelConnected: true, heartbeatAt: null, planWeek: null, notices: [],
 };
 const big: ProgressLine = { stepId: 1, taskId: 1, at: '2026-12-10T10:00:00.000Z', tool: 'PeekFile', target: 'x'.repeat(100_000) }; // a made-up tool name

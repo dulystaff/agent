@@ -196,6 +196,12 @@ it('paused because the record does not verify: says so, in words that name the r
   expect(await screen.findByText('The record on this machine does not verify, so Otto is paused. Repair the record, then restart the control plane.')).toBeTruthy();
   expect(screen.getByText('Paused')).toBeTruthy();
 });
+it('paused because the copy off the machine disagrees: its own line, with no word that the record does not verify, and no Resume', async () => {
+  renderWithApp(<TopBar />, { api: fakeApi({ today: async () => ({ ...fixtures.today, state: { ...fixtures.statePaused, pauseReason: 'ledger_broken', ledgerBroken: 'copy' } }) }) });
+  expect(await screen.findByText('The copy off the machine disagrees with the record, so Otto is paused. Check the ledger repo\'s copy against this machine\'s record, then restart the control plane.')).toBeTruthy();
+  expect(screen.queryByText(/does not verify|Repair the record/)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Resume' })).toBeNull();
+});
 it('paused because the record does not verify: no Resume, which the control plane refuses until a restart; Lock down stays', async () => {
   renderWithApp(<TopBar />, { api: fakeApi({ today: async () => ({ ...fixtures.today, state: { ...fixtures.statePaused, pauseReason: 'ledger_broken' } }) }) });
   await screen.findByText(/does not verify/);

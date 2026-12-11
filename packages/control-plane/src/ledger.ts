@@ -35,7 +35,8 @@ export interface Ledger {
 }
 export interface Mark { seq: number; hash: string } // an entry, and its hash, up to which the chain verified
 
-// The ledger_broken notice, key 'chain'. Control and the ledger copy raise it with these words, so there is only ever one.
+// The ledger_broken notice, key 'chain'. Control and the ledger copy raise it with these words, so there is only ever one. When the copy
+// off the machine is what disagrees, control raises it under the same key in the copy's words (control.ts).
 export const RECORD_BROKEN = (seq: number): string => `The record on this machine no longer verifies, from entry ${seq}.`;
 
 const ZEROS = '0'.repeat(64);
