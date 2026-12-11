@@ -23,14 +23,15 @@ import type { Passkeys } from './passkeys.ts';
 import { planView } from './policy.ts';
 import type { Clock } from './ports.ts';
 import type { Queue, QueueSettings } from './queue.ts';
+import type { Reported } from './reported.ts';
 import type { PlanReport } from './reports.ts';
 import { SIGNED_OUT_COOKIE, type Sessions } from './sessions.ts';
 import type { StepUp } from './stepup.ts';
 import type { Watch } from './watch.ts';
 
 export interface SiteDeps {
-  config: Pick<Config, 'origin' | 'siteDist' | 'ledgerRepo' | 'agentName'>; // the ledger repo is never offered for a task
-  db: Db; bus: Bus; log: Log; clock: Clock; access: Access;
+  config: Pick<Config, 'origin' | 'siteDist' | 'ledgerRepo' | 'agentName' | 'reported'>; // the ledger repo is never offered for a task; reported null: that path is off
+  db: Db; bus: Bus; log: Log; clock: Clock; access: Access; reported: Reported; // reported: POST /api/reported, which server.ts serves on its own
   sessions: Sessions; passkeys: Passkeys; stepUp: StepUp; decisions: Decisions; control: Control; ledger: Ledger; notices: Notices;
   queue: Pick<Queue, 'create' | 'stop' | 'running' | 'detail' | 'summary'>;
   gate: Pick<Gate, 'evidence'>; watch: Pick<Watch, 'undo'>;

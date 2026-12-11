@@ -45,6 +45,7 @@ import { createPoller } from './poller.ts';
 import type { BranchPublisher, Clock, Effects, RunnerEvents, RunnerPort } from './ports.ts';
 import { createQueue, NoBase, paceNow, type Queue, type QueueSettings } from './queue.ts';
 import { readRepoFile } from './repo-file.ts';
+import { createReported } from './reported.ts';
 import { close, createSiteServer, listenOnSocket } from './server.ts';
 import { createSessions } from './sessions.ts';
 import { createStepUp } from './stepup.ts';
@@ -284,7 +285,8 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     const chain = await control.checkRecord();
     const unlessBroken = (fn: () => unknown) => () => (control.recordBroken() ? undefined : fn());
 
-    server = createSiteServer({ config: { ...config, siteDist }, db, bus, log, clock, access, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch,
+    const reported = createReported({ db, ledger, bus, clock, log, control });
+    server = createSiteServer({ config: { ...config, siteDist }, db, bus, log, clock, access, reported, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch,
       charter: () => charter.current(), budget: (step) => settings().budget(step), ready: () => ready });
     mkdirSync(socketDir, { recursive: true, mode: 0o700 });
     chmodSync(socketDir, 0o700); // a folder made before keeps the mode it had: the socket has the umask's mode until listen's chmod

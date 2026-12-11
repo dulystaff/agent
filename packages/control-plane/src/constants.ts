@@ -154,3 +154,10 @@ export const BASE_READ_WAITS_MS = [1_000, 4_000]; // reading main for a task's b
 
 // Final review
 export const CHARTER_FETCH_TIMEOUT_MS = 2 * 60_000; // a fetch of the Charter repo is killed after this, so a remote that never answers cannot hold the refresh queue
+
+// Own sessions, Task 5: POST /api/reported
+export const REPORTED_BATCHES_PER_MINUTE = 60; // batches taken in any REPORTED_BATCH_WINDOW_MS; one more gets 429
+export const REPORTED_BATCH_WINDOW_MS = 60_000;
+export const REPORTED_RECEIPTS_PER_HOUR = 1_000; // reported receipts written in any REPORTED_RECEIPT_WINDOW_MS; a batch that could pass it gets 429
+export const REPORTED_RECEIPT_WINDOW_MS = 3_600_000;
+export const REPORTED_FUTURE_SKEW_MS = 10 * 60_000; // an item's at or startedAt may be this far ahead of this machine's clock, for the Mac's drift
