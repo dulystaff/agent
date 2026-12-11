@@ -1,16 +1,19 @@
-// Today, the console: what waits for the owner, the prompt to start work, what is running, what just happened. Locked down, the
-// same page is read-only and has no prompt.
+// Today, the console: what waits for the owner, the prompt to start work, what is running (the agent's steps, then your own Claude
+// Code sessions), what just happened. Locked down, the same page is read-only and has no prompt.
 import type { RunningRow } from '@dulystaff/contract';
 import { useEffect, useId, useRef, useState } from 'react';
 import { DecisionCard, haltedWord, readOnlyNote } from '../components/DecisionCard';
 import { Link } from '../components/Link';
 import { NewTaskForm } from '../components/NewTaskForm';
+import { OwnSessionRow } from '../components/OwnSessionRow';
 import { ReceiptRow } from '../components/ReceiptRow';
 import { failed } from '../components/Sheet';
 import { StopSheet } from '../components/StopSheet';
 import { clock, httpsOnly, longDay, percent } from '../format';
 import { href } from '../routes';
 import { useApp } from '../store';
+
+const OWN_SESSION_TICK_MS = 60_000; // minutes are the finest "last active" says
 
 export function Today({ readOnly }: { readOnly?: boolean }) {
   const { api, today, error, reloadToday, subscribe } = useApp();
@@ -36,6 +39,14 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
     const added = known ? today.waiting.filter((d) => !known.has(d.id)).map((d) => d.title) : [];
     if (added.length) setSaid(`New: ${added.join('. ')}`);
   }, [today]);
+  // "last active" and Quiet change with the clock, not with the server: one timer for the page, only while one of your sessions shows.
+  const hasOwn = (today?.ownSessions.length ?? 0) > 0;
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!hasOwn) return;
+    const timer = setInterval(() => tick((n) => n + 1), OWN_SESSION_TICK_MS);
+    return () => clearInterval(timer);
+  }, [hasOwn]);
   const locked = readOnly || today?.state.lockedDown; // locked down: the same data, nothing to press
   if (locked && stopping) setStopping(undefined); // a sheet open at lock down closes before anything is drawn, and stays closed on release
   const Heading = locked ? 'h2' : 'h1';
@@ -51,7 +62,9 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
     );
   }
 
-  const { state, waiting, running, doneToday } = today;
+  const { state, waiting, running, ownSessions, doneToday } = today;
+  const sessions = running.length + ownSessions.length; // Otto's steps, and your own Claude Code sessions after them
+  const now = new Date(); // each render reads the clock; the minute tick above only asks for one
   async function dismiss(id: number) {
     setNotDismissed(undefined);
     try {
@@ -99,10 +112,12 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
         {!locked && <NewTaskForm />}
 
         <section className="sec running" aria-labelledby={runId}>
-          <h2 className="lbl" id={runId}>Running <span className="lbl-x">{`${running.length} session${running.length === 1 ? '' : 's'}`}</span></h2>
-          {running.length === 0
+          <h2 className="lbl" id={runId}>Running <span className="lbl-x">{`${sessions} session${sessions === 1 ? '' : 's'}`}</span></h2>
+          {sessions === 0
             ? <p className="calm">{halted ? `Nothing runs while ${halted}. Each session stopped at its last commit.` : 'Nothing is running.'}</p>
             : (
+              <>
+              {halted && running.length === 0 && <p className="fine">{`${state.agentName} is stopped. Your own sessions are not.`}</p>}
               <div className="ruled live">
                 {running.map((s) => (
                   <div className="rrow" key={s.stepId}>
@@ -119,7 +134,9 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
                     </div>
                   </div>
                 ))}
+                {ownSessions.map((s) => <OwnSessionRow key={s.id} session={s} now={now} />)}
               </div>
+              </>
             )}
         </section>
       </div>

@@ -47,6 +47,18 @@ it('does not reload Today for progress alone', async () => {
   expect(todayCalls(api)).toBe(1);
   vi.useRealTimers();
 });
+it('an own_session event reloads Today once, however many of your sessions it comes for', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const { api } = renderWithApp(<Probe />);
+  await screen.findByText(/paused=false/);
+  act(() => {
+    grabApp().publish({ type: 'own_session', data: { id: fixtures.ownLarch.id } });
+    grabApp().publish({ type: 'own_session', data: { id: fixtures.ownQuiet.id } });
+  });
+  await act(() => vi.advanceTimersByTimeAsync(300));
+  expect(todayCalls(api)).toBe(2); // the event carries only an ID: Today is the truth, so it is loaded again
+  vi.useRealTimers();
+});
 it('passes every event to subscribers', async () => {
   renderWithApp(<Probe />);
   await screen.findByText(/paused=false/);

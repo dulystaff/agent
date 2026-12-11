@@ -192,6 +192,7 @@ export const REPORTED_COMMITS_MAX = 50; // commits one summary lists; the rest a
 export const REPORTED_FOLDER_MAX = 100; // characters in a folder's own name
 export const REPORTED_SUBAGENTS_MAX = 20; // running subagents one session snapshot lists
 export const REPORTED_COUNT_MAX = 1_000_000; // the most a summary's count may be: toolCalls, reads, edits, moreFiles, moreCommits
+export const OWN_SESSION_QUIET_MS = 15 * 60_000; // a working session with no activity for this long shows as quiet; the site works it out between loads
 export const OWN_SESSION_GONE_MS = 12 * 3_600_000; // a session with no activity for this long leaves Today, and is summed up with no end seen
 // The fields with a fixed form. None of these has a flag, so test() keeps no state between calls.
 export const REPORTED_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/; // an item's id: a UUID as randomUUID() writes it
