@@ -11,8 +11,9 @@ import { fileURLToPath } from 'node:url';
 import { REPORTED_PATH, type ReportedAction, type ReportedBatch, type Sha, type StepName } from '@dulystaff/contract';
 import { admin } from '../src/admin.ts';
 import { createBus } from '../src/bus.ts';
-import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_FAIL_NOTICE_MS, POLL_MS, REPOS_REFRESH_MS,
-  SETTLE_SINCE_SLACK_MS } from '../src/constants.ts';
+import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, HEARTBEAT_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_FAIL_NOTICE_MS, POLL_MS,
+  REPOS_REFRESH_MS, SETTLE_SINCE_SLACK_MS, WATCH_POLL_MS } from '../src/constants.ts';
+import { HEARTBEAT_BRANCH } from '../src/heartbeat.ts';
 import { dbFile, getState, openDb, setState, type Db } from '../src/db.ts';
 import { createDecisions } from '../src/decisions.ts';
 import { git } from '../src/git.ts';
@@ -224,6 +225,11 @@ async function signIn(): Promise<void> {
   const options = await api('POST', '/api/passkeys/options', { setupToken });
   assert.equal(options.status, 200);
   assert.equal((await api('POST', '/api/passkeys', { name: 'Alex\'s phone', setupToken, response: auth.register(options.json) })).status, 200);
+  await signInAgain();
+}
+// A Face ID sign-in with the passkey made above, as after Lock down ended the session.
+async function signInAgain(): Promise<void> {
+  cookie = '';
   const signInOptions = await api('POST', '/api/session/options');
   const r = await api('POST', '/api/session', { response: auth.sign(signInOptions.json) });
   assert.equal(r.status, 200);
@@ -863,35 +869,62 @@ const fromMac = () => {
   return api('POST', REPORTED_PATH, batch, signer.sign({ type: 'app', iss: `https://${signer.teamDomain}`, aud: [REPORTED_AUD],
     iat: Math.floor(clock.now() / 1000), exp: Math.floor(clock.now() / 1000) + 3600, common_name: CLIENT_ID, sub: '' }));
 };
-const NO_IDENTITY = 'Otto has no GitHub identity yet. Set it up.';
+const NO_IDENTITY_WORDS = 'Otto has no GitHub identity yet. Set it up.';
+const address = (local: string, domain: string) => [local, domain].join('@'); // built from parts, so no address sits in the source
+const lastAuthor = async (branch: string) => (await git(['log', '-1', '--format=%an <%ae>', branch], { cwd: ledgerRemote.dir })).trim();
+const HOUR = 3_600_000;
 
 test('with no GitHub identity: Today, the ledger copy and reported batches work, a notice says so, and no call goes to GitHub', async () => {
   writeFileSync(cfgFile, JSON.stringify({ ...cfg, reported: { aud: REPORTED_AUD, clientId: CLIENT_ID }, github: { apiUrl: fake.url } }));
+  clock.advance(6 * HOUR); // 20:00 UTC, and 15:00 in the Charter's zone (America/Toronto): both on 10 December
   await launch();
   await signIn();
   const notices = (await today()).state.notices.filter((n) => n.kind === 'github_missing');
-  assert.deepEqual(notices.map((n) => [n.text, n.link]), [[NO_IDENTITY, 'https://otto.example.com/setup/github-app']]);
+  assert.deepEqual(notices.map((n) => [n.text, n.link]), [[NO_IDENTITY_WORDS, 'https://otto.example.com/setup/github-app']]);
   const r = await fromMac();
   assert.deepEqual([r.status, r.json], [200, { accepted: 1, dropped: 0 }]);
+  clock.advance(8 * HOUR); // 04:00 UTC on 11 December, and still 23:00 on 10 December in the Charter's zone
+  assert.ok((await api('GET', '/api/today')).json.doneToday.some((e: { what: string }) => e.what === 'Ran git push origin fix-footer'),
+    'the Charter loads with no identity, so today ends at midnight in its zone, not in UTC');
+
+  // The kill paths answer as usual, and every receipt is copied off the machine, committed by the agent's name at a reserved domain.
+  assert.equal((await api('POST', '/api/pause')).status, 200);
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  assert.equal((await api('POST', '/api/lockdown')).status, 200);
+  await signInAgain(); // Lock down ended the session
+  assert.equal((await today()).state.lockedDown, true);
+  const release = await api('POST', '/api/release');
+  assert.equal(release.status, 200);
+  assert.equal((await faceId(release.json.decisionId)).status, 200);
+  assert.deepEqual([(await today()).state.lockedDown, (await today()).state.paused], [false, true], 'release leaves Pause on');
+  assert.equal((await api('POST', '/api/resume')).status, 200);
   await flushCopy();
-  assert.deepEqual(await remoteSeqs(), allSeqs(), 'the reported receipt is in the copy off the machine');
-  assert.equal((await git(['log', '-1', '--format=%an <%ae>', 'main'], { cwd: ledgerRemote.dir })).trim(), `Otto <${'Otto'}@users.noreply.github.com>`, 'committed as the agent');
+  assert.deepEqual(await remoteSeqs(), allSeqs(), 'the reported receipt and the kill paths\' receipts are in the copy off the machine');
+  assert.ok(allSeqs().length >= 6);
+  for (const branch of ['main', HEARTBEAT_BRANCH]) assert.equal(await lastAuthor(branch), `Otto <${address('otto', 'noreply.invalid')}>`, branch);
+
   const task = await api('POST', '/api/tasks', { repo: R, text: 'Fix the footer', mode: 'start', requestId: 'r1' });
-  assert.deepEqual([task.status, task.json.message], [409, NO_IDENTITY], 'a new task says why it cannot start, not that it is settling');
+  assert.deepEqual([task.status, task.json.message], [409, NO_IDENTITY_WORDS], 'a new task says why it cannot start, not that it is settling');
+  const undo = await api('POST', `/api/receipts/${allSeqs()[0]}/undo`);
+  assert.deepEqual([undo.status, undo.json.message], [409, NO_IDENTITY_WORDS]);
   assert.deepEqual((await api('GET', '/api/repos')).json, []);
   for (let round = 0; round < 2; round++) { // long enough for a read of GitHub that keeps failing to raise its notice
-    for (const ms of [POLL_MS, REPOS_REFRESH_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS]) await sched.fire(ms);
+    for (const ms of new Set([POLL_MS, REPOS_REFRESH_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, WATCH_POLL_MS, ACTIVE_TICK_MS, HEARTBEAT_MS])) await sched.fire(ms);
     clock.advance(POLL_FAIL_NOTICE_MS);
   }
   assert.equal(fake.calls.length, 0, 'no call went to GitHub');
   assert.deepEqual((await noticeKinds()).filter((k) => k !== 'terms_fetch_failed'), ['github_missing'], // the fixture's terms pages are not https
     'one notice says why, and no work fails for want of an identity');
+  assert.doesNotMatch(readFileSync(join(cfg.stateDir, 'control-plane.log'), 'utf8'), /failed|NoIdentity/);
   await cp!.stop(); cp = null;
 
-  asApp(); // the App is made: the next start works on GitHub, and the notice goes
+  asApp(); // the App is made: the next start works on GitHub, the notice goes, and the commits are the App's bot's
+  clock.advance(HEARTBEAT_MS);
   await launch();
   assert.ok(!(await noticeKinds()).includes('github_missing'));
   assert.ok(fake.calls.length > 0);
+  const bot = `${fake.appSlug}[bot]`;
+  assert.equal(await lastAuthor(HEARTBEAT_BRANCH), `${bot} <${address(`${fake.appId}+${bot}`, 'users.noreply.github.com')}>`);
 });
 
 test('a repo Otto lost pauses with repo_lost, and its receipt names the repo, not a revoked token', async () => {

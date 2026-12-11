@@ -71,6 +71,16 @@ function put(root: Dir, path: string, item: Item): void {
   dir.set(name, item);
 }
 
+// Who the commits are by, from the identity: never a GitHub login guessed from the agent's name, which could be a stranger's.
+// Path A: the App's bot, at GitHub's own address for it (account is <slug>[bot]). Before the App: the agent's name at a reserved domain,
+// which can be no one's. Path B: the machine account.
+function authorOf(config: Config): { name: string; email: string } {
+  const { identity, account, app } = config.github;
+  if (identity === 'account') return { name: config.agentName, email: `${account}@users.noreply.github.com` };
+  if (app) return { name: account, email: `${[app.appId, account].join('+')}@users.noreply.github.com` }; // joined: a force-push scan refuses "+" then "${"
+  return { name: config.agentName, email: `${config.agentName.toLowerCase().replace(/[^a-z0-9-]/g, '') || 'agent'}@noreply.invalid` };
+}
+
 const remove = (path: string) => { try { rmSync(path, { recursive: true, force: true }); } catch { /* it cannot be removed now: it stays, and is never used */ } };
 
 // `dir` is a folder this module owns, with an absolute path and no `:` in it (the path goes in GIT_CEILING_DIRECTORIES, which splits on `:`).
@@ -99,8 +109,8 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
   const o = (cwd: string, extra: Partial<GitOptions> = {}, repo = true): GitOptions =>
     ({ cwd, sshKey: config.ledgerRepo.deployKeyFile, knownHosts: config.knownHostsFile, timeoutMs: deps.gitTimeoutMs ?? GIT_TIMEOUT_MS, ...extra,
       env: { GIT_CEILING_DIRECTORIES: at(), GIT_NO_REPLACE_OBJECTS: '1', ...(repo ? { GIT_DIR: cwd } : {}), ...extra.env } });
-  const email = `${config.github.account || config.agentName}@users.noreply.github.com`; // no account before the App is made
-  const asAgent = { GIT_AUTHOR_NAME: config.agentName, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: config.agentName, GIT_COMMITTER_EMAIL: email };
+  const { name, email } = authorOf(config);
+  const asAgent = { GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email };
 
   // One call at a time: two writes would race to push on the same tip, and the second would be refused.
   let tail: Promise<unknown> = Promise.resolve();

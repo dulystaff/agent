@@ -9,7 +9,7 @@
 //   4. the heartbeat and the ledger copy, whatever the state, then the copy's check;
 //   5. locked down: nothing more until release ("After a crash": it settles after you release it);
 //   6. the repo list, then unfinished receipts settled against GitHub, until only those GitHub may still show are left. With no GitHub
-//      identity yet, none of 6 to 8 runs: the site, the heartbeat, the ledger copy and your Mac's reports still do;
+//      identity yet, nothing of 6 to 8 runs but the Charter: the site, the heartbeat, the ledger copy and your Mac's reports still do;
 //   7. the Charter, and the runner's running steps;
 //   8. the loops of the work.
 // Settling goes on every POLL_MS for as long as the process runs, so a write in doubt never holds the queue until a restart. A database
@@ -333,12 +333,16 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     };
     // 5 to 7. Locked down, nothing reads GitHub. Then the repos, and settling; the work starts once only receipts GitHub may still show
     // are left (they hold only their own action), after the Charter and the runner's running steps. Settling then goes on every POLL_MS.
+    // The Charter is a git fetch over its own deploy key, with no GitHub identity: with none, it still loads, so Today's day is in its zone.
+    const loadCharter = async () => {
+      try { await charter.refresh(); } catch (e) { if (dead()) throw e; log.warn('main: the Charter did not refresh at start', { error: e }); }
+    };
     const settle = async () => {
       if (!identity || !control.allows('github_read')) return; // with no identity, the work never starts: a new task says why
       if (!ready) await poller.refreshRepos();
       const r = await effects.settleUnfinished();
       if (ready || stopping || r.pending !== r.waiting) return;
-      try { await charter.refresh(); } catch (e) { if (dead()) throw e; log.warn('main: the Charter did not refresh at start', { error: e }); }
+      await loadCharter();
       await queue.recover();
       ready = true;
       // 8. The work. Without a runner nothing can start, so the queue waits, and so does a question's default, as while the process is down.
@@ -364,8 +368,9 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       run('heartbeat', () => heartbeat.beat()),
       run('copy-start', async () => { if (chain.ok) await run('copy-push', pushCopy); await checkCopy(chain); }),
       // Broken, nothing settles or works, but the steps left running are marked interrupted, so none shows as working.
-      chain.ok ? run('settle', settle) : run('recover', () => queue.recover()),
+      !chain.ok ? run('recover', () => queue.recover()) : identity ? run('settle', settle) : run('charter', loadCharter),
     ]);
+    if (!identity) loop(CHARTER_REFRESH_MS, 'charter', unlessBroken(() => charter.refresh())); // with an identity, settling starts it
     return { server, stop };
   } catch (e) {
     await stop();
