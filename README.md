@@ -5,9 +5,9 @@
   </picture>
 </p>
 
-<h3 align="center">One record of everything your AI agents do.</h3>
+<h3 align="center">Hand work to a staff of coding agents.</h3>
 
-<p align="center">An open-source record for anyone who builds with AI agents:<br>what was done, who decided, the evidence, and how to undo it.<br>It will cover your own Claude Code sessions, and an AI staff member that does the work at its own desk.</p>
+<p align="center">An open-source agent workspace for anyone who builds with AI agents.<br>The agents will work in parallel on a machine of their own, and you will start, follow and approve their work from your phone.<br>The rules and the record will be built in, and code will enforce them, not instructions to a model.</p>
 
 > [!IMPORTANT]
 > **Status: nothing to install yet. Feedback wanted.**
@@ -16,15 +16,23 @@
 
 ## Vision and mission
 
-**Vision: whatever your agents do, you can say what was done, who decided, and how to undo it.** One record will hold it all. Four checks are planned beside it: merge only on evidence, watch main and revert when it breaks, an undo line on every entry, and Face ID for anything that has no undo. The record will cover your own Claude Code sessions, and an AI staff member at its own desk: an agent that does the work itself, under its own accounts, never yours. The examples call it Otto.
+**Vision: a staff of coding agents you can hand real work to, at a desk of its own.** You will start a task, follow the agents as they work in parallel, each in its own worktree, and approve from your phone. The examples call the staff Otto.
 
-**Mission:** give everyone who builds with AI agents one place that shows exactly what the agents did and how to undo it, and an agent of their own they can hand real work to.
+Five things are planned to set it apart. They will be built in, and enforced by code:
+
+1. It will merge only on evidence: code checks, plus two independent verifier runs.
+2. It will watch main after a merge, and revert its own merge when main breaks.
+3. Every action will go on an append-only record with an undo line. Your own Claude Code sessions will go on it too.
+4. Anything that has no undo will need your Face ID, tied to that exact action and commit.
+5. It will have its own identity on GitHub (a GitHub App by default) and its own machine. Never your personal accounts.
+
+**Mission:** give everyone who builds with AI agents a staff they can hand real work to, and one place that shows exactly what it did and how to undo it.
 
 [dulystaff.com](https://dulystaff.com) shows where it is heading. This repo is where it is designed and built, one tested step at a time.
 
 ## Who it is for
 
-- People who run coding agents and want a record of them: one place for what each did, who decided and how to undo it. Your own Claude Code sessions will report to it (planned)
+- Developers who run coding agents: hand tasks to a staff that works in parallel, with one record of what each did, who decided and how to undo it. Your own Claude Code sessions will report to the same record (planned)
 - Open-source maintainers: issues in, reviewed pull requests out
 - One-person companies
 - Freelancers and contractors: one workspace per client (planned)
