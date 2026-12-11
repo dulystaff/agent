@@ -7,7 +7,9 @@ import { fixtures } from '../src/test/fixtures.ts';
 import { lockDown, lockDownAndSignIn, ready } from './authenticator.ts';
 
 // The site's routes are paths; the brief's list used hash routes, which this site does not have.
-const ROUTES = ['/', '/ledger', `/tasks/${fixtures.task13.task.id}`, `/tasks/${fixtures.task15.task.id}`, `/decisions/${fixtures.question14.id}`, '/passkeys'];
+// The GitHub App's page twice: before the owner goes to GitHub, and as GitHub sends them back.
+const ROUTES = ['/', '/ledger', `/tasks/${fixtures.task13.task.id}`, `/tasks/${fixtures.task15.task.id}`, `/decisions/${fixtures.question14.id}`, '/passkeys',
+  '/setup/github-app', '/setup/github-app?code=c0de&state=s'];
 // The phone top bar's height at most, upright: 96 CSS px, about 11.4% of a 390 x 844 phone. The brief gives no number; 96 is the
 // controller's. Sideways the limit is a share of the screen height, so it is argued, not tuned to what the bar measures.
 const BAR_MAX = 96;

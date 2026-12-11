@@ -14,7 +14,7 @@
 //   8. the loops of the work.
 // Settling goes on every POLL_MS for as long as the process runs, so a write in doubt never holds the queue until a restart. A database
 // that is closed or failed exits the process with code 1, so launchd starts a new one: it is never caught and ignored. SIGTERM and SIGINT
-// stop it, from the very start, and it exits with code 0.
+// stop it, from the very start, and it exits with code 0. So does making the GitHub App on the site, so launchd starts it with the App.
 import { chmodSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
 import type http from 'node:http';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -22,6 +22,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { paths, type AgentState, type Sha, type StepName } from '@dulystaff/contract';
 import { createAccess } from './access.ts';
 import { createAlerts } from './alerts.ts';
+import { createAppSetup } from './app-setup.ts';
 import { createBus } from './bus.ts';
 import { createCharterLoader } from './charter.ts';
 import { hasIdentity, loadConfig } from './config.ts';
@@ -302,8 +303,11 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     const unlessBroken = (fn: () => unknown) => () => (control.recordBroken() ? undefined : fn());
 
     const reported = createReported({ db, ledger, bus, clock, log, control });
+    // Making the App ends in a restart, as nothing switches to it while the process runs. The stop waits for the next turn of the loop, by
+    // when the server has written the setup's answer; launchd then starts the process again.
+    const appSetup = createAppSetup({ db, config, clock, log, ledger, restart: () => { setImmediate(onAbort); } });
     server = createSiteServer({ config: { ...config, siteDist }, db, bus, log, clock, access, reported, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch,
-      charter: () => charter.current(), budget: (step) => settings().budget(step), ready: () => ready });
+      appSetup, charter: () => charter.current(), budget: (step) => settings().budget(step), ready: () => ready });
     mkdirSync(socketDir, { recursive: true, mode: 0o700 });
     chmodSync(socketDir, 0o700); // a folder made before keeps the mode it had: the socket has the umask's mode until listen's chmod
     await listenOnSocket(server, config.siteSocket);

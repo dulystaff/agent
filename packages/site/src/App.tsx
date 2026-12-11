@@ -8,6 +8,7 @@ import { TopBar } from './components/TopBar';
 import { connectEvents } from './events';
 import { clock } from './format';
 import { href, navigate, useRoute, type Route } from './routes';
+import { GitHubApp } from './screens/GitHubApp';
 import { Ledger } from './screens/Ledger';
 import { Locked } from './screens/Locked';
 import { Passkeys } from './screens/Passkeys';
@@ -23,7 +24,7 @@ const ACCESS_RELOAD_MS = 30_000;
 const RETRY_MS = [2_000, 4_000, 8_000, 16_000, 30_000]; // Today again while nothing has loaded and Otto is down; the last repeats
 // What the tab says before the agent's name. Today is the agent's name alone.
 const PLACE: Record<Route['name'], string> = {
-  today: '', ledger: 'Ledger', task: 'Task', decision: 'Decision', passkeys: 'Passkeys', setup: 'Passkeys', missing: 'No such page',
+  today: '', ledger: 'Ledger', task: 'Task', decision: 'Decision', passkeys: 'Passkeys', setup: 'Passkeys', github_app: 'GitHub App', missing: 'No such page',
 };
 const reloadPage = () => location.reload();
 
@@ -64,6 +65,7 @@ export function screenFor(route: Route): ReactNode {
     case 'task': return <TaskPage id={route.id} />;
     case 'decision': return <QuestionPage id={route.id} />;
     case 'passkeys': return <Passkeys />;
+    case 'github_app': return <GitHubApp />;
     case 'setup': return null; // signed in, the shell moves on to Passkeys
     case 'missing': return (
       <main className="page narrow">
@@ -161,7 +163,8 @@ export function App({ reload = reloadPage }: { reload?: () => void }) {
     );
   } else if (!today) shown = error && <>{banner}<Today /></>; // Today says it could not load, with Try again
   else if (today.state.lockedDown) [place, shown] = ['Locked down', <Locked />];
-  else shown = <><TopBar />{banner}<PageBoundary key={JSON.stringify(route)}>{screenFor(route)}</PageBoundary></>;
+  // The GitHub App's page takes the code and state out of the address once it has them, and stays the same page.
+  else shown = <><TopBar />{banner}<PageBoundary key={route.name === 'github_app' ? route.name : JSON.stringify(route)}>{screenFor(route)}</PageBoundary></>;
 
   const title = place ? `${place}, ${name ?? 'Dulystaff'}` : name ?? 'Dulystaff';
   useEffect(() => { document.title = title; }, [title]);

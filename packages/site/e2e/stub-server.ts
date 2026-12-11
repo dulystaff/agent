@@ -309,6 +309,13 @@ const handlers: Handlers = {
     return open(card, () => { world.keys = world.keys.filter((k) => k !== key); });
   },
   'POST /api/notices/{id}/dismiss': ({ id }) => { setState({ notices: world.today.state.notices.filter((n) => n.id !== id) }); return ok; },
+  // The GitHub App's routes: the form, and its answer for any code and state. The control plane's own tests check the state and the code.
+  'GET /api/setup/github-app': ({ query }) => {
+    const org = query.get('org');
+    return org === null ? fixtures.appForm : { ...fixtures.appForm, action: `https://github.com/organizations/${encodeURIComponent(org)}/settings/apps/new` };
+  },
+  'POST /api/setup/github-app': ({ body }) => (typeof body['code'] === 'string' && typeof body['state'] === 'string' ? fixtures.appMade
+    : refuse('badRequest', 'GitHub sends back a code and the state')),
 };
 
 const MATCH = ROUTES.map((route) => {

@@ -29,6 +29,8 @@ const answers: Answers = {
   addPasskey: (body) => (body.setupToken === undefined ? { decisionId: fixtures.passkeyAddDecision.id } : fixtures.passkeys[1]!), // signed in: a card to approve; a setup link: the passkey
   removePasskey: () => ({ decisionId: fixtures.passkeyDecision.id }),
   dismissNotice: () => undefined,
+  appForm: (org) => (org === null ? fixtures.appForm : { ...fixtures.appForm, action: `https://github.com/organizations/${org}/settings/apps/new` }),
+  finishApp: () => fixtures.appMade,
 };
 
 // An Api for component tests. Every call is recorded in `calls`, and answers with a copy of a fixture, so a test can change

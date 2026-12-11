@@ -2,10 +2,11 @@
 // session, Lock down, the body's size) and maps errors; a handler here only does its route. Every module it calls checks its own input.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
-  AddPasskeyRequest, Agent, AnswerRequest, Api, ApproveRequest, DecidedBy, EvidenceItem, LedgerPage, LedgerQuery, Link, Ok, Opened, PasskeyOptionsRequest,
+  AddPasskeyRequest, Agent, AnswerRequest, Api, AppSetupRequest, ApproveRequest, DecidedBy, EvidenceItem, LedgerPage, LedgerQuery, Link, Ok, Opened, PasskeyOptionsRequest,
   PlanView, RepoView, Route, Signal, SignInRequest, StepName, TaskDetail, TaskSummary, Today,
 } from '@dulystaff/contract';
 import type { Access } from './access.ts';
+import type { AppSetup } from './app-setup.ts';
 import type { Bus } from './bus.ts';
 import type { Charter } from './charter.ts';
 import { hasIdentity, type Config } from './config.ts';
@@ -33,7 +34,7 @@ export interface SiteDeps {
   // the ledger repo is never offered for a task; reported null: that path is off; github: no identity yet refuses a new task
   config: Pick<Config, 'origin' | 'siteDist' | 'ledgerRepo' | 'agentName' | 'reported' | 'github'>;
   db: Db; bus: Bus; log: Log; clock: Clock; access: Access; reported: Reported; // reported: POST /api/reported, which server.ts serves on its own
-  sessions: Sessions; passkeys: Passkeys; stepUp: StepUp; decisions: Decisions; control: Control; ledger: Ledger; notices: Notices;
+  sessions: Sessions; passkeys: Passkeys; stepUp: StepUp; decisions: Decisions; control: Control; ledger: Ledger; notices: Notices; appSetup: AppSetup;
   queue: Pick<Queue, 'create' | 'stop' | 'running' | 'detail' | 'summary'>;
   gate: Pick<Gate, 'evidence'>; watch: Pick<Watch, 'undo'>;
   charter: () => Charter | null; // the trusted Charter: its time zone says what today is, and the task page's plan view needs it
@@ -188,4 +189,6 @@ export const routes: { [R in Route]: Handler<R> } = {
   'POST /api/passkeys': (c) => c.d.passkeys.register(c.body as unknown as AddPasskeyRequest, c.session?.sessionId ?? null),
   'DELETE /api/passkeys/{id}': (c) => c.d.passkeys.openRemoval(c.id),
   'POST /api/notices/{id}/dismiss': (c) => { c.d.notices.dismiss(c.id); return OK; },
+  'GET /api/setup/github-app': (c) => c.d.appSetup.form(c.query.get('org')),
+  'POST /api/setup/github-app': (c) => c.d.appSetup.finish(c.body as unknown as AppSetupRequest),
 };

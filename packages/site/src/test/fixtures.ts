@@ -1,7 +1,7 @@
 // One example world: Alex (they/them), their agent Otto, and two invented repos. Every value is typed with a contract
 // type, so a change to the contract fails the type check here first. Imports are type-only: Node runs this file too.
 import type {
-  AgentState, DecisionCard, LedgerPage, OwnSessionView, PasskeyView, PlanStepView, ReceiptView, RepoView, StepView, TaskDetail, TaskSummary, Today,
+  AgentState, AppMade, AppManifestForm, DecisionCard, LedgerPage, OwnSessionView, PasskeyView, PlanStepView, ReceiptView, RepoView, StepView, TaskDetail, TaskSummary, Today,
 } from '@dulystaff/contract';
 import type {
   AuthenticationResponseJSON, PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON, RegistrationResponseJSON,
@@ -312,7 +312,16 @@ const regResponse: RegistrationResponseJSON = {
   response: { clientDataJSON: 'Y2xpZW50LWRhdGE', attestationObject: 'YXR0ZXN0YXRpb24', transports: ['internal'] },
 };
 
+// ---- the GitHub App: the form the control plane writes, and its answer once GitHub sent the code back ----
+const appForm: AppManifestForm = {
+  action: 'https://github.com/settings/apps/new', state: 'c3RhdGUtb2YtdGhlLWFwcC1zZXR1cC1mb3ItdGVzdHM',
+  manifest: JSON.stringify({ name: 'Otto (Dulystaff)', url: 'https://otto.example.com', redirect_url: 'https://otto.example.com/setup/github-app',
+    description: 'Otto, an AI agent run by Alex with Dulystaff.', public: false,
+    default_permissions: { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }, default_events: [] }),
+};
+const appMade: AppMade = { slug: 'otto-dulystaff', owner: 'alex', installUrl: 'https://github.com/apps/otto-dulystaff/installations/new' };
+
 export const fixtures = {
   today, ownLarch, ownQuiet, reportedMerge, reportedSummary, statePaused, stateLocked, approval12, question14, planOk16, resumeMerges, task13, task15, revertTask, repos, ledgerPage, passkeys,
-  releaseDecision, passkeyDecision, passkeyAddDecision, requestOptions, creationOptions, authResponse, regResponse,
+  releaseDecision, passkeyDecision, passkeyAddDecision, requestOptions, creationOptions, authResponse, regResponse, appForm, appMade,
 };

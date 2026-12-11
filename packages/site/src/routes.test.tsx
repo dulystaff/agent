@@ -25,6 +25,16 @@ it.each([
   ['/ledger', '#top', { name: 'ledger' }], // the fragment means nothing outside setup
 ])('%s with hash %s is %o', (path, hash, route) => expect(parseRoute(path, hash)).toEqual(route));
 
+// GitHub sends the owner back to the contract's paths.githubApp with ?code=...&state=...; the query means nothing on any other page.
+it.each([
+  ['/setup/github-app', '', { name: 'github_app' }], ['/setup/github-app/', '', { name: 'github_app' }],
+  ['/setup/github-app', '?code=c0de&state=s1', { name: 'github_app', code: 'c0de', state: 's1' }],
+  ['/setup/github-app', '?state=a%2Bb&code=c0de&x=1', { name: 'github_app', code: 'c0de', state: 'a+b' }],
+  ['/setup/github-app', '?code=c0de', { name: 'github_app', code: 'c0de' }],
+  ['/setup/github-app/x', '?code=c0de&state=s1', { name: 'missing' }],
+  ['/ledger', '?code=c0de&state=s1', { name: 'ledger' }], ['/setup', '?code=c0de', { name: 'missing' }],
+])('%s with query %s is %o', (path, search, route) => expect(parseRoute(path, '', search)).toEqual(route));
+
 it('href gives paths, and they round-trip', () => {
   expect([href.today, href.passkeys, href.ledger(), href.ledger(2316), href.task(13), href.decision(14)])
     .toEqual(['/', '/passkeys', '/ledger', '/ledger/2316', '/tasks/13', '/decisions/14']);
@@ -61,6 +71,9 @@ it('useRoute reads the address, and follows popstate and navigate', () => {
   act(() => navigate('/setup#token=tok1'));
   expect(location.pathname + location.hash).toBe('/setup#token=tok1');
   expect(screen.getByText('{"name":"setup","token":"tok1"}')).toBeTruthy();
+
+  act(() => navigate('/setup/github-app?code=c0de&state=s1#top'));
+  expect(screen.getByText('{"name":"github_app","code":"c0de","state":"s1"}')).toBeTruthy();
 });
 
 it('navigate adds a history entry', () => {
