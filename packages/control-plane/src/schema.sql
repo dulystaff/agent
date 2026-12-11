@@ -41,4 +41,12 @@ CREATE TABLE IF NOT EXISTS merges (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, t
 CREATE TABLE IF NOT EXISTS notices (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, text TEXT NOT NULL, link TEXT,
   at TEXT NOT NULL, cleared_at TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_notice ON notices(kind, key) WHERE cleared_at IS NULL;
-CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, issue INTEGER NOT NULL, open INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, issue INTEGER, open INTEGER NOT NULL,
+  announced INTEGER NOT NULL DEFAULT 0, commented_at TEXT, gone_at TEXT, failing_since TEXT,
+  pending INTEGER REFERENCES receipts, pending_kind TEXT, pending_announced INTEGER NOT NULL DEFAULT 0);
+  -- The alerts columns (no v0.1 database exists yet, so they need no migration). A row exists for each cause that is wanted, and for each issue.
+  -- issue: null until the issue is known. open: 1 while the issue is open. announced: the highest card (or notice) the issue names.
+  -- commented_at: the last time a comment was tried, null before the first. gone_at: when its cause was first seen gone, null while wanted;
+  -- the issue closes after ALERT_CLOSE_GRACE_MS of it. failing_since: when it first did not go out, null once it has.
+  -- pending: the intended receipt of an open or a comment that has no answer yet; pending_kind: 'open' or 'comment', which it is;
+  -- pending_announced: what `announced` becomes when it settles done.

@@ -26,10 +26,13 @@ export type EffectResult =
   | { status: 'done'; receipt: number; data: { number?: number; url?: string; sha?: string; nodeId?: string } }
   | { status: 'needs_approval'; rule: string }
   | { status: 'refused'; receipt: number; rule: string; nearest: string }
-  | { status: 'failed'; receipt: number; error: string; why?: 'app_not_installed' } // why: a failure the caller may go on after
+  | { status: 'failed'; receipt: number; error: string; why?: 'app_not_installed'; httpStatus?: number } // why: a failure the caller may go on after; httpStatus: what GitHub answered, when it did
   // Try again later. settling: a write got no clear answer and GitHub does not show it yet, or the same action's receipt is still open.
   | { status: 'held'; reason: 'paused' | 'locked_down' | 'rate_limited' | 'no_merge_after' | 'settling' };
-export interface Effects { perform(effect: Effect, ctx: EffectContext): Promise<EffectResult> }
+// onIntended: called once with the number of the intended receipt, inside the transaction that writes it and before anything is sent, so a
+// caller can keep that number where a crash cannot lose it. Not called for an effect that is held, refused or needs approval. A throw
+// from it rolls the receipt back and nothing is sent.
+export interface Effects { perform(effect: Effect, ctx: EffectContext, onIntended?: (seq: number) => void): Promise<EffectResult> }
 
 // The runner-link plan adds model, effort, tools, the inbound bundle and the policy table to StartStep.
 export interface StartStep { stepId: number; taskId: number; step: StepName; fromCommit: Sha | null; prompt: string;
