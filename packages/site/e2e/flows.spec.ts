@@ -1,6 +1,6 @@
 // The flows the design names for the site, at phone and desktop size, against the stub server, with Chromium's virtual authenticator.
 import { createHash } from 'node:crypto';
-import { expect, test, type APIRequestContext } from '@playwright/test';
+import { expect, test, type APIRequestContext, type Response } from '@playwright/test';
 import { fixtures } from '../src/test/fixtures.ts';
 import { addAuthenticator, lockDown, lockDownAndSignIn, makePasskey, ready, type Authenticator } from './authenticator.ts';
 import type { Entry } from './stub-server.ts';
@@ -154,9 +154,20 @@ test('a setup link works while locked down: the passkey is added, sign-in shows 
 });
 
 test('a progress event shows on the task page without a reload', async ({ page, request }) => {
+  // As on a slow CI runner: Today's stream answers after the wait below has started, and the task page opens its own stream well after
+  // the page has loaded. A wait for any stream then sends the event while no stream of the task page is there to carry it.
+  let answer!: () => void;
+  const answered = new Promise<void>((resolve) => { answer = resolve; });
+  await page.route('**/api/events', async (route) => { await answered; await route.continue(); }, { times: 1 });
   await ready(page);
-  const stream = page.waitForResponse((r) => r.url().endsWith('/api/events'));
-  await page.goto(`/tasks/${fixtures.task13.task.id}`);
+  const task = `/tasks/${fixtures.task13.task.id}`;
+  const isStream = (r: Response) => r.url().endsWith('/api/events');
+  const stream = page.waitForResponse((r) => isStream(r) && new URL(r.frame().url()).pathname === task); // the task page's own stream
+  const todayStream = page.waitForResponse(isStream);
+  answer();
+  await todayStream;
+  await page.route('**/api/events', async (route) => { await new Promise((r) => setTimeout(r, 300)); await route.continue(); });
+  await page.goto(task);
   await stream; // the stub holds the stream open from here, so the event below reaches this page
   await request.post('/__test/emit', {
     data: { type: 'progress', data: { taskId: fixtures.task13.task.id, stepId: runningStep.id, at: '2026-12-10T09:12:30Z', tool: 'Grep', target: 'src/stock.ts' } },
