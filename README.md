@@ -5,26 +5,34 @@
   </picture>
 </p>
 
-<h3 align="center">An AI staff member with its own desk.</h3>
+<h3 align="center">Hand work to a staff of coding agents.</h3>
 
-<p align="center">An open-source, always-on AI staff member for anyone who builds with AI agents.<br>It will work under its own accounts and keep one record of everything it does:<br>what was done, who decided, the evidence, and how to undo it.</p>
+<p align="center">An open-source agent workspace for anyone who builds with AI agents.<br>The agents will work in parallel on a machine of their own, and you will start, follow and approve their work from your phone.<br>The rules and the record will be built in, and code will enforce them, not instructions to a model.</p>
 
 > [!IMPORTANT]
-> **Status: design stage, no code yet. Feedback wanted.**
+> **Status: nothing to install yet. Feedback wanted.**
 >
-> This repo holds the design, the roadmap and an example Charter. There is nothing to install yet. Every sentence that describes behaviour describes the plan.
+> The control plane and the site it serves are built on the build branch, in the draft [PR #9](https://github.com/dulystaff/agent/pull/9), which is under review. The runner waits on the sandbox spikes, [S2](spikes/S2.md) and [S3](spikes/S3.md). Until that pull request merges, `main` holds the design, the roadmap, the spike specs and an example Charter. Every sentence that describes behaviour describes the plan.
 
 ## Vision and mission
 
-**Vision: your digital self, at its own desk.** An agent that does the work, reviews it and thinks it through with you, the way you would, but under its own accounts, never yours. Everything it does lands in one record.
+**Vision: a staff of coding agents you can hand real work to, at a desk of its own.** You will start a task, follow the agents as they work in parallel, each in its own worktree, and approve from your phone. The examples call the staff Otto.
 
-**Mission:** give everyone who builds with AI a digital self they can hand real work to, and one place that shows exactly what it did.
+Five things are planned to set it apart. They will be built in, and enforced by code:
+
+1. It will merge only on evidence: code checks, plus two independent verifier runs.
+2. It will watch main after a merge, and revert its own merge when main breaks.
+3. Every action will go on an append-only record with an undo line. Your own Claude Code sessions will go on it too.
+4. Anything that has no undo will need your Face ID, tied to that exact action and commit.
+5. It will have its own identity on GitHub (a GitHub App by default) and its own machine. Never your personal accounts.
+
+**Mission:** give everyone who builds with AI agents a staff they can hand real work to, and one place that shows exactly what it did and how to undo it.
 
 [dulystaff.com](https://dulystaff.com) shows where it is heading. This repo is where it is designed and built, one tested step at a time.
 
 ## Who it is for
 
-- Developers running several coding agents: one record of what each did and why
+- Developers who run coding agents: hand tasks to a staff that works in parallel, with one record of what each did, who decided and how to undo it. Your own Claude Code sessions will report to the same record (planned)
 - Open-source maintainers: issues in, reviewed pull requests out
 - One-person companies
 - Freelancers and contractors: one workspace per client (planned)
@@ -44,7 +52,9 @@ v0.1 keeps GitHub as the code record, so its first users will build in GitHub.
 - Merge on evidence, with a receipt and an undo step
 - Rules in plain files
 
-It will work at its own desk: a macOS VM or a spare Mac, never your daily Mac, and its own GitHub account. Your personal accounts are not given to it. Only you give it work, on its site or with a label in GitHub. Code, not the model, will run the checks and the merge. Every approval it needs asks for your Face ID. It cannot change its own rules; you change them by hand, with signed commits.
+It will work at its own desk: a macOS VM or a spare Mac, never your daily Mac, and its own identity on GitHub. Your personal accounts are not given to it. Only you give it work, on its site or with a label in GitHub. Code, not the model, will run the checks and the merge. Every approval it needs asks for your Face ID. It cannot change its own rules; you change them by hand, with signed commits.
+
+Also planned: receipts from your own Claude Code sessions, sent by a hook on your Mac. Each carries its undo line where one is known, and you act on it yourself ([design](docs/design.md#your-own-sessions-on-the-record)). This part needs no runner, so it can come before the sandbox spikes pass.
 
 Next, in v0.2: Telegram, a web chat and the 15-minute hold. Later: client workspaces, its own mailbox and browser, Slack, a researcher and agents of your own, a learning loop, and work that runs for weeks. The order, and the experiments that come first, are in [ROADMAP.md](ROADMAP.md).
 

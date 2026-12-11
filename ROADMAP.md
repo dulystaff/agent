@@ -18,7 +18,7 @@ Throwaway experiments on a real Mac, before any product code. No build plan unti
 | [S8](spikes/S8.md) | 50 synthetic issues with planted instructions steer no session. Its 10 outside-PR checks move to the release that adds reviews of outside PRs |
 | S9 (spec to come) | The front door: a Cloudflare Tunnel and Access in front of the control plane's socket, with no listening port; a passkey made and used on a real phone, in the browser and from the home screen; a replayed, stale or wrong-action approval refused; a stolen site session cannot approve |
 
-**Specs written before the site.** S5, S6 and S8 use GitHub reviews or comments as your approval or OK. Each gets a version 2, with approvals on the site, before it runs. S5, S6 and S7 also name a GitHub App as Otto's identity; their version 2 uses Otto's machine account ([why](docs/decisions.md)), with the App only for check runs. The second versions run against the real site and control plane, with no stand-in site.
+**Specs written before the site.** S5, S6 and S8 use GitHub reviews or comments as your approval or OK. Each gets a version 2, with approvals on the site, before it runs. S5, S6 and S7 also name a GitHub App as Otto's identity; their version 2 tests both identity paths, a GitHub App and a machine account ([why](docs/decisions.md)), with an App posting check runs on either. The second versions run against the real site and control plane, with no stand-in site.
 
 **Open question.** How often the verifier catches a planted bug, and whether the second run adds catches, is not measured yet. It will be measured and published before merge on evidence ships as the default.
 
@@ -33,7 +33,7 @@ Throwaway experiments on a real Mac, before any product code. No build plan unti
 - Merge on evidence, with a receipt and an undo step
 - Rules in plain files
 
-Around them: an installer, Pause and Lock down (on the site, and from GitHub by revoking Otto's token), a daily terms watch and an outside heartbeat.
+Around them: an installer, Pause and Lock down (on the site, and from GitHub by revoking Otto's access), a daily terms watch and an outside heartbeat.
 
 **Done when:** its author has used it daily for 4 weeks with a receipt for every action; a planted bad merge is reverted on the release build; S2 and S3 pass again on the release build; and one other person installs it from the docs alone and gets a merged PR. On the release build, a Face ID approval also works on a real phone, and every approval refusal test passes ([tests first](docs/design.md#tests-first)).
 
