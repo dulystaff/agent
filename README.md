@@ -5,26 +5,26 @@
   </picture>
 </p>
 
-<h3 align="center">An AI staff member with its own desk.</h3>
+<h3 align="center">One record of everything your AI agents do.</h3>
 
-<p align="center">An open-source, always-on AI staff member for anyone who builds with AI agents.<br>It will work under its own accounts and keep one record of everything it does:<br>what was done, who decided, the evidence, and how to undo it.</p>
+<p align="center">An open-source record for anyone who builds with AI agents:<br>what was done, who decided, the evidence, and how to undo it.<br>It will cover your own Claude Code sessions, and an AI staff member that does the work at its own desk.</p>
 
 > [!IMPORTANT]
-> **Status: design stage, no code yet. Feedback wanted.**
+> **Status: nothing to install yet. Feedback wanted.**
 >
-> This repo holds the design, the roadmap and an example Charter. There is nothing to install yet. Every sentence that describes behaviour describes the plan.
+> The control plane and the site it serves are built on the build branch, in the draft [PR #9](https://github.com/dulystaff/agent/pull/9), which is under review. The runner waits on the sandbox spikes, [S2](spikes/S2.md) and [S3](spikes/S3.md). Until that pull request merges, `main` holds the design, the roadmap, the spike specs and an example Charter. Every sentence that describes behaviour describes the plan.
 
 ## Vision and mission
 
-**Vision: your digital self, at its own desk.** An agent that does the work, reviews it and thinks it through with you, the way you would, but under its own accounts, never yours. Everything it does lands in one record.
+**Vision: whatever your agents do, you can say what was done, who decided, and how to undo it.** One record will hold it all. Four checks are planned beside it: merge only on evidence, watch main and revert when it breaks, an undo line on every entry, and Face ID for anything that has no undo. The record will cover your own Claude Code sessions, and an AI staff member at its own desk: an agent that does the work itself, under its own accounts, never yours. The examples call it Otto.
 
-**Mission:** give everyone who builds with AI a digital self they can hand real work to, and one place that shows exactly what it did.
+**Mission:** give everyone who builds with AI agents one place that shows exactly what the agents did and how to undo it, and an agent of their own they can hand real work to.
 
 [dulystaff.com](https://dulystaff.com) shows where it is heading. This repo is where it is designed and built, one tested step at a time.
 
 ## Who it is for
 
-- Developers running several coding agents: one record of what each did and why
+- People who run coding agents and want a record of them: one place for what each did, who decided and how to undo it. Your own Claude Code sessions will report to it (planned)
 - Open-source maintainers: issues in, reviewed pull requests out
 - One-person companies
 - Freelancers and contractors: one workspace per client (planned)
@@ -45,6 +45,8 @@ v0.1 keeps GitHub as the code record, so its first users will build in GitHub.
 - Rules in plain files
 
 It will work at its own desk: a macOS VM or a spare Mac, never your daily Mac, and its own identity on GitHub. Your personal accounts are not given to it. Only you give it work, on its site or with a label in GitHub. Code, not the model, will run the checks and the merge. Every approval it needs asks for your Face ID. It cannot change its own rules; you change them by hand, with signed commits.
+
+Also planned: receipts from your own Claude Code sessions, sent by a hook on your Mac. Each carries its undo line where one is known, and you act on it yourself ([design](docs/design.md#your-own-sessions-on-the-record)). This part needs no runner, so it can come before the sandbox spikes pass.
 
 Next, in v0.2: Telegram, a web chat and the 15-minute hold. Later: client workspaces, its own mailbox and browser, Slack, a researcher and agents of your own, a learning loop, and work that runs for weeks. The order, and the experiments that come first, are in [ROADMAP.md](ROADMAP.md).
 
