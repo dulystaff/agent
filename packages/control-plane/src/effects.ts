@@ -36,7 +36,7 @@ export interface EffectsModule extends Effects {
 }
 
 type Data = Extract<EffectResult, { status: 'done' }>['data'];
-type Outcome = { status: 'done'; data: Data } | { status: 'failed' | 'unknown'; error: string; held?: boolean; why?: 'app_not_installed' } | { status: 'wait' };
+type Outcome = { status: 'done'; data: Data } | { status: 'failed' | 'unknown'; error: string; held?: boolean; why?: 'app_not_installed'; http?: number } | { status: 'wait' };
 type Seen = Outcome | null; // what a read back found; null: GitHub shows nothing of it
 // The fields of GitHub's answers that settling reads.
 interface Item { body?: unknown; user?: { login?: unknown }; state?: unknown; merged?: unknown; merge_commit_sha?: unknown; merged_by?: { login?: unknown } | null;
@@ -177,7 +177,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
   }
 
   // Inside one transaction: the facts, the policy, the approval and the intended receipt. Returns a result, or the receipt to go on with.
-  function judge(e: Effect | null, ctx: EffectContext, c: Charter | null): EffectResult | { go: number; e: Effect } {
+  function judge(e: Effect | null, ctx: EffectContext, c: Charter | null, onIntended?: (seq: number) => void): EffectResult | { go: number; e: Effect } {
     if (e === null) return refuse(null, ctx, c, PLAIN);
     const t = ctx.taskId === null ? undefined : taskQ.get(ctx.taskId) as unknown as TaskRow | undefined;
     const facts = factsFor(e, ctx, c, t);
@@ -203,6 +203,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
     const seq = ledger.append({ task: ctx.taskId, kind: 'effect', status: 'intended', settles: null, body: bodyOf(e, ctx, c,
       approval ? { whoDecided: `${config.ownerName}, with Face ID`, decidedBy: 'owner' } : { whoDecided: a.rule, decidedBy: 'rule' },
       { hash, effect: target(e), approval: approval?.id ?? null, decision: approval?.decision ?? null }) });
+    onIntended?.(seq);
     return { go: seq, e };
   }
 
@@ -295,7 +296,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
         return { status: 'failed', error: err.message, why: 'app_not_installed' };
       }
       if (err instanceof GuardRefused) return { status: 'failed', error: err.message, held: true }; // paused or locked down on the way
-      if (notSent(err)) return { status: 'failed', error: messageOf(err) };
+      if (notSent(err)) return { status: 'failed', error: messageOf(err), ...(err instanceof GitHubError ? { http: err.status } : {}) }; // notSent holds only a status above 0 here
       try { return conclude(row, await lookup(row)); } catch (read) { return transient(read) ? { status: 'wait' } : { status: 'unknown', error: messageOf(read) }; }
     }
   }
@@ -312,7 +313,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
       if (out.status === 'failed' && typeof b.data['decision'] === 'number') cardBack(b.data['decision'], row.task);
     });
     if (out.status === 'done') return { status: 'done', receipt: seq, data: out.data };
-    return out.held ? held() : { status: 'failed', receipt: seq, error: out.error, ...(out.why ? { why: out.why } : {}) };
+    return out.held ? held() : { status: 'failed', receipt: seq, error: out.error, ...(out.why ? { why: out.why } : {}), ...(out.http ? { httpStatus: out.http } : {}) };
   }
   function cardBack(id: number, taskId: number | null): void {
     const d = decisions.get(id);
@@ -322,13 +323,13 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
   }
 
   // Everything up to the call runs without an await, so a caller that has just asked the guard cannot be overtaken by a Pause.
-  async function perform(effect: Effect, context: EffectContext): Promise<EffectResult> {
+  async function perform(effect: Effect, context: EffectContext, onIntended?: (seq: number) => void): Promise<EffectResult> {
     if (!guard.allows('github_write')) return held();
     const ctx = structuredClone(context); // the context is read from one plain copy too; a proxy or a function throws
     const e = plainCopy(effect);
     if (e?.kind !== 'push_branch' && !gh.pollAllowed()) return { status: 'held', reason: 'rate_limited' }; // a git push is not an API call
     const c = deps.charter();
-    const step = tx(db, () => judge(e, ctx, c));
+    const step = tx(db, () => judge(e, ctx, c, onIntended));
     if (!('go' in step)) return step;
     sending.add(step.go);
     try { return finish(step.go, await attempt(step.e, ledger.get(step.go)!, ctx)); } finally { sending.delete(step.go); }

@@ -118,3 +118,16 @@ export const SSH_ALIVE_INTERVAL_S = 15; // ssh -o ServerAliveInterval: seconds b
 // Settling reads back what GitHub lists since a receipt's time, less this, so a clock ahead of GitHub's hides no post (proposed).
 export const SETTLE_SINCE_SLACK_MS = 60 * 60_000; // and a write GitHub shows nothing of settles failed only once this long has passed since its receipt
 export const SETTLE_MAX_PAGES = 10; // proposed: settling reads at most this many pages of one list; a list with more left settles unknown
+
+// Task 21: alerts
+export const ALERT_COMMENT_MIN_MS = 10 * 60_000; // proposed: an alert issue gets at most one comment this often, after its first comment
+export const ALERT_RETRY_MS = 60_000; // proposed: an alert that failed waits this long, then twice as long after each failure
+export const ALERT_RETRY_MAX_MS = 60 * 60_000; // proposed: and never longer than this
+export const ALERT_STUCK_NOTICE_MS = 10 * 60_000; // proposed: an alert that has not gone out for this long, with the agent running, raises a notice on the site
+export const ALERT_TITLE_MAX = 128; // an alert issue's whole title is one line, cut at this many characters: effects may put a zero-width space after each, and GitHub allows 256
+export const ALERT_TEXT_MAX = 1_000; // text quoted in an alert's body is cut at this many characters
+export const ALERT_BODY_MAX = 60_000; // an alert's whole body, as effects sends it, is at most this many characters (GitHub allows 65,536): the newest cards are listed first, then "and N more"
+export const ALERT_CLOSE_GRACE_MS = 30 * 60_000; // proposed: an alert's issue closes only once its cause has been gone this long; a cause that comes back sooner keeps the issue
+export const ALERT_OPENS_PER_HOUR = 10; // proposed: new alert issues in any ALERT_OPENS_WINDOW_MS; more wait, and a notice on the site says how many
+export const ALERT_OPENS_WINDOW_MS = 60 * 60_000; // the rolling hour of the limit above
+export const ALERT_NOTICE_OPENS_PER_HOUR = Math.floor(ALERT_OPENS_PER_HOUR / 2); // of those, at most this many for notices, so a burst of notices never delays a card
