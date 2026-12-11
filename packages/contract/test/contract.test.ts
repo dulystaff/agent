@@ -142,6 +142,7 @@ test('statuses and paths the site acts on', () => {
   assert.equal(paths.decision(7), '/decisions/7');
   assert.equal(paths.task(3), '/tasks/3');
   assert.equal(paths.setup, '/setup');
+  assert.equal(paths.githubApp, '/setup/github-app');
 });
 test('the site policy loads nothing from another origin, runs nothing inline and has no data: URLs; frame-ancestors is left to the header', () => {
   assert.match(SITE_CSP, /^default-src 'none'; /);

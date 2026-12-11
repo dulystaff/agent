@@ -99,8 +99,8 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
   const o = (cwd: string, extra: Partial<GitOptions> = {}, repo = true): GitOptions =>
     ({ cwd, sshKey: config.ledgerRepo.deployKeyFile, knownHosts: config.knownHostsFile, timeoutMs: deps.gitTimeoutMs ?? GIT_TIMEOUT_MS, ...extra,
       env: { GIT_CEILING_DIRECTORIES: at(), GIT_NO_REPLACE_OBJECTS: '1', ...(repo ? { GIT_DIR: cwd } : {}), ...extra.env } });
-  const asAgent = { GIT_AUTHOR_NAME: config.agentName, GIT_AUTHOR_EMAIL: `${config.github.account}@users.noreply.github.com`,
-    GIT_COMMITTER_NAME: config.agentName, GIT_COMMITTER_EMAIL: `${config.github.account}@users.noreply.github.com` };
+  const email = `${config.github.account || config.agentName}@users.noreply.github.com`; // no account before the App is made
+  const asAgent = { GIT_AUTHOR_NAME: config.agentName, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: config.agentName, GIT_COMMITTER_EMAIL: email };
 
   // One call at a time: two writes would race to push on the same tip, and the second would be refused.
   let tail: Promise<unknown> = Promise.resolve();

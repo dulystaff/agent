@@ -1,17 +1,17 @@
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import type { Sha, StepName } from '@dulystaff/contract';
+import { REPORTED_PATH, type ReportedAction, type ReportedBatch, type Sha, type StepName } from '@dulystaff/contract';
 import { admin } from '../src/admin.ts';
 import { createBus } from '../src/bus.ts';
-import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_MS, REPOS_REFRESH_MS,
+import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_FAIL_NOTICE_MS, POLL_MS, REPOS_REFRESH_MS,
   SETTLE_SINCE_SLACK_MS } from '../src/constants.ts';
 import { dbFile, getState, openDb, setState, type Db } from '../src/db.ts';
 import { createDecisions } from '../src/decisions.ts';
@@ -23,7 +23,7 @@ import type { BranchPublisher } from '../src/ports.ts';
 import { accessSigner, type AccessSigner } from './helpers/access.ts';
 import { ORIGIN, RP_ID, softAuthenticator, tokenOf, type SoftAuthenticator } from './helpers/authenticator.ts';
 import { fakeClock, type FakeClock } from './helpers/clock.ts';
-import { ALEX_EMAIL, writeAppFiles } from './helpers/config.ts';
+import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD, writeAppFiles } from './helpers/config.ts';
 import { insertTask, question } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
@@ -198,8 +198,8 @@ async function until(ok: () => boolean, what: string, ms = 3_000): Promise<void>
 // ---- the site, over its socket
 
 interface Res { status: number; headers: http.IncomingHttpHeaders; json: any } // eslint-disable-line @typescript-eslint/no-explicit-any
-function api(method: string, path: string, body?: unknown): Promise<Res> {
-  const headers: Record<string, string> = { 'cf-access-jwt-assertion': signer.sign(signer.claims(clock.now(), ALEX_EMAIL)) };
+function api(method: string, path: string, body?: unknown, jwt = signer.sign(signer.claims(clock.now(), ALEX_EMAIL))): Promise<Res> {
+  const headers: Record<string, string> = { 'cf-access-jwt-assertion': jwt };
   if (cookie) headers['cookie'] = cookie;
   if (method !== 'GET') headers['origin'] = ORIGIN;
   const data = body === undefined ? undefined : JSON.stringify(body);
@@ -235,7 +235,7 @@ async function faceId(id: number): Promise<Res> {
   return api('POST', `/api/decisions/${id}/approve`, { response: auth.sign(options.json) });
 }
 const today = async () => (await api('GET', '/api/today')).json as { state: { paused: boolean; lockedDown: boolean; pauseReason: string | null; ledgerBroken: string | null;
-  notices: { id: number; kind: string; text: string }[] }; waiting: { id: number; kind: string; proof: string }[] };
+  notices: { id: number; kind: string; text: string; link: string | null }[] }; waiting: { id: number; kind: string; proof: string }[] };
 const noticeKinds = async () => (await today()).state.notices.map((n) => n.kind);
 // The event stream, as the site opens it. Its text so far, for the names of the events it carried.
 function openStream(): Promise<{ text(): string; ended(): boolean; close(): void }> {
@@ -815,6 +815,47 @@ test('path A: a deleted App pauses in its own words', async () => {
   assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
   assert.deepEqual(t.state.notices.filter((n) => n.kind === 'token_revoked').map((n) => n.text),
     ['GitHub no longer accepts Otto\'s App: the App was deleted or its key no longer works, so Otto is paused. Check the App in your GitHub settings, then resume with a tap.']);
+});
+
+// ---- before Otto has a GitHub identity: path A, with no App made yet
+
+// A batch from Alex's Mac, with the service token: the second Access application's audience and the token's Client ID, and no email.
+const fromMac = () => {
+  const item: ReportedAction = { type: 'action', id: randomUUID(), at: new Date(clock.now()).toISOString(), session: randomUUID(), folder: 'larch-site',
+    repo: 'alex/larch-site', kind: 'push', command: 'git push origin fix-footer', target: null, subagent: null };
+  const batch: ReportedBatch = { v: 1, device: 'Alex\'s Mac', items: [item] };
+  return api('POST', REPORTED_PATH, batch, signer.sign({ type: 'app', iss: `https://${signer.teamDomain}`, aud: [REPORTED_AUD],
+    iat: Math.floor(clock.now() / 1000), exp: Math.floor(clock.now() / 1000) + 3600, common_name: CLIENT_ID, sub: '' }));
+};
+const NO_IDENTITY = 'Otto has no GitHub identity yet. Set it up.';
+
+test('with no GitHub identity: Today, the ledger copy and reported batches work, a notice says so, and no call goes to GitHub', async () => {
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, reported: { aud: REPORTED_AUD, clientId: CLIENT_ID }, github: { apiUrl: fake.url } }));
+  await launch();
+  await signIn();
+  const notices = (await today()).state.notices.filter((n) => n.kind === 'github_missing');
+  assert.deepEqual(notices.map((n) => [n.text, n.link]), [[NO_IDENTITY, 'https://otto.example.com/setup/github-app']]);
+  const r = await fromMac();
+  assert.deepEqual([r.status, r.json], [200, { accepted: 1, dropped: 0 }]);
+  await flushCopy();
+  assert.deepEqual(await remoteSeqs(), allSeqs(), 'the reported receipt is in the copy off the machine');
+  assert.equal((await git(['log', '-1', '--format=%an <%ae>', 'main'], { cwd: ledgerRemote.dir })).trim(), `Otto <${'Otto'}@users.noreply.github.com>`, 'committed as the agent');
+  const task = await api('POST', '/api/tasks', { repo: R, text: 'Fix the footer', mode: 'start', requestId: 'r1' });
+  assert.deepEqual([task.status, task.json.message], [409, NO_IDENTITY], 'a new task says why it cannot start, not that it is settling');
+  assert.deepEqual((await api('GET', '/api/repos')).json, []);
+  for (let round = 0; round < 2; round++) { // long enough for a read of GitHub that keeps failing to raise its notice
+    for (const ms of [POLL_MS, REPOS_REFRESH_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS]) await sched.fire(ms);
+    clock.advance(POLL_FAIL_NOTICE_MS);
+  }
+  assert.equal(fake.calls.length, 0, 'no call went to GitHub');
+  assert.deepEqual((await noticeKinds()).filter((k) => k !== 'terms_fetch_failed'), ['github_missing'], // the fixture's terms pages are not https
+    'one notice says why, and no work fails for want of an identity');
+  await cp!.stop(); cp = null;
+
+  asApp(); // the App is made: the next start works on GitHub, and the notice goes
+  await launch();
+  assert.ok(!(await noticeKinds()).includes('github_missing'));
+  assert.ok(fake.calls.length > 0);
 });
 
 test('a repo Otto lost pauses with repo_lost, and its receipt names the repo, not a revoked token', async () => {
