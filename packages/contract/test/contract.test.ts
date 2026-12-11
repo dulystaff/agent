@@ -50,7 +50,7 @@ test('the limits the Mac and the control plane share', () => {
       ['2026-12-11', '2026-12-11T09:30:00Z', '2026-12-11T09:30:00.000+01:00', ' 2026-12-11T09:30:00.000Z']],
     [REPORTED_REPO_PATTERN, ['alex/larch-site', `${'a'.repeat(100)}/${'b'.repeat(100)}`, 'a.b/c_d'], ['larch-site', 'alex/larch/site', `${'a'.repeat(101)}/b`, 'alex/ larch', '/larch']],
     [REPORTED_COMMIT_PATTERN, ['5d7e0b2', 'f'.repeat(40)], ['5d7e0b', 'f'.repeat(41), '5D7E0B2', 'g'.repeat(7)]],
-    [REPORTED_FOLDER_PATTERN, ['larch-site', 'x'.repeat(100), 'a b'], ['', 'x'.repeat(101), 'a/b', '/']],
+    [REPORTED_FOLDER_PATTERN, ['larch-site', 'x'.repeat(100), 'a b'], ['', 'x'.repeat(101), 'a/b', '/', 'a\nb', '\u0000', 'a\u001bb', 'a\u007fb', 'a\u009bb']],
   ];
   for (const [re, good, bad] of rules) {
     assert.equal(re.flags, '', `${re} has no flags, so test() keeps no state between calls`);
@@ -59,7 +59,8 @@ test('the limits the Mac and the control plane share', () => {
   }
 });
 test('one item of each type, at every limit and with every character escaped, fits in a batch body', () => {
-  const esc = (n: number) => '\u0001'.repeat(n); // JSON writes it as \u0001: 6 bytes, the most one character can take
+  // A lone surrogate: JSON writes it as \ud800, 6 bytes, the most one character can take, and no rule here refuses it.
+  const esc = (n: number) => '\ud800'.repeat(n);
   const when = new Date(0).toISOString();
   const most = Number.MAX_VALUE; // the longest whole number in JSON
   const sha = 'f'.repeat(40);
@@ -157,7 +158,7 @@ test('redact removes every known kind of token, and keeps the words around it', 
 });
 test('redact keeps the name of a secret setting and hides its value', () => {
   for (const name of ['GITHUB_TOKEN', 'client_secret', 'Password', 'passwd', 'api_key', 'x-api-key', 'STRIPE_APIKEY', 'passphrase', 'PRIVATE_KEY', 'ACCESS_KEY',
-    'GOOGLE_CREDENTIALS'])
+    'GOOGLE_CREDENTIALS', 'NPM_AUTH', 'DB_PASS', 'mysql_pwd'])
     for (const sep of ['=', ': ', '="', '": "']) assert.equal(redact(`set ${name}${sep}v4lue end`), `set ${name}${sep}${REDACTED} end`, `${name}${sep}`);
 });
 test('redact hides a secret written after a space: a flag, a set, a .netrc line', () => {
@@ -179,9 +180,18 @@ test('redact hides Authorization credentials, a bearer token in any case, and th
   assert.equal(redact('curl -u alex:hunter22 https://x'), `curl -u alex:${REDACTED} https://x`);
   assert.equal(redact('curl --user alex:hunter22 https://x'), `curl --user alex:${REDACTED} https://x`);
 });
+test('redact hides secret values in a URL query and the value of a cookie header', () => {
+  assert.equal(redact('curl "https://x/y?key=abc&sig=def"'), `curl "https://x/y?key=${REDACTED}&sig=${REDACTED}"`);
+  assert.equal(redact('https://x/y?a=1&Signature=s1&auth=a1&access_token=t1&token=t2&secret=s2&password=p1&sig=s3#top'),
+    `https://x/y?a=1&Signature=${REDACTED}&auth=${REDACTED}&access_token=${REDACTED}&token=${REDACTED}&secret=${REDACTED}&password=${REDACTED}&sig=${REDACTED}#top`);
+  assert.equal(redact('curl -H "Cookie: session=abc; theme=dark" x'), `curl -H "Cookie: ${REDACTED}" x`);
+  assert.equal(redact('Set-Cookie: id=abc; Path=/; HttpOnly\nnext line'), `Set-Cookie: ${REDACTED}\nnext line`);
+  assert.equal(redact('set-cookie:\tid=abc'), `set-cookie:\t${REDACTED}`);
+});
 test('redact leaves ordinary text alone', () => {
   for (const text of ['git push origin task-1234-fix-the-footer-links-now', 'the token is in the Keychain', 'Bearer of bad news', 'https://example.com/a:b',
     'npm_config_cache=/tmp/npm', 'the risk-assessment-for-the-larch-shop-release', 'git push origin sk-learn-upgrade-for-the-pipeline',
-    'git checkout -b sk-1234-fix-the-footer-links-on-mobile', 'cd ~/code/sk-website-redesign-for-larch-shop', 'deploy --token --verbose', 'git push -u origin main'])
+    'git checkout -b sk-1234-fix-the-footer-links-on-mobile', 'cd ~/code/sk-website-redesign-for-larch-shop', 'deploy --token --verbose', 'git push -u origin main',
+    'https://example.com/a?keyboard=us&monkey=1&page=2', 'NPM_AUTH_TYPE=legacy', 'CI_BYPASS=1'])
     assert.equal(redact(text), text);
 });

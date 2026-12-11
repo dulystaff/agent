@@ -93,6 +93,13 @@ const hostile: [string, string][] = [
   ['repeated curl -u with long users and no colon', (' -u ' + 'a'.repeat(100)).repeat(10_000)],
   ['repeated curl -u user: with no password', ' -u a:'.repeat(160_000)],
   ['repeated secret names with 8 tabs on each side of the =', ('api_key' + '\t'.repeat(8) + '=' + '\t'.repeat(8)).repeat(10_000)],
+  // Fix round 2: query values, cookie headers and names that end in _AUTH, _PASS or _PWD.
+  ['repeated query names with no value', '?key=&sig='.repeat(100_000)],
+  ['a query name and a 1 MB value', '?signature=' + 'a'.repeat(1_000_000)],
+  ['repeated cookie headers', 'Set-Cookie: '.repeat(85_000)],
+  ['a cookie header with 8 tabs and a 1 MB value', 'cookie:' + '\t'.repeat(8) + 'a=b; '.repeat(200_000)],
+  ['repeated name endings with no separator', '_pass_auth_pwd'.repeat(70_000)],
+  ['repeated name endings and separators with no value', 'DB_PASS = '.repeat(100_000)],
 ];
 for (const [name, text] of hostile) {
   test(`redact stays fast on ${name}`, () => {
