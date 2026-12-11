@@ -133,6 +133,17 @@ test('the stub run for the flows accepts only its own origin', async ({ request 
   expect((await signIn(request, phone, { origin: 'http://localhost:5173' })).status).toBe(STATUS.proof);
 });
 
+test('the ledger filters by source as the control plane does: reported is your Mac, agent is every other entry, and anything else is refused', async ({ request }) => {
+  const seqs = async (query: string) => ((await call(request, 'GET', `/api/ledger${query}`)).body.receipts as { seq: number }[]).map((r) => r.seq);
+  const mine = fixtures.ledgerPage.receipts.filter((r) => r.reported).map((r) => r.seq);
+  const rest = fixtures.ledgerPage.receipts.filter((r) => !r.reported).map((r) => r.seq);
+  expect(mine).toEqual([2326, 2325]);
+  expect(await seqs('?source=reported')).toEqual(mine);
+  expect(await seqs('?source=agent')).toEqual(rest);
+  expect(await seqs('')).toEqual([...mine, ...rest]);
+  expect((await call(request, 'GET', '/api/ledger?source=other')).status).toBe(STATUS.badRequest);
+});
+
 test('the log keeps the whole request URL, query string included', async ({ request }) => {
   await call(request, 'GET', '/api/ledger?repo=alex%2Flarch-shop&limit=5');
   const entries = (await call(request, 'GET', '/__test/log')).body as Entry[];

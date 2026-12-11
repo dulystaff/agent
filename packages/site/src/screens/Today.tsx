@@ -1,10 +1,11 @@
-// Today, the console: what waits for the owner, the prompt to start work, what is running, what just happened. Locked down, the
-// same page is read-only and has no prompt.
+// Today, the console: what waits for the owner, the prompt to start work, what is running (the agent's steps, then your own Claude
+// Code sessions), what just happened. Locked down, the same page is read-only and has no prompt.
 import type { RunningRow } from '@dulystaff/contract';
 import { useEffect, useId, useRef, useState } from 'react';
 import { DecisionCard, haltedWord, readOnlyNote } from '../components/DecisionCard';
 import { Link } from '../components/Link';
 import { NewTaskForm } from '../components/NewTaskForm';
+import { OwnSessionRow } from '../components/OwnSessionRow';
 import { ReceiptRow } from '../components/ReceiptRow';
 import { failed } from '../components/Sheet';
 import { StopSheet } from '../components/StopSheet';
@@ -51,7 +52,8 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
     );
   }
 
-  const { state, waiting, running, doneToday } = today;
+  const { state, waiting, running, ownSessions, doneToday } = today;
+  const sessions = running.length + ownSessions.length; // Otto's steps, and your own Claude Code sessions after them
   async function dismiss(id: number) {
     setNotDismissed(undefined);
     try {
@@ -99,8 +101,8 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
         {!locked && <NewTaskForm />}
 
         <section className="sec running" aria-labelledby={runId}>
-          <h2 className="lbl" id={runId}>Running <span className="lbl-x">{`${running.length} session${running.length === 1 ? '' : 's'}`}</span></h2>
-          {running.length === 0
+          <h2 className="lbl" id={runId}>Running <span className="lbl-x">{`${sessions} session${sessions === 1 ? '' : 's'}`}</span></h2>
+          {sessions === 0
             ? <p className="calm">{halted ? `Nothing runs while ${halted}. Each session stopped at its last commit.` : 'Nothing is running.'}</p>
             : (
               <div className="ruled live">
@@ -119,6 +121,7 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
                     </div>
                   </div>
                 ))}
+                {ownSessions.map((s) => <OwnSessionRow key={s.id} session={s} />)}
               </div>
             )}
         </section>

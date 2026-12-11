@@ -48,6 +48,9 @@ export function StatusMark({ status }: { status: ReceiptView['status'] }) {
 }
 
 // One line on the tape. What the server sends is text: a receipt never becomes markup.
+// A receipt your Mac reported is never undone from here: its undo line is yours to act on.
+export const canUndo = (r: ReceiptView) => r.undoable && !r.reverted && !r.reported;
+
 export function ReceiptRow({ receipt: r, readOnly }: { receipt: ReceiptView; readOnly?: boolean }) {
   const whatId = useId();
   const by = r.revertedBy;
@@ -62,11 +65,12 @@ export function ReceiptRow({ receipt: r, readOnly }: { receipt: ReceiptView; rea
         <span className="t-no">{`No. ${r.seq} ${clock(r.at)}`}</span>
         <b id={whatId}>{r.repo ? `${r.what} ${r.repo}` : r.what}</b>
         <StatusMark status={r.status} />
+        {r.reported && <span className="mark">Reported by your Mac</span>}
         {r.reverted
           ? stamp
-          : <><span>{r.whoDecided}</span><span>{r.undoable && r.cost ? r.cost : r.undo}</span></>}
+          : <><span>{r.whoDecided}</span><span>{canUndo(r) && r.cost ? r.cost : r.undo}</span></>}
       </div>
-      {r.undoable && !r.reverted && !readOnly && <UndoButton receipt={r} describedBy={whatId} />}
+      {canUndo(r) && !readOnly && <UndoButton receipt={r} describedBy={whatId} />}
     </div>
   );
 }

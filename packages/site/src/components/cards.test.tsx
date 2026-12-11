@@ -395,6 +395,30 @@ it('a receipt shows its number and time, what it did, who decided, and its undo 
   expect(started.container.textContent).toContain('Stop the task'); // no Undo button, so the undo line
   expect(started.container.textContent).not.toContain('about 4% of plan week');
 });
+// ---- a receipt your Mac reported: it says so, it names your session, and Dulystaff does not undo it ----
+it('a reported receipt is marked, names your session and has no Undo', () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={fixtures.reportedMerge} />);
+  expect(container.querySelector('.t-row .mark')!.textContent).toBe('Reported by your Mac');
+  expect(container.textContent).toContain(`Your session ${fixtures.reportedMerge.reported!.session.slice(0, 8)} on Alex's Mac`);
+  expect(container.textContent).toContain('Revert: open a revert of PR 43'); // the line you act on yourself
+  expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+  for (const seq of [2321, 2320, 2319, 2316]) expect(renderWithApp(<ReceiptRow receipt={receipt(seq)} />).container.querySelector('.mark')).toBeNull(); // only your Mac's carry it
+});
+it('a reported receipt has no Undo even if the server marks it undoable, and shows its undo line, not a cost', () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={{ ...fixtures.reportedMerge, undoable: true, cost: 'about 1% of plan week' }} />);
+  expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+  expect(container.textContent).toContain(fixtures.reportedMerge.undo);
+  expect(container.textContent).not.toContain('about 1% of plan week');
+});
+it('a reported receipt that failed keeps its status mark beside the Reported mark', () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={{ ...fixtures.reportedMerge, status: 'failed' }} />);
+  expect([...container.querySelectorAll('.t-row .st, .t-row .mark')].map((e) => e.textContent)).toEqual(['Failed', 'Reported by your Mac']);
+});
+it('read-only, a reported receipt keeps its mark and has nothing to press', () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={fixtures.reportedSummary} readOnly />);
+  expect(container.querySelector('.mark')!.textContent).toBe('Reported by your Mac');
+  expect(container.querySelector('button, a')).toBeNull();
+});
 it('a receipt whose text looks like HTML is text', () => {
   const html = '<img src=x onerror=alert(1)>';
   const { container } = renderWithApp(<ReceiptRow receipt={{ ...receipt(2321), what: html, whoDecided: html, repo: html }} />);

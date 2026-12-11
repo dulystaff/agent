@@ -2,13 +2,13 @@
 import type { Agent, DecidedBy, LedgerQuery, ReceiptView, RepoView } from '@dulystaff/contract';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from '../components/Link';
-import { StatusMark, UndoButton } from '../components/ReceiptRow';
+import { canUndo, StatusMark, UndoButton } from '../components/ReceiptRow';
 import { clock } from '../format';
 import { href, navigate } from '../routes';
 import { useApp } from '../store';
 
-interface Filters { repo: string; agent: '' | NonNullable<LedgerQuery['agent']>; decidedBy: '' | DecidedBy }
-const NO_FILTERS: Filters = { repo: '', agent: '', decidedBy: '' };
+interface Filters { repo: string; agent: '' | NonNullable<LedgerQuery['agent']>; decidedBy: '' | DecidedBy; source: '' | NonNullable<LedgerQuery['source']> }
+const NO_FILTERS: Filters = { repo: '', agent: '', decidedBy: '', source: '' };
 const AGENTS: Agent[] = ['coder', 'verifier', 'designer', 'code_checks'];
 const agentLabel = (a: Agent) => a.replace('_', ' ');
 const short = (sha: string) => sha.slice(0, 7); // display only: the data and the title keep all 40
@@ -18,6 +18,7 @@ function query(f: Filters): LedgerQuery {
   if (f.repo) q.repo = f.repo;
   if (f.agent) q.agent = f.agent;
   if (f.decidedBy) q.decidedBy = f.decidedBy;
+  if (f.source) q.source = f.source;
   return q;
 }
 
@@ -26,7 +27,7 @@ const Pair = ({ k, cls, children }: { k: string; cls?: string; children: ReactNo
 );
 
 function Row({ r, agentName, sel }: { r: ReceiptView; agentName: string; sel: boolean }) {
-  const agent = r.agent ? agentLabel(r.agent) : agentName;
+  const agent = r.reported ? 'Your session' : r.agent ? agentLabel(r.agent) : agentName; // a null agent is the agent's own act, unless your Mac reported it
   const you = r.decidedBy === 'owner';
   const facts: { text: string; title?: string }[] = [];
   if (r.charter) facts.push({ text: `Charter ${short(r.charter)}`, title: r.charter });
@@ -56,7 +57,7 @@ function Row({ r, agentName, sel }: { r: ReceiptView; agentName: string; sel: bo
           <Pair k="Agent">{agent}</Pair>
         </dl>
         {facts.length > 0 && <p className="fine">{facts.map((f) => <span key={f.text} title={f.title}>{f.text}</span>)}</p>}
-        {r.undoable && !r.reverted && (
+        {canUndo(r) && (
           <div className="acts"><UndoButton receipt={r} /></div>
         )}
       </div>
@@ -135,6 +136,11 @@ export function Ledger({ seq }: { seq?: number }) {
           <option value="">Anyone</option>
           <option value="rule">A rule</option>
           <option value="owner">You</option>
+        </select></label>
+        <label>Source <select name="source" value={filters.source} onChange={set('source')}>
+          <option value="">All</option>
+          <option value="agent">{agentName}</option>
+          <option value="reported">Your sessions</option>
         </select></label>
         <p className="fine" aria-live="polite">{list ? `${list.rows.length} receipt${list.rows.length === 1 ? '' : 's'}` : ''}</p>
       </form>

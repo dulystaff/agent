@@ -92,6 +92,62 @@ it("the Agent filter has the agent's own acts, by its name, which asks for the e
   fireEvent.change(agent, { target: { value: 'none' } });
   await waitFor(() => expect(lastQuery(api)).toEqual({ agent: 'none' }));
 });
+// ---- the source: what the agent did, or what your Mac reported ----
+const sourceMenu = () => screen.getByLabelText('Source') as HTMLSelectElement;
+const options = (menu: HTMLSelectElement) => [...menu.querySelectorAll('option')].map((o) => [o.value, o.textContent]);
+it('the Source filter has All, the agent by its name and Your sessions, and asks for agent or reported', async () => {
+  const { api } = renderWithApp(<Ledger />);
+  await screen.findAllByRole('group');
+  await waitFor(() => expect(options(sourceMenu())).toEqual([['', 'All'], ['agent', 'Otto'], ['reported', 'Your sessions']]));
+  fireEvent.change(sourceMenu(), { target: { value: 'reported' } });
+  await waitFor(() => expect(lastQuery(api)).toEqual({ source: 'reported' }));
+  fireEvent.change(sourceMenu(), { target: { value: 'agent' } });
+  await waitFor(() => expect(lastQuery(api)).toEqual({ source: 'agent' }));
+  fireEvent.change(sourceMenu(), { target: { value: '' } });
+  await waitFor(() => expect(lastQuery(api)).toEqual({}));
+  expect(ledgerCalls(api)[0]).toEqual({}); // only a filter that is set goes in the query
+});
+it('the Source filter names the agent as Today does', async () => {
+  const state = { ...fixtures.today.state, agentName: 'Tilly' };
+  renderWithApp(<Ledger />, { api: fakeApi({ today: async () => ({ ...fixtures.today, state }) }) });
+  await waitFor(() => expect(options(sourceMenu())[1]).toEqual(['agent', 'Tilly']));
+});
+it('Source adds to the other filters, and Show all clears it with them', async () => {
+  const api = fakeApi({ ledger: async (q: LedgerQuery) => (q.source ? page([]) : structuredClone(fixtures.ledgerPage)) });
+  renderWithApp(<Ledger />, { api });
+  await screen.findAllByRole('group');
+  fireEvent.change(screen.getByLabelText('Who decided'), { target: { value: 'owner' } });
+  fireEvent.change(sourceMenu(), { target: { value: 'reported' } });
+  await waitFor(() => expect(lastQuery(api)).toEqual({ decidedBy: 'owner', source: 'reported' }));
+  expect(await screen.findByText('No receipts match these filters.')).toBeTruthy(); // a source alone counts as a filter
+  fireEvent.click(screen.getByRole('button', { name: 'Show all' }));
+  await waitFor(() => expect(lastQuery(api)).toEqual({}));
+  expect(sourceMenu().value).toBe('');
+});
+it('a reported row says Your session where the agent goes, and never the agent', async () => {
+  renderWithApp(<Ledger />);
+  await screen.findAllByRole('group');
+  await waitFor(() => expect(rowOf(2321).querySelector('.c-agent')!.textContent).toBe('Otto')); // Today has loaded, so the agent's name is known
+  for (const seq of [2326, 2325]) {
+    const row = rowOf(seq);
+    expect(row.querySelector('.c-agent')!.textContent).toBe('Your session');
+    expect(within(row).getByText('Agent').nextElementSibling!.textContent).toBe('Your session'); // and in the detail
+    expect(row.textContent).not.toContain('Otto');
+  }
+  expect(rowOf(2326).querySelector('.c-who')!.textContent).toBe(`Your session 3f9a1c2e on Alex's Mac`); // who decided names it too
+});
+it('a reported row has no Undo, even if the server marks it undoable', async () => {
+  renderWithApp(<Ledger />, { api: fakeApi({ ledger: async () => page([{ ...fixtures.reportedMerge, undoable: true }]) }) });
+  await screen.findAllByRole('group');
+  expect(screen.queryAllByRole('button', { name: /Undo/, hidden: true })).toHaveLength(0);
+});
+it('a reported row that failed keeps its status mark, and still says Your session', async () => {
+  renderWithApp(<Ledger />, { api: fakeApi({ ledger: async () => page([{ ...fixtures.reportedMerge, status: 'failed' }]) }) });
+  await screen.findAllByRole('group');
+  const st = rowOf(2326).querySelector('summary .st')!;
+  expect([st.textContent, st.className]).toEqual(['Failed', 'st bad']);
+  expect(rowOf(2326).querySelector('.c-agent')!.textContent).toBe('Your session');
+});
 it('a filter alone sends only itself', async () => {
   const { api } = renderWithApp(<Ledger />);
   await screen.findAllByRole('group');
@@ -121,7 +177,7 @@ it('Older receipts loads the next page below, with the same filters', async () =
   await waitFor(() => expect(screen.getByRole('button', { name: 'Older receipts' }).getAttribute('aria-disabled')).toBeNull());
   fireEvent.click(screen.getByRole('button', { name: 'Older receipts' }));
   await waitFor(() => expect(lastQuery(api)).toEqual({ agent: 'coder', before: 2319 }));
-  await waitFor(() => expect([...document.querySelectorAll('details')].map((d) => d.id)).toEqual(['r2321', 'r2320', 'r2319', 'r2318']));
+  await waitFor(() => expect([...document.querySelectorAll('details')].map((d) => d.id)).toEqual(all.slice(0, 4).map((r) => `r${r.seq}`)));
   expect(screen.getByText('4 receipts')).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Older receipts' })).toBeNull(); // no older page
 });

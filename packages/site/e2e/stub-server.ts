@@ -177,7 +177,7 @@ function startTask({ repo, text, mode, requestId }: Body): TaskSummary {
 }
 
 // ---- the contract's routes: one handler each, or tsc fails ----
-interface Ctx { id: number; body: Body; session?: string; req: IncomingMessage; res: ServerResponse; entry: Entry }
+interface Ctx { id: number; body: Body; query: URLSearchParams; session?: string; req: IncomingMessage; res: ServerResponse; entry: Entry }
 const STREAM = Symbol('stream'); // the handler answered itself, and keeps the response open
 type Handlers = { [R in Route]: (c: Ctx) => Api[R]['res'] | typeof STREAM };
 
@@ -212,7 +212,12 @@ const handlers: Handlers = {
     task.state = 'stopped';
     return task;
   },
-  'GET /api/ledger': () => fixtures.ledgerPage,
+  // Only the source is filtered, and an unknown one is refused, as the control plane does. The other filters and the paging are not.
+  'GET /api/ledger': ({ query }) => {
+    const source = query.get('source');
+    if (source !== null && source !== 'agent' && source !== 'reported') refuse('badRequest', 'source is agent or reported');
+    return { ...fixtures.ledgerPage, receipts: fixtures.ledgerPage.receipts.filter((r) => source === null || (source === 'reported') === (r.reported !== null)) };
+  },
   'POST /api/decisions/{id}/answer': ({ id, body }) => {
     const d = waitingCard(id);
     if (d.proof !== 'tap') refuse('proof', 'this card needs Face ID');
@@ -326,7 +331,7 @@ function api(req: IncomingMessage, res: ServerResponse, path: string, body: Body
   // Locked down, only sign-in, sign-out, release and its two Face ID routes change anything. A setup link works too: it is made on the
   // machine, so it proves the owner, and it is the way back in for an owner who lost every passkey while locked down.
   if (world.today.state.lockedDown && method !== 'GET' && !WHILE_LOCKED.has(route) && !setupLink && !release) refuse('lockedDown', 'the site is locked down');
-  return handlers[route]({ id, body, session, req, res, entry });
+  return handlers[route]({ id, body, query: new URL(req.url ?? '/', origin).searchParams, session, req, res, entry });
 }
 
 const HOOKS: Record<string, (body: Body) => unknown> = {

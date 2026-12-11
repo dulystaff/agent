@@ -25,7 +25,7 @@ it('shows the headline, the date, the notices and the three sections', async () 
   expect(await screen.findByRole('heading', { level: 1, name: fixtures.today.headline })).toBeTruthy();
   expect(screen.getByText('Thursday 10 December, 09:12')).toBeTruthy();
   for (const n of fixtures.today.state.notices) expect(screen.getByText(n.text, { exact: false })).toBeTruthy();
-  for (const name of [/Waiting on you 3/, /Running 2 sessions/, /Done today/]) expect(screen.getByRole('heading', { name })).toBeTruthy();
+  for (const name of [/Waiting on you 3/, /Running 3 sessions/, /Done today/]) expect(screen.getByRole('heading', { name })).toBeTruthy(); // Otto's two and yours
 });
 it('says it is loading, and says when it could not load', async () => {
   const { api } = renderWithApp(<Today />, { api: fakeApi({ today: () => Promise.reject(new ApiError('server', 500)) }) });
@@ -161,19 +161,101 @@ it('a progress line goes to its own step, and its text stays text', async () => 
   expect(rowB.querySelector('.r-last')!.textContent).toBe('Read <img src=x onerror=alert(1)>');
   expect(rowB.querySelector('img')).toBeNull();
 });
-it('says Nothing is running. when nothing runs', async () => {
-  renderWithApp(<Today />, { api: withToday({ running: [] }) });
+it('says Nothing is running. when nothing runs, Otto and you both', async () => {
+  renderWithApp(<Today />, { api: withToday({ running: [], ownSessions: [] }) });
   expect(await screen.findByText('Nothing is running.')).toBeTruthy();
+  expect(screen.getByRole('heading', { name: /Running 0 sessions/ })).toBeTruthy();
 });
 it('paused: nothing runs, and the console adds to the queue', async () => {
-  renderWithApp(<Today />, { api: withToday({ running: [], state: fixtures.statePaused }) });
+  renderWithApp(<Today />, { api: withToday({ running: [], ownSessions: [], state: fixtures.statePaused }) });
   expect(await screen.findByText('Nothing runs while paused. Each session stopped at its last commit.')).toBeTruthy();
   expect(await screen.findByRole('button', { name: 'Add to queue' })).toBeTruthy();
   expect(screen.getByText('Paused. A new task waits in the queue and starts when you resume.')).toBeTruthy();
 });
 it('locked down: nothing runs, and it says why', async () => {
-  renderWithApp(<Today readOnly />, { api: withToday({ running: [], state: fixtures.stateLocked }) });
+  renderWithApp(<Today readOnly />, { api: withToday({ running: [], ownSessions: [], state: fixtures.stateLocked }) });
   expect(await screen.findByText('Nothing runs while locked down. Each session stopped at its last commit.')).toBeTruthy();
+});
+
+// ---- your own sessions: Claude Code on your Mac, listed after Otto's rows. Dulystaff shows them and does not run them ----
+const ownRow = async (text: string) => (await screen.findByText(text, { selector: '.rrow.own b' })).closest('.rrow.own') as HTMLElement; // Otto's rows name repos too
+const own = fixtures.ownLarch;
+it('your sessions show the device, the repo or folder, when they started, their last activity and their subagents', async () => {
+  renderWithApp(<Today />);
+  const row = await ownRow(own.repo!);
+  for (const t of ["Alex's Mac", 'started 09:02', 'last active 1 min ago', 'Working', 'Subagents: Explore']) expect(row.textContent).toContain(t);
+  expect(within(row).queryAllByRole('button')).toHaveLength(0); // no Stop: Dulystaff does not run it
+  expect(row.querySelector('a')).toBeNull(); // and no task page to go to
+});
+it('your sessions come after every row of Otto, in the same list', async () => {
+  renderWithApp(<Today />);
+  await ownRow(own.repo!);
+  const rows = [...document.querySelectorAll('section.running .ruled > .rrow')];
+  expect(rows.map((r) => r.classList.contains('own'))).toEqual([false, false, true]);
+  expect(document.querySelectorAll('section.running .ruled')).toHaveLength(1);
+});
+it('a session with no repo shows its folder, and a quiet one says Quiet and has no subagents line', async () => {
+  const q = fixtures.ownQuiet;
+  renderWithApp(<Today />, { api: withToday({ ownSessions: [q] }) });
+  const row = await ownRow(q.folder);
+  for (const t of ['Quiet', 'started 06:40', 'last active 22 min ago', "Alex's Mac"]) expect(row.textContent).toContain(t);
+  expect(row.textContent).not.toMatch(/null|Subagents/);
+});
+it.each([['working', 'Working'], ['idle', 'Waiting for you'], ['quiet', 'Quiet']] as const)('a %s session says %s', async (state, words) => {
+  renderWithApp(<Today />, { api: withToday({ ownSessions: [{ ...own, state }] }) });
+  expect((await ownRow(own.repo!)).querySelector('.r-who')!.textContent).toBe(words);
+});
+it('subagents are listed by type, in the order the server gives', async () => {
+  const subagents = [{ id: 'a', type: 'Explore' }, { id: 'b', type: 'Plan' }];
+  renderWithApp(<Today />, { api: withToday({ ownSessions: [{ ...own, subagents }] }) });
+  expect((await ownRow(own.repo!)).textContent).toContain('Subagents: Explore, Plan');
+});
+it('the Running count covers Otto and you, and the empty line shows only when both are empty', async () => {
+  renderWithApp(<Today />);
+  expect(await screen.findByRole('heading', { name: /Running 3 sessions/ })).toBeTruthy();
+  expect(screen.queryByText('Nothing is running.')).toBeNull();
+});
+it('with only your sessions running, the count is yours and nothing says nothing is running', async () => {
+  renderWithApp(<Today />, { api: withToday({ running: [], state: fixtures.statePaused }) });
+  await ownRow(own.repo!);
+  expect(screen.getByRole('heading', { name: /Running 1 session$/ })).toBeTruthy();
+  expect(document.querySelector('section.running .calm')).toBeNull(); // Otto stopped; yours did not
+});
+it('what a session reports is text, never markup', async () => {
+  const html = '<img src=x onerror=alert(1)>';
+  const session = { ...own, device: html, folder: html, repo: html, subagents: [{ id: 'a', type: html }] };
+  const { container } = renderWithApp(<Today />, { api: withToday({ ownSessions: [session] }) });
+  const row = await ownRow(html);
+  expect(row.textContent).toContain(`Subagents: ${html}`);
+  expect(container.querySelector('.rrow.own img')).toBeNull();
+});
+it('an own_session event brings the change in: the same row says what the session does now', async () => {
+  let calls = 0;
+  const later = { ...own, state: 'idle' as const, lastAt: '2026-12-10T09:12:00Z', subagents: [] };
+  renderWithApp(<Today />, { api: fakeApi({ today: async () => ({ ...fixtures.today, ownSessions: [++calls > 1 ? later : own] }) }) });
+  const row = await ownRow(own.repo!);
+  expect(row.textContent).toContain('Working');
+  act(() => grabApp().publish({ type: 'own_session', data: { id: own.id } }));
+  await waitFor(() => expect(row.textContent).toContain('Waiting for you'));
+  expect(row.textContent).not.toContain('Subagents');
+  expect(row.isConnected).toBe(true); // the row stays, keyed by the session
+});
+it('a session that leaves Today leaves the list on the next load', async () => {
+  let calls = 0;
+  renderWithApp(<Today />, { api: fakeApi({ today: async () => ({ ...fixtures.today, ownSessions: ++calls > 1 ? [] : [own] }) }) });
+  await ownRow(own.repo!);
+  act(() => grabApp().publish({ type: 'own_session', data: { id: own.id } }));
+  await waitFor(() => expect(document.querySelector('.rrow.own')).toBeNull());
+  expect(screen.getByRole('heading', { name: /Running 2 sessions/ })).toBeTruthy();
+});
+it('read-only, your sessions show with nothing to press', async () => {
+  const { container } = renderWithApp(<Today readOnly />, { api: lockedApi() });
+  const row = await ownRow(own.repo!);
+  expect(row.textContent).toContain('Working');
+  expect(within(row).queryAllByRole('button')).toHaveLength(0);
+  expect(row.querySelector('a')).toBeNull();
+  expect(screen.queryAllByRole('button')).toHaveLength(0);
+  expect(container.querySelector('a[href^="/"]')).toBeNull();
 });
 
 // ---- the console: where the owner tells the agent what to do. The task page takes over from there ----
@@ -563,8 +645,8 @@ it('an approval card opens its sheet from Today', async () => {
 it('shows Done today as a tape of receipts, with a count and a link to the Ledger', async () => {
   const { container } = renderWithApp(<Today />);
   await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
-  expect([...container.querySelectorAll('.tape .t-no')].map((n) => n.textContent)).toEqual(['No. 2321 08:41', 'No. 2320 08:20', 'No. 2319 07:58', 'No. 2316 07:37']);
-  expect(container.querySelector('.tape')!.textContent).toContain('4 receipts since midnight. 1 reversed.');
+  expect([...container.querySelectorAll('.tape .t-no')].map((n) => n.textContent)).toEqual(['No. 2326 09:05', 'No. 2321 08:41', 'No. 2320 08:20', 'No. 2319 07:58', 'No. 2316 07:37']); // the first one your Mac reported
+  expect(container.querySelector('.tape')!.textContent).toContain('5 receipts since midnight. 1 reversed.');
   expect(screen.getByRole('link', { name: 'All receipts' }).getAttribute('href')).toBe('/ledger');
   expect(container.querySelector('.tape')!.getAttribute('role')).toBe('log'); // new receipts are announced
 });
