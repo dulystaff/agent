@@ -221,17 +221,48 @@ test('a long command is cut at 200 characters, never in half a character', () =>
   const [edge] = classifyBash(`git push origin ${'a'.repeat(170)} ${GH_TOKEN}`); // the token starts before the cut and ends after it
   assert.ok(!edge!.command.includes(GH_TOKEN.slice(0, 8)), edge!.command);
 });
-test('one command gives at most OUTWARD_PER_COMMAND_MAX actions, and only its first COMMAND_MAX characters are read', () => {
-  assert.equal(classifyBash('git push;'.repeat(100)).length, OUTWARD_PER_COMMAND_MAX);
-  assert.deepEqual(kinds(`echo ${'a'.repeat(COMMAND_MAX)}; git push`), []);
+test('past OUTWARD_PER_COMMAND_MAX actions, one more says how many were left out', () => {
+  assert.equal(classifyBash('git push;'.repeat(OUTWARD_PER_COMMAND_MAX)).length, OUTWARD_PER_COMMAND_MAX);
+  const out = classifyBash(`${'git push;'.repeat(OUTWARD_PER_COMMAND_MAX)}npm publish; gh pr merge 7`);
+  assert.equal(out.length, OUTWARD_PER_COMMAND_MAX + 1);
+  assert.deepEqual(out.at(-1), { kind: 'api_write', command: '… and 2 more outward actions not recorded', target: null });
+  assert.equal(classifyBash('git push;'.repeat(OUTWARD_PER_COMMAND_MAX + 1)).at(-1)!.command, '… and 1 more outward action not recorded');
 });
+test('past COMMAND_MAX characters, the record says the command was not fully read, and a dry run past the cut is not trusted', () => {
+  const over = `… and the command ran over ${COMMAND_MAX.toLocaleString('en-US')} characters, so it was not fully read`;
+  assert.deepEqual(classifyBash(`echo ${'a'.repeat(COMMAND_MAX)}; git push`), [{ kind: 'api_write', command: over, target: null }]);
+  const tail = '; git push';
+  const fits = `echo ${'a'.repeat(COMMAND_MAX - 5 - tail.length)}${tail}`;
+  assert.deepEqual(kinds(fits), ['push'], 'exactly COMMAND_MAX is read whole');
+  assert.deepEqual(classifyBash(`${fits} --dry-run`), [
+    { kind: 'push', command: 'git push (from a command not fully read)', target: null }, { kind: 'api_write', command: over, target: null }]);
+  // In a cut command no dry run is trusted, also one that was read: the action stays, with the note.
+  assert.deepEqual(classifyBash(`git push --dry-run; echo ${'a'.repeat(COMMAND_MAX)}`), [
+    { kind: 'push', command: 'git push --dry-run (from a command not fully read)', target: null }, { kind: 'api_write', command: over, target: null }]);
+});
+// The fastest of three runs, so a busy machine does not fail the bound.
+const fastest = (c: string) => Math.min(...[0, 1, 2].map(() => { const t = performance.now(); classifyBash(c); return performance.now() - t; }));
 test('a 1.6 MB hostile nesting is read well under a second', () => {
   // About 120 ms here; reading each nested word whole again at every level took about 800 ms.
-  for (const c of ['git push $('.repeat(145_000) + 'x' + ')'.repeat(145_000), 'git push "$('.repeat(133_000), 'git push $('.repeat(49) + 'a'.repeat(1_600_000) + ')'.repeat(49)]) {
-    const t = performance.now();
-    classifyBash(c);
-    assert.ok(performance.now() - t < 400, `${(performance.now() - t).toFixed(0)} ms`);
+  // A long run of (( or $(( that never closes: looking for each one's ) again would take minutes.
+  for (const c of ['git push $('.repeat(145_000) + 'x' + ')'.repeat(145_000), 'git push "$('.repeat(133_000), 'git push $('.repeat(49) + 'a'.repeat(1_600_000) + ')'.repeat(49),
+    `${'(('.repeat(400_000)}git push`, `echo ${'$(('.repeat(300_000)}git push`, `echo "${'$(('.repeat(300_000)}`]) {
+    const ms = fastest(c);
+    assert.ok(ms < 400, `${ms.toFixed(0)} ms`);
   }
+});
+const layered = (k: number, inner: string) => { let s = inner; for (let i = 0; i < k; i++) s = `sh -c "x $(${s}) y"`; return s; };
+test('a $( ) in a shell string is read once, so a push in it counts once', () => {
+  each(['eval "$(git push)"', 'bash -c "echo $(git push)"', 'eval $(git push)', 'sh -c "x $(sh -c "y $(git push)")"', 'echo "$(git push)"', layered(5, 'git push')], ['push']);
+});
+test('layers of $( ) in shell strings are read fast', () => {
+  for (const c of [layered(40, 'git push'), layered(12, `git push ${'a'.repeat(80_000)}`), layered(40, 'ls')]) {
+    const ms = fastest(c);
+    assert.ok(ms < 400, `${ms.toFixed(0)} ms for ${c.length} characters`);
+  }
+});
+test('a ) inside a shell string does not end it', () => {
+  each([`bash -c 'case "$1" in a) echo a;; esac; git push'`, `eval 'case x in a) ;; esac; git push'`, `bash -c 'x=")"; git push'`, `sh -c "(cd x); git push"`], ['push']);
 });
 test('a file outside the repo counts, as Wrote or Edited, with ~ for the home folder', () => {
   assert.deepEqual(write(`${home}/.zshrc`), { kind: 'file_outside', command: 'Wrote ~/.zshrc', target: '~/.zshrc' });
@@ -305,4 +336,72 @@ test('the GitHub repo is read from the remote URL, and only from GitHub', () => 
     `ssh://git${at}gitlab.com/alex/x.git`, '', 'larch-site']) {
     assert.equal(repoFromRemote(u), null, u);
   }
+});
+test('a word with a quote or a backslash in it keeps its secret hidden', () => {
+  for (const c of [`terraform apply -var 'cfg={"note":"it'\\''s","password":"${SECRET}"}'`, `git push --push-option='{"token":"${SECRET}","who":"o'\\''brien"}'`,
+    `vercel deploy --token "abc ${SECRET}\\\\"`, `vercel deploy --token 'abc ${SECRET}\\'`, `vercel deploy --token "it's ${SECRET}\\\\"`, `vercel deploy --token "it's ${SECRET}"`]) {
+    const [o] = classifyBash(c);
+    assert.ok(o !== undefined && !o.command.includes(SECRET), `${c} -> ${o?.command}`);
+  }
+  // A backslash is doubled only where it would end the quotes, so JSON's own \" stays as redact reads it.
+  assert.equal(shortForm(['git', 'push', "it's", 'a\\b c', 'a\\b', 'a b\\']), "git push 'it\\'s' 'a\\b c' a\\b 'a b\\\\'");
+  assert.ok(!classifyBash(`terraform apply -var 'cfg={"password":"a\\"b ${SECRET}"}'`)[0]!.command.includes(SECRET));
+});
+test("curl's combined short flags: -sb is cookie data, -sSd and -sSX POST send", () => {
+  const C = ['sess', 'Val', '9x'].join('');
+  assert.equal(classifyBash(`curl -sb 'session=${C}' -d x https://x.example`)[0]!.command, 'curl -sb [cookie] -d [text] https://x.example');
+  assert.equal(classifyBash(`curl -sSb session=${C} -X POST https://x.example`)[0]!.command, 'curl -sSb [cookie] -X POST https://x.example');
+  assert.equal(classifyBash(`curl -sSbsession=${C} -X POST https://x.example`)[0]!.command, 'curl -sSb[cookie] -X POST https://x.example');
+  assert.equal(classifyBash(`curl -sH 'Cookie: s=${C}' -X POST https://x.example`)[0]!.command, 'curl -sH [cookie] -X POST https://x.example');
+  assert.equal(classifyBash('curl -sSd a=b https://x.example')[0]!.command, 'curl -sSd [text] https://x.example');
+  each(['curl -sSd a=b https://x.example', 'curl -sSX POST https://x.example', 'curl -sSXPOST https://x.example'], ['api_write']);
+  each(['curl -fsSLo out https://x.example', 'curl -sG -d q=1 https://x.example', 'curl -sSb jar.txt https://x.example'], []);
+});
+test("ssh's remote command gets the same short form as a local one", () => {
+  const C = ['sess', 'Val', '9x'].join('');
+  const [o] = classifyBash(`ssh host "curl -X POST -b 'session=${C}; ${'a=1; '.repeat(60)}' https://x.example"`);
+  assert.equal(o!.command, 'ssh host curl -X POST -b [cookie] https://x.example');
+  assert.equal(classifyBash('ssh -i k host "git commit -m \'a b\' && git push"')[0]!.command, 'ssh -i k host git commit -m [text]; git push');
+  assert.equal(classifyBash(`ssh host curl -X POST -H 'Cookie: session=${C}' https://x.example`)[0]!.command, 'ssh host curl -X POST -H [cookie] https://x.example');
+});
+test('a subshell that starts with (( is read as commands; only real arithmetic is skipped', () => {
+  each(['echo $((git push) )', '((git push) )', 'echo $(( $(git push) ))', 'echo "$(( $(git push) ))"', '(( $(git push) ))'], ['push']);
+  assert.deepEqual(kinds('((x<<2))\ngit push'), ['push']);
+});
+test('a dry run or a help flag counts only as a flag of the tool, never as a text value', () => {
+  each(['gh pr comment 5 -b "-h"', 'gh pr comment 5 --body "--dry-run=true is now the default"'], ['pr_comment']);
+  assert.deepEqual(kinds('gh pr merge 5 --subject -h'), ['pr_merge']);
+  assert.deepEqual(kinds('rsync -a -h dist/ host:/srv/'), ['deploy'], "rsync's -h is human-readable sizes");
+  assert.deepEqual(kinds('ssh host df -h'), ['api_write']);
+  assert.deepEqual(kinds('npm publish --dry-run=false'), ['deploy']);
+  each(['aws s3 sync dist s3://b --dryrun', 'rsync -n dist/ host:/srv/', 'rsync -avn dist/ host:/srv/', 'gh pr create -h', 'git push -n'], []);
+});
+test('vercel --prod counts only as a deploy, gcloud deploy as a verb, and a function counts only when called', () => {
+  each(['vercel --prod', 'vercel --token x --prod', 'vercel deploy --prod'], ['deploy']);
+  each(['vercel env ls --prod', 'vercel logs --prod', 'vercel ls --prod', 'vercel build --prod', 'vercel inspect x --prod', 'gcloud deploy releases list'], []);
+  each(['ssh -B en0 host', 'ssh -P tag host', 'function f { git push; }', 'function f { git push; }; g'], []);
+  each(['function f { git push; }; f', 'function f { git push; }; f; f'], ['push']);
+});
+test('more invocation forms are read: scoped CLI packages, npm x, -c strings, and options that take a value', () => {
+  each(['npx @railway/cli up', 'npx @netlify/cli deploy', 'npx @vercel/cli deploy', 'npm x wrangler deploy', 'npx -c "wrangler deploy"', 'npm exec -c "wrangler deploy"',
+    'aws s3 mv s3://b/x ./x', 'aws --cli-read-timeout 5 s3 cp dist s3://b', 'aws --region eu-west-1 --profile p --endpoint-url https://e.example s3 cp dist s3://b',
+    'rsync -a dist/ host:/srv/ --exclude-from ex.txt'], ['deploy']);
+  each(['sudo --user alex git push', 'sudo -iu alex git push', 'xargs -R 2 -I {} git push {}', 'bash --rcfile r -c "git push"'], ['push']);
+  each(['gh api graphql --input q.json', 'gh api graphql -F query=@m.graphql'], ['api_write']);
+  assert.deepEqual(kinds('gh api graphql -f query=@q.graphql'), [], '-f sends its value as written, so this is a query');
+});
+test('MCP: camelCase comments, posts and GitHub write tools count', () => {
+  for (const t of ['mcp__jira__addCommentToJiraIssue', 'mcp__atlassian__createConfluenceFooterComment', 'mcp__x__create_tweet', 'mcp__x__createTweet',
+    'mcp__slack__conversations_add_message']) assert.equal(classifyMcp(t)?.kind, 'message', t);
+  const want: [string, string][] = [['issue_write', 'issue_open'], ['pull_request_review_write', 'pr_comment'], ['sub_issue_write', 'api_write'], ['run_workflow', 'api_write'],
+    ['submit_pending_pull_request_review', 'pr_comment'], ['rerun_workflow_run', 'api_write']];
+  for (const [t, k] of want) assert.equal(classifyMcp(`mcp__github__${t}`)?.kind, k, t);
+  assert.equal(classifyMcp('mcp__github-enterprise__create_issue')?.kind, 'issue_open');
+  for (const t of ['mcp__a__getPostComments', 'mcp__a__create_comment_reaction', 'mcp__a__addCommentReaction', 'mcp__github__get_me', 'mcp__claude_ai_Gmail__create_draft']) {
+    assert.equal(classifyMcp(t), null, t);
+  }
+});
+test("a plugin's hooks count like hooks; CLAUDE.md, agents, skills and commands do not", () => {
+  for (const p of ['plugins/x/hooks/hooks.json', 'plugins/cache/m/p/1.0/hooks/check.sh', 'plugins/x/hooks.json']) assert.equal(write(`${home}/.claude/${p}`)?.target, `~/.claude/${p}`, p);
+  for (const p of ['plugins/x/agents/a.md', 'CLAUDE.md', 'agents/v.md', 'skills/x/SKILL.md', 'commands/x.md']) assert.equal(write(`${home}/.claude/${p}`), null, p);
 });
