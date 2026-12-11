@@ -5,9 +5,13 @@
 // git picks a ref from a name by its ref rules, even from a full name, so the remote's main is never named to git. One ls-remote lists
 // every ref, main is the line whose name is exactly refs/heads/main, and its commit is fetched by its hash. git.ts sets
 // GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_GLOBAL=/dev/null on every call, so no system or user config (url.insteadOf, a credential helper) applies.
+//
+// One LedgerRepo works on one branch: main unless another is named (the heartbeat has its own). "main" below means that branch, and
+// every rule holds for it by its own name. Every git call is killed after GIT_TIMEOUT_MS, so a hung remote cannot hold the queue.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import type { Config } from './config.ts';
+import { GIT_TIMEOUT_MS } from './constants.ts';
 import { git, GitError, type GitOptions } from './git.ts';
 import type { Log } from './log.ts';
 import type { Guard } from './ports.ts';
@@ -39,7 +43,9 @@ type Dir = Map<string, Item | Dir>;
 // A ref that git's ref rules can take for `main` (main, refs/main, refs/tags/main, refs/remotes/main, refs/remotes/main/HEAD) or for
 // `refs/heads/main` (refs/refs/heads/main, refs/tags/..., refs/heads/..., refs/remotes/... and .../HEAD). Any other ref whose name ends
 // in /refs/heads/main counts too. A push to refs/heads/main is refused as ambiguous beside some of these, and with no main a fetch reads them.
-const DECOY = /^(?:main|refs\/main|refs\/tags\/main|refs\/remotes\/main(?:\/HEAD)?|.+\/refs\/heads\/main(?:\/HEAD)?)$/;
+// The same for another branch, by its name. A branch name is lower case letters, digits and hyphens, so it needs no escaping here.
+const BRANCH = /^[a-z][a-z0-9-]*$/;
+const decoyOf = (b: string) => new RegExp(`^(?:${b}|refs/${b}|refs/tags/${b}|refs/remotes/${b}(?:/HEAD)?|.+/refs/heads/${b}(?:/HEAD)?)$`);
 // The config the kept clone is given when it is made. A clone's own config can send a push to another URL or name a program to run, and a
 // commondir file makes git read another folder's config, so a clone with any other config, or with a commondir file, is not used.
 const CLONE_CONFIG = '[core]\n\trepositoryformatversion = 0\n\tbare = true\n';
@@ -68,9 +74,13 @@ const remove = (path: string) => { try { rmSync(path, { recursive: true, force: 
 
 // `dir` is a folder this module owns, with an absolute path and no `:` in it (the path goes in GIT_CEILING_DIRECTORIES, which splits on `:`).
 // It is made on first use, and from then on only its real path is used, so `<d>/.`, `<d>/x/..` and a symlink to `<d>` all behave as `<d>`.
-// Inside it: `clone`, the clone writes reuse, and a new folder for each read and each ls-remote, removed after it.
-export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log; dir: string }): LedgerRepo {
+// Inside it: `clone`, the clone writes reuse, and a new folder for each read and each ls-remote, removed after it. Two LedgerRepos never
+// share a dir. `branch` is the one branch this LedgerRepo reads and writes: main when none is named.
+export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log; dir: string; branch?: string }): LedgerRepo {
   const { config, guard, log, dir } = deps;
+  const branch = deps.branch ?? 'main';
+  if (!BRANCH.test(branch)) throw new Error('ledger repo: a branch name is lower case letters, digits and hyphens');
+  const DECOY = decoyOf(branch);
   if (!isAbsolute(dir) || dir.includes(':')) throw new Error('ledger repo: dir must be an absolute path with no ":" in it');
   const url = config.ledgerRepo.url;
   let made: { home: string; clone: string } | undefined;
@@ -85,7 +95,7 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
   // A call on a clone also names it in GIT_DIR, so git does not look for a repo at all (a `.git` planted in the clone is not followed).
   // No replace ref is read: a replacement of a commit would show other files in its place.
   const o = (cwd: string, extra: Partial<GitOptions> = {}, repo = true): GitOptions =>
-    ({ cwd, sshKey: config.ledgerRepo.deployKeyFile, knownHosts: config.knownHostsFile, ...extra,
+    ({ cwd, sshKey: config.ledgerRepo.deployKeyFile, knownHosts: config.knownHostsFile, timeoutMs: GIT_TIMEOUT_MS, ...extra,
       env: { GIT_CEILING_DIRECTORIES: at().home, GIT_NO_REPLACE_OBJECTS: '1', ...(repo ? { GIT_DIR: cwd } : {}), ...extra.env } });
   const asAgent = { GIT_AUTHOR_NAME: config.agentName, GIT_AUTHOR_EMAIL: `${config.github.account}@users.noreply.github.com`,
     GIT_COMMITTER_NAME: config.agentName, GIT_COMMITTER_EMAIL: `${config.github.account}@users.noreply.github.com` };
@@ -111,7 +121,7 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
         const m = /^([0-9a-f]{40}|[0-9a-f]{64})\t([^\t]+)$/.exec(line);
         if (!m) throw new GitError('ls-remote', -1, 'a line that is not a hash, a tab and a ref name');
         const name = m[2]!.replace(/\^\{\}$/, ''); // a tag's peeled line
-        if (m[2] === 'refs/heads/main') main = m[1]!;
+        if (m[2] === `refs/heads/${branch}`) main = m[1]!;
         else if (DECOY.test(name) && !decoys.includes(name)) decoys.push(name);
       }
       return { main, decoys };
@@ -202,7 +212,7 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
       if (!guard.allows('ledger_repo')) return false;
       try {
         const { main, decoys } = await remote();
-        if (decoys.length > 0) { log.warn('ledger repo: a ref could be taken for main, so nothing is pushed', { refs: decoys.join(' ') }); return false; }
+        if (decoys.length > 0) { log.warn(`ledger repo: a ref could be taken for ${branch}, so nothing is pushed`, { refs: decoys.join(' ') }); return false; }
         const clone = await keptClone();
         let files = new Map<string, Item>();
         if (main !== null) { await fetchCommit(clone, main, false); files = await filesOf(clone, main); }
@@ -227,7 +237,7 @@ export function createLedgerRepo(deps: { config: Config; guard: Guard; log: Log;
         const commit = (await run(clone, ['commit-tree', await treeOf(clone, root), ...(main === null ? [] : ['-p', main]), '-m', message], { env: asAgent })).trim();
         // Pushed only after the ls-remote above showed no decoy, so git has no other ref to take refs/heads/main for. A refused push
         // throws, and the commit is left unreferenced.
-        await git(['push', '--', url, `${commit}:refs/heads/main`], o(clone));
+        await git(['push', '--', url, `${commit}:refs/heads/${branch}`], o(clone));
         return true;
       } catch (e) {
         if (!(e instanceof GitError)) throw e;

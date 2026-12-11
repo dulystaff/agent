@@ -1,6 +1,6 @@
 // The only way the control plane runs git. Repos hold data from outside, so nothing in a repo may decide what runs.
 import { spawn } from 'node:child_process';
-import { GIT_OUTPUT_LIMIT } from './constants.ts';
+import { GIT_OUTPUT_LIMIT, SSH_ALIVE_INTERVAL_S, SSH_CONNECT_TIMEOUT_S } from './constants.ts';
 import { redact } from './log.ts';
 
 export class GitError extends Error {
@@ -19,7 +19,8 @@ export class GitError extends Error {
 const SETTINGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.fsync=committed', '-c', 'core.fsyncMethod=fsync'];
 const SAFE_PATH = /^[\w@%+=:,./-]+$/; // a key or known hosts path goes into a shell command line, so it holds no space, quote or metacharacter
 
-export interface GitOptions { cwd: string; sshKey?: string; knownHosts?: string; env?: Record<string, string>; input?: string }
+// timeoutMs: the call fails after this long, and git and everything it started (ssh) are killed. None by default.
+export interface GitOptions { cwd: string; sshKey?: string; knownHosts?: string; env?: Record<string, string>; input?: string; timeoutMs?: number }
 
 // Runs `git <args>` in `o.cwd` and resolves with its stdout, unchanged. The first argument is the subcommand, so no caller can
 // pass its own -c over the settings above. The environment is built here: nothing of the process's own reaches git, only `o.env`.
@@ -42,14 +43,22 @@ export function gitWithStderr(args: string[], o: GitOptions): Promise<{ stdout: 
     const ssh: Record<string, string> = {};
     if (o.sshKey !== undefined && o.knownHosts !== undefined) {
       for (const p of [o.sshKey, o.knownHosts]) if (!SAFE_PATH.test(p)) throw new Error('git: the ssh key and known hosts paths may not hold spaces, quotes or shell characters');
-      ssh['GIT_SSH_COMMAND'] = `ssh -i ${o.sshKey} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${o.knownHosts}`;
+      ssh['GIT_SSH_COMMAND'] = `ssh -i ${o.sshKey} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${o.knownHosts}`
+        + ` -o ConnectTimeout=${SSH_CONNECT_TIMEOUT_S} -o ServerAliveInterval=${SSH_ALIVE_INTERVAL_S}`;
     }
     const env = {
       ...(process.env['PATH'] ? { PATH: process.env['PATH'] } : {}), LC_ALL: 'C', // C: git's messages stay in English
       ...o.env,
       GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', ...ssh, // not for the caller to change
     };
-    const child = spawn('git', [...SETTINGS, ...args], { cwd: o.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    // With a timeout, git leads its own process group, so the kill reaches the ssh it started too. The promise fails at once: ssh holds
+    // a copy of git's stderr, so waiting for 'close' would wait for ssh.
+    const child = spawn('git', [...SETTINGS, ...args], { cwd: o.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: o.timeoutMs !== undefined });
+    const timer = o.timeoutMs === undefined ? undefined : setTimeout(() => {
+      try { process.kill(-child.pid!, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+      child.stdout.destroy(); child.stderr.destroy();
+      reject(new GitError(sub, -1, `no answer in ${o.timeoutMs} ms, so it was killed`));
+    }, o.timeoutMs);
     const out: Buffer[] = []; const err: Buffer[] = [];
     let size = 0; let tooBig = false;
     const keep = (into: Buffer[]) => (chunk: Buffer) => {
@@ -60,8 +69,9 @@ export function gitWithStderr(args: string[], o: GitOptions): Promise<{ stdout: 
     child.stderr.on('data', keep(err));
     child.stdin.on('error', () => {}); // git may exit before it reads its input
     child.stdin.end(o.input ?? '');
-    child.on('error', (e) => reject(new GitError(sub, -1, e.message)));
+    child.on('error', (e) => { clearTimeout(timer); reject(new GitError(sub, -1, e.message)); });
     child.on('close', (code, signal) => {
+      clearTimeout(timer);
       const stderr = Buffer.concat(err).toString('utf8');
       if (tooBig) reject(new GitError(sub, -1, `output over ${GIT_OUTPUT_LIMIT} bytes`));
       else if (code === 0) resolve({ stdout: Buffer.concat(out).toString('utf8'), stderr });
