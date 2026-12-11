@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
-  EVENT_NAMES, OWN_SESSION_GONE_MS, REDACTED, REPORTED_BATCH_MAX, REPORTED_BODY_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_COUNT_MAX,
+  EVENT_NAMES, OWN_SESSION_GONE_MS, OWN_SESSION_QUIET_MS, REDACTED, REPORTED_BATCH_MAX, REPORTED_BODY_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_COUNT_MAX,
   REPORTED_DEVICE_MAX, REPORTED_DEVICE_PATTERN, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_FOLDER_PATTERN, REPORTED_ID_PATTERN,
   REPORTED_KINDS, REPORTED_PATH, REPORTED_REPO_PATTERN, REPORTED_SESSION_PATTERN, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, REPORTED_TIME_PATTERN, ROUTES,
   SITE_CSP, STATUS, isReportedCount, isReportedTime, paths, redact,
@@ -43,8 +43,8 @@ test('the reported path is not a site route', () => {
 test('the limits the Mac and the control plane share', () => {
   assert.deepEqual(
     [REPORTED_BATCH_MAX, REPORTED_TEXT_MAX, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_SUBAGENTS_MAX, REPORTED_DEVICE_MAX,
-      REPORTED_COMMITS_MAX, REPORTED_COUNT_MAX, REPORTED_BODY_MAX, OWN_SESSION_GONE_MS],
-    [100, 200, 50, 200, 100, 20, 64, 50, 1_000_000, 64 * 1024, 12 * 3_600_000]);
+      REPORTED_COMMITS_MAX, REPORTED_COUNT_MAX, REPORTED_BODY_MAX, OWN_SESSION_GONE_MS, OWN_SESSION_QUIET_MS],
+    [100, 200, 50, 200, 100, 20, 64, 50, 1_000_000, 64 * 1024, 12 * 3_600_000, 15 * 60_000]);
   const kinds = ['push', 'pr_open', 'pr_merge', 'pr_comment', 'issue_open', 'issue_comment', 'api_write', 'deploy', 'message', 'file_outside'] as const;
   assert.deepEqual([...REPORTED_KINDS], kinds);
   const sameKinds: Same<ReportedKind, (typeof kinds)[number]> = true; // the type and the list cannot drift apart

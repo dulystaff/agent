@@ -136,6 +136,17 @@ it('a reported row says Your session where the agent goes, and never the agent',
   }
   expect(rowOf(2326).querySelector('.c-who')!.textContent).toBe(`Your session 3f9a1c2e on Alex's Mac`); // who decided names it too
 });
+it('who decided can be read in full on hover, since a wide screen cuts it', async () => {
+  renderWithApp(<Ledger />);
+  await screen.findAllByRole('group');
+  for (const seq of [2326, 2320]) expect(rowOf(seq).querySelector('.c-who')!.getAttribute('title')).toBe(seqOf(seq).whoDecided);
+  expect(seqOf(2326).whoDecided).toBe(`Your session 3f9a1c2e on Alex's Mac`);
+});
+it('a reported row with no repo says repo unknown, not all repos; the agent\'s own act with none says all repos', async () => {
+  renderWithApp(<Ledger />, { api: fakeApi({ ledger: async () => page([{ ...fixtures.reportedMerge, repo: null }, { ...seqOf(2321), repo: null }]) }) });
+  await screen.findAllByRole('group');
+  expect([2326, 2321].map((n) => rowOf(n).querySelector('.c-repo')!.textContent)).toEqual(['repo unknown', 'all repos']);
+});
 it('a reported row has no Undo, even if the server marks it undoable', async () => {
   renderWithApp(<Ledger />, { api: fakeApi({ ledger: async () => page([{ ...fixtures.reportedMerge, undoable: true }]) }) });
   await screen.findAllByRole('group');
@@ -177,7 +188,7 @@ it('Older receipts loads the next page below, with the same filters', async () =
   await waitFor(() => expect(screen.getByRole('button', { name: 'Older receipts' }).getAttribute('aria-disabled')).toBeNull());
   fireEvent.click(screen.getByRole('button', { name: 'Older receipts' }));
   await waitFor(() => expect(lastQuery(api)).toEqual({ agent: 'coder', before: 2319 }));
-  await waitFor(() => expect([...document.querySelectorAll('details')].map((d) => d.id)).toEqual(all.slice(0, 4).map((r) => `r${r.seq}`)));
+  await waitFor(() => expect([...document.querySelectorAll('details')].map((d) => d.id)).toEqual(['r2326', 'r2325', 'r2321', 'r2320']));
   expect(screen.getByText('4 receipts')).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Older receipts' })).toBeNull(); // no older page
 });

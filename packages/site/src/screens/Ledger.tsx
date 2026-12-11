@@ -39,8 +39,8 @@ function Row({ r, agentName, sel }: { r: ReceiptView; agentName: string; sel: bo
     <details className={`lrow${r.reverted ? ' rev' : ''}${sel ? ' sel' : ''}`} id={`r${r.seq}`} open={sel} aria-current={sel ? 'location' : undefined}>
       <summary>
         <span className="c-no">{r.seq}</span><span className="c-time">{clock(r.at)}</span>
-        <span className="c-repo">{r.repo ?? 'all repos'}</span><span className="c-agent">{agent}</span>
-        <span className="c-what">{r.what} <StatusMark status={r.status} /></span><span className={`c-who${you ? ' you' : ''}`}>{r.whoDecided}</span><span className="c-undo">{r.undo}</span>
+        <span className="c-repo">{r.repo ?? (r.reported ? 'repo unknown' : 'all repos')}</span><span className="c-agent">{agent}</span>
+        <span className="c-what">{r.what} <StatusMark status={r.status} /></span><span className={`c-who${you ? ' you' : ''}`} title={r.whoDecided}>{r.whoDecided}</span><span className="c-undo">{r.undo}</span>
         {r.reverted && (r.revertedBy === null
           ? <span className="stamp">Reversed</span>
           : <Link to={href.ledger(r.revertedBy)} className="stamp">{`Reversed by No. ${r.revertedBy}`}</Link>)}

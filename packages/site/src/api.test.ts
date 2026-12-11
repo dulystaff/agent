@@ -120,6 +120,8 @@ it.each([
   [{ repo: 'alex/larch-site', limit: 20 }, '/api/ledger?repo=alex%2Flarch-site&limit=20'],
   [{ agent: 'verifier', decidedBy: 'rule' }, '/api/ledger?agent=verifier&decidedBy=rule'],
   [{ agent: 'none' }, '/api/ledger?agent=none'],
+  [{ agent: 'none', source: 'reported' }, '/api/ledger?agent=none&source=reported'],
+  [{ source: 'agent' }, '/api/ledger?source=agent'],
   [{ repo: undefined, before: 5 }, '/api/ledger?before=5'],
   [{}, '/api/ledger'],
 ] as const)('ledger %j asks for %s', async (query, url) => {

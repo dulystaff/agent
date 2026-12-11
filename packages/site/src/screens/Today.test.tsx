@@ -248,6 +248,69 @@ it('a session that leaves Today leaves the list on the next load', async () => {
   await waitFor(() => expect(document.querySelector('.rrow.own')).toBeNull());
   expect(screen.getByRole('heading', { name: /Running 2 sessions/ })).toBeTruthy();
 });
+it('last active and Quiet follow the clock once a minute, with no reload and no change of focus, and the timer ends with the page', async () => {
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] }); // the interval is the one under test; waitFor keeps its own real timers
+  vi.setSystemTime(new Date('2026-12-10T09:12:00Z'));
+  const { api, unmount } = renderWithApp(<Today />);
+  const row = await ownRow(own.repo!);
+  const dismiss = (await screen.findAllByRole('button', { name: 'Dismiss' }))[0]!;
+  dismiss.focus();
+  const words = () => row.querySelector('.r-who')!.textContent + ' | ' + row.querySelector('.r-cost')!.textContent;
+  expect(words()).toBe('Working | last active 1 min ago');
+  expect(vi.getTimerCount()).toBe(1); // one timer for the page
+  await act(async () => { await vi.advanceTimersByTimeAsync(59_000); });
+  expect(words()).toBe('Working | last active 1 min ago'); // not before the minute
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+  expect(words()).toBe('Working | last active 2 min ago');
+  await act(async () => { await vi.advanceTimersByTimeAsync(12 * 60_000); }); // 09:25: 14 min of silence
+  expect(words()).toBe('Working | last active 14 min ago');
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); }); // 09:26: 15 min, so quiet, though the server last said working
+  expect(words()).toBe('Quiet | last active 15 min ago');
+  expect(row.isConnected).toBe(true);
+  expect(document.activeElement).toBe(dismiss);
+  expect(api.calls.filter((c) => c.name === 'today')).toHaveLength(1); // no reload
+  unmount();
+  expect(vi.getTimerCount()).toBe(0);
+});
+it('a session that waits for you stays waiting as the clock runs: only working turns quiet', async () => {
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  vi.setSystemTime(new Date('2026-12-10T09:12:00Z'));
+  renderWithApp(<Today />, { api: withToday({ ownSessions: [{ ...own, state: 'idle' }] }) });
+  const row = await ownRow(own.repo!);
+  await act(async () => { await vi.advanceTimersByTimeAsync(30 * 60_000); });
+  expect(row.querySelector('.r-who')!.textContent).toBe('Waiting for you');
+  expect(row.textContent).toContain('last active 31 min ago');
+});
+it('no timer runs when none of your sessions does', async () => {
+  vi.useRealTimers();
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+  renderWithApp(<Today />, { api: withToday({ ownSessions: [] }) });
+  await screen.findByRole('heading', { level: 1, name: fixtures.today.headline });
+  expect(vi.getTimerCount()).toBe(0);
+});
+// While paused or locked down, Otto's steps stop and your own sessions do not. One line says so above them.
+it.each([['paused', fixtures.statePaused], ['locked down', fixtures.stateLocked]] as const)('%s, with only your sessions running, a line says Otto is stopped and yours are not', async (_what, state) => {
+  renderWithApp(<Today />, { api: withToday({ running: [], state }) });
+  const note = await screen.findByText('Otto is stopped. Your own sessions are not.');
+  expect(note.matches('section.running p.fine')).toBe(true);
+  expect(note.compareDocumentPosition(document.querySelector('.rrow.own')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy(); // above them
+});
+it('the line that says Otto is stopped uses the configured agent name', async () => {
+  renderWithApp(<Today />, { api: withToday({ running: [], state: { ...fixtures.statePaused, agentName: 'Tilly' } }) });
+  expect(await screen.findByText('Tilly is stopped. Your own sessions are not.')).toBeTruthy();
+  expect(screen.queryByText(/Otto is stopped/)).toBeNull();
+});
+it.each<[string, Partial<TodayData>]>([
+  ['Otto runs too', { state: fixtures.statePaused }],
+  ['nothing is paused', { running: [] }],
+  ['none of yours runs', { running: [], ownSessions: [], state: fixtures.statePaused }],
+])('no line that Otto is stopped when %s', async (_what, change) => {
+  renderWithApp(<Today />, { api: withToday(change) });
+  await screen.findByRole('heading', { name: /Running/ });
+  expect(screen.queryByText(/is stopped\. Your own sessions are not/)).toBeNull();
+});
 it('read-only, your sessions show with nothing to press', async () => {
   const { container } = renderWithApp(<Today readOnly />, { api: lockedApi() });
   const row = await ownRow(own.repo!);

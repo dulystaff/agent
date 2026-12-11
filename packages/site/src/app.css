@@ -365,8 +365,7 @@ dialog.sheet .sheet-foot .pri{flex:1 1 220px;min-height:48px;font-size:15px}
 .detail .fine{display:flex;flex-wrap:wrap;gap:0 16px}
 .empty{padding:16px 14px;color:var(--ink-2);border-top:1px dotted var(--edge)}
 @media (min-width:900px){
-  .filters{grid-template-columns:repeat(4,200px) minmax(0,1fr)}
-  .filters .fine{grid-column:auto;justify-self:end}
+  .filters{grid-template-columns:repeat(4,minmax(0,200px))} /* the count keeps its own row until there is room beside the four menus */
   .lhead,.lrow>summary{display:grid;grid-template-columns:44px 88px 140px 92px minmax(0,1fr) 236px 190px;gap:0 12px;padding:8px 14px} /* 92 holds "Your session" */
   .lhead{font:500 10.5px/1.6 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3);border-bottom:1px solid var(--rule)}
   .lrow>summary>*{order:0;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
@@ -374,4 +373,8 @@ dialog.sheet .sheet-foot .pri{flex:1 1 220px;min-height:48px;font-size:15px}
   .lrow .stamp{grid-column:5/-1}
   .detail{grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:12px 32px;padding:8px 14px 18px 114px}
   .detail>.acts,.detail>.fine{grid-column:1/-1}
+}
+@media (min-width:1040px){ /* 4 menus of 200 px, their gaps, a 32 px page edge each side and "1000 receipts" */
+  .filters{grid-template-columns:repeat(4,200px) minmax(0,1fr)}
+  .filters .fine{grid-column:auto;justify-self:end}
 }
