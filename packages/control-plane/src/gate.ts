@@ -89,6 +89,7 @@ export function createGate(deps: GateDeps): Gate {
   const settledQ = db.prepare('SELECT status, body, at FROM receipts WHERE settles = ? ORDER BY seq LIMIT 1'); // effects' own; a revert settles it again later
   const intendedQ = db.prepare('SELECT task, body FROM receipts WHERE seq = ?');
   const recordedQ = db.prepare('SELECT 1 FROM merges WHERE receipt = ?');
+  const prMergedQ = db.prepare('SELECT 1 FROM merges WHERE repo = ? AND pr = ?');
   // The latest update of a task's PR that GitHub took at this head.
   const updatedQ = db.prepare(`SELECT d.at FROM receipts i JOIN receipts d ON d.settles = i.seq AND d.status = 'done' WHERE i.kind = 'effect' AND i.status = 'intended'
     AND i.task = ? AND json_extract(i.body, '$.data.effect.kind') = 'update_branch' AND json_extract(i.body, '$.data.effect.expectedHead') = ? ORDER BY i.seq DESC LIMIT 1`);
@@ -320,7 +321,9 @@ export function createGate(deps: GateDeps): Gate {
     await check();
     for (const u of done) await recordDone(u.seq, c, row);
     for (const u of unknown) {
-      const e = effectOf(u); const pull = await readPull(repo, e.pr, row);
+      const e = effectOf(u);
+      if (prMergedQ.get(repo, e.pr)) { judged.add(u.seq); continue; } // a PR merges once: a later merge of it is written down already
+      const pull = await readPull(repo, e.pr, row);
       if (pull.merged && pull.head === e.sha && String(pull.mergedBy).toLowerCase() === deps.account.toLowerCase()) {
         const at = typeof pull.mergedAt === 'string' ? Date.parse(pull.mergedAt) : Number.NaN;
         if (!isSha(pull.mergeCommit) || Number.isNaN(at)) throw new Error(`GitHub did not say when, or as which commit, PR #${e.pr} of ${repo} merged`); // read again

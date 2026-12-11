@@ -424,6 +424,32 @@ test('a done merge whose task was stopped is written down at the next poll while
   assert.equal(repoRow()['merges_stopped'], '2026-12-10T13:00:00.000Z');
 });
 
+test('a done merge of a stopped task in a lost repo is still written down: the sweep comes before the stop for a lost repo', async () => {
+  const t = readyToMerge(9);
+  await mergedThenCrashed(t); await q.stop(t, 'Changed my mind');
+  db.prepare('UPDATE repos SET lost_at = ? WHERE full_name = ?').run('2026-12-10T13:00:00.000Z', R);
+  await gate.tick(R);
+  assert.deepEqual(mergesRows().map((m) => [m['task'], m['pr']]), [[t, 9]]);
+});
+
+test('an unknown merge of a PR that merged later is not written down a second time after a restart', async () => {
+  readyToMerge(9); const before = Number(repoRow()['merges_total']);
+  let puts = 0;
+  fake.route('PUT', '/repos/:o/:r/pulls/:n/merge', () => {
+    if (++puts === 1) { fake.failNext('GET', '/repos/alex/site/pulls/9', 404); return { status: 500, body: { message: 'Server Error' } }; } // not merged, and unknown
+    const r = fake.state.repos[R]!; const p = r.pulls[9]!;
+    p.merged = true; p.state = 'closed'; p.mergeCommit = sha('merge of 9'); p.mergedAt = MERGED_AT; r.branches['main'] = { sha: p.mergeCommit };
+    return { status: 200, body: { sha: p.mergeCommit, merged: true } };
+  });
+  await gate.tick(R); await gate.tick(R); // unknown, then read back as not merged, then merged again: done
+  assert.deepEqual([puts, mergesRows().length], [2, 1]);
+  const restarted = createGate({ db, gh, effects, decisions, queue: q, notices, control, charter: () => charter, clock, appId: fake.appId,
+    ledgerRepo: 'alex/otto-ledger', account: 'otto-agent' }); // a new process: nothing judged in memory
+  await restarted.tick(R);
+  assert.equal(mergesRows().length, 1); assert.equal(repoRow()['merges_total'], before + 1, 'the PR merged once');
+  assert.equal(restarted.owes(R), false);
+});
+
 test('an unknown merge of a stopped task is read back and written down, merged at GitHub\'s time', async () => {
   const t = readyToMerge(9);
   mergeThenLose(() => fake.failNext('GET', '/repos/alex/site/pulls/9', 404));
