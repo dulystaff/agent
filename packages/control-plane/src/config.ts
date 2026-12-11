@@ -80,7 +80,12 @@ export function loadConfig(file: string): Config {
   } catch { if (origin !== '') problems.push('origin must be an https origin with no path, such as https://otto.example.com'); }
   const agentName = top.str('agentName'); const ownerName = top.str('ownerName');
   const access = top.sub('access');
-  const reported = raw['reported'] == null ? null : top.sub('reported'); // optional, but once there it needs both keys
+  // Optional, but once there it needs both keys. Not a mapping is one problem, with none for its keys.
+  let reported: Config['reported'] = null;
+  if (raw['reported'] != null) {
+    if (!isMap(raw['reported'])) problems.push('reported must be a mapping with aud and clientId, or left out');
+    else { const r = reader(raw['reported'], 'reported'); reported = { aud: r.str('aud'), clientId: r.str('clientId') }; }
+  }
   const gh = top.sub('github');
   const app = gh.sub('app');
   const tokensRaw = gh.m['tokens'];
@@ -102,7 +107,7 @@ export function loadConfig(file: string): Config {
   const config: Config = {
     stateDir, siteSocket, siteDist, origin, rpId, agentName, ownerName,
     access: { teamDomain: access.str('teamDomain'), aud: access.str('aud') },
-    reported: reported && { aud: reported.str('aud'), clientId: reported.str('clientId') },
+    reported,
     github: {
       apiUrl: gh.url('apiUrl', DEFAULT_API_URL), account: gh.str('account'), tokens,
       app: { appId: appId as number, privateKeyFile: app.secret('privateKeyFile') },
@@ -113,6 +118,7 @@ export function loadConfig(file: string): Config {
     cloudflaredMetrics: top.url('cloudflaredMetrics', DEFAULT_METRICS),
     termsPages: [...DEFAULT_TERMS],
   };
+  if (reported && reported.aud !== '' && reported.aud === config.access.aud) problems.push('reported.aud must not be access.aud: POST /api/reported has its own Access application');
   // cloudflared serves its metrics on this machine only: plain http to a loopback name, never a page from elsewhere that could say "connected".
   const metrics = new URL(config.cloudflaredMetrics);
   if (metrics.protocol !== 'http:' || !LOOPBACK.includes(metrics.hostname)) problems.push('cloudflaredMetrics must be an http URL on this machine: localhost or a loopback address');

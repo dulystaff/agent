@@ -20,8 +20,8 @@ const part = (s: string): Json => {
 // signed RS256 by a key from https://<teamDomain>/cdn-cgi/access/certs, issued by the team, for our audience, unexpired, and for the owner's
 // email. The certs are kept, and fetched again for a key ID they do not hold at most once every ACCESS_CERTS_REFETCH_MS. It needs no
 // GitHub token, so it runs while locked down too. It never throws and never logs: anything wrong is a refusal.
-// checkReported makes the same checks for the reported application's audience, then wants the service token's Client ID as common_name.
-// A service token's JWT has no email, so check refuses it everywhere else.
+// checkReported makes the same checks for the reported application's audience, then wants the service token's Client ID as common_name,
+// an empty sub and no email. A service token's JWT has no email, so check refuses it everywhere else.
 export function createAccess(deps: { config: Pick<Config, 'access' | 'reported'>; ownerEmail: () => string; fetch?: typeof fetch; clock: Clock }): Access {
   const { teamDomain, aud } = deps.config.access;
   const issuer = `https://${teamDomain}`;
@@ -85,9 +85,10 @@ export function createAccess(deps: { config: Pick<Config, 'access' | 'reported'>
     },
     async checkReported(token) {
       const reported = deps.config.reported;
-      if (reported === null) return false;
+      if (!reported) return false;
       const c = await claimsFor(token, reported.aud);
-      return c !== null && c['common_name'] === reported.clientId; // exact: no case folding
+      // Exact, as Cloudflare signs a service token: its Client ID as common_name, an empty sub, and no email. No case folding.
+      return c !== null && c['common_name'] === reported.clientId && c['sub'] === '' && c['email'] === undefined;
     },
   };
 }
