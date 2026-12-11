@@ -73,7 +73,7 @@ function today(d: SiteDeps): Today {
   const now = d.clock.now(); const day = date.format(now);
   // A day in any time zone began less than two days ago: the query is bounded by that, and the zone's own date decides.
   const recent = d.db.prepare("SELECT * FROM receipts WHERE at >= ? AND status <> 'intended' ORDER BY seq DESC").all(new Date(now - 2 * DAY_MS).toISOString());
-  return { headline: headline(waiting.length, running.length), state: d.control.state(), waiting, running, ownSessions: [],
+  return { headline: headline(waiting.length, running.length), state: d.control.state(), waiting, running, ownSessions: d.reported.ownSessions(),
     doneToday: views(d, recent.filter((r) => date.format(Date.parse(String(r['at']))) === day)) };
 }
 

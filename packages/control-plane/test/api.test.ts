@@ -5,7 +5,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
-import { REPORTED_PATH, ROUTES, SITE_CSP, type LedgerPage, type ReportedAction, type ReportedBatch, type ReportedItem, type Route, type Sha, type TaskDetail, type Today } from '@dulystaff/contract';
+import { REPORTED_PATH, ROUTES, SITE_CSP, type LedgerPage, type ReportedAction, type ReportedBatch, type ReportedItem, type ReportedSession, type Route, type Sha, type TaskDetail, type Today } from '@dulystaff/contract';
 import { createAccess } from '../src/access.ts';
 import { headline, routes, type SiteDeps } from '../src/api.ts';
 import { createBus, type Bus } from '../src/bus.ts';
@@ -871,6 +871,24 @@ test('POST /api/reported needs no Origin and no session, and works while locked 
   assert.equal(control.state().lockedDown, true);
 });
 
+const reportedSession = (o: Partial<ReportedSession> = {}): ReportedSession => ({ type: 'session', id: randomUUID(), at: new Date(clock.now()).toISOString(), session: randomUUID(),
+  folder: 'larch-site', repo: 'alex/larch-site', startedAt: new Date(clock.now() - 5 * 60_000).toISOString(), state: 'working', subagents: [{ id: 'agent-1', type: 'Explore' }], ...o });
+
+test('locked down, Today still lists your sessions', async () => {
+  const before = reportedSession({ at: new Date(clock.now() - 60_000).toISOString() });
+  assert.equal((await reportedCall(reportedBatch(before))).status, 200);
+  assert.deepEqual((await call('GET', '/api/today', { session: cookie })).json.ownSessions.map((s: { id: string }) => s.id), [before.session]);
+  await control.lockDown();
+  const during = reportedSession();
+  assert.equal((await reportedCall(reportedBatch(during))).status, 200, 'a report still comes in');
+  const today = await call('GET', '/api/today', { session: await signIn() });
+  assert.equal(today.status, 200);
+  assert.deepEqual(today.json.ownSessions, [
+    { id: during.session, device: "Alex's Mac", folder: 'larch-site', repo: 'alex/larch-site', startedAt: during.startedAt, lastAt: during.at, state: 'working', subagents: during.subagents },
+    { id: before.session, device: "Alex's Mac", folder: 'larch-site', repo: 'alex/larch-site', startedAt: before.startedAt, lastAt: before.at, state: 'working', subagents: before.subagents },
+  ]);
+});
+
 test('on the reported path, a body over 64 KB gets 413, a bad batch 400, another method 404, and with no reported section the path is 404', async () => {
   const over = await within(unfinished({ 'cf-access-jwt-assertion': serviceToken(), 'content-length': String(BODY_LIMIT + 1) }, [], REPORTED_PATH), 'the 413');
   assert.deepEqual([over.status, over.error, over.connection], [413, 'too_large', 'close']);
@@ -912,7 +930,7 @@ test('no response, event or log line holds the service JWT', async () => {
   assert.equal((await reportedCall({ v: 2 }, { token: service })).status, 400);
   assert.equal((await call('GET', '/api/today', { access: service, session: cookie })).status, 403);
   assert.equal((await call('GET', REPORTED_PATH, { access: service })).status, 404);
-  deps.reported = { take: () => { throw new Error(`the batch broke near ${service}`); } };
+  deps.reported = { take: () => { throw new Error(`the batch broke near ${service}`); }, ownSessions: () => [] };
   const failed = await reportedCall(reportedBatch(), { token: service });
   assert.deepEqual([failed.status, failed.json.error], [500, 'server']);
   assert.ok(!failed.text.includes('broke'));

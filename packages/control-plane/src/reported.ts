@@ -3,10 +3,10 @@
 // happen: it records what the Mac sent, held to the contract's rules, redacted again, and limited in rate. server.ts checks the service
 // token and the body's size first. Nothing here looks at Pause or Lock down: a reported receipt writes nothing outside the machine.
 import {
-  OWN_SESSION_GONE_MS, REPORTED_BATCH_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_DEVICE_MAX, REPORTED_DEVICE_PATTERN, REPORTED_FILES_MAX,
+  OWN_SESSION_GONE_MS, OWN_SESSION_QUIET_MS, REPORTED_BATCH_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_DEVICE_MAX, REPORTED_DEVICE_PATTERN, REPORTED_FILES_MAX,
   REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_FOLDER_PATTERN, REPORTED_ID_PATTERN, REPORTED_KINDS, REPORTED_REPO_PATTERN, REPORTED_SESSION_PATTERN, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, STATUS,
   isReportedCount, isReportedTime, redact,
-  type ErrorCode, type ReportedAction, type ReportedAnswer, type ReportedItem, type ReportedKind, type ReportedSession, type ReportedSummary,
+  type ErrorCode, type OwnSessionView, type OwnSubagent, type ReportedAction, type ReportedAnswer, type ReportedItem, type ReportedKind, type ReportedSession, type ReportedSummary,
 } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
 import {
@@ -21,7 +21,9 @@ import type { Log } from './log.ts';
 import type { Clock } from './ports.ts';
 
 export type TakeResult = { status: 200; answer: ReportedAnswer } | { status: 400 | 409 | 429; error: ErrorCode; message: string; retryAfterS?: number };
-export interface Reported { take(body: unknown): TakeResult }
+// ownSessions: what Today lists, newest activity first. A session that has ended or been silent for OWN_SESSION_GONE_MS is left out by the
+// read itself, as a prune sends no event; a working one silent for OWN_SESSION_QUIET_MS is quiet, as the site also shows it between loads.
+export interface Reported { take(body: unknown): TakeResult; ownSessions(): OwnSessionView[] }
 
 const TOO_MANY = 429; // not in the contract's STATUS: only the Mac gets it, never the site
 const ENVELOPE = `A batch is { v: 1, device, items }: a device name of 1 to ${REPORTED_DEVICE_MAX} characters with no control characters, `
@@ -142,6 +144,7 @@ export function createReported(deps: { db: Db; ledger: Ledger; bus: Bus; clock: 
   const known = db.prepare('SELECT 1 FROM own_sessions WHERE id = ?');
   const kept = db.prepare('SELECT count(*) n FROM own_sessions');
   const prune = db.prepare('DELETE FROM own_sessions WHERE last_at < ?');
+  const listed = db.prepare("SELECT * FROM own_sessions WHERE state <> 'ended' AND last_at >= ? ORDER BY last_at DESC, id"); // the prune's own cut: its `<` keeps the row at exactly 12 hours
   // Only a newer `at` changes a row, so a lost or repeated snapshot does no harm. The first device and the earliest start stay: a later
   // snapshot changes the state, the last activity, the repo, the folder and the subagents.
   const upsert = db.prepare(`INSERT INTO own_sessions (id, device, folder, repo, started_at, last_at, state, subagents) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -150,6 +153,13 @@ export function createReported(deps: { db: Db; ledger: Ledger; bus: Bus; clock: 
   const dropped = (i: unknown, why: string) => log.warn('reported: an item was dropped', { type: typeOf(i) ?? 'unknown', why }); // never the item: it is the Mac's text
 
   return {
+    ownSessions() {
+      const now = clock.now();
+      return listed.all(new Date(now - OWN_SESSION_GONE_MS).toISOString()).map((r) => ({ id: String(r['id']), device: String(r['device']), folder: String(r['folder']),
+        repo: r['repo'] === null ? null : String(r['repo']), startedAt: String(r['started_at']), lastAt: String(r['last_at']),
+        state: r['state'] === 'working' && now - Date.parse(String(r['last_at'])) >= OWN_SESSION_QUIET_MS ? 'quiet' : String(r['state']) as 'working' | 'idle',
+        subagents: JSON.parse(String(r['subagents'])) as OwnSubagent[] }));
+    },
     take(body) {
       if (!isObj(body) || body['v'] !== 1 || !is(REPORTED_DEVICE_PATTERN)(body['device']) || !Array.isArray(body['items']) || body['items'].length > REPORTED_BATCH_MAX)
         return { status: STATUS.badRequest, error: 'bad_request', message: ENVELOPE };

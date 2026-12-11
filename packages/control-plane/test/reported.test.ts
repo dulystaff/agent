@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  OWN_SESSION_GONE_MS, REDACTED, REPORTED_BATCH_MAX, REPORTED_COMMITS_MAX, REPORTED_COUNT_MAX, REPORTED_DEVICE_MAX, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX,
+  OWN_SESSION_GONE_MS, OWN_SESSION_QUIET_MS, REDACTED, REPORTED_BATCH_MAX, REPORTED_COMMITS_MAX, REPORTED_COUNT_MAX, REPORTED_DEVICE_MAX, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX,
   REPORTED_FOLDER_MAX, REPORTED_KINDS, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, redact,
   type OwnSubagent, type ReportedAction, type ReportedBatch, type ReportedItem, type ReportedKind, type ReportedSession, type ReportedSummary,
 } from '@dulystaff/contract';
@@ -270,6 +270,59 @@ test('the sessions kept have a cap: a new one past it is dropped and logged, and
   assert.deepEqual(reported.take(batch(stale)), ok(1), 'a stale snapshot asks for no place, so it is not dropped for the cap');
   assert.equal(logText(), logged);
   assert.equal(count('own_sessions'), OWN_SESSIONS_MAX);
+});
+
+// ---- Today's list
+
+test('Today lists your running sessions, the newest activity first, with their subagents', () => {
+  const [a, b, c] = [randomUUID(), randomUUID(), randomUUID()];
+  const t0 = clock.now();
+  reported.take(batch(snapshot({ session: a, at: iso(t0 - 4 * MINUTE), startedAt: iso(t0 - HOUR), state: 'idle', subagents: [] })));
+  reported.take({ v: 1, device: 'Another Mac', items: [snapshot({ session: b, at: iso(t0 - MINUTE), startedAt: iso(t0 - 30 * MINUTE), folder: 'larch-shop', repo: null,
+    subagents: [{ id: 'agent-1', type: 'Explore' }, { id: 'agent-2', type: 'Plan' }] })] });
+  reported.take(batch(snapshot({ session: c, at: iso(t0 - 2 * MINUTE), startedAt: iso(t0 - 10 * MINUTE) })));
+  assert.deepEqual(reported.ownSessions(), [
+    { id: b, device: 'Another Mac', folder: 'larch-shop', repo: null, startedAt: iso(t0 - 30 * MINUTE), lastAt: iso(t0 - MINUTE), state: 'working',
+      subagents: [{ id: 'agent-1', type: 'Explore' }, { id: 'agent-2', type: 'Plan' }] },
+    { id: c, device: DEVICE, folder: 'larch-site', repo: 'alex/larch-site', startedAt: iso(t0 - 10 * MINUTE), lastAt: iso(t0 - 2 * MINUTE), state: 'working',
+      subagents: [{ id: 'agent-1', type: 'Explore' }] },
+    { id: a, device: DEVICE, folder: 'larch-site', repo: 'alex/larch-site', startedAt: iso(t0 - HOUR), lastAt: iso(t0 - 4 * MINUTE), state: 'idle', subagents: [] },
+  ]);
+  assert.equal(count('receipts'), 0, "a session is not a receipt, so the headline's receipts do not change");
+});
+
+test('a working session with no activity for 15 minutes is quiet; after 12 hours it leaves Today', () => {
+  reported.take(batch(snapshot({ state: 'working' })));
+  clock.advance(OWN_SESSION_QUIET_MS - 1);
+  assert.equal(reported.ownSessions()[0]!.state, 'working', 'a millisecond short of 15 minutes');
+  clock.advance(1);
+  assert.equal(reported.ownSessions()[0]!.state, 'quiet');
+  clock.advance(OWN_SESSION_GONE_MS - OWN_SESSION_QUIET_MS);
+  assert.equal(reported.ownSessions().length, 1, 'exactly 12 hours: still there, as the prune keeps it');
+  clock.advance(1);
+  assert.deepEqual(reported.ownSessions(), [], 'a prune sends no event, so Today hides it before the next batch removes the row');
+  assert.equal(count('own_sessions'), 1);
+});
+
+test('only a working session turns quiet: one that waits for you stays waiting, and a snapshot makes a quiet one working again', () => {
+  reported.take(batch(snapshot({ state: 'idle' })));
+  clock.advance(OWN_SESSION_QUIET_MS + HOUR);
+  assert.equal(reported.ownSessions()[0]!.state, 'idle');
+  reported.take(batch(snapshot({ state: 'working' })));
+  clock.advance(OWN_SESSION_QUIET_MS);
+  assert.equal(reported.ownSessions()[0]!.state, 'quiet');
+  reported.take(batch(snapshot({ state: 'working' })));
+  assert.equal(reported.ownSessions()[0]!.state, 'working');
+});
+
+test('an ended session leaves Today', () => {
+  const other = randomUUID();
+  reported.take(batch(snapshot({ state: 'working' }), snapshot({ session: other, state: 'working' })));
+  assert.equal(reported.ownSessions().length, 2);
+  clock.advance(MINUTE);
+  reported.take(batch(snapshot({ state: 'ended' })));
+  assert.deepEqual(reported.ownSessions().map((s) => s.id), [other]);
+  assert.equal(count('own_sessions'), 2, 'the row stays until it is pruned');
 });
 
 // ---- checks
