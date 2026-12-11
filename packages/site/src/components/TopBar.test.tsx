@@ -196,6 +196,18 @@ it('paused because the record does not verify: says so, in words that name the r
   expect(await screen.findByText('The record on this machine does not verify, so Otto is paused. Repair the record, then restart the control plane.')).toBeTruthy();
   expect(screen.getByText('Paused')).toBeTruthy();
 });
+it('the record line sits in a polite live region that was there before it, so it is announced', async () => {
+  renderWithApp(<TopBar />);
+  await screen.findByRole('button', { name: 'Pause' });
+  const region = document.querySelector('.top-in > [aria-live="polite"]')!;
+  expect(region.textContent).toBe('');
+  act(() => grabApp().publish({ type: 'state', data: { ...fixtures.statePaused, pauseReason: 'ledger_broken' } }));
+  expect(document.querySelector('.top-in > [aria-live="polite"]')).toBe(region); // the same element, so the change is heard
+  expect(region.textContent).toBe('The record on this machine does not verify, so Otto is paused. Repair the record, then restart the control plane.');
+});
+it('the empty record line takes no room and draws no box, but stays in the tree', () => {
+  expect(css).toMatch(/\.top-in>\.note:empty\{position:absolute;padding:0;border:0\}/);
+});
 it('paused by you: no word about the record', async () => {
   renderWithApp(<TopBar />, { api: pausedApi() });
   await screen.findByText('Paused');

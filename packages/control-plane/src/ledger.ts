@@ -27,10 +27,16 @@ export interface Ledger {
   page(q: LedgerQuery): ReceiptRow[]; // newest first
   rowsAfter(seq: number): ReceiptRow[]; // oldest first
   unsettled(): ReceiptRow[]; // intended effects that no entry settles yet, oldest first
-  verify(): { ok: true } | { ok: false; seq: number };
+  verify(): { ok: true } | { ok: false; seq: number }; // the whole chain
+  // The entries after `mark` (all of them when null), chained from its hash. ok: the new mark is the last entry checked.
+  verifyAfter(mark: Mark | null): { ok: true; mark: Mark } | { ok: false; seq: number };
   lineOf(row: ReceiptRow): string;
   toView(row: ReceiptRow): ReceiptView;
 }
+export interface Mark { seq: number; hash: string } // an entry, and its hash, up to which the chain verified
+
+// The ledger_broken notice, key 'chain'. Control and the ledger copy raise it with these words, so there is only ever one.
+export const RECORD_BROKEN = (seq: number): string => `The record on this machine no longer verifies, from entry ${seq}.`;
 
 const ZEROS = '0'.repeat(64);
 
@@ -50,7 +56,6 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
   const merged = db.prepare('SELECT 1 FROM merges WHERE receipt = ?'); // a merge the gate wrote down, from its intended receipt
   // A revert's own merge: the gate writes is_revert from the same fact, known already when its receipt is written.
   const ofRevert = db.prepare("SELECT 1 FROM tasks WHERE id = ? AND type = 'revert'");
-  const all = db.prepare('SELECT * FROM receipts ORDER BY seq');
 
   const ledger: Ledger = {
     append(e) {
@@ -80,15 +85,19 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
     rowsAfter: (seq) => after.all(seq) as unknown as ReceiptRow[],
     unsettled: () => open.all() as unknown as ReceiptRow[],
     verify() {
-      let prevHash = ZEROS; // a deleted entry shows as the next one's prev_hash not matching; the seq is inside the hash
-      for (const raw of all.iterate()) {
+      const v = ledger.verifyAfter(null);
+      return v.ok ? { ok: true } : v;
+    },
+    verifyAfter(mark) {
+      let at: Mark = mark ?? { seq: 0, hash: ZEROS }; // a deleted entry shows as the next one's prev_hash not matching; the seq is inside the hash
+      for (const raw of after.iterate(at.seq)) {
         const r = raw as unknown as ReceiptRow;
         try {
-          if (r.prev_hash !== prevHash || r.hash !== hashOf(r, JSON.parse(r.body))) return { ok: false, seq: r.seq };
+          if (r.prev_hash !== at.hash || r.hash !== hashOf(r, JSON.parse(r.body))) return { ok: false, seq: r.seq };
         } catch { return { ok: false, seq: r.seq }; } // a body that is not JSON
-        prevHash = r.hash;
+        at = { seq: r.seq, hash: r.hash };
       }
-      return { ok: true };
+      return { ok: true, mark: at };
     },
     lineOf: (r) => canonical({ seq: r.seq, at: r.at, task: r.task, kind: r.kind, status: r.status, settles: r.settles, body: JSON.parse(r.body), prev_hash: r.prev_hash, hash: r.hash }),
     toView(r) {

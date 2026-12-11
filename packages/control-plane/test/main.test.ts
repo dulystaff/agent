@@ -1,19 +1,19 @@
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { Sha, StepName } from '@dulystaff/contract';
 import { admin } from '../src/admin.ts';
 import { createBus } from '../src/bus.ts';
 import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_MS, REPOS_REFRESH_MS,
   SETTLE_SINCE_SLACK_MS } from '../src/constants.ts';
-import { dbFile, openDb, setState, type Db } from '../src/db.ts';
+import { dbFile, getState, openDb, setState, type Db } from '../src/db.ts';
 import { createDecisions } from '../src/decisions.ts';
 import { git } from '../src/git.ts';
 import { createLedger, type Entry } from '../src/ledger.ts';
@@ -24,7 +24,7 @@ import { accessSigner, type AccessSigner } from './helpers/access.ts';
 import { ORIGIN, RP_ID, softAuthenticator, tokenOf, type SoftAuthenticator } from './helpers/authenticator.ts';
 import { fakeClock, type FakeClock } from './helpers/clock.ts';
 import { ALEX_EMAIL } from './helpers/config.ts';
-import { insertTask } from './helpers/db.ts';
+import { insertTask, question } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
 import { bareRemote, charterRemote, sshKeyPair } from './helpers/git-fixtures.ts';
@@ -145,10 +145,12 @@ const lastPause = () => peek((db) => db.prepare('SELECT kind, body FROM receipts
   .map((r) => ({ kind: String(r['kind']), ...(JSON.parse(String(r['body'])) as { what: string; decidedBy: string; whoDecided: string }) }))
   .find((r) => r.what.startsWith('Paused')));
 const openNotice = (kind: string) => peek((db) => db.prepare('SELECT 1 FROM notices WHERE kind = ? AND cleared_at IS NULL').get(kind)) !== undefined;
-// The first receipt's words changed in place, past the trigger that refuses it: the local chain no longer verifies from entry 1.
-const breakChain = () => peek((db) => {
-  db.exec('DROP TRIGGER receipts_no_update');
-  db.prepare('UPDATE receipts SET body = replace(body, \'"what":"\', \'"what":"Changed: \') WHERE seq = 1').run();
+// A receipt's words changed in place, past the trigger that refuses it: the local chain no longer verifies from that entry (the first,
+// unless named). `back` puts the words back: the record is repaired in place.
+const breakChain = (seq = 1, back = false) => peek((db) => {
+  db.exec('DROP TRIGGER IF EXISTS receipts_no_update');
+  const [from, to] = back ? ['"what":"Changed: ', '"what":"'] : ['"what":"', '"what":"Changed: '];
+  db.prepare('UPDATE receipts SET body = replace(body, ?, ?) WHERE seq = ?').run(from, to, seq);
 });
 const BROKEN_BY = 'A rule: the record on this machine does not verify from entry 1';
 const within = <T>(p: Promise<T>, ms: number, what: string): Promise<T> => {
@@ -257,8 +259,12 @@ async function toPR(): Promise<number> {
   await poll(); await tick();
   assert.equal(runner.started[0]?.step, 'plan', 'your own label on your own issue plans at once');
   const taskId = runner.started[0]!.taskId;
+  let onIssue = '';
+  runner.onStart = (m) => { if (m.step === 'coder') onIssue = lastComment(R, 1); }; // what the issue holds as the coder starts
   runner.end(started('plan'), 'done', planReport());
   await until(() => runner.started.some((s) => s.step === 'coder'), 'the coder to start: a runner message runs a queue tick, with no timer');
+  runner.onStart = null;
+  assert.match(onIssue, /Approach:\nChange the footer link\./, 'the plan is on the issue before the work starts');
   runner.end(started('coder'), 'done', changeReport(), H1); await tick();
   runner.checksEnded(taskId, H1, true); await tick();
   runner.end(started('verifier_1'), 'done', pass()); runner.end(started('verifier_2'), 'done', pass()); await tick();
@@ -386,7 +392,7 @@ test('a broken local chain pauses, raises one notice, and starts nothing that wr
   await signIn();
   const t = await today();
   assert.equal(t.state.paused, true);
-  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'ledger_broken').map((n) => n.text), ['The ledger on this machine no longer verifies, from entry 1.']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'ledger_broken').map((n) => n.text), ['The record on this machine no longer verifies, from entry 1.']);
   assert.deepEqual(fake.calls, [], 'no poll, no settling, no write');
   assert.equal(await remoteFile('main', 'ledger.jsonl'), null, 'the copy off the machine is left as it was');
   assert.match((await remoteFile('heartbeat', 'heartbeat.json')) ?? '', /"paused": true/, 'the heartbeat still goes out, and says paused');
@@ -399,6 +405,55 @@ test('a broken local chain pauses, raises one notice, and starts nothing that wr
   assert.equal((await today()).state.paused, true, 'Resume is refused, so it stays paused');
   await poll(); await tick();
   assert.deepEqual(fake.calls, [], 'and still nothing reads or writes GitHub');
+});
+
+test('a record repaired in place is still refused at Resume: only a restart clears a broken record', async () => {
+  seed([intended({ kind: 'comment', repo: R, issue: 1 }, 'first'), intended({ kind: 'comment', repo: R, issue: 1 }, 'second')]);
+  breakChain();
+  await launch();
+  await signIn();
+  breakChain(1, true);
+  assert.deepEqual(ledgerVerify(), { ok: true }, 'the rows verify again');
+  fake.calls.length = 0;
+  const r = await api('POST', '/api/resume');
+  assert.deepEqual([r.status, r.json.error], [409, 'stale']);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'ledger_broken']);
+  await poll(); await tick();
+  assert.deepEqual(fake.calls, [], 'nothing runs');
+});
+
+test('a record that breaks while paused is found at Resume, which pauses for it and says why', async () => {
+  await launch();
+  await signIn();
+  assert.equal((await api('POST', '/api/pause')).status, 200);
+  const newest = allSeqs().at(-1)!;
+  breakChain(newest); // written after the check at start: Resume's own check finds it
+  const r = await api('POST', '/api/resume');
+  assert.deepEqual([r.status, r.json.error], [409, 'stale']);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'ledger_broken']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'ledger_broken').map((n) => n.text), [`The record on this machine no longer verifies, from entry ${newest}.`]);
+});
+
+test('the chain is checked once at start and once a day, and Resume checks only the entries since', async () => {
+  const iterate = StatementSync.prototype.iterate;
+  const from: unknown[] = []; // the seq each pass over the chain starts after
+  StatementSync.prototype.iterate = function (this: StatementSync, ...args: unknown[]) {
+    if (/FROM receipts WHERE seq > \? ORDER BY seq/.test(this.sourceSQL)) from.push(args[0]);
+    return (iterate as (...a: unknown[]) => ReturnType<StatementSync['iterate']>).apply(this, args);
+  } as StatementSync['iterate'];
+  try {
+    await launch();
+    assert.deepEqual(from, [0], 'once at start: the copy check reuses that result');
+    await signIn();
+    assert.equal((await api('POST', '/api/pause')).status, 200); // an entry, so the daily check ends past 0
+    await sched.fire(DAY_MS);
+    assert.deepEqual(from, [0, 0], 'once a day, the whole chain');
+    const checked = allSeqs().at(-1)!;
+    assert.equal((await api('POST', '/api/resume')).status, 200);
+    assert.deepEqual(from, [0, 0, checked], 'Resume starts after the last entry the daily check found good');
+  } finally { StatementSync.prototype.iterate = iterate; }
 });
 
 test('the daily check that finds the record broken while running pauses the same way, and stops the copy', async () => {
@@ -455,6 +510,25 @@ test('Resume before a new token: the next call pauses again, and the notice is b
   assert.ok(t.state.notices.some((n) => n.kind === 'token_revoked'), 'and says why again');
 });
 
+test('a Resume tapped while a revoked token\'s pause is still stopping the runner pauses again at the next call', async () => {
+  await launch();
+  await signIn();
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  runner.stopAll = async () => { await held; };
+  fake.revokeOtto('alex');
+  const polled = poll();
+  try {
+    await until(() => peek((db) => getState(db, 'paused')) === true && openNotice('token_revoked'), 'the pause, and its notice before the runner stops');
+    assert.equal((await api('POST', '/api/resume')).status, 200);
+  } finally { release(); await polled; } // a failure above must not leave the stop held, or the next stop waits for ever
+  runner.stopAll = async () => {};
+  await poll();
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked'], 'the token is still refused, so it pauses again');
+  assert.ok(t.state.notices.some((n) => n.kind === 'token_revoked'), 'and the notice is back');
+});
+
 test('alerts are reconciled right after Resume, with no timer', async () => {
   await launch();
   await signIn();
@@ -467,6 +541,18 @@ test('alerts are reconciled right after Resume, with no timer', async () => {
 });
 
 // ---- no runner
+
+test('with no runner, the active clock stands still, so a question\'s deadline does not pass unseen', async () => {
+  const id = peek((db) => createDecisions(db, createLedger(db, createBus(), clock), createBus(), clock, 'Alex', () => 0).open(question({ afterMs: 3_600_000 })));
+  peek((db) => { setState(db, 'active_ms', 3_590_000); }); // 10 seconds of active time left
+  await launch({ runner: undefined });
+  await signIn();
+  for (let i = 0; i < 6; i++) { clock.advance(ACTIVE_TICK_MS); await tick(); }
+  const card = (await today()).waiting.find((c) => c.id === id) as unknown as { deadline: { at: string } } | undefined;
+  assert.ok(card, 'the question is still open');
+  assert.ok(Date.parse(card.deadline.at) > clock.now(), 'and its deadline is still ahead');
+  assert.equal(peek((db) => getState(db, 'active_ms')), 3_590_000);
+});
 
 test('with no runner, steps wait and a notice says so', async () => {
   await launch({ runner: undefined });
@@ -592,6 +678,15 @@ test('a site folder that is a symlink is refused', async () => {
   await assert.rejects(launch(), /siteDist/);
 });
 
+test('a site folder reached through a link in a folder others can write to is refused', async () => {
+  const open = join(dir, 'open'); const real = join(dir, 'real');
+  mkdirSync(open); chmodSync(open, 0o777); mkdirSync(join(real, 'dist'), { recursive: true });
+  writeFileSync(join(real, 'dist', 'index.html'), '<!doctype html><title>Otto</title>');
+  symlinkSync(real, join(open, 'link')); // another user could point this link anywhere
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, siteDist: join(open, 'link', 'dist') }));
+  await assert.rejects(launch(), /siteDist/);
+});
+
 test('a site folder inside a folder others can write to is refused, unless that folder is sticky, as /tmp is', async () => {
   chmodSync(dir, 0o777);
   try {
@@ -661,6 +756,18 @@ test('a card or a notice that changes sends the alerts round on the debounce tim
   assert.equal(alertIssues().length, before + 2, 'nothing changed since: no round');
 });
 
+test('with two installations, a check run on one does not clear the notice while the other is still suspended', async () => {
+  fake.addRepo('larch-org/shop', { installation: 8 });
+  await launch();
+  await signIn();
+  fake.suspendApp(8);
+  await sched.fire(REPOS_REFRESH_MS);
+  assert.ok(openNotice('check_runs_stopped'));
+  await toPR();
+  assert.ok(fake.state.repos[R]!.checkRuns.some((c) => c.appId === fake.appId), 'check runs went out on the installation that works');
+  assert.ok(openNotice('check_runs_stopped'), 'the other installation is still suspended');
+});
+
 test('the terms watch runs once at start', async () => {
   await launch();
   await until(() => openNotice('terms_fetch_failed'), 'the terms watch at start');
@@ -725,6 +832,15 @@ test('a repo with no main branch fails its task at once, in words that say so', 
   assert.equal(mainReads() - before, 1, 'a branch that is not there is not asked for again');
 });
 
+test('a repo GitHub no longer shows fails its task as out of reach, not as a repo with no main', async () => {
+  await launch();
+  await signIn();
+  await newTask();
+  fake.removeCollaborator(R);
+  await tick();
+  assert.deepEqual(taskEnd(), ['failed', 'Could not reach the repo on GitHub.']);
+});
+
 test('reading main is tried again after a 5xx or no answer, 1 s and then 4 s later', async () => {
   await launch();
   await signIn();
@@ -747,4 +863,43 @@ test('reading main is tried three times at most, then the task fails as GitHub c
   await tick();
   assert.equal(mainReads() - before, 3);
   assert.deepEqual(taskEnd(), ['failed', 'Could not reach GitHub to start the step.']);
+});
+
+// ---- the ledger copy: one push at a time
+
+// Every git call the control plane makes goes through a script first on PATH, which counts the ls-remote calls (one per LedgerRepo call).
+function countGit(): { lsRemote(): number; restore(): void } {
+  const bin = tempDir('git-spy'); const log = join(bin, 'calls');
+  const real = execFileSync('/bin/sh', ['-c', 'command -v git']).toString().trim();
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\ncase " $* " in *" ls-remote "*) echo x >> ${JSON.stringify(log)};; esac\nexec ${JSON.stringify(real)} "$@"\n`, { mode: 0o755 });
+  writeFileSync(log, '');
+  const path = process.env['PATH'];
+  process.env['PATH'] = `${bin}:${path}`;
+  return { lsRemote: () => readFileSync(log, 'utf8').length / 2, restore: () => { process.env['PATH'] = path; } };
+}
+
+test('a push the receipt timer starts and one the retry timer starts at the same time are one push', async () => {
+  await launch();
+  await signIn();
+  const away = `${ledgerRemote.dir}-away`;
+  // The copy falls behind (a push fails), then the remote is back, with a new receipt waiting: both timers now want a push.
+  const behindAndDue = async () => {
+    renameSync(ledgerRemote.dir, away);
+    assert.equal((await api('POST', '/api/pause')).status, 200);
+    await flushCopy();
+    renameSync(away, ledgerRemote.dir);
+    assert.equal((await api('POST', '/api/resume')).status, 200);
+  };
+  const spy = countGit();
+  try {
+    await behindAndDue();
+    let n = spy.lsRemote();
+    await flushCopy(); // the receipt timer alone
+    const alone = spy.lsRemote() - n;
+    await behindAndDue();
+    n = spy.lsRemote();
+    await Promise.all([flushCopy(), poll()]); // both timers at once: the retry finds the push under way, and waits for it
+    assert.equal(spy.lsRemote() - n, alone, 'the same git calls as one push');
+    assert.deepEqual(await remoteSeqs(), allSeqs());
+  } finally { spy.restore(); }
 });

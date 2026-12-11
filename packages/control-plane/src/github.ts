@@ -69,6 +69,7 @@ export interface GitHub {
   tokenEnds(): { owner: string; at: Iso | null }[];
   secrets(): string[]; // for the log's redaction
   rearm(): void; // after Resume: a token still known revoked calls onRevoked again at its next use, so the agent pauses again
+  appSuspended(): boolean; // an installation of the check-run App is known to be suspended
 }
 export interface GitHubDeps {
   config: Config; clock: Clock; guard: Guard; log: Log;
@@ -171,12 +172,16 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     return true;
   };
   // Calls onRevoked until it has worked once for this token. Calls made while it runs share it; after a failure the next call runs it again.
+  // `notified` is set before it runs, so a Resume while it runs (rearm) is not undone when it ends: the next call pauses again.
   const notifyRevoked = (st: OttoToken): Promise<void> => {
-    if (st.notified) return Promise.resolve();
-    st.pending ??= Promise.resolve().then(() => { const token = st.token; return deps.onRevoked(st.owner).then(() => { if (st.token === token) st.notified = true; }); })
-      .catch((e: unknown) => { log.error('github onRevoked failed', { owner: st.owner, error: e }); })
-      .finally(() => { st.pending = null; });
-    return st.pending;
+    if (st.notified) return st.pending ?? Promise.resolve();
+    st.notified = true;
+    const token = st.token;
+    const p: Promise<void> = Promise.resolve().then(() => deps.onRevoked(st.owner))
+      .catch((e: unknown) => { if (st.token === token) st.notified = false; log.error('github onRevoked failed', { owner: st.owner, error: e }); })
+      .finally(() => { if (st.pending === p) st.pending = null; });
+    st.pending = p;
+    return p;
   };
 
   const rateLimited = (r: Raw) => r.status === 429 || (r.status === 403 && /rate limit/i.test(messageOf(r.data)));
@@ -412,5 +417,5 @@ export function createGitHub(deps: GitHubDeps): GitHub {
 
   const rearm = () => { for (const t of ottos.values()) if (t.revoked) t.notified = false; };
 
-  return { request, graphql, installations, repos, pollAllowed, tokenEnds, secrets, rearm };
+  return { request, graphql, installations, repos, pollAllowed, tokenEnds, secrets, rearm, appSuspended: () => suspended.size > 0 };
 }

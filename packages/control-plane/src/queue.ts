@@ -43,9 +43,12 @@ export interface Queue {
   detail(id: number): Pick<TaskDetail, 'task' | 'steps' | 'progress' | 'text' | 'startedAt'>; // the parts of TaskDetail the queue owns
 }
 
-// baseOf found no BASE_BRANCH in the repo: the task fails with these fixed words, not as GitHub being out of reach.
-export class NoBaseBranch extends Error {
-  constructor() { super(`This repo has no ${BASE_BRANCH} branch. Dulystaff v0.1 works on ${BASE_BRANCH} only.`); this.name = new.target.name; }
+// baseOf found no base: the repo has no BASE_BRANCH, or GitHub no longer shows the repo. The task fails with these fixed words.
+export class NoBase extends Error {
+  constructor(why: 'no_branch' | 'no_repo') {
+    super(why === 'no_branch' ? `This repo has no ${BASE_BRANCH} branch. Dulystaff v0.1 works on ${BASE_BRANCH} only.` : 'Could not reach the repo on GitHub.');
+    this.name = new.target.name;
+  }
 }
 
 type Usage = { used: number; resetsAt: string } | null;
@@ -459,7 +462,7 @@ export function createQueue(deps: QueueDeps): Queue {
       if (t.branch === null && step.step !== 'plan') { if (!(await postWork(t))) return; t = taskRow(t.id)!; }
       if (step.step === 'code_checks') rf = await deps.repoFile(t.repo, t.base!);
     } catch (e) {
-      return fail(t, e instanceof NoBaseBranch ? e.message : step.step === 'code_checks' ? 'Could not read .dulystaff/repo.yaml at the base commit.' : 'Could not reach GitHub to start the step.');
+      return fail(t, e instanceof NoBase ? e.message : step.step === 'code_checks' ? 'Could not read .dulystaff/repo.yaml at the base commit.' : 'Could not reach GitHub to start the step.');
     }
     const from = step.from_commit ?? t.base;
     const prompt = rf ? '' : buildPrompt({ step: step.step, task: { ...summaryOf(t), text: t.text }, plan: t.plan ? JSON.parse(t.plan) as PlanReport : null,

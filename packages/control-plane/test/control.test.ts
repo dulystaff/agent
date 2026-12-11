@@ -127,16 +127,46 @@ test('a record found broken after a revoked token becomes the reason', async () 
   assert.equal(c.state().pauseReason, 'ledger_broken');
 });
 
-test('resume is refused while the record does not verify, and works once it does again', async () => {
+const REFUSED = 'The record on this machine does not verify, so Otto cannot resume. Repair the record, then restart the control plane.';
+const refused = (e: unknown) => e instanceof StaleError && e.message === REFUSED;
+
+test('a record that breaks while paused is found at Resume: it pauses for it, raises the notice, and refuses, even after a repair, until a restart', async () => {
   await c.pause('owner');
   db.exec('DROP TRIGGER receipts_no_update');
   db.prepare("UPDATE receipts SET body = replace(body, 'Paused', 'Stopped') WHERE seq = 1").run();
-  await assert.rejects(c.resume(), (e: unknown) => e instanceof StaleError
-    && e.message === 'The record on this machine does not verify, so Otto cannot resume. Repair the record, then restart the control plane.');
-  assert.equal(c.state().paused, true);
+  await assert.rejects(c.resume(), refused);
+  assert.deepEqual([c.state().paused, c.state().pauseReason, c.recordBroken()], [true, 'ledger_broken', true]);
+  assert.deepEqual(notices.open().map((n) => [n.kind, n.text]), [['ledger_broken', 'The record on this machine no longer verifies, from entry 1.']]);
   db.prepare("UPDATE receipts SET body = replace(body, 'Stopped', 'Paused') WHERE seq = 1").run();
+  assert.deepEqual(ledger.verify(), { ok: true });
+  await assert.rejects(c.resume(), refused, 'repaired in place: still refused');
+  c = make(); // a restart
   await c.resume();
   assert.equal(c.state().paused, false);
+});
+
+test('a pause for a broken record keeps Resume refused, whatever the rows say', async () => {
+  await c.pause('ledger_broken', 3);
+  assert.deepEqual(ledger.verify(), { ok: true });
+  await assert.rejects(c.resume(), refused);
+  assert.equal(c.state().paused, true);
+});
+
+test('checkRecord checks the whole chain: a good one changes nothing, a broken one pauses for it', async () => {
+  await c.pause('owner'); await c.resume();
+  assert.deepEqual(await c.checkRecord(), { ok: true });
+  assert.equal(c.state().paused, false);
+  db.exec('DROP TRIGGER receipts_no_update');
+  db.prepare("UPDATE receipts SET body = replace(body, 'Paused', 'Stopped') WHERE seq = 1").run(); // before the last check's end: only a whole check finds it
+  assert.deepEqual(await c.checkRecord(), { ok: false, seq: 1 });
+  assert.deepEqual([c.state().paused, c.state().pauseReason], [true, 'ledger_broken']);
+});
+
+test('with no runner attached, the active clock stands still, as when the process is down', () => {
+  c = createControl({ ...deps, runner: null });
+  const before = c.activeNow();
+  run(10 * MINUTE);
+  assert.equal(c.activeNow(), before);
 });
 
 test('pause while paused is idempotent: no second receipt, no second event, and the reason stays', async () => {
