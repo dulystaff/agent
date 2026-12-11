@@ -1,4 +1,5 @@
 // Every interval and limit in the control plane lives here. A task that needs a new one adds it here.
+import { REPORTED_BODY_MAX } from '@dulystaff/contract';
 
 export const SESSION_CAP_DEFAULT = 5;
 export const SITE_SESSION_MS = 12 * 3_600_000;
@@ -13,7 +14,7 @@ export const POLL_MS = 30_000; // plan choice: S6 wants a plan reply within 2 mi
 export const WATCH_POLL_MS = 60_000;
 export const TOKEN_RENEW_BEFORE_MS = 10 * 60_000; // the check-run App's installation tokens only
 export const RATE_LIMIT_FLOOR = 0.2; // S6, proposed
-export const BODY_LIMIT = 64 * 1024;
+export const BODY_LIMIT = REPORTED_BODY_MAX; // 64 KB, the contract's: a batch the Mac packs to its limit always fits
 export const LEDGER_PUSH_DEBOUNCE_MS = 2_000;
 export const CHARTER_REFRESH_MS = 5 * 60_000;
 export const REPOS_REFRESH_MS = 10 * 60_000;
@@ -32,6 +33,7 @@ export const LEDGER_PAGE_MAX = 200; // and the most a page may hold
 
 export const DB_BUSY_TIMEOUT_MS = 5_000; // how long SQLite waits for a lock before it fails
 export const GIT_OUTPUT_LIMIT = 64 * 1024 * 1024; // the most stdout or stderr one git call may return
+export const GIT_STDERR_KEEP = 64 * 1024; // a GitError keeps the end of git's stderr, at most this many bytes, where git says what failed
 
 // Task 7: the GitHub client
 export const APP_JWT_BACKDATE_S = 60; // the App's JWT starts this long before now, for clock drift

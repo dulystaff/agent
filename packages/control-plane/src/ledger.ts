@@ -116,7 +116,7 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
         model: b.model, charter: b.charter, base: b.base, head: b.head,
         // Never a revert's own merge: undoing it would bring the reverted change back as a clean revert, past asking and the watch.
         undoable: r.kind === 'effect' && happened && b.undo.startsWith('Revert:') && !reverted && (r.task === null || ofRevert.get(r.task) === undefined),
-        reverted, revertedBy,
+        reverted, revertedBy, reported: null,
       };
     },
   };

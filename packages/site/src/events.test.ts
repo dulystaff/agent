@@ -43,9 +43,10 @@ describe('the stream', () => {
     connect({ url: '/other' });
     expect(FakeEventSource.last.url).toBe('/other');
   });
-  it('listens for exactly the contract events: the six, and reload', () => {
+  it('listens for exactly the contract events: the seven, and reload', () => {
     // A new event in the contract must be a decision here too, so this list is typed out.
-    expect([...EVENT_NAMES].sort()).toEqual(['decision', 'progress', 'receipt', 'reload', 'state', 'step', 'task']);
+    // own_session: the store reloads Today for it, as for every event but state, progress and reset, so your sessions follow live.
+    expect([...EVENT_NAMES].sort()).toEqual(['decision', 'own_session', 'progress', 'receipt', 'reload', 'state', 'step', 'task']);
     connect();
     expect([...FakeEventSource.last.listeners.keys()].sort()).toEqual([...EVENT_NAMES, 'error', 'open'].sort());
   });

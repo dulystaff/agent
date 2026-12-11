@@ -322,7 +322,7 @@ JSON over HTTP, on the site's socket. Every request that changes something must 
 | `POST /api/session/options`, `POST /api/session` | Access | Passkey sign-in: a challenge, then the signed response; sets the session cookie |
 | `DELETE /api/session` | Session | Sign out |
 | `GET /api/today` | Session | The headline, notices, Waiting on you, Running, your own sessions running now, Done today. While locked down: the same as of the lock, marked read-only |
-| `GET /api/events` | Session | Server-sent events: `task`, `step`, `progress`, `decision`, `receipt`, `state`. Resumes from `Last-Event-ID`; a keep-alive line every 30 seconds |
+| `GET /api/events` | Session | Server-sent events: `task`, `step`, `progress`, `decision`, `receipt`, `state`, `own_session`. Resumes from `Last-Event-ID`; a keep-alive line every 30 seconds |
 | `GET /api/repos` | Session | The repos Otto can write to, public or private |
 | `POST /api/tasks` | Session | Starts a task from `repo`, `text` and `mode` (start or plan first). A request ID makes a retry return the same task |
 | `GET /api/tasks/{id}` | Session | The plan, steps, progress, evidence pack, links and receipts |

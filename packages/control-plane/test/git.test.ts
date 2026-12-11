@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { SSH_ALIVE_INTERVAL_S, SSH_CONNECT_TIMEOUT_S } from '../src/constants.ts';
+import { GIT_STDERR_KEEP, SSH_ALIVE_INTERVAL_S, SSH_CONNECT_TIMEOUT_S } from '../src/constants.ts';
 import { git, GitError, gitWithStderr } from '../src/git.ts';
 import { sshHost, sshSchemeUrl } from './helpers/example.ts';
 import { bareRemote, identity, workClone } from './helpers/git-fixtures.ts';
@@ -61,6 +61,24 @@ test('GitError carries the command name in its message but a redacted stderr', a
     assert.match(e.message, /git show/);
     return true;
   });
+});
+
+test('GitError keeps the end of 64 MiB of stderr, from a line start, and makes its message in well under a second with no secret', () => {
+  const token = 'ghp_' + 'A1b2'.repeat(9);
+  const cutLine = 'export DB_PASSWORD=hunter2hunter2hunter2\n'; // the cut lands in its value, past its name
+  const last = `fatal: could not read ${token}\n`;
+  const filler = 'remote: Counting objects:  50% (5/10)\n';
+  const fill = (n: number) => filler.repeat(Math.ceil(n / filler.length)).slice(-n);
+  const kept = fill(GIT_STDERR_KEEP - 10 - last.length) + last; // with the last 10 bytes of cutLine, the end that is kept
+  const stderr = fill(64 * 1024 * 1024 - cutLine.length - kept.length) + cutLine + kept;
+  const start = performance.now();
+  const e = new GitError('push', 1, stderr);
+  const ms = performance.now() - start;
+  assert.ok(ms < 250, `${ms.toFixed(0)} ms`);
+  assert.ok(!e.message.includes(token) && !e.message.includes('hunter2'), 'no secret, and no piece of one cut from its name');
+  assert.match(e.message, /fatal: could not read \[redacted\]$/);
+  assert.match(e.message, /\d+ bytes of git's stderr before this are left out/);
+  assert.ok(e.stderr.length < GIT_STDERR_KEEP + 100, `${e.stderr.length} characters kept`);
 });
 
 test('a command that cannot start throws GitError with code -1', async () => {
