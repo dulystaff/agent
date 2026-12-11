@@ -36,7 +36,7 @@ export interface EffectsModule extends Effects {
 }
 
 type Data = Extract<EffectResult, { status: 'done' }>['data'];
-type Outcome = { status: 'done'; data: Data } | { status: 'failed' | 'unknown'; error: string; held?: boolean; why?: 'app_not_installed' } | { status: 'wait' };
+type Outcome = { status: 'done'; data: Data } | { status: 'failed' | 'unknown'; error: string; held?: boolean; why?: 'app_not_installed'; http?: number } | { status: 'wait' };
 type Seen = Outcome | null; // what a read back found; null: GitHub shows nothing of it
 // The fields of GitHub's answers that settling reads.
 interface Item { body?: unknown; user?: { login?: unknown }; state?: unknown; merged?: unknown; merge_commit_sha?: unknown; merged_by?: { login?: unknown } | null;
@@ -296,7 +296,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
         return { status: 'failed', error: err.message, why: 'app_not_installed' };
       }
       if (err instanceof GuardRefused) return { status: 'failed', error: err.message, held: true }; // paused or locked down on the way
-      if (notSent(err)) return { status: 'failed', error: messageOf(err) };
+      if (notSent(err)) return { status: 'failed', error: messageOf(err), ...(err instanceof GitHubError ? { http: err.status } : {}) }; // notSent holds only a status above 0 here
       try { return conclude(row, await lookup(row)); } catch (read) { return transient(read) ? { status: 'wait' } : { status: 'unknown', error: messageOf(read) }; }
     }
   }
@@ -313,7 +313,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
       if (out.status === 'failed' && typeof b.data['decision'] === 'number') cardBack(b.data['decision'], row.task);
     });
     if (out.status === 'done') return { status: 'done', receipt: seq, data: out.data };
-    return out.held ? held() : { status: 'failed', receipt: seq, error: out.error, ...(out.why ? { why: out.why } : {}) };
+    return out.held ? held() : { status: 'failed', receipt: seq, error: out.error, ...(out.why ? { why: out.why } : {}), ...(out.http ? { httpStatus: out.http } : {}) };
   }
   function cardBack(id: number, taskId: number | null): void {
     const d = decisions.get(id);

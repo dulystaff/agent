@@ -822,3 +822,16 @@ test('a caller may ask for the number of the intended receipt: it comes once, in
   await assert.rejects(fx.perform(comment(9, 'A third comment.'), ctx(), () => { throw new Error('no'); }), /no/);
   assert.deepEqual([rows().length, writes().length], before);
 });
+
+test('a write that GitHub refused is a failed result that names the HTTP status; a failure that is not an answer from GitHub names none', async () => {
+  fake.failNext('POST', '/repos/alex/site/issues/9/comments', 422, { message: 'Validation Failed' });
+  const refused = await fx.perform(comment(9, 'A comment GitHub refuses.'), ctx());
+  assert.equal(refused.status, 'failed');
+  assert.equal((refused as { httpStatus?: number }).httpStatus, 422);
+  fake.failNext('POST', '/repos/alex/site/issues/9/comments', 404);
+  const gone = await fx.perform(comment(9, 'A comment on a thing that is gone.'), ctx());
+  assert.equal((gone as { httpStatus?: number }).httpStatus, 404);
+
+  const noApp = await fx.perform(checkRun({ repo: NO_APP }), ctx(tasks.noApp)); // the App is not installed: no call was made
+  assert.deepEqual([noApp.status, 'httpStatus' in noApp], ['failed', false]);
+});

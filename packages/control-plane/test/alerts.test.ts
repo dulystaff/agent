@@ -6,8 +6,8 @@ import { createAlerts, type Alerts } from '../src/alerts.ts';
 import { createBus } from '../src/bus.ts';
 import { parseCharter, type Charter } from '../src/charter.ts';
 import { loadConfig, type Config } from '../src/config.ts';
-import { ALERT_BODY_MAX, ALERT_CLOSE_GRACE_MS, ALERT_COMMENT_MIN_MS, ALERT_OPENS_PER_HOUR, ALERT_OPENS_WINDOW_MS, ALERT_RETRY_MAX_MS, ALERT_RETRY_MS, ALERT_STUCK_NOTICE_MS,
-  ALERT_TITLE_MAX, SETTLE_SINCE_SLACK_MS } from '../src/constants.ts';
+import { ALERT_BODY_MAX, ALERT_CLOSE_GRACE_MS, ALERT_COMMENT_MIN_MS, ALERT_NOTICE_OPENS_PER_HOUR, ALERT_OPENS_PER_HOUR, ALERT_OPENS_WINDOW_MS, ALERT_RETRY_MAX_MS, ALERT_RETRY_MS,
+  ALERT_STUCK_NOTICE_MS, ALERT_TITLE_MAX, SETTLE_SINCE_SLACK_MS } from '../src/constants.ts';
 import type { Db } from '../src/db.ts';
 import { createDecisions, type Decisions, type Shows } from '../src/decisions.ts';
 import { createEffects, type EffectsModule } from '../src/effects.ts';
@@ -78,7 +78,8 @@ const issuePosts = () => writes().filter((c) => c.method === 'POST' && /^\/repos
 const commentPosts = () => writes().filter((c) => c.method === 'POST' && /\/issues\/\d+\/comments$/.test(c.path))
   .map((c) => ({ issue: Number(/issues\/(\d+)\//.exec(c.path)![1]), body: String(bodyOf(c).body) }));
 const closes = () => writes().filter((c) => c.method === 'PATCH' && bodyOf(c).state === 'closed').map((c) => Number(/issues\/(\d+)$/.exec(c.path)![1]));
-interface Row { key: string; issue: number | null; open: number; announced: number; commented_at: string | null; gone_at: string | null; failing_since: string | null; pending: number | null }
+interface Row { key: string; issue: number | null; open: number; announced: number; commented_at: string | null; gone_at: string | null; failing_since: string | null; pending: number | null;
+  pending_kind: string | null }
 const alertRow = (key: string) => db.prepare('SELECT * FROM alerts WHERE key = ?').get(key) as Row | undefined;
 const issueOf = (key: string): number | null => alertRow(key)?.issue ?? null;
 const issueState = (n: number) => fake.state.repos[LEDGER]!.issues[n]!.state;
@@ -352,26 +353,45 @@ test('a card that comes back after its issue closed gets a new issue, not the ol
   assert.equal(issueState(second.issue!), 'open');
 });
 
-test('alerts over the cap wait, the site says how many, and nothing is dropped: 50 failing repos open ten an hour', async () => {
+test('alerts over the cap wait, the site says how many, and nothing is dropped: 50 failing repos open at most half the cap an hour', async () => {
+  const per = ALERT_NOTICE_OPENS_PER_HOUR;
+  assert.equal(per, Math.floor(ALERT_OPENS_PER_HOUR / 2), 'notices may use half the opens of an hour, rounded down');
   for (let i = 0; i < 50; i++) notices.raise('poll_failed', `alex/repo-${i}`, `Polling alex/repo-${i} has failed for a while.`);
   await alerts.reconcile(); await alerts.reconcile();
-  assert.equal(issuePosts().length, ALERT_OPENS_PER_HOUR);
-  assert.equal(created(), ALERT_OPENS_PER_HOUR);
+  assert.equal(issuePosts().length, per);
+  assert.equal(created(), per);
   const wait = waitingNotices();
   assert.equal(wait.length, 1);
-  assert.match(wait[0]!.text, /\b40 alerts are waiting to go out\b/);
+  assert.match(wait[0]!.text, new RegExp(`\\b${50 - per} alerts are waiting to go out\\b`));
   assert.equal(failingNotices().length, 0, 'waiting for the cap is not a failure');
 
   clock.advance(ALERT_OPENS_WINDOW_MS - 1); await alerts.reconcile();
-  assert.equal(created(), ALERT_OPENS_PER_HOUR, 'the window is a whole hour');
-  for (let hour = 2; hour <= 5; hour++) {
+  assert.equal(created(), per, 'the window is a whole hour');
+  const hours = Math.ceil(50 / per);
+  for (let hour = 2; hour <= hours; hour++) {
     clock.advance(hour === 2 ? 1 : ALERT_OPENS_WINDOW_MS); await alerts.reconcile(); await alerts.reconcile();
-    assert.equal(created(), hour * ALERT_OPENS_PER_HOUR, `hour ${hour}`);
-    if (hour < 5) assert.match(waitingNotices()[0]!.text, new RegExp(`\\b${50 - hour * ALERT_OPENS_PER_HOUR} alerts are waiting`));
+    assert.equal(created(), hour * per, `hour ${hour}`);
+    if (hour < hours) assert.match(waitingNotices()[0]!.text, new RegExp(`\\b${50 - hour * per} alerts are waiting`));
   }
   assert.equal(created(), 50, 'every notice has its issue');
   assert.equal(waitingNotices().length, 0, 'and the notice is gone');
   assert.ok(!issuePosts().some((p) => /waiting to go out|could not send/.test(p.title)), 'the site\'s own notices are not alerts');
+});
+
+test('a card never waits behind a burst of notices: notices use half the opens of an hour, and cards the rest', async () => {
+  for (let i = 0; i < 10; i++) notices.raise('poll_failed', `alex/repo-${i}`, `Polling alex/repo-${i} has failed for a while.`);
+  await alerts.reconcile();
+  assert.equal(created(), ALERT_NOTICE_OPENS_PER_HOUR, 'ten notices in an hour: half the cap goes out');
+  const id = card(task, 'Merge PR #9 into main'); // an approval card, a moment later
+  await alerts.reconcile();
+  assert.equal(created(), ALERT_NOTICE_OPENS_PER_HOUR + 1, 'it opens at once');
+  assert.match(issuePosts().at(-1)!.body, regex(link(id)));
+  for (let i = 0; i < ALERT_OPENS_PER_HOUR; i++) card(null);
+  await alerts.reconcile();
+  assert.equal(created(), ALERT_OPENS_PER_HOUR, 'cards fill the hour up to the whole cap');
+  const fit = ALERT_OPENS_PER_HOUR - ALERT_NOTICE_OPENS_PER_HOUR - 1; // loose cards that found a free open
+  const waiting = (10 - ALERT_NOTICE_OPENS_PER_HOUR) + (ALERT_OPENS_PER_HOUR - fit);
+  assert.match(waitingNotices()[0]!.text, new RegExp(`\\b${waiting} alerts are waiting to go out\\b`));
 });
 
 test('a card that waits for the cap is counted too, and one waiting alert reads as one', async () => {
@@ -815,7 +835,7 @@ test('an issue that came back after a close, with no clear answer, is adopted as
 });
 
 test('an open that may have gone out counts against the cap until it settles', async () => {
-  for (let i = 0; i < ALERT_OPENS_PER_HOUR + 2; i++) notices.raise('poll_failed', `alex/repo-${i}`, `Polling alex/repo-${i} has failed for a while.`);
+  for (let i = 0; i < ALERT_OPENS_PER_HOUR + 2; i++) card(null);
   fake.failNext('POST', `/repos/${LEDGER}/issues`, 502); // the first one: no answer
   await alerts.reconcile();
   assert.equal(posts(), ALERT_OPENS_PER_HOUR);
@@ -823,6 +843,15 @@ test('an open that may have gone out counts against the cap until it settles', a
   await alerts.reconcile(); await alerts.reconcile();
   assert.equal(posts(), ALERT_OPENS_PER_HOUR, 'the one with no answer may be an issue: no eleventh');
   assert.match(waitingNotices()[0]!.text, /\b2 alerts are waiting to go out\b/);
+});
+
+test('a notice open that may have gone out counts against the notices\' share until it settles', async () => {
+  for (let i = 0; i <= ALERT_NOTICE_OPENS_PER_HOUR; i++) notices.raise('poll_failed', `alex/repo-${i}`, `Polling alex/repo-${i} has failed for a while.`);
+  fake.failNext('POST', `/repos/${LEDGER}/issues`, 502); // the first one: no answer
+  await alerts.reconcile(); await alerts.reconcile(); await alerts.reconcile();
+  assert.equal(posts(), ALERT_NOTICE_OPENS_PER_HOUR, 'the one with no answer may be an issue: no more for notices');
+  assert.equal(created(), ALERT_NOTICE_OPENS_PER_HOUR - 1);
+  assert.match(waitingNotices()[0]!.text, /\b1 alert is waiting to go out\b/);
 });
 
 test('an alert held because the same words are already on their way waits like a failure', async () => {
@@ -859,9 +888,92 @@ test('what waits for an answer from GitHub stays stuck after a pause that sent n
 test('calls that overlap leave one set of notices and no more issues than the cap', async () => {
   for (let i = 0; i < 25; i++) notices.raise('poll_failed', `alex/repo-${i}`, `Polling alex/repo-${i} has failed for a while.`);
   await Promise.all([1, 2, 3, 4, 5].map(() => alerts.reconcile()));
-  assert.equal(created(), ALERT_OPENS_PER_HOUR);
-  assert.equal(posts(), ALERT_OPENS_PER_HOUR);
+  assert.equal(created(), ALERT_NOTICE_OPENS_PER_HOUR);
+  assert.equal(posts(), ALERT_NOTICE_OPENS_PER_HOUR);
   const raised = (db.prepare("SELECT count(*) AS n FROM notices WHERE kind = 'alerts_waiting'").get() as { n: number }).n;
   assert.equal(raised, 1, 'the notice was raised once, not again for each call');
-  assert.match(waitingNotices()[0]!.text, /\b15 alerts are waiting to go out\b/);
+  assert.match(waitingNotices()[0]!.text, new RegExp(`\\b${25 - ALERT_NOTICE_OPENS_PER_HOUR} alerts are waiting to go out\\b`));
+});
+
+// ---- the kind of what is pending, and the status of a failure
+
+test('a comment with no clear answer on an issue that closed meanwhile is adopted as a comment, and does not hold up a new issue', async () => {
+  const a = card(task);
+  await alerts.reconcile();
+  const issue = issueOf(`task:${task}`)!;
+  const b = card(task, 'Merge PR #10 into main');
+  fake.failNext('POST', `/repos/${LEDGER}/issues/${issue}/comments`, 502);
+  await alerts.reconcile();
+  assert.equal(alertRow(`task:${task}`)!.pending_kind, 'comment');
+  decisions.close(a); decisions.close(b);
+  await alerts.reconcile();
+  clock.advance(ALERT_CLOSE_GRACE_MS); await alerts.reconcile();
+  assert.equal(alertRow(`task:${task}`)!.open, 0, 'the issue closed while the comment had no answer');
+  assert.ok(alertRow(`task:${task}`)!.pending, 'and the comment is still unsettled');
+
+  // It did land, on the closed issue. Settled done, it is a comment: `announced` moves, and the row is not made an open one.
+  const sent = commentPosts()[0]!;
+  fake.state.repos[LEDGER]!.comments.push({ id: 901, issue, body: sent.body, userId: fake.state.otto.id, at: new Date(clock.now()).toISOString() });
+  assert.equal((await fx.settleUnfinished()).settled, 1);
+  await alerts.reconcile();
+  const row = alertRow(`task:${task}`)!;
+  assert.deepEqual([row.open, row.issue, row.pending, row.pending_kind, row.announced], [0, issue, null, null, b]);
+  assert.equal(posts(), 2, 'one issue and one comment, no more');
+});
+
+test('a card that comes back opens a new issue at once, though a comment on its old closed issue has no answer yet', async () => {
+  card(task);
+  await alerts.reconcile();
+  const issue = issueOf(`task:${task}`)!;
+  card(task, 'Merge PR #10 into main');
+  fake.failNext('POST', `/repos/${LEDGER}/issues/${issue}/comments`, 502);
+  await alerts.reconcile();
+  for (const c of decisions.openCards()) decisions.close(c.id);
+  await alerts.reconcile();
+  clock.advance(ALERT_CLOSE_GRACE_MS); await alerts.reconcile();
+  assert.equal(alertRow(`task:${task}`)!.open, 0);
+  assert.ok(alertRow(`task:${task}`)!.pending);
+  const again = card(task, 'Merge PR #11 into main');
+  await alerts.reconcile();
+  const row = alertRow(`task:${task}`)!;
+  assert.deepEqual([row.open, row.pending, row.pending_kind, row.announced], [1, null, null, again]);
+  assert.notEqual(row.issue, issue);
+  assert.equal(created(), 2, 'the first issue, and a new one');
+});
+
+test('createAlerts needs secrets: a call that leaves them out throws when it is made, so a start cannot run without them', () => {
+  // @ts-expect-error secrets is required
+  assert.throws(() => createAlerts({ db, effects: fx, decisions, notices, config, clock }), /secrets/);
+  assert.doesNotThrow(() => createAlerts({ db, effects: fx, decisions, notices, config, clock, secrets: () => [] }));
+});
+
+test('a close that failed reads the HTTP status effects names, and the words of the error only when there is none', async () => {
+  const a = card(task);
+  await alerts.reconcile();
+  const issue = issueOf(`task:${task}`)!;
+  decisions.close(a);
+  await alerts.reconcile();
+  clock.advance(ALERT_CLOSE_GRACE_MS);
+  const answers: EffectResult[] = [
+    { status: 'failed', receipt: 1, error: 'GitHub PATCH /x answered 404: the words say gone', httpStatus: 500 }, // the status wins: a 500 is not gone
+    { status: 'failed', receipt: 1, error: 'GitHub PATCH /x answered 500', httpStatus: 410 }, // and a 410 is, whatever the words
+    { status: 'failed', receipt: 1, error: 'GitHub PATCH /x answered 404: Not Found' }, // no status: the words
+  ];
+  alerts = make({ perform: async (e, c, h) => (e.kind === 'close_issue' ? answers.shift()! : fx.perform(e, c, h)) }); // only the closes are answered by the stub
+  await alerts.reconcile();
+  assert.equal(alertRow(`task:${task}`)!.open, 1, '500 with words that say 404: tried again later');
+  clock.advance(ALERT_RETRY_MS); await alerts.reconcile();
+  assert.equal(alertRow(`task:${task}`)!.open, 0, '410: as good as closed');
+  assert.equal(answers.length, 1);
+  assert.equal(issueState(issue), 'open', 'nothing was sent to GitHub: the stub answered');
+
+  const b = card(task, 'Merge PR #10 into main');
+  await alerts.reconcile();
+  const second = issueOf(`task:${task}`)!;
+  assert.notEqual(second, issue);
+  decisions.close(b);
+  await alerts.reconcile();
+  clock.advance(ALERT_CLOSE_GRACE_MS); await alerts.reconcile();
+  assert.equal(alertRow(`task:${task}`)!.open, 0, 'the words are the fallback when no status is named');
+  assert.equal(answers.length, 0);
 });

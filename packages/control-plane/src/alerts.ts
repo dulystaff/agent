@@ -14,8 +14,8 @@
 // The row keeps the intended receipt's number from before the write, so a write that landed is found later and never repeated.
 import { paths } from '@dulystaff/contract';
 import type { Config } from './config.ts';
-import { ALERT_BODY_MAX, ALERT_CLOSE_GRACE_MS, ALERT_COMMENT_MIN_MS, ALERT_OPENS_PER_HOUR, ALERT_OPENS_WINDOW_MS, ALERT_RETRY_MAX_MS, ALERT_RETRY_MS,
-  ALERT_STUCK_NOTICE_MS, ALERT_TEXT_MAX, ALERT_TITLE_MAX } from './constants.ts';
+import { ALERT_BODY_MAX, ALERT_CLOSE_GRACE_MS, ALERT_COMMENT_MIN_MS, ALERT_NOTICE_OPENS_PER_HOUR, ALERT_OPENS_PER_HOUR, ALERT_OPENS_WINDOW_MS, ALERT_RETRY_MAX_MS,
+  ALERT_RETRY_MS, ALERT_STUCK_NOTICE_MS, ALERT_TEXT_MAX, ALERT_TITLE_MAX } from './constants.ts';
 import type { Db } from './db.ts';
 import type { Decisions } from './decisions.ts';
 import { neutralize } from './effects.ts';
@@ -28,11 +28,12 @@ export const ALERTS_FAILING = 'alerts_failing'; // notice kinds that are the sit
 export const ALERTS_WAITING = 'alerts_waiting';
 const OWN_NOTICES = new Set([ALERTS_FAILING, ALERTS_WAITING]);
 const RESERVE = 200; // characters of ALERT_BODY_MAX kept for "and N more" and the receipt's marker
+const OPEN_WHAT = 'Alert: open an issue in the ledger repo for '; // the receipt's words for an open, and then the alert's key: how a notice's opens are counted
 
 export interface AlertsDeps {
   db: Db; effects: Effects; decisions: Decisions; notices: Notices; config: Pick<Config, 'origin' | 'agentName' | 'ledgerRepo'>;
   clock?: Clock; // for the rate limits and the waits; the real clock when none is given
-  secrets?: () => string[]; // what the log redacts too (gh.secrets()), on top of anything shaped like a token, a key or an address
+  secrets: () => string[]; // required: what the log redacts too (gh.secrets()), on top of anything shaped like a token, a key or an address
 }
 export interface Alerts {
   // Opens, comments on and closes issues until they match the open cards and notices. Call it every POLL_MS, after each card or notice
@@ -41,12 +42,14 @@ export interface Alerts {
 }
 
 interface Row { key: string; issue: number | null; open: number; announced: number; commented_at: string | null; gone_at: string | null;
-  failing_since: string | null; pending: number | null; pending_announced: number }
+  failing_since: string | null; pending: number | null; pending_kind: 'open' | 'comment' | null; pending_announced: number }
 interface Item { id: number; text: string; link: string } // a card, or a notice; text comes from outside
 interface Want { notice: boolean; items: Item[]; title: string } // items: ascending by id
 
 export function createAlerts(deps: AlertsDeps): Alerts {
   const { db, effects, decisions, notices, config } = deps;
+  // Node runs this file without checking types, so a start that leaves `secrets` out is stopped here, not at the first issue.
+  if (typeof deps.secrets !== 'function') throw new Error('createAlerts needs secrets: pass the same list the log redacts, so no secret goes into an issue');
   const clock = deps.clock ?? { now: Date.now };
   const repo = config.ledgerRepo.fullName;
   const agent = config.agentName;
@@ -56,7 +59,7 @@ export function createAlerts(deps: AlertsDeps): Alerts {
   // Text from outside goes into an issue with no token, key, address or known secret in it, and cut. A title is one line, with no control,
   // format or bidirectional character, and its cut leaves room for effects to put a zero-width space after every character.
   const clean = (s: string, max: number): string => {
-    const cps = [...redact(s, deps.secrets?.() ?? [])];
+    const cps = [...redact(s, deps.secrets())];
     return cps.length > max ? `${cps.slice(0, max - 3).join('')}...` : cps.join('');
   };
   const oneLine = (s: string, max: number): string => clean(s.replace(/\s+/g, ' ').replace(/[\p{Cc}\p{Cf}]/gu, '').replace(/\s+/g, ' ').trim(), max);
@@ -67,12 +70,12 @@ export function createAlerts(deps: AlertsDeps): Alerts {
     stub: db.prepare('INSERT OR IGNORE INTO alerts (key, open) VALUES (?, 0)'),
     drop: db.prepare('DELETE FROM alerts WHERE key = ?'),
     settled: db.prepare('SELECT status, body FROM receipts WHERE settles = ? LIMIT 1'),
-    pendOpen: db.prepare('UPDATE alerts SET pending = ?, pending_announced = ? WHERE key = ?'),
-    pendComment: db.prepare('UPDATE alerts SET pending = ?, pending_announced = ?, commented_at = ? WHERE key = ?'), // the attempt counts for the rate limit
-    unpend: db.prepare('UPDATE alerts SET pending = NULL WHERE key = ?'),
+    pendOpen: db.prepare("UPDATE alerts SET pending = ?, pending_kind = 'open', pending_announced = ? WHERE key = ?"),
+    pendComment: db.prepare("UPDATE alerts SET pending = ?, pending_kind = 'comment', pending_announced = ?, commented_at = ? WHERE key = ?"), // the attempt counts for the rate limit
+    unpend: db.prepare('UPDATE alerts SET pending = NULL, pending_kind = NULL WHERE key = ?'),
     // A key that comes back after its issue closed gets a new issue: the row keeps the new one.
-    opened: db.prepare('UPDATE alerts SET issue = ?, open = 1, announced = ?, commented_at = NULL, gone_at = NULL, failing_since = NULL, pending = NULL WHERE key = ?'),
-    commented: db.prepare('UPDATE alerts SET announced = MAX(announced, ?), commented_at = COALESCE(?, commented_at), failing_since = NULL, pending = NULL WHERE key = ?'),
+    opened: db.prepare('UPDATE alerts SET issue = ?, open = 1, announced = ?, commented_at = NULL, gone_at = NULL, failing_since = NULL, pending = NULL, pending_kind = NULL WHERE key = ?'),
+    commented: db.prepare('UPDATE alerts SET announced = MAX(announced, ?), commented_at = COALESCE(?, commented_at), failing_since = NULL, pending = NULL, pending_kind = NULL WHERE key = ?'),
     closed: db.prepare('UPDATE alerts SET open = 0, gone_at = NULL, failing_since = NULL WHERE key = ?'),
     gone: db.prepare('UPDATE alerts SET gone_at = ? WHERE key = ?'),
     back: db.prepare('UPDATE alerts SET gone_at = NULL WHERE key = ?'),
@@ -83,7 +86,11 @@ export function createAlerts(deps: AlertsDeps): Alerts {
     // Issues opened in the ledger repo since a time: done receipts of an open_issue effect there.
     recent: db.prepare(`SELECT count(*) AS n FROM receipts WHERE at > ? AND kind = 'effect' AND status = 'done'
       AND json_extract(body, '$.data.effect.kind') = 'open_issue' AND json_extract(body, '$.repo') = ?`),
-    inFlight: db.prepare('SELECT count(*) AS n FROM alerts WHERE pending IS NOT NULL AND open = 0'),
+    // The same for notices alone: an open's receipt says which alert it was for, in `what`.
+    recentNotices: db.prepare(`SELECT count(*) AS n FROM receipts WHERE at > ? AND kind = 'effect' AND status = 'done'
+      AND json_extract(body, '$.data.effect.kind') = 'open_issue' AND json_extract(body, '$.repo') = ? AND json_extract(body, '$.what') LIKE ?`),
+    inFlight: db.prepare("SELECT count(*) AS n FROM alerts WHERE pending_kind = 'open'"),
+    inFlightNotices: db.prepare("SELECT count(*) AS n FROM alerts WHERE pending_kind = 'open' AND key LIKE 'notice:%'"),
   };
 
   // The cards and notices that should have an issue now, by alert key.
@@ -130,7 +137,7 @@ export function createAlerts(deps: AlertsDeps): Alerts {
     if (!s) return;
     if (s.status !== 'done') { q.unpend.run(r.key); return; }
     backoff.delete(r.key); // it went out after all: the wait for the try that seemed to fail is over
-    if (r.open === 1) { q.commented.run(r.pending_announced, null, r.key); return; } // a comment; an open is for a row whose issue is not open (a closed one's number is old)
+    if (r.pending_kind === 'comment') { q.commented.run(r.pending_announced, null, r.key); return; } // even on an issue that has closed since
     const number = (JSON.parse(s.body) as { data?: { result?: { number?: number } } }).data?.result?.number;
     if (Number.isSafeInteger(number)) q.opened.run(number!, r.pending_announced, r.key);
     else q.unpend.run(r.key); // shortcut: a done open that names no issue is sent again, as a failed one; GitHub always names it
@@ -172,27 +179,31 @@ export function createAlerts(deps: AlertsDeps): Alerts {
     }
     const miss = (key: string) => { q.failing.run(iso(), key); backoff.set(key, { fails: 1, retryAt: clock.now() + ALERT_RETRY_MS }); };
 
-    // New issues: the cap, less what went out in the last hour and what may have.
+    // New issues: the cap, less what went out in the last hour and what may have. Notices have a share of it, so a burst of them leaves
+    // the rest for cards.
     const since = new Date(clock.now() - ALERT_OPENS_WINDOW_MS).toISOString();
-    let budget = ALERT_OPENS_PER_HOUR - Number((q.recent.get(since, repo) as { n: number }).n) - Number((q.inFlight.get() as { n: number }).n);
+    const count = (s: { get(...a: (string | number)[]): unknown }, ...a: string[]) => Number((s.get(...a) as { n: number }).n);
+    let budget = ALERT_OPENS_PER_HOUR - count(q.recent, since, repo) - count(q.inFlight);
+    let noticeBudget = ALERT_NOTICE_OPENS_PER_HOUR - count(q.recentNotices, since, repo, `${OPEN_WHAT}notice:%`) - count(q.inFlightNotices);
     let waiting = 0;
 
     for (const [key, w] of want) {
       if (run.halted || run.stopped) break;
       const r = rows.get(key)!;
-      if (r.pending !== null) { q.failing.run(at, key); continue; } // sent, and GitHub has not said yet: not sent again
+      // Sent, and GitHub has not said yet: not sent again. A comment on an issue that has closed since does not hold up a new issue.
+      if (r.pending !== null && !(r.open === 0 && r.pending_kind === 'comment')) { q.failing.run(at, key); continue; }
       const newest = Math.max(...w.items.map((i) => i.id));
       if (r.open !== 1) {
         if (!ready(key)) continue;
-        if (budget <= 0) { waiting++; continue; }
+        if (budget <= 0 || (w.notice && noticeBudget <= 0)) { waiting++; continue; }
         const head = w.notice ? `${agent} raised a notice on the site. Open Today to see it.`
           : `${agent} needs you on the site. Open ${w.items.length === 1 ? 'the card' : 'a card'} to see what it asks.`;
         const res = await send(key, { kind: 'open_issue', repo, title: w.title, body: listing(w.items, head) },
-          `Alert: open an issue in the ledger repo for ${key}`, 'Close the issue', (seq) => { q.pendOpen.run(seq, newest, key); });
+          `${OPEN_WHAT}${key}`, 'Close the issue', (seq) => { q.pendOpen.run(seq, newest, key); });
         if (res?.status === 'done') {
           if (res.data.number === undefined) { q.unpend.run(key); miss(key); } else q.opened.run(res.data.number, newest, key); // GitHub always names it
         }
-        if (res?.status === 'done' || res?.status === 'held') budget--;
+        if (res?.status === 'done' || res?.status === 'held') { budget--; if (w.notice) noticeBudget--; }
         continue;
       }
       const fresh = w.items.filter((i) => i.id > r.announced);
@@ -209,8 +220,10 @@ export function createAlerts(deps: AlertsDeps): Alerts {
       if (run.halted || run.stopped) break;
       if (want.has(r.key) || !owedClose(r) || !ready(r.key)) continue;
       const res = await send(r.key, { kind: 'close_issue', repo, issue: r.issue! }, `Alert: close the issue in the ledger repo for ${r.key}`, 'Open the issue again');
-      // An issue that answers 404 or 410 is gone, which is as good as closed.
-      if (res?.status === 'done' || (res?.status === 'failed' && /\banswered (404|410)\b/.test(res.error))) { q.closed.run(r.key); backoff.delete(r.key); }
+      // An issue that answers 404 or 410 is gone, which is as good as closed. The status effects names decides; the words of the error
+      // are the fallback for a failure that names none.
+      const gone = res?.status === 'failed' && (res.httpStatus !== undefined ? res.httpStatus === 404 || res.httpStatus === 410 : /\banswered (404|410)\b/.test(res.error));
+      if (res?.status === 'done' || gone) { q.closed.run(r.key); backoff.delete(r.key); }
     }
 
     if (run.halted) { q.fineAll.run(); backoff.clear(); return; } // paused or locked down: the time does not count, and what waits tries again at the resume

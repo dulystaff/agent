@@ -130,3 +130,4 @@ export const ALERT_BODY_MAX = 60_000; // an alert's whole body, as effects sends
 export const ALERT_CLOSE_GRACE_MS = 30 * 60_000; // proposed: an alert's issue closes only once its cause has been gone this long; a cause that comes back sooner keeps the issue
 export const ALERT_OPENS_PER_HOUR = 10; // proposed: new alert issues in any ALERT_OPENS_WINDOW_MS; more wait, and a notice on the site says how many
 export const ALERT_OPENS_WINDOW_MS = 60 * 60_000; // the rolling hour of the limit above
+export const ALERT_NOTICE_OPENS_PER_HOUR = Math.floor(ALERT_OPENS_PER_HOUR / 2); // of those, at most this many for notices, so a burst of notices never delays a card

@@ -26,7 +26,7 @@ export type EffectResult =
   | { status: 'done'; receipt: number; data: { number?: number; url?: string; sha?: string; nodeId?: string } }
   | { status: 'needs_approval'; rule: string }
   | { status: 'refused'; receipt: number; rule: string; nearest: string }
-  | { status: 'failed'; receipt: number; error: string; why?: 'app_not_installed' } // why: a failure the caller may go on after
+  | { status: 'failed'; receipt: number; error: string; why?: 'app_not_installed'; httpStatus?: number } // why: a failure the caller may go on after; httpStatus: what GitHub answered, when it did
   // Try again later. settling: a write got no clear answer and GitHub does not show it yet, or the same action's receipt is still open.
   | { status: 'held'; reason: 'paused' | 'locked_down' | 'rate_limited' | 'no_merge_after' | 'settling' };
 // onIntended: called once with the number of the intended receipt, inside the transaction that writes it and before anything is sent, so a
