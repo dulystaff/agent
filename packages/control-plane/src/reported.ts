@@ -6,7 +6,7 @@ import {
   OWN_SESSION_GONE_MS, REPORTED_BATCH_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_DEVICE_MAX, REPORTED_DEVICE_PATTERN, REPORTED_FILES_MAX,
   REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_FOLDER_PATTERN, REPORTED_ID_PATTERN, REPORTED_KINDS, REPORTED_REPO_PATTERN, REPORTED_SESSION_PATTERN, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, STATUS,
   isReportedCount, isReportedTime, redact,
-  type ErrorCode, type ReportedAction, type ReportedAnswer, type ReportedItem, type ReportedKind, type ReportedSummary,
+  type ErrorCode, type ReportedAction, type ReportedAnswer, type ReportedItem, type ReportedKind, type ReportedSession, type ReportedSummary,
 } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
 import {
@@ -155,29 +155,35 @@ export function createReported(deps: { db: Db; ledger: Ledger; bus: Bus; clock: 
         return { status: STATUS.badRequest, error: 'bad_request', message: ENVELOPE };
       if (deps.control.recordBroken()) return { status: STATUS.refused, error: 'refused', message: BROKEN };
       const items: unknown[] = body['items'];
-      // Each hourly limit holds a batch by what it could add: items not written before, and sessions not kept yet. A batch sent again,
-      // or a snapshot of a session already kept, adds nothing, so it is never held back.
+      const now = clock.now();
+      const nowIso = new Date(now).toISOString();
+      const cutoff = new Date(now - OWN_SESSION_GONE_MS).toISOString(); // a session quiet since before this is gone: pruned, and never made again
+      const recent = (i: unknown) => !(isObj(i) && typeof i['at'] === 'string' && i['at'] < cutoff);
+      // Each hourly limit holds a batch by what it could add: items not written before, and recent sessions not kept yet. A batch sent
+      // again, or a snapshot of a session already kept, adds nothing, so it is never held back.
       const wait = Math.max(batches.wait(1), receipts.wait(unseen(items, ['action', 'summary'], 'id', written)),
-        sessions.wait(unseen(items, ['session'], 'session', known)));
+        sessions.wait(unseen(items.filter(recent), ['session'], 'session', known)));
       if (wait > 0) return { status: TOO_MANY, error: 'refused', message: LATER(wait), retryAfterS: wait };
       batches.add(1);
 
-      const now = clock.now();
-      const nowIso = new Date(now).toISOString();
       const good: ReportedItem[] = [];
       for (const i of items) {
         const why = fault(i, now + REPORTED_FUTURE_SKEW_MS);
         if (why === null) good.push(i as ReportedItem); else dropped(i, why);
       }
+      // One snapshot per session: the one with the latest time as sent, before a time ahead counts as now. On a tie, the first.
+      const newest = new Map<string, ReportedSession>();
+      for (const i of good) if (i.type === 'session' && !(newest.has(i.session) && i.at <= newest.get(i.session)!.at)) newest.set(i.session, i);
       const device = text(body['device'] as string, REPORTED_DEVICE_MAX);
       const asNow = (t: string) => (t > nowIso ? nowIso : t); // a time ahead counts as now, so a snapshot dated ahead cannot hold its row
       let refused = items.length - good.length, wrote = 0, added = 0;
       tx(db, () => {
-        prune.run(new Date(now - OWN_SESSION_GONE_MS).toISOString());
+        prune.run(cutoff);
         const changed = new Set<string>();
-        for (const i of good.map(clean)) {
+        for (const i of good.filter((g) => g.type !== 'session' || newest.get(g.session) === g).map(clean)) {
           if (i.type === 'session') {
             const isNew = known.get(i.session) === undefined;
+            if (isNew && i.at < cutoff) continue; // older than the prune: no row, no place, no event. A kept row is changed only by a newer one
             if (isNew && Number(kept.get()!['n']) >= OWN_SESSIONS_MAX) { dropped(i, 'sessions'); refused++; continue; }
             if (upsert.run(i.session, device, i.folder, i.repo, asNow(i.startedAt), asNow(i.at), i.state, JSON.stringify(i.subagents)).changes === 0) continue;
             if (isNew) added++;

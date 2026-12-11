@@ -185,6 +185,36 @@ test('a later snapshot keeps the first device and the earliest start, and one da
   assert.deepEqual([sessions()[0]!['state'], sessions()[0]!['last_at']], ['working', iso(clock.now())]);
 });
 
+test('several snapshots of one session in a batch: the latest time wins, even when every time is ahead of this clock', () => {
+  const now = clock.now();
+  const at = (s: number) => iso(now + s * 1_000);
+  const other = randomUUID();
+  assert.deepEqual(reported.take(batch(snapshot({ at: at(2), state: 'working' }), snapshot({ at: at(3), state: 'idle' }), snapshot({ at: at(4), state: 'ended' }),
+    snapshot({ session: other, at: at(4), state: 'ended' }), snapshot({ session: other, at: at(2), state: 'working' }))), ok(5));
+  assert.deepEqual(sessions().map((r) => [r['id'], r['state'], r['last_at']]), [[S, 'ended', iso(now)], [other, 'ended', iso(now)]].sort((a, b) => (a[0]! < b[0]! ? -1 : 1)));
+  assert.deepEqual(named('own_session').map((e) => (e.data as { id: string }).id).sort(), [S, other].sort(), 'one event each');
+});
+
+test('a snapshot older than 12 hours makes no row, takes no place, and sends no event', () => {
+  reported.take(batch(snapshot()));
+  clock.advance(OWN_SESSION_GONE_MS + MINUTE); // S is pruned at the next batch
+  const stale = () => ({ at: iso(clock.now() - OWN_SESSION_GONE_MS - 1), startedAt: iso(clock.now() - OWN_SESSION_GONE_MS - MINUTE) });
+  events.length = 0;
+  assert.deepEqual(reported.take(batch(snapshot({ session: randomUUID(), ...stale() }), snapshot(stale()))), ok(2), 'taken, as an older snapshot is');
+  assert.deepEqual(sessions(), []);
+  assert.deepEqual(named('own_session'), []);
+
+  const kept = snapshot();
+  reported.take(batch(kept));
+  assert.deepEqual(reported.take(batch(snapshot({ ...stale(), state: 'ended' }))), ok(1));
+  assert.deepEqual(sessions().map((r) => [r['state'], r['last_at']]), [['working', kept.at]], 'a known session is not changed by it');
+
+  for (let left = REPORTED_SESSIONS_PER_HOUR - 1; left > 0; left -= REPORTED_BATCH_MAX) // the hour's last place is taken
+    reported.take(batch(...Array.from({ length: Math.min(left, REPORTED_BATCH_MAX) }, () => snapshot({ session: randomUUID() }))));
+  assert.deepEqual(reported.take(batch(snapshot({ session: randomUUID(), ...stale() }))), ok(1), 'a stale snapshot does not count toward the hour');
+  assert.equal(count('own_sessions'), REPORTED_SESSIONS_PER_HOUR);
+});
+
 test('new sessions past the hourly limit: 429 and nothing written; a session already known still changes', () => {
   assert.ok(REPORTED_SESSIONS_PER_HOUR >= REPORTED_BATCH_MAX, 'a full batch of new sessions always fits an empty hour');
   const t0 = clock.now();
@@ -235,6 +265,11 @@ test('the sessions kept have a cap: a new one past it is dropped and logged, and
   assert.equal(sessions().find((s) => s['id'] === made[0])!['state'], 'idle');
   const last = JSON.parse(logText().trim().split('\n').at(-1)!) as Record<string, unknown>;
   assert.deepEqual([last['msg'], last['type'], last['why']], ['reported: an item was dropped', 'session', 'sessions']);
+  const logged = logText();
+  const stale = snapshot({ session: randomUUID(), at: iso(clock.now() - OWN_SESSION_GONE_MS - 1), startedAt: iso(clock.now() - OWN_SESSION_GONE_MS - MINUTE) });
+  assert.deepEqual(reported.take(batch(stale)), ok(1), 'a stale snapshot asks for no place, so it is not dropped for the cap');
+  assert.equal(logText(), logged);
+  assert.equal(count('own_sessions'), OWN_SESSIONS_MAX);
 });
 
 // ---- checks
