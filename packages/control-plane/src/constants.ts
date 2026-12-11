@@ -135,3 +135,6 @@ export const ALERT_CLOSE_GRACE_MS = 30 * 60_000; // proposed: an alert's issue c
 export const ALERT_OPENS_PER_HOUR = 10; // proposed: new alert issues in any ALERT_OPENS_WINDOW_MS; more wait, and a notice on the site says how many
 export const ALERT_OPENS_WINDOW_MS = 60 * 60_000; // the rolling hour of the limit above
 export const ALERT_NOTICE_OPENS_PER_HOUR = Math.floor(ALERT_OPENS_PER_HOUR / 2); // of those, at most this many for notices, so a burst of notices never delays a card
+
+// Task 20: the watch and reverts
+export const REVERT_MERGE_REFUSALS_MAX = 2; // GitHub refusing a revert's merge this many times at one head ends the revert; a rate limit never counts

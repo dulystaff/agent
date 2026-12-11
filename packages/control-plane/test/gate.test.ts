@@ -371,6 +371,42 @@ test('a revert whose CI fails is not sent to a coder: it fails, merges stop, and
   assert.ok(oneSo(notices.open()[0]!.text), notices.open()[0]!.text);
 });
 
+test('a revert GitHub refuses twice at one head fails with a notice and asks no Face ID, as in a repo that wants PRs up to date though its branch read says nothing of it', async () => {
+  assert.equal((await gate.main(R)).strict, false, 'the branch read names no strict');
+  const t = revertTask(11, H2, H2);
+  fake.route('PUT', '/repos/:o/:r/pulls/:n/merge', () => ({ status: 405, body: { message: 'Head branch is not up to date with the base branch' } }));
+  await gate.tick(R);
+  assert.deepEqual([mergeCalls(), taskRow(t)['state'], mergeCards().length, noticeKinds(), repoRow()['merges_stopped']], [1, 'merging', 0, [], null], 'one refusal is tried again');
+  const restarted = createGate({ db, gh, effects, decisions, queue: q, notices, control, charter: () => charter, clock, appId: fake.appId,
+    ledgerRepo: 'alex/otto-ledger', account: 'otto-agent' }); // the count is in the receipts: a restart keeps it
+  await restarted.tick(R);
+  assert.deepEqual([mergeCalls(), taskRow(t)['state'], mergeCards().length, noticeKinds()], [2, 'failed', 0, ['revert_failed']]);
+  assert.ok(repoRow()['merges_stopped']);
+  const text = notices.open()[0]!.text; assert.match(text, /GitHub refused/); assert.ok(oneSo(text), text);
+});
+
+test('a refusal of a revert at another head does not count toward ending it', async () => {
+  const t = revertTask(11, H2, H2);
+  const body = (data: Record<string, unknown>) => ({ what: 'Merge PR #11', whoDecided: 'rule', decidedBy: 'rule' as const, repo: R, agent: null, evidence: [], cost: null,
+    undo: 'Revert: PR #11', model: null, charter: null, base: null, head: H0, data });
+  const at = ledger.append({ task: t, kind: 'effect', status: 'intended', settles: null, body: body({ effect: { kind: 'merge', repo: R, pr: 11, sha: H0 } }) });
+  ledger.append({ task: t, kind: 'effect', status: 'failed', settles: at, body: body({ effect: { kind: 'merge', repo: R, pr: 11, sha: H0 }, error: 'refused', http: 405 }) });
+  fake.failNext('PUT', '/repos/alex/site/pulls/11/merge', 405, { message: 'Base branch was modified. Review and try the merge again.' });
+  await gate.tick(R);
+  assert.deepEqual([taskRow(t)['state'], repoRow()['merges_stopped']], ['merging', null]);
+});
+
+test('a revert refused once, after a rate limit that never counts, is tried again with no Face ID and merges', async () => {
+  const t = revertTask(11, H2, H2);
+  fake.failNext('PUT', '/repos/alex/site/pulls/11/merge', 429, { message: 'API rate limit exceeded' }, { 'retry-after': '1' });
+  await gate.tick(R); clock.advance(2_000);
+  fake.failNext('PUT', '/repos/alex/site/pulls/11/merge', 405, { message: 'Base branch was modified. Review and try the merge again.' });
+  await gate.tick(R);
+  assert.deepEqual([mergeCalls(), taskRow(t)['state'], mergeCards().length], [2, 'merging', 0]);
+  await gate.tick(R);
+  assert.deepEqual([mergeCalls(), taskRow(t)['state'], mergeCards().length, repoRow()['merges_stopped'], noticeKinds()], [3, 'done', 0, null, []]);
+});
+
 test('a PR whose base is no longer main is not merged', async () => {
   const t = readyToMerge(9); fake.state.repos[R]!.pulls[9]!.base = 'develop'; fake.state.repos[R]!.branches['develop'] = { sha: mainSha() };
   await gate.tick(R);

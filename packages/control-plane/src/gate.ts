@@ -6,7 +6,7 @@
 import type { ChangeKind, EvidenceItem, Sha, Signal } from '@dulystaff/contract';
 import { canonical, sha256hex } from './canonical.ts';
 import type { Charter } from './charter.ts';
-import { BASE_BRANCH, DESIGNER_PENDING_NOTICE_MS, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, UPDATE_BRANCH_WAIT_MS } from './constants.ts';
+import { BASE_BRANCH, DESIGNER_PENDING_NOTICE_MS, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, REVERT_MERGE_REFUSALS_MAX, UPDATE_BRANCH_WAIT_MS } from './constants.ts';
 import type { Control } from './control.ts';
 import { tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
@@ -36,6 +36,9 @@ export interface Gate {
   requiredChecks(repo: string, branch: string): Promise<RequiredCheck[]>;
   ci(repo: string, head: Sha): Promise<{ result: Signal; failing: string[] }>;
   liveHead(repo: string, pr: number): Promise<Sha>; // main passes it to StepUp for merge cards
+  // The watch's read of main: its head and CI there, as ci() judges it, and whether the branch's protection wants a PR up to date with
+  // it before it merges (strict). A revert is never brought up to date, so there it can never be sure to merge. One protection read.
+  main(repo: string): Promise<{ head: Sha; strict: boolean; result: Signal; failing: string[] }>;
   // The repo still holds what the gate must do with no task in merging: merges to write down, or a designer notice to clear. The poller
   // wakes the gate for it then too.
   owes(repo: string): boolean;
@@ -46,7 +49,7 @@ type Merge = Extract<Effect, { kind: 'merge' }>;
 interface RepoRow { gh_id: number | null; lost_at: string | null; merges_stopped: string | null; merge_mode: string; asking_after_revert: number; merges_total: number }
 interface TaskRow { id: number; repo: string; issue: number | null; type: string; plan: string | null; branch: string | null; pr: number | null; head: Sha | null; reverts_merge: number | null }
 interface Pull { head: Sha; base: Sha; baseRef: unknown; open: boolean; merged: boolean; mergeCommit: unknown; mergedBy: unknown; mergedAt: unknown; url: string | null }
-interface Protection { checks: RequiredCheck[]; review: boolean }
+interface Protection { checks: RequiredCheck[]; review: boolean; strict: boolean; head: unknown } // head: the branch's commit, as GitHub gave it
 interface Ci { result: Signal; failing: string[] }
 type Pack = EvidencePack & { added: string[] }; // added: the kinds the Charter put in the irreversible set, which no file line names
 
@@ -62,6 +65,8 @@ const REVERT_WHY = {
   ci: { what: 'failed CI, so it was not merged', hint: `Look at the PR, and fix ${BASE_BRANCH} yourself if it still fails.` },
   moved: { what: 'has commits GitHub did not make for the revert. It is not a clean revert, and it was not merged', hint: 'Merge or close it yourself on GitHub.' },
   noHead: { what: 'has no head recorded from GitHub, so the gate cannot tell it is a clean revert. It was not merged', hint: 'Merge or close it yourself on GitHub.' },
+  // Also a repo that wants a PR up to date, where the branch read did not say so: the gate never updates a revert.
+  refused: { what: 'was not merged: GitHub refused it', hint: 'Merge or close it yourself on GitHub, or revert the merge by hand.' },
 } as const;
 const REVERT_FAILED = (r: string, pr: number | null, why: keyof typeof REVERT_WHY) => `The revert PR #${pr} in ${r} ${REVERT_WHY[why].what}. ${BASE_BRANCH} may still be broken: merges in ${r} stop until a run on ${BASE_BRANCH} passes again. ${REVERT_WHY[why].hint}`;
 const MERGE_UNKNOWN = (r: string, pr: number | null) => `PR #${pr} in ${r} was merged, but not at the head the merge gate asked for, or not by the agent's account. It is not counted as the agent's merge, and the watch does not cover it. Check ${BASE_BRANCH} of ${r}.`;
@@ -93,6 +98,10 @@ export function createGate(deps: GateDeps): Gate {
   // The latest update of a task's PR that GitHub took at this head.
   const updatedQ = db.prepare(`SELECT d.at FROM receipts i JOIN receipts d ON d.settles = i.seq AND d.status = 'done' WHERE i.kind = 'effect' AND i.status = 'intended'
     AND i.task = ? AND json_extract(i.body, '$.data.effect.kind') = 'update_branch' AND json_extract(i.body, '$.data.effect.expectedHead') = ? ORDER BY i.seq DESC LIMIT 1`);
+  // A revert task's merges GitHub refused at this head, from the receipts (so a restart keeps the count). A rate limit never counts.
+  const refusalsQ = db.prepare(`SELECT COUNT(*) AS n FROM receipts i JOIN receipts s ON s.settles = i.seq AND s.status = 'failed' WHERE i.kind = 'effect'
+    AND i.status = 'intended' AND i.task = ? AND json_extract(i.body, '$.data.effect.kind') = 'merge' AND json_extract(i.body, '$.data.effect.sha') = ?
+    AND COALESCE(json_extract(s.body, '$.data.http'), 0) <> 429`);
   const insertMerge = db.prepare(`INSERT INTO merges (repo, task, pr, head, merge_commit, merged_at, receipt, is_revert, watch_ends_active_ms)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const countMerge = db.prepare('UPDATE repos SET merges_total = merges_total + 1 WHERE full_name = ?');
@@ -165,10 +174,11 @@ export function createGate(deps: GateDeps): Gate {
       mergedBy: obj(p['merged_by'])['login'], mergedAt: p['merged_at'], url: typeof url === 'string' && url.startsWith('https://') ? url : null };
   }
 
-  // The branch's required checks, from classic protection and from rulesets, and whether either wants a review. A check GitHub did not
-  // describe in full throws: leaving it out would ask for less.
+  // The branch's required checks, from classic protection and from rulesets, and whether either wants a review, or a PR up to date with
+  // the branch. A check GitHub did not describe in full throws: leaving it out would ask for less.
   async function protection(repo: string, branch: string): Promise<Protection> {
-    const p = obj(obj((await get(`/repos/${repo}/branches/${branch}`, repo)).data)['protection']);
+    const b = obj((await get(`/repos/${repo}/branches/${branch}`, repo)).data);
+    const p = obj(b['protection']);
     const rules = await list(`/repos/${repo}/rules/branches/${branch}`, repo);
     const checks: RequiredCheck[] = [];
     const add = (context: unknown, app: unknown) => {
@@ -183,14 +193,16 @@ export function createGate(deps: GateDeps): Gate {
     else if (Array.isArray(sc['contexts'])) for (const c of sc['contexts']) add(c, null);
     const reviews = p['required_pull_request_reviews'];
     let review = typeof reviews === 'object' && reviews !== null && obj(reviews)['required_approving_review_count'] !== 0;
+    let strict = sc['strict'] === true;
     for (const r of rules) {
       const params = obj(r['parameters']);
       if (r['type'] === 'pull_request' && params['required_approving_review_count'] !== 0) review = true;
       if (r['type'] !== 'required_status_checks') continue;
       if (!Array.isArray(params['required_status_checks'])) throw new Error(`GitHub sent a required checks rule of ${repo} with no list`);
       for (const c of params['required_status_checks']) add(obj(c)['context'], obj(c)['integration_id']);
+      if (params['strict_required_status_checks_policy'] === true) strict = true;
     }
-    return { checks, review };
+    return { checks, review, strict, head: obj(b['commit'])['sha'] };
   }
 
   // CI on exactly this head: every required check, met by a check run (not the check-run App's, and the required app's when it names one;
@@ -387,6 +399,8 @@ export function createGate(deps: GateDeps): Gate {
     if (r.status === 'done') { await recordDone(r.receipt, c, row); return true; }
     if (r.status === 'failed') { // settled failed: GitHub refused it; settled unknown: it may have merged, and a later tick reads it back
       if ((settledQ.get(r.receipt) as { status?: unknown } | undefined)?.status !== 'failed') return true;
+      // A revert is tried again once at this head, with no Face ID (main may have moved under it); a second refusal ends it.
+      if (t.type === 'revert') { if (Number(refusalsQ.get(t.id, head)!['n']) >= REVERT_MERGE_REFUSALS_MAX) await revertFailed(t, 'refused'); return false; }
       refused.add(hash); return false;
     }
     if (r.status === 'refused') await stop(t, 'The policy refused the merge. Its receipt says why.');
@@ -514,6 +528,12 @@ export function createGate(deps: GateDeps): Gate {
       const row = rowOf(repo);
       if (!row || row.lost_at !== null) throw new Error(`the merge gate does not know ${repo}, or the agent lost access to it`);
       return (await readPull(repo, pr, row)).head;
+    },
+    async main(repo) {
+      await known(repo);
+      const p = await protection(repo, BASE_BRANCH);
+      if (!isSha(p.head)) throw new Error(`GitHub did not give the head of ${BASE_BRANCH} of ${repo}`);
+      return { head: p.head, strict: p.strict, ...(await judge(repo, p.head, p.checks)) };
     },
     owes: (repo) => doneQ.get(repo) !== undefined || unknowns(repo).length > 0 || staleDesigner(repo).length > 0,
   };

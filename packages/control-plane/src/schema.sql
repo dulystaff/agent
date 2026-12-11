@@ -3,10 +3,13 @@ CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);  -
 CREATE TABLE IF NOT EXISTS repos (full_name TEXT PRIMARY KEY, installation INTEGER, private INTEGER NOT NULL,  -- installation: the check-run App's, null when it is not installed there
   merge_mode TEXT NOT NULL DEFAULT 'ask', asking_after_revert INTEGER NOT NULL DEFAULT 0, clean_merges_since INTEGER NOT NULL DEFAULT 0,
   merges_total INTEGER NOT NULL DEFAULT 0, last_green_commit TEXT, merges_stopped TEXT, events_cursor INTEGER,
-  events_cursor_at TEXT, gh_id INTEGER, lost_at TEXT);
+  events_cursor_at TEXT, gh_id INTEGER, lost_at TEXT, main_red INTEGER NOT NULL DEFAULT 0, revert_head TEXT);
   -- The poller's columns (no v0.1 database exists yet, so they need no migration). events_cursor_at: when the first poll set the cursor; an
   -- event from before it starts nothing. gh_id: GitHub's numeric repo ID, so a rename keeps the row. lost_at: when Otto's account lost access
   -- to the repo; null while it can push. The row stays, so its merge state is there when access comes back.
+  -- The watch's columns. main_red: 0 when its last read of main with a result passed (or there was none), 1 when it failed, 2 when it
+  -- failed and you resumed merges with Face ID: until main passes, a failing main then reverts nothing. revert_head: the head of main
+  -- whose failure opened the repo's latest revert; a failure read again at that head opens no new revert.
 CREATE UNIQUE INDEX IF NOT EXISTS one_row_per_github_repo ON repos(gh_id) WHERE gh_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, issue INTEGER, type TEXT NOT NULL, source TEXT NOT NULL,
   mode TEXT NOT NULL, text TEXT NOT NULL, request_id TEXT UNIQUE, issue_author INTEGER, title TEXT, plan TEXT, plan_hash TEXT, kind TEXT,

@@ -52,9 +52,10 @@ function nothingHappened(id: number, receipts = 0) {
 
 test('proof follows the design table', () => {
   assert.equal(PROOF.question, 'tap'); assert.equal(PROOF.plan_ok, 'tap');
-  for (const k of ['merge_approval', 'unknown_action', 'release', 'end_return_to_asking', 'passkey_change', 'trusted_charter_commit', 'signing_key_change'] as const)
+  for (const k of ['merge_approval', 'unknown_action', 'release', 'end_return_to_asking', 'passkey_change', 'trusted_charter_commit', 'signing_key_change',
+    'resume_merges'] as const)
     assert.equal(PROOF[k], 'face_id');
-  assert.equal(Object.keys(PROOF).length, 9);
+  assert.equal(Object.keys(PROOF).length, 10);
   assert.equal('resume' in PROOF, false); // Resume after Pause is a tap on a route, not a card
 });
 

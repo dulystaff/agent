@@ -12,6 +12,7 @@ import type { Clock } from './ports.ts';
 export const PROOF: Record<DecisionKind, Proof> = {
   question: 'tap', plan_ok: 'tap', merge_approval: 'face_id', unknown_action: 'face_id', release: 'face_id', end_return_to_asking: 'face_id',
   passkey_change: 'face_id', trusted_charter_commit: 'face_id', signing_key_change: 'face_id',
+  resume_merges: 'face_id', // loosening: merges go on before main passes again
 };
 
 export type Shows = Pick<DecisionCard, 'title' | 'why' | 'options' | 'evidence' | 'risk' | 'cost' | 'undo' | 'links' | 'githubReviewNeeded' | 'repo' | 'pr' | 'passkeyChange'>;

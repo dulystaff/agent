@@ -47,6 +47,9 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
   const open = db.prepare(`SELECT * FROM receipts r WHERE r.kind = 'effect' AND r.status = 'intended'
     AND NOT EXISTS (SELECT 1 FROM receipts s WHERE s.settles = r.seq) ORDER BY r.seq`);
   const revertOf = db.prepare("SELECT seq FROM receipts WHERE status = 'reverted' AND settles = ? ORDER BY seq LIMIT 1");
+  const merged = db.prepare('SELECT 1 FROM merges WHERE receipt = ?'); // a merge the gate wrote down, from its intended receipt
+  // A revert's own merge: the gate writes is_revert from the same fact, known already when its receipt is written.
+  const ofRevert = db.prepare("SELECT 1 FROM tasks WHERE id = ? AND type = 'revert'");
   const all = db.prepare('SELECT * FROM receipts ORDER BY seq');
 
   const ledger: Ledger = {
@@ -92,11 +95,14 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
       const b = JSON.parse(r.body) as ReceiptBody;
       const revertedBy = (revertOf.get(r.seq)?.['seq'] as number | undefined) ?? null;
       const reverted = revertedBy !== null;
+      // Done, or unknown and then confirmed by the merge gate's read back (it has a merges row): either way the merge happened.
+      const happened = r.status === 'done' || (r.status === 'unknown' && r.settles !== null && merged.get(r.settles) !== undefined);
       return {
         seq: r.seq, at: r.at, taskId: r.task, repo: b.repo, agent: b.agent, status: r.status, settles: r.settles,
         what: b.what, whoDecided: b.whoDecided, decidedBy: b.decidedBy, evidence: b.evidence, cost: b.cost, undo: b.undo,
         model: b.model, charter: b.charter, base: b.base, head: b.head,
-        undoable: r.kind === 'effect' && r.status === 'done' && b.undo.startsWith('Revert:') && !reverted,
+        // Never a revert's own merge: undoing it would bring the reverted change back as a clean revert, past asking and the watch.
+        undoable: r.kind === 'effect' && happened && b.undo.startsWith('Revert:') && !reverted && (r.task === null || ofRevert.get(r.task) === undefined),
         reverted, revertedBy,
       };
     },
