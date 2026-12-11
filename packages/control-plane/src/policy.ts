@@ -22,7 +22,7 @@ export const stricter = (a: Level, b: Level): Level => ORDER[Math.max(rank(a), r
 // The fields of each effect and their types. An effect that misses one, or holds the wrong type, is never. Every binding below compares
 // with === against a field checked here, so a fact of another type (a PR number as text, a head that is no SHA) never matches.
 type Field = 'text' | 'number' | 'sha' | 'boolean';
-const SHAPE: Record<Effect['kind'], Record<string, Field>> = {
+export const SHAPE: Record<Effect['kind'], Record<string, Field>> = { // effects.ts copies an effect by these keys and refuses any other
   open_issue: { repo: 'text', title: 'text', body: 'text' }, comment: { repo: 'text', issue: 'number', body: 'text' }, close_issue: { repo: 'text', issue: 'number' },
   open_pr: { repo: 'text', branch: 'text', base: 'text', title: 'text', body: 'text' }, update_pr: { repo: 'text', pr: 'number', body: 'text' },
   check_run: { repo: 'text', head: 'sha', name: 'text', conclusion: 'text', summary: 'text' }, update_branch: { repo: 'text', pr: 'number', expectedHead: 'sha' },
@@ -33,7 +33,7 @@ const FITS: Record<Field, (v: unknown) => boolean> = {
   sha: (v) => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v), boolean: (v) => typeof v === 'boolean',
 };
 // Effects that change a repo's code. In the ledger repo they are never: the agent never edits its ledger (security.md, "What it never does").
-const CHANGES_CODE = new Set<Effect['kind']>(['push_branch', 'open_pr', 'update_pr', 'update_branch', 'merge', 'revert']);
+export const CHANGES_CODE: ReadonlySet<Effect['kind']> = new Set<Effect['kind']>(['push_branch', 'open_pr', 'update_pr', 'update_branch', 'merge', 'revert']);
 // An agent branch: agent/ and then names of letters, digits, _ and -, joined by single dots or slashes, and no name that ends in .lock,
 // which git refuses. So no .., no empty name, no @{, no refspec and no letter outside ASCII.
 const agentBranch = (b: unknown): b is string => typeof b === 'string' && /^agent\/[\w-]+(?:[./][\w-]+)*$/.test(b) && !/\.lock(?:\/|$)/.test(b);

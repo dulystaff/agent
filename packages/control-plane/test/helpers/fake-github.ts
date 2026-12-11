@@ -60,10 +60,11 @@ export type FakeWho = number | 'bot'; // a user's account ID, or an account that
 export interface FakePull {
   number: number; nodeId: string; title: string; body: string; state: 'open' | 'closed'; merged: boolean; mergeCommit: string | null;
   branch: string; head: string; base: string; approved: boolean; // base: the branch it merges into; approved: a GitHub review approved it
+  mergedBy?: number; at?: string; // who merged it (Otto when not set), and when it was opened
 }
 export interface FakeComment { id: number; issue: number; body: string; userId: number; at: string }
 export interface FakeEvent { id: number; issue: number; event: 'labeled' | 'unlabeled'; actorId: number; label: string; at: string }
-export interface FakeCheckRun { id: number; head: string; name: string; conclusion: string | null; appId: number; at: string; output: unknown }
+export interface FakeCheckRun { id: number; head: string; name: string; conclusion: string | null; appId: number; at: string; output: unknown; externalId?: string | null }
 export interface FakeStatus { sha: string; context: string; state: 'success' | 'failure' | 'error' | 'pending' }
 // A changed file as GitHub's compare API lists it.
 export interface FakeFile { filename: string; status: string; previous_filename?: string; additions?: number; deletions?: number }
@@ -223,14 +224,14 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   });
   const pullJson = (r: FakeRepo, p: FakePull) => ({
     number: p.number, node_id: p.nodeId, title: p.title, body: p.body, state: p.state, merged: p.merged, merge_commit_sha: p.mergeCommit, draft: false,
-    user: user(state.otto.id), html_url: web(r, `pull/${p.number}`), mergeable: true,
+    user: user(state.otto.id), html_url: web(r, `pull/${p.number}`), mergeable: true, merged_by: p.merged ? user(p.mergedBy ?? state.otto.id) : null, created_at: p.at ?? iso(now()),
     head: { ref: p.branch, sha: p.head }, base: { ref: p.base, sha: branchSha(r, p.base), repo: { id: r.id ?? repoId(r.fullName) } },
   });
   const commentJson = (r: FakeRepo, c: FakeComment) => ({ id: c.id, body: c.body, user: user(c.userId), created_at: c.at, html_url: web(r, `issues/${c.issue}#issuecomment-${c.id}`), issue_url: `${url()}/repos/${r.fullName}/issues/${c.issue}` });
   const checkRunJson = (r: FakeRepo, c: FakeCheckRun) => ({
     id: c.id, name: c.name, head_sha: c.head, status: c.conclusion === null ? 'in_progress' : 'completed', conclusion: c.conclusion,
     app: { id: c.appId, slug: c.appId === appId ? 'dulystaff-checks' : `app-${c.appId}` }, started_at: c.at, completed_at: c.conclusion === null ? null : c.at,
-    output: c.output ?? { title: null, summary: null }, html_url: web(r, `runs/${c.id}`),
+    output: c.output ?? { title: null, summary: null }, html_url: web(r, `runs/${c.id}`), external_id: c.externalId ?? null,
   });
 
   // --- the public helpers ---
@@ -335,7 +336,8 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
 
   add('GET', '/repos/:o/:r/pulls', 'otto', (req) => {
     const r = repoFor(req); const want = req.query['state'] ?? 'open';
-    return paged(req, Object.values(r.pulls).filter((p) => want === 'all' || p.state === want).map((p) => pullJson(r, p)));
+    const list = Object.values(r.pulls).filter((p) => want === 'all' || p.state === want).map((p) => pullJson(r, p));
+    return paged(req, req.query['direction'] === 'desc' ? list.reverse() : list); // newest first when asked; GitHub's own default
   });
   add('POST', '/repos/:o/:r/pulls', 'otto', (req) => {
     const r = repoFor(req); const b = req.body;
@@ -343,7 +345,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     const branch = String(b['head']).split(':').pop()!; const number = r.next; claim(r, number);
     r.branches[branch] ??= { sha: newSha() };
     r.pulls[number] = { number, nodeId: `PR_${r.fullName}_${number}`, title: String(b['title']), body: String(b['body'] ?? ''), state: 'open', merged: false, mergeCommit: null,
-      branch, head: r.branches[branch]!.sha, base: typeof b['base'] === 'string' ? b['base'] : r.defaultBranch, approved: false };
+      branch, head: r.branches[branch]!.sha, base: typeof b['base'] === 'string' ? b['base'] : r.defaultBranch, approved: false, at: iso(now()) };
     return { status: 201, body: pullJson(r, r.pulls[number]!) };
   });
   add('GET', '/repos/:o/:r/pulls/:n', 'otto', (req) => { const r = repoFor(req); return { status: 200, body: pullJson(r, pullFor(r, numberOf(req))) }; });
@@ -360,7 +362,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     if (typeof req.body['sha'] === 'string' && req.body['sha'] !== p.head) fail(409, 'Head branch was modified. Review and try the merge again.');
     if (r.protection.reviewRequired && !p.approved) fail(405, 'At least 1 approving review is required by reviewers with write access.');
     const sha = newSha();
-    p.merged = true; p.state = 'closed'; p.mergeCommit = sha; r.branches[p.base] = { sha };
+    p.merged = true; p.state = 'closed'; p.mergeCommit = sha; p.mergedBy = state.otto.id; r.branches[p.base] = { sha };
     return { status: 200, body: { sha, merged: true, message: 'Pull Request successfully merged' } };
   });
   add('PUT', '/repos/:o/:r/pulls/:n/update-branch', 'otto', (req) => { // the head moves to a new commit at once; GitHub does it a moment later
@@ -391,7 +393,8 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     if (!r || r.installation !== req.installation) fail(404, 'Not Found');
     const b = req.body;
     if (typeof b['name'] !== 'string' || typeof b['head_sha'] !== 'string') fail(422, 'Validation Failed');
-    const c: FakeCheckRun = { id: newId(), head: String(b['head_sha']), name: String(b['name']), conclusion: typeof b['conclusion'] === 'string' ? b['conclusion'] : null, appId, at: iso(now()), output: b['output'] };
+    const c: FakeCheckRun = { id: newId(), head: String(b['head_sha']), name: String(b['name']), conclusion: typeof b['conclusion'] === 'string' ? b['conclusion'] : null, appId, at: iso(now()), output: b['output'],
+      externalId: typeof b['external_id'] === 'string' ? b['external_id'] : null };
     r!.checkRuns.push(c);
     return { status: 201, body: checkRunJson(r!, c) };
   });
@@ -457,7 +460,8 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     if (fake.revertConflicts) return { status: 200, body: { data: { revertPullRequest: null }, errors: [{ type: 'UNPROCESSABLE', message: 'Could not revert: the changes conflict with later changes on the base branch' }] } };
     const { r } = hit; const number = r.next; claim(r, number); const branch = `revert-pull-request-${hit.p.number}`;
     r.branches[branch] = { sha: newSha() };
-    r.pulls[number] = { number, nodeId: `PR_${r.fullName}_${number}`, title: `Revert "${hit.p.title}"`, body: '', state: 'open', merged: false, mergeCommit: null, branch, head: r.branches[branch].sha, base: hit.p.base, approved: false };
+    const text = (k: string, or: string) => (typeof variables[k] === 'string' ? String(variables[k]) : or); // a title and body the caller sent, as GitHub takes them
+    r.pulls[number] = { number, nodeId: `PR_${r.fullName}_${number}`, title: text('title', `Revert "${hit.p.title}"`), body: text('body', ''), state: 'open', merged: false, mergeCommit: null, branch, head: r.branches[branch].sha, base: hit.p.base, approved: false, at: iso(now()) };
     const made = { id: r.pulls[number].nodeId, number, url: web(r, `pull/${number}`) };
     return { status: 200, body: { data: { revertPullRequest: { pullRequest: { number: hit.p.number }, revertPullRequest: made } } } };
   });
@@ -567,7 +571,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     addPull(repo, o) {
       const r = needRepo(repo); claim(r, o.number);
       r.branches[o.branch] = { sha: o.head };
-      r.pulls[o.number] = { number: o.number, nodeId: `PR_${r.fullName}_${o.number}`, title: `Pull request ${o.number}`, body: o.body ?? '', state: 'open', merged: false, mergeCommit: null, branch: o.branch, head: o.head, base: r.defaultBranch, approved: false };
+      r.pulls[o.number] = { number: o.number, nodeId: `PR_${r.fullName}_${o.number}`, title: `Pull request ${o.number}`, body: o.body ?? '', state: 'open', merged: false, mergeCommit: null, branch: o.branch, head: o.head, base: r.defaultBranch, approved: false, at: iso(now()) };
     },
     checkRun(repo, head, name, conclusion, app = ACTIONS_APP_ID) { needRepo(repo).checkRuns.push({ id: newId(), head, name, conclusion, appId: app, at: iso(now()), output: null }); },
     commitStatus(repo, sha, context, st) { needRepo(repo).statuses.push({ sha, context, state: st }); },

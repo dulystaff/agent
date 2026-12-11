@@ -113,3 +113,8 @@ export const METRICS_MAX_BYTES = 1024 * 1024; // the most bytes of cloudflared's
 export const GIT_TIMEOUT_MS = 2 * 60_000; // a git call on the ledger repo is killed after this, so a hung push cannot hold the one-at-a-time queue
 export const SSH_CONNECT_TIMEOUT_S = 15; // ssh -o ConnectTimeout: seconds to reach the git server
 export const SSH_ALIVE_INTERVAL_S = 15; // ssh -o ServerAliveInterval: seconds between keepalives; three missed ends the connection
+
+// Task 16: effects
+// Settling reads back what GitHub lists since a receipt's time, less this, so a clock ahead of GitHub's hides no post (proposed).
+export const SETTLE_SINCE_SLACK_MS = 60 * 60_000; // and a write GitHub shows nothing of settles failed only once this long has passed since its receipt
+export const SETTLE_MAX_PAGES = 10; // proposed: settling reads at most this many pages of one list; a list with more left settles unknown
