@@ -90,9 +90,11 @@ function Make() {
   );
 }
 
-// Back from GitHub: the code and state go to the control plane once, and the answer is the App and its install link. A 409 may be a
-// reload of this page after the App was made, so the page asks for a form: refused, it shows the control plane's words, never advice to
-// delete the App that works. The advice to delete is only for a failure where nothing was saved.
+// Back from GitHub: the code and state go to the control plane once, and the answer is the App and its install link. Anyone can make
+// a return address, and a reload of this page after the App was made gets a refusal, so before any advice to delete the App the page
+// asks for a form: refused, it shows the control plane's words; a form means nothing was saved. The code and state leave the address
+// once the control plane has answered, but not when the sign-in or Access ended (the shell takes over) or nothing answered: a reload
+// then sends them again.
 type Failure = 'no_state' | 'expired' | 'bad' | 'server' | 'down'; // down: the machine did not answer, so the App may be saved
 const CAUSE: Record<Exclude<Failure, 'down'>, string> = {
   no_state: 'The address GitHub sent you back to has no state, so it was not sent.',
@@ -100,10 +102,9 @@ const CAUSE: Record<Exclude<Failure, 'down'>, string> = {
   bad: 'The address GitHub sent you back to could not be used.',
   server: 'GitHub did not answer, gave an App other than the one asked for, or something failed on the machine.',
 };
-const failureOf = (e: unknown): Failure => (!(e instanceof ApiError) ? 'server' : e.kind === 'down' ? 'down' : e.status >= 400 && e.status < 500 ? 'bad' : 'server');
 
 function Back({ code, state, again }: { code: string; state?: string; again(): void }) {
-  const { api, today } = useApp();
+  const { api, today, reloadToday } = useApp();
   const name = agentName(today);
   const [made, setMade] = useState<AppMade>();
   const [saved, setSaved] = useState<string>(); // the control plane's words: the App is made, or a file is in the way
@@ -113,15 +114,21 @@ function Back({ code, state, again }: { code: string; state?: string; again(): v
   useEffect(() => {
     if (sent.current) return;
     sent.current = true;
-    navigate(paths.githubApp, { replace: true }); // the code and state leave the address and the history
-    if (!state) return setFailed('no_state');
-    api.finishApp({ code, state }).then(setMade, async (e: unknown) => {
-      if (!(e instanceof ApiError && e.status === 409)) return setFailed(failureOf(e));
-      try { await api.appForm(null); setFailed('expired'); } catch (f) { // a form means nothing was saved
+    const answered = () => navigate(paths.githubApp, { replace: true }); // the code and state leave the address and the history
+    const unless = async (failure: Failure) => {
+      answered();
+      try { await api.appForm(null); setFailed(failure); } catch (f) {
         if (f instanceof ApiError && f.status === 409 && f.text) setSaved(f.text); else setFailed('down');
       }
+    };
+    if (!state) return void unless('no_state');
+    api.finishApp({ code, state }).then((m) => { answered(); setMade(m); }, (e: unknown) => {
+      const error = e instanceof ApiError ? e : new ApiError('server', 0);
+      if (error.kind === 'signed-out' || error.kind === 'access') return void reloadToday(); // the store's error brings sign-in, or a reload for Access
+      if (error.kind === 'down') return setFailed('down');
+      void unless(error.status === 409 ? 'expired' : error.status >= 400 && error.status < 500 ? 'bad' : 'server');
     });
-  }, [api, code, state]);
+  }, [api, code, state, reloadToday]);
 
   const install = httpsOnly(made?.installUrl);
   const line = `Install it on the repos ${name} may work on`;

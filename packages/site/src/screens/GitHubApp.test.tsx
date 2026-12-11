@@ -129,6 +129,42 @@ it('back from GitHub, a machine that does not answer may have saved it: the page
   }
 });
 
+it('back from GitHub with no state, the page asks first, and a saved App gets no advice to delete it', async () => {
+  const api = fakeApi({ appForm: () => Promise.reject(new ApiError('refused', 409, MADE)) });
+  renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de', api });
+  await waitFor(() => expect(screen.getByRole('status').textContent).toBe(MADE));
+  expect(document.body.textContent).not.toMatch(/Delete/);
+  expect(api.calls.filter((c) => c.name === 'finishApp')).toEqual([]);
+});
+
+it('back from GitHub, a 400 or a 500 asks first too: the advice to delete comes only when a form says nothing is saved', async () => {
+  for (const error of [new ApiError('refused', 400), new ApiError('server', 500)]) {
+    const api = fakeApi({ finishApp: () => Promise.reject(error), appForm: () => Promise.reject(new ApiError('refused', 409, MADE)) });
+    const { unmount } = renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s', api });
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe(MADE));
+    expect(document.body.textContent, String(error.status)).not.toMatch(/Delete/);
+    unmount();
+  }
+});
+
+it('back from GitHub, the address keeps the code until the post has answered, and after a sign-in or Access that ended', async () => {
+  let answer!: (made: typeof fixtures.appMade) => void;
+  renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s', api: fakeApi({ finishApp: () => new Promise((r) => { answer = r; }) }) });
+  await waitFor(() => expect(answer).toBeTypeOf('function'));
+  expect(location.search).toBe('?code=c0de&state=s');
+  answer(fixtures.appMade);
+  await screen.findByText('Made otto-dulystaff, owned by alex.');
+  expect(location.search).toBe('');
+  for (const error of [new ApiError('signed-out', 401), new ApiError('access', 403)]) {
+    const { api, unmount } = renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s', api: fakeApi({ finishApp: () => Promise.reject(error) }) });
+    await waitFor(() => expect(api.calls.filter((c) => c.name === 'today').length).toBe(2)); // the store loads Today again: the shell signs in, or reloads for Access
+    expect(location.search, error.kind).toBe('?code=c0de&state=s');
+    expect(api.calls.filter((c) => c.name === 'appForm')).toEqual([]);
+    expect(document.body.textContent).not.toMatch(/Delete/);
+    unmount();
+  }
+});
+
 it('back from GitHub with no state, nothing is sent: the address cannot be used', async () => {
   const { api } = renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de' });
   await waitFor(() => expect(screen.getByRole('alert').textContent)

@@ -151,7 +151,8 @@ test('one file left from an unfinished setup is refused in words that name it, s
   const files = appFiles(config.stateDir);
   for (const [left, other] of [[files.pem, files.json], [files.json, files.pem]] as const) {
     writeFileSync(left, 'x', { mode: 0o600 });
-    const words = `A file from an unfinished setup is on the machine: ${left}. Remove it, then start again.`;
+    const words = `A file from an unfinished setup is on the machine: ${left}. Remove it. An App GitHub made for a setup that did not finish cannot be used:`
+      + ' delete it in your GitHub settings, then start again.';
     assert.throws(() => setup.form(null), (e: unknown) => e instanceof RefusedError && e.message === words, left);
     await assert.rejects(setup.finish({ code: 'c0de', state: 'any' }), (e: unknown) => e instanceof RefusedError && e.message === words);
     assert.equal(there(other), false);
@@ -191,9 +192,10 @@ test('a key with the right header and a broken body, or a key that is not RSA, w
   assert.deepEqual([stateFiles(), restarts], [[], 0]);
 });
 
-test('an App that may do more than the form asked is not saved: another permission, a higher level, any event, or another owner', async () => {
+test('an App that may do more than the form asked is not saved: another permission, a higher level, no list, any event, or another owner', async () => {
   const unlike = [whole({ permissions: { ...PERMISSIONS, administration: 'write' } }), whole({ permissions: { ...PERMISSIONS, issues: 'admin' } }),
     whole({ permissions: { ...PERMISSIONS, metadata: 'write' } }), whole({ permissions: { ...PERMISSIONS, contents: 'none' } }), whole({ permissions: 'all' }),
+    whole({ permissions: undefined }), whole({ permissions: { ...PERMISSIONS, contents: ['write'] } }), whole({ permissions: { ...PERMISSIONS, issues: 1 } }),
     whole({ events: ['push'] }), whole({ events: 'push' })];
   for (const body of unlike) {
     fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body }));
@@ -207,11 +209,11 @@ test('an App that may do more than the form asked is not saved: another permissi
   assert.deepEqual(await setup.finish({ code: 'c0de', state: setup.form('larch-org').state }), { slug: 'otto', owner: 'Larch-Org', installUrl: 'https://github.com/apps/otto/installations/new' });
 });
 
-test('an App that may do the same or less than the form asked is saved: metadata read, which GitHub adds, a lower level, a missing permission, no events', async () => {
+test('an App that may do the same or less than the form asked is saved: metadata read, which GitHub adds, a lower level, a missing permission, no events list', async () => {
   const { metadata: _, ...withoutMetadata } = PERMISSIONS;
   const { issues: __, ...withoutIssues } = PERMISSIONS;
   const like = [whole({ permissions: { contents: 'write', metadata: 'read' } }), whole({ permissions: { ...withoutMetadata, metadata: 'read' } }),
-    whole({ permissions: { ...PERMISSIONS, contents: 'read' } }), whole({ permissions: withoutIssues }), whole({ permissions: undefined }), whole({ events: undefined })];
+    whole({ permissions: { ...PERMISSIONS, contents: 'read' } }), whole({ permissions: withoutIssues }), whole({ events: undefined })];
   for (const body of like) {
     for (const f of Object.values(appFiles(config.stateDir))) fs.rmSync(f, { force: true }); // each one made in turn
     fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body }));
@@ -253,4 +255,16 @@ test('a write that fails half way removes what it made, so no half App is left',
   assert.deepEqual([stateFiles(), restarts], [[], 0]);
   assert.equal(db.prepare('SELECT count(*) n FROM receipts').get()!['n'], 0);
   assert.equal(setup.form(null).action, 'https://github.com/settings/apps/new', 'and the setup can start again');
+});
+
+test('temp files left by a setup that stopped are removed when a form or a finish starts, and nothing else is', async () => {
+  const leftover = (n: string) => { writeFileSync(join(config.stateDir, n), 'x', { mode: 0o600 }); return n; };
+  const temps = () => [leftover('github-app.pem.0123456789ab.new'), leftover('github-app.json.abcdef012345.new')];
+  const kept = [leftover('control-plane.db'), leftover('github-app.pem.backup'), leftover('other.new')];
+  temps();
+  setup.form(null);
+  assert.deepEqual(stateFiles(), kept.sort());
+  temps();
+  await assert.rejects(setup.finish({ code: 'c0de', state: 'any' }), RefusedError); // refused, and still swept first
+  assert.deepEqual(stateFiles(), kept.sort());
 });

@@ -8,7 +8,8 @@
 // removes what this call made. Then the control plane restarts, as nothing switches to the App while it runs. Once the agent has a GitHub
 // identity, or the App's files are in the state folder, both are refused, so a stolen session cannot swap the identity.
 import { createPrivateKey, randomBytes } from 'node:crypto';
-import { closeSync, fsyncSync, linkSync, lstatSync, openSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, fsyncSync, linkSync, lstatSync, openSync, readdirSync, rmSync, writeSync } from 'node:fs';
+import { join } from 'node:path';
 import { GITHUB_APP_SETUP_MS, paths, type AppMade, type AppManifestForm, type AppSetupRequest } from '@dulystaff/contract';
 import { sha256hex } from './canonical.ts';
 import { APP_SLUG, appFiles, hasIdentity, LOGIN, type Config } from './config.ts';
@@ -28,10 +29,13 @@ const CONVERSION = '/app-manifests/{code}/conversions'; // how errors, and so th
 const PERMISSIONS: Record<string, string> = { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }; // no administration, no workflows
 const LEVEL: Record<string, number> = { read: 1, write: 2, admin: 3 };
 // Never more than the form asked: each permission GitHub gave is one the manifest names, at its level or lower. GitHub gives every App
-// metadata read. Fewer permissions, or a lower level, is less. No events at all: a missing list counts as none.
-const asked = (permissions: unknown, events: unknown) => (permissions === undefined || (typeof permissions === 'object' && permissions !== null
-  && Object.entries(permissions).every(([k, v]) => (k === 'metadata' && v === 'read') || (Object.hasOwn(PERMISSIONS, k) && (LEVEL[String(v)] ?? 9) <= LEVEL[PERMISSIONS[k]!]!))))
+// metadata read. Fewer permissions, or a lower level, is less; no list at all is refused, as GitHub always sends one. No events at all:
+// a missing list counts as none.
+const asked = (permissions: unknown, events: unknown) => typeof permissions === 'object' && permissions !== null && !Array.isArray(permissions)
+  && Object.entries(permissions).every(([k, v]) => (k === 'metadata' && v === 'read')
+    || (Object.hasOwn(PERMISSIONS, k) && typeof v === 'string' && Object.hasOwn(LEVEL, v) && LEVEL[v]! <= LEVEL[PERMISSIONS[k]!]!))
   && (events === undefined || (Array.isArray(events) && events.length === 0));
+const TEMP = /^github-app\.(?:pem|json)\.[0-9a-f]{12}\.new$/; // the names finish() writes under before it links the files into place
 const there = (p: string) => { try { lstatSync(p); return true; } catch { return false; } }; // a link counts, even one to nowhere
 const rsa = (pem: string) => { try { return createPrivateKey(pem).asymmetricKeyType === 'rsa'; } catch { return false; } };
 // A new file only (never through a link or over another file), mode 0600, on the disk before it is linked into place.
@@ -47,11 +51,19 @@ export function createAppSetup(deps: { db: Db; config: Config; clock: Clock; log
     if (config.github.identity === 'account') throw new RefusedError(`${config.agentName} already has a GitHub identity: its own account. The site cannot change it.`);
     const [pem, json] = [there(files.pem), there(files.json)];
     if (hasIdentity(config) || (pem && json)) throw new RefusedError(`The App is made. Install it on the repos ${config.agentName} may work on.`);
-    if (pem || json) throw new RefusedError(`A file from an unfinished setup is on the machine: ${pem ? files.pem : files.json}. Remove it, then start again.`);
+    if (pem || json) throw new RefusedError(`A file from an unfinished setup is on the machine: ${pem ? files.pem : files.json}. Remove it. `
+      + 'An App GitHub made for a setup that did not finish cannot be used: delete it in your GitHub settings, then start again.');
+  };
+  // What a finish that stopped half way left under its own names. Nothing runs between a finish's writes, so none of these is in use.
+  const sweep = () => {
+    let names: string[] = [];
+    try { names = readdirSync(config.stateDir); } catch { /* no state folder: nothing was left */ }
+    for (const n of names) if (TEMP.test(n)) rmSync(join(config.stateDir, n), { force: true });
   };
 
   return {
     form(org) {
+      sweep();
       notMade();
       if (org !== null && !LOGIN.test(org)) throw new BadRequestError('An organization is named by its GitHub login: letters, digits and hyphens.');
       const state = randomBytes(32).toString('base64url');
@@ -64,6 +76,7 @@ export function createAppSetup(deps: { db: Db; config: Config; clock: Clock; log
     },
 
     async finish({ code, state }) {
+      sweep();
       notMade();
       if (typeof code !== 'string' || !CODE.test(code) || typeof state !== 'string' || state === '') throw new BadRequestError('GitHub sends back a code and the state.');
       const kept = tx(db, () => {
