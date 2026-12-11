@@ -28,6 +28,8 @@ interface Options {
   checkoutLinks?: Record<string, string>; // links in the checkout's built site: path under the checkout -> target
   committedLinks?: Record<string, string>; // links in the commit itself, made by tar: path under the app folder -> target
   privateKeysWithoutPub?: boolean; // the deploy keys are there with no .pub
+  emptyPubs?: boolean; // ... or with a .pub that holds nothing, as a failed ssh-keygen -y left it
+  homeText?: string; // what dscl says the administrator's home is, when it is not /Users/<name>
   failNth?: number; // the Nth command that changes something fails, as one does when the machine stops there
 }
 const READ_ONLY = [/^dscl \. -(read|list) /, /^which /, / --version$/, /rev-parse HEAD$/, /status --porcelain$/, /^launchctl print /, /^id -[ug] /, /^find .* -type l -print0$/, /admin\.ts owner --state-dir=/];
@@ -38,7 +40,7 @@ export function machine(o: Options = {}) {
     [SIGNING_FILE, `${PUB} ${email('alex')}\n`],
   ]);
   const links = new Map<string, string>();
-  const dirs = new Set<string>(['/', '/usr', '/usr/local', '/usr/local/lib', '/Library', '/Library/LaunchDaemons', CHECKOUT, `${CHECKOUT}/node_modules`, `${CHECKOUT}/packages/site/dist`]);
+  const dirs = new Set<string>(['/', '/usr', '/usr/local', '/usr/local/lib', '/Library', '/Library/LaunchDaemons', '/etc', '/var', '/var/root', CHECKOUT, `${CHECKOUT}/node_modules`, `${CHECKOUT}/packages/site/dist`]);
   const meta = new Map<string, Meta>();
   const link = (path: string, target: string) => { files.set(path, target); links.set(path, target); };
   link(`${CHECKOUT}/node_modules/.bin/tsc`, '../typescript/bin/tsc'); // a link inside the tree, as npm makes
@@ -56,7 +58,9 @@ export function machine(o: Options = {}) {
   const fetched: string[] = [];
   const state = { head: COMMIT, bootstrapFailures: o.bootstrapFailures ?? 0, failNth: o.failNth, changed: 0 };
   if (sudoUser !== null) { dirs.add(`${USERS}/${sudoUser}`); meta.set(`${USERS}/${sudoUser}`, { mode: o.adminHomeMode ?? 0o40755, uid: 501, gid: 20 }); }
-  if (o.privateKeysWithoutPub) for (const k of ['ledger', 'charter']) files.set(`${STATE_DIR}/${k}-deploy-key`, PRIVATE_BODY);
+  files.set('/etc/hosts', 'a hosts file'); // somewhere outside any copy that does exist
+  if (o.privateKeysWithoutPub || o.emptyPubs) for (const k of ['ledger', 'charter']) files.set(`${STATE_DIR}/${k}-deploy-key`, PRIVATE_BODY);
+  if (o.emptyPubs) for (const k of ['ledger', 'charter']) files.set(`${STATE_DIR}/${k}-deploy-key.pub`, '');
 
   const unwrap = (args: string[]) => (args[0] === '/usr/bin/sudo' ? args.slice(args.indexOf('sh') + 1) : args); // what asUser wrapped
   const labelOf = (plist: string) => /\/([^/]+)\.plist$/.exec(plist)![1]!;
@@ -90,7 +94,7 @@ export function machine(o: Options = {}) {
     return null;
   };
   const stat = (p: string, follow: boolean) => {
-    let at = p;
+    let at = resolve(p); // the kernel reads . and .. in a path, and so does this
     if (follow) { const r = realpath(p); if (r === null) return null; at = r; }
     const m = meta.get(at);
     if (links.has(at)) return { kind: 'link' as const, mode: 0o120755, uid: 0, gid: 0, size: 0 };
@@ -109,7 +113,7 @@ export function machine(o: Options = {}) {
     const user = `${USERS}/_dulystaff`;
     if (line === `/usr/bin/dscl . -read ${user}`) return users.exists ? { code: 0, out: `${accountText()}\n` } : { code: 56, out: '<dscl_cmd> DS Error: -14136 (eDSRecordNotFound)' };
     if (line === '/usr/bin/dscl . -read /Groups/_dulystaff') return group.exists ? { code: 0, out: group.gid === null ? 'RecordName: _dulystaff\n' : `PrimaryGroupID: ${group.gid}\n` } : { code: 56, out: '' };
-    if (sudoUser !== null && line === `/usr/bin/dscl . -read ${USERS}/${sudoUser} NFSHomeDirectory`) return { code: 0, out: `NFSHomeDirectory: ${USERS}/${sudoUser}\n` };
+    if (sudoUser !== null && line === `/usr/bin/dscl . -read ${USERS}/${sudoUser} NFSHomeDirectory`) return { code: 0, out: `NFSHomeDirectory: ${o.homeText ?? `${USERS}/${sudoUser}`}\n` };
     if (line === '/usr/bin/dscl . -list /Users UniqueID') return { code: 0, out: ['root 0', '_www 70', ...(o.usedIds ?? []).map((n) => `_x${n} ${n}`)].join('\n') + '\n' };
     if (line === '/usr/bin/dscl . -list /Groups PrimaryGroupID') return { code: 0, out: 'wheel 0\nstaff 20\n' };
     if (line === `/usr/bin/dscl . -create ${user}`) users.exists = true;
@@ -155,7 +159,7 @@ export function machine(o: Options = {}) {
     if (find) return { code: 0, out: [...links.keys()].filter((p) => under(p, find[1]!)).map((p) => `${p}\0`).join('') };
     const keygen = /^\/usr\/bin\/ssh-keygen .* -f (\S+)$/.exec(line);
     if (keygen) { files.set(keygen[1]!, PRIVATE_BODY); files.set(`${keygen[1]}.pub`, `${PUB} dulystaff\n`); }
-    if (a[0] === '/bin/sh' && a[1] === '-c' && a[2]!.includes(' -y ') && a[4] === '/usr/bin/ssh-keygen') files.set(a[6]!, `${PUB}\n`); // the .pub made again from the key
+    if (a[0] === '/bin/sh' && a[1] === '-c' && a[2]!.includes(' -y ') && a[4] === '/usr/bin/ssh-keygen') files.set(a[7] ?? a[6]!, `${PUB}\n`); // the .pub made again from the key
     if (a[1]?.endsWith('admin.ts') && a[2] === 'owner') return { code: 0, out: `${ownerLine()}\n` };
     if (a[1]?.endsWith('admin.ts') && a[2] === 'init') {
       const flag = (n: string) => a.find((x) => x.startsWith(`--${n}=`))!.slice(n.length + 3);

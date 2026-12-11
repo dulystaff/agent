@@ -48,6 +48,7 @@ const T = { dscl: '/usr/bin/dscl', sudo: '/usr/bin/sudo', install: '/usr/bin/ins
 export interface InstallOptions {
   origin: string; teamDomain: string; aud: string; agentName: string; ownerName: string; ledgerRepo: string; charterRepo: string; charterBranch: string;
   ownerGithubId: string; ownerAccessEmail: string; signingKeyFile: string; trustedCharter: string; reportedAud?: string; reportedClientId?: string;
+  noReported?: boolean; // a flag, not a value: it takes the reported section out of the config, and is not kept
 }
 // A command to run; a file to write (with that mode, for that owner, through a descriptor); words to show; or a look at a folder just copied,
 // which stops the install if a link in it leaves it. In `say`, {pub:<path>.pub} is replaced by that public key when the words are shown,
@@ -105,6 +106,8 @@ export function pickFreeId(used: number[]): number {
   for (let n = SYSTEM_ID_FIRST; n < SYSTEM_ID_END; n++) if (!used.includes(n)) return n;
   throw new Error(`no user ID from ${SYSTEM_ID_FIRST} to ${SYSTEM_ID_END - 1} is free on this machine`);
 }
+// A .pub made again from its private key: written to a new name and moved into place, so a failing ssh-keygen leaves no empty .pub for the next run to take as there.
+export const REBUILD_PUB = '"$1" -y -f "$2" > "$3" && /bin/mv "$3" "$4" || { /bin/rm -f "$3"; exit 1; }';
 const publicKeyOf = (text: string): string | undefined => PUBLIC_KEY.exec(text.trim())?.[1];
 // The IDs _dulystaff has, or will have: the ones it has, else the group's, else a free one. A user and its group share one.
 export const accountIds = (have: Pick<Have, 'account' | 'groupGid' | 'freeId'>): { uid: number; gid: number } => {
@@ -176,13 +179,13 @@ const FIELDS: Field[] = [
   { key: 'reportedAud', flag: 'reported-aud', test: (v) => TAG.test(v), what: "the second Access application's audience tag", optional: true },
   { key: 'reportedClientId', flag: 'reported-client-id', test: (v) => TAG.test(v), what: "the service token's Client ID", optional: true },
 ];
-const USAGE = `usage: sudo node install.ts ${FIELDS.filter((f) => !f.optional).map((f) => `--${f.flag} <value>`).join(' ')} [--charter-branch main] [--reported-aud <tag> --reported-client-id <id>]
+const USAGE = `usage: sudo node install.ts ${FIELDS.filter((f) => !f.optional).map((f) => `--${f.flag} <value>`).join(' ')} [--charter-branch main] [--reported-aud <tag> --reported-client-id <id> | --no-reported]
        sudo node install.ts tunnel-token
        The first run needs every flag in the first line. A later run needs none: what a flag leaves out stays as it is.`;
 
 // What is wrong with the values that are there: each against its kind, and the two reported ones against each other and the first Access application.
 function problemsOf(o: Partial<InstallOptions>): string[] {
-  const problems = FIELDS.flatMap((f) => { const v = o[f.key]; return v === undefined || v === '' || f.test(v) ? [] : [`--${f.flag} must be ${f.what}`]; });
+  const problems = FIELDS.flatMap((f) => { const v = o[f.key]; return typeof v !== 'string' || v === '' || f.test(v) ? [] : [`--${f.flag} must be ${f.what}`]; });
   if ((o.reportedAud === undefined) !== (o.reportedClientId === undefined)) problems.push('--reported-aud and --reported-client-id go together: give both, or neither');
   else if (o.reportedAud !== undefined && o.reportedAud === o.aud) problems.push('--reported-aud must not be --aud: POST /api/reported has its own Access application');
   return problems;
@@ -191,12 +194,17 @@ function problemsOf(o: Partial<InstallOptions>): string[] {
 // The flags that were given, each checked. What is left out stays out: the installer fills it from what is on the machine.
 export function parseOptions(argv: string[]): Partial<InstallOptions> {
   let values: Record<string, string | undefined>;
-  try { values = parseArgs({ args: argv, strict: true, options: Object.fromEntries(FIELDS.map((f) => [f.flag, { type: 'string' as const }])) }).values; } catch (e) { throw new Error(`${(e as Error).message}\n${USAGE}`); }
-  const o: Record<string, string> = {};
+  let off = false;
+  try {
+    const parsed = parseArgs({ args: argv, strict: true, options: { ...Object.fromEntries(FIELDS.map((f) => [f.flag, { type: 'string' as const }])), 'no-reported': { type: 'boolean' as const } } }).values;
+    values = parsed as Record<string, string | undefined>; off = parsed['no-reported'] === true;
+  } catch (e) { throw new Error(`${(e as Error).message}\n${USAGE}`); }
+  const o: Record<string, string | boolean> = {};
   for (const f of FIELDS) { const v = values[f.flag]; if (v !== undefined) o[f.key] = f.clean ? f.clean(v) : v; }
-  if (o['signingKeyFile'] !== undefined && o['signingKeyFile'] !== '') o['signingKeyFile'] = resolve(o['signingKeyFile']);
+  if (typeof o['signingKeyFile'] === 'string' && o['signingKeyFile'] !== '') o['signingKeyFile'] = resolve(o['signingKeyFile']);
+  if (off) o['noReported'] = true;
   // each value that was given against its kind, a blank one too; the reported pair is judged later, with the config's values
-  const problems = FIELDS.flatMap((f) => { const v = o[f.key]; return v === undefined || f.test(v) ? [] : [`--${f.flag} must be ${f.what}`]; });
+  const problems = FIELDS.flatMap((f) => { const v = o[f.key]; return v === undefined || (typeof v === 'string' && f.test(v)) ? [] : [`--${f.flag} must be ${f.what}`]; });
   if (problems.length > 0) throw new Error(problems.join('\n'));
   return o as Partial<InstallOptions>;
 }
@@ -210,7 +218,9 @@ export function resolveOptions(flags: Partial<InstallOptions>, existing: Existin
   const owner = existing.owner;
   const fromOwner: Partial<InstallOptions> = owner === null ? {} : { ownerGithubId: String(owner.githubId), ownerAccessEmail: owner.accessEmail, ownerName: owner.name,
     trustedCharter: owner.trustedCharter ?? '', signingKeyFile: '' };
-  const given = Object.fromEntries(Object.entries(flags).filter(([, v]) => v !== undefined)) as Record<string, string>;
+  const given = Object.fromEntries(Object.entries(flags).filter(([k, v]) => v !== undefined && k !== 'noReported')) as Record<string, string>;
+  const noReported = flags.noReported === true;
+  if (noReported && (given['reportedAud'] !== undefined || given['reportedClientId'] !== undefined)) throw new Error('--no-reported cannot go with --reported-aud or --reported-client-id');
   const ignored: string[] = [];
   if (owner !== null) {
     for (const f of FIELDS) {
@@ -220,6 +230,7 @@ export function resolveOptions(flags: Partial<InstallOptions>, existing: Existin
     }
   }
   const merged = { charterBranch: 'main', ...existing.options, ...fromOwner, ...given } as Partial<InstallOptions>;
+  if (noReported) { delete merged.reportedAud; delete merged.reportedClientId; } // the config's own, left out: the section goes
   const missing = FIELDS.filter((f) => !f.optional && !(owner !== null && f.owner) && (merged[f.key] === undefined || merged[f.key] === ''));
   if (missing.length > 0) throw new Error(`missing ${missing.map((f) => `--${f.flag}`).join(', ')}\n${USAGE}`);
   const problems = problemsOf(merged);
@@ -325,10 +336,11 @@ export function installSteps(o: InstallOptions, have: Have): Step[] {
   const configChanged = have.files[CONFIG] !== cfg;
   file(CONFIG, 0o600, USER, cfg);
   for (const [repo, path, write] of [[o.ledgerRepo, KEYS.ledger, true], [o.charterRepo, KEYS.charter, false]] as const) {
-    const [priv, pub] = [stat(path) !== undefined, stat(`${path}.pub`) !== undefined];
+    // A .pub that is not a key (one a failed run left empty) is no .pub.
+    const [priv, pub] = [stat(path) !== undefined, stat(`${path}.pub`) !== undefined && publicKeyOf(have.files[`${path}.pub`] ?? '') !== undefined];
     if (priv && pub) continue;
     // A key with no .pub is made public again from the private half, which is never replaced: ssh-keygen would ask before it did, and nobody answers.
-    if (priv) run(...asUser('/bin/sh', '-c', 'exec "$1" -y -f "$2" > "$3"', 'sh', T.keygen, path, `${path}.pub`));
+    if (priv) run(...asUser('/bin/sh', '-c', REBUILD_PUB, 'sh', T.keygen, path, `${path}.pub.new`, `${path}.pub`));
     else run(...asUser(T.keygen, '-q', '-t', 'ed25519', '-N', '', '-C', `dulystaff ${write ? 'ledger' : 'charter'} deploy key`, '-f', path));
     say(`Add this public key as a deploy key of ${repo}, with "Allow write access" ${write ? 'ticked' : 'left unticked'}:\n  https://github.com/${repo}/settings/keys/new\n  {pub:${path}.pub}`);
   }
@@ -469,7 +481,7 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
   // A private key is never read: lstat says it is there, and its public half has the key.
   const stats: Record<string, Stat> = {};
   for (const p of [APP_DIR, app, STATE_DIR, LOG_DIR, LOGS.cp, LOGS.cf, KEYS.ledger, `${KEYS.ledger}.pub`, KEYS.charter, `${KEYS.charter}.pub`]) { const s = d.fs.stat(p); if (s !== null) stats[p] = s; }
-  for (const p of [CONFIG, KNOWN_HOSTS, SIGNING_COPY, CURRENT, plistFile(CP), plistFile(CF)]) { const text = d.fs.read(p); if (text !== null) files[p] = text; }
+  for (const p of [CONFIG, KNOWN_HOSTS, SIGNING_COPY, CURRENT, plistFile(CP), plistFile(CF), `${KEYS.ledger}.pub`, `${KEYS.charter}.pub`]) { const text = d.fs.read(p); if (text !== null) files[p] = text; }
   const loaded: string[] = [];
   for (const label of [CP, CF]) if ((await d.run([T.launchctl, 'print', `system/${label}`])).code === 0) loaded.push(label);
   const hostKeys = files[KNOWN_HOSTS] === undefined ? await githubHostKeys(d) : [];
@@ -480,8 +492,13 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
   let adminHome: Have['adminHome'] = null;
   if (d.sudoUser !== null && d.sudoUser !== 'root' && SUDO_USER.test(d.sudoUser)) {
     const home = attr((await d.run([T.dscl, '.', '-read', `/Users/${d.sudoUser}`, 'NFSHomeDirectory'])).out, 'NFSHomeDirectory');
-    const st = home !== null && /^\/Users\/[^/]+$/.test(home) && IN_A_HOME.test(`${home}/`) ? d.fs.stat(home) : null;
-    if (home !== null && st?.kind === 'dir') adminHome = { path: home, mode: st.mode };
+    if (home !== null && /^\/Users\/[^/]+$/.test(home) && IN_A_HOME.test(`${home}/`)) {
+      // a home named .. is the folder above the homes, and one that is a link leads elsewhere: root would close the wrong folder
+      const real = d.fs.realpath(home);
+      if (/^\/Users\/\.{1,2}$/.test(home) || (real !== null && real !== home)) throw new Error(`The home folder of ${d.sudoUser} is given as ${home}, which is not a folder of its own under /Users. Nothing was changed.`);
+      const st = real === null ? null : d.fs.stat(home);
+      if (st?.kind === 'dir') adminHome = { path: home, mode: st.mode };
+    }
   }
   const have: Have = { checkout: d.checkout, commit, node, cloudflared, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, adminHome, appDrift };
   return { o, have, ignored };
@@ -499,7 +516,9 @@ async function perform(s: Step, d: Perform, who: (name: string) => Promise<{ uid
     const found = await d.run([T.find, s.noEscapingLinks, '-type', 'l', '-print0']);
     if (found.code !== 0) throw new Error(`cannot list the links in the copy (find exited ${found.code}): ${found.out.trim().slice(-INSTALL_FAIL_CHARS)}`);
     for (const link of found.out.split('\0').filter(Boolean)) {
-      const to = d.fs.realpath(link) ?? resolve(dirname(link), d.fs.readlink(link) ?? ''); // one that points nowhere still must point inside
+      // A link that points nowhere is refused too: judged by its text it may look inside, and a link on its way (d/..) can climb out, to a file whoever can write there makes later.
+      const to = d.fs.realpath(link);
+      if (to === null) throw new Error(`the copy holds a link that leads nowhere: ${link}. Nothing was installed from it.`);
       if (to !== root && !to.startsWith(`${root}/`)) throw new Error(`the copy holds a link that leaves the copy: ${link} points to ${to}. Nothing was installed from it.`);
     }
     return;

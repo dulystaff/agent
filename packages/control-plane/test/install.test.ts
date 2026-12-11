@@ -1,13 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, lstatSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { parse } from 'yaml';
 import { paths } from '@dulystaff/contract';
 import { hasIdentity, loadConfig } from '../src/config.ts';
-import { APP_DIR, SOCKET, STATE_DIR, asUser, atLeast, inspect, install, installSteps, parseOptions, pickFreeId, readHidden, readSmall, resolveOptions, tunnelToken, writeFileSafe,
+import { APP_DIR, REBUILD_PUB, SOCKET, STATE_DIR, asUser, atLeast, inspect, install, installSteps, parseOptions, pickFreeId, readHidden, readSmall, resolveOptions, tunnelToken, writeFileSafe,
   type Have, type InstallOptions, type Step } from '../src/install.ts';
 import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD } from './helpers/config.ts';
 import { email, sshUrl } from './helpers/example.ts';
@@ -463,13 +463,17 @@ test('the flags of a first run must all be there, and a value is checked whereve
 });
 
 test('a link in the copy that leaves it stops the install before the copy is used, and one that stays inside does not', async () => {
+  const tmp = `${APP_DIR}/.${COMMIT}.new`; // the copy's folder while it is made: a link that names it knows where it is
   for (const [what, o, why] of [
-    ['an absolute link out of the built site', { checkoutLinks: { 'packages/site/dist/key.txt': '/etc/hosts' } }, /key\.txt/],
-    ['a relative link out of it', { checkoutLinks: { 'packages/site/dist/assets/x': '../../../../../../etc/passwd' } }, /assets\/x/],
-    ['a link in the commit itself', { committedLinks: { 'packages/site/escape': '/var/root' } }, /site\/escape/],
+    ['an absolute link out of the built site', { checkoutLinks: { 'packages/site/dist/key.txt': '/etc/hosts' } }, /link that leaves the copy: .*key\.txt/],
+    ['a relative link that goes nowhere', { checkoutLinks: { 'packages/site/dist/assets/x': '../../../../../../etc/passwd' } }, /link that leads nowhere: .*assets\/x/],
+    ['a link in the commit itself', { committedLinks: { 'packages/site/escape': '/var/root' } }, /link that leaves the copy: .*site\/escape/],
+    // The link d goes to the copy's root, so d/.. is the folder above the copy, and the lexical d/.. that drops d lands inside: a file that is not there yet,
+    // which whoever can write above the copy may make later.
+    ['a link that climbs out through another link, to a file that is not there yet', { checkoutLinks: { 'node_modules/x/y/d': tmp, 'node_modules/x/y/evil.js': 'd/../../../outside.js' } }, /link that leads nowhere: .*y\/evil\.js/],
   ] as const) {
     const m = machine(o);
-    await assert.rejects(install(O, m.deps), (e: Error) => /link that leaves the copy/.test(e.message) && why.test(e.message), what);
+    await assert.rejects(install(O, m.deps), (e: Error) => why.test(e.message), what);
     assert.ok(!m.changes.some((c) => c[0] === '/bin/mv'), `${what}: the copy was not moved into place`);
     assert.equal(m.files.get(CURRENT), undefined, `${what}: current points nowhere new`);
   }
@@ -484,7 +488,7 @@ test('a deploy key with no .pub is made public again from the private key as _du
   const again = m.calls.filter((c) => c.includes('-y') || c.some((a) => a.includes(' -y ')));
   assert.equal(again.length, 2);
   for (const k of [`${STATE_DIR}/ledger-deploy-key`, `${STATE_DIR}/charter-deploy-key`]) {
-    assert.ok(again.some((c) => JSON.stringify(c) === JSON.stringify(asUser('/bin/sh', '-c', 'exec "$1" -y -f "$2" > "$3"', 'sh', '/usr/bin/ssh-keygen', k, `${k}.pub`))), k);
+    assert.ok(again.some((c) => JSON.stringify(c) === JSON.stringify(asUser('/bin/sh', '-c', REBUILD_PUB, 'sh', '/usr/bin/ssh-keygen', k, `${k}.pub.new`, `${k}.pub`))), `${k}: made in a new name, and moved into place`);
     assert.equal(m.files.get(k), PRIVATE_BODY, 'the private key is as it was');
   }
   assert.ok(!m.calls.some((c) => c.includes('ed25519')), 'no new key is made over the old');
@@ -649,7 +653,7 @@ test("both plists pass the system's own check", { skip: process.platform !== 'da
 test('a run that stopped at any step is finished by the next, and the machine ends as a clean run leaves it', async () => {
   const clean = machine();
   await install(O, clean.deps);
-  const ends = (m: ReturnType<typeof machine>) => ({ files: [...m.files].sort(), dirs: [...m.dirs].sort(), loaded: [...m.loaded].sort(), owner: m.owner, user: m.users, group: m.group });
+  const ends = (m: ReturnType<typeof machine>) => ({ files: [...m.files].sort(), dirs: [...m.dirs].sort(), modes: [...m.meta].sort(), loaded: [...m.loaded].sort(), owner: m.owner, user: m.users, group: m.group });
   const total = clean.changes.length;
   assert.ok(total > 25, `a whole install has many changes to stop at (${total})`);
   let stops = 0;
@@ -675,4 +679,67 @@ test('a first run that stopped after the config was written is finished by the n
   await install(O, again.deps);
   assert.equal(again.owner?.name, 'Alex');
   assert.ok(again.loaded.has(CP));
+});
+
+test('a .pub that holds nothing is not a key: it is made again from the private key, and a failing ssh-keygen leaves no file, empty or not', () => {
+  const dir = tempDir('pub');
+  const priv = join(dir, 'ledger-deploy-key'); const tmp = `${priv}.pub.new`; const pub = `${priv}.pub`;
+  const file = { kind: 'file' as const, mode: 0o100600, uid: 401, gid: 401, size: 1 };
+  const have = { ...HAVE0, account: { ...NOBODY, exists: true, uid: 401, gid: 401, shell: '/usr/bin/false', home: STATE_DIR, password: '*', hidden: '1', realName: 'Dulystaff control plane' }, groupGid: 401,
+    stats: { [`${STATE_DIR}/ledger-deploy-key`]: file, [`${STATE_DIR}/ledger-deploy-key.pub`]: file }, files: { ...HAVE0.files, [`${STATE_DIR}/ledger-deploy-key.pub`]: '' } };
+  const step = runs(installSteps(O, have)).find((r) => r.includes(REBUILD_PUB));
+  assert.ok(step, 'an empty .pub is rebuilt');
+  assert.equal(have.stats[`${STATE_DIR}/ledger-deploy-key.pub`] !== undefined, true);
+  // the command as it runs, with this folder's paths: ['/bin/sh', '-c', script, 'sh', ssh-keygen, key, new name, .pub]
+  const inner = (keygen: string) => ['/bin/sh', '-c', REBUILD_PUB, 'sh', keygen, priv, tmp, pub] as const;
+  writeFileSync(pub, ''); // what a failed run of the old command left
+  assert.throws(() => execFileSync(inner('/usr/bin/false')[0], inner('/usr/bin/false').slice(1), { stdio: 'pipe' }));
+  assert.equal(existsSync(tmp), false, 'no temp file is left');
+  assert.equal(readFileSync(pub, 'utf8'), '', 'the .pub is as it was');
+  execFileSync('/usr/bin/ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'probe', '-f', priv], { stdio: 'pipe' });
+  rmSync(pub);
+  execFileSync(inner('/usr/bin/ssh-keygen')[0], inner('/usr/bin/ssh-keygen').slice(1), { stdio: 'pipe' });
+  assert.match(readFileSync(pub, 'utf8'), /^ssh-ed25519 [A-Za-z0-9+/]+ probe\n$/); // the key and the comment it was made with
+  assert.equal(existsSync(tmp), false);
+});
+
+test('an empty .pub next to a private key is made again, and a key with a .pub that is a key is left', async () => {
+  const m = machine({ emptyPubs: true });
+  await install(O, m.deps);
+  assert.equal(m.calls.filter((c) => c.some((a) => a === REBUILD_PUB)).length, 2);
+  for (const k of ['ledger', 'charter']) assert.equal(m.files.get(`${STATE_DIR}/${k}-deploy-key.pub`), `${PUB}\n`);
+  m.forget();
+  await install(O, m.deps);
+  assert.deepEqual(m.changes, []);
+});
+
+test('the home folder is never one that is named . or .., and the install stops before any change when it is', async () => {
+  for (const home of [`${USERS}/..`, `${USERS}/.`]) {
+    const m = machine({ sudoUser: 'alex', homeText: home });
+    await assert.rejects(install(O, m.deps), /home folder/, home);
+    assert.deepEqual(m.changes, [], `${home}: nothing was changed`);
+    assert.ok(!m.calls.some((c) => c[0] === '/bin/chmod' && c[1] === 'go-rwx'), home);
+  }
+  const deep = machine({ sudoUser: 'alex', homeText: `${USERS}/alex/..` }); // deeper than a home is: not one, and not closed
+  await install(O, deep.deps);
+  assert.ok(!deep.calls.some((c) => c[0] === '/bin/chmod' && c[1] === 'go-rwx'));
+});
+
+test('--no-reported takes the Mac\'s reports out of the config and restarts the control plane, and stays off', async () => {
+  assert.deepEqual(parseOptions(['--no-reported']), { noReported: true });
+  const first = { options: {}, owner: null };
+  assert.throws(() => resolveOptions({ ...O, noReported: true, reportedAud: REPORTED_AUD, reportedClientId: CLIENT_ID }, first), /--no-reported cannot go with --reported-aud or --reported-client-id/);
+  assert.equal('reportedAud' in resolveOptions({ ...O, noReported: true }, first).o, false);
+  assert.equal('noReported' in resolveOptions({ ...O, noReported: true }, first).o, false);
+  const m = machine();
+  await install({ ...O, reportedAud: REPORTED_AUD, reportedClientId: CLIENT_ID }, m.deps);
+  assert.ok('reported' in (parse(m.files.get(CONFIG)!) as object));
+  m.forget();
+  await install({ noReported: true }, m.deps);
+  assert.equal('reported' in (parse(m.files.get(CONFIG)!) as object), false);
+  assert.deepEqual(m.changes, [['/bin/launchctl', 'kickstart', '-k', `system/${CP}`]]);
+  m.forget();
+  await install({}, m.deps); // a run after that does not bring them back
+  assert.equal('reported' in (parse(m.files.get(CONFIG)!) as object), false);
+  assert.deepEqual(m.changes, []);
 });
