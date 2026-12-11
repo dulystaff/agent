@@ -1,12 +1,12 @@
 # Design
 
-How v0.1 is designed to work. Nothing here is built yet; what ships when is in [ROADMAP.md](../ROADMAP.md). Example names: the owner is **Alex** (they/them), the agent is **Otto**.
+How v0.1 is designed to work. The control plane and the site it serves are built, on `main`. The runner and the installer are not built yet, so what this page says about them, and about the agents at work, is the plan. What ships when is in [ROADMAP.md](../ROADMAP.md). Example names: the owner is **Alex** (they/them), the agent is **Otto**.
 
 ## The idea
 
 The more work you hand to AI agents, the harder it is to say what was done. Coding agents help, but they work as you, in your session, with your accounts, and the record is spread across terminals, chats and pull requests. Afterwards it is hard to say who decided what, on what evidence, and how to undo it.
 
-Dulystaff is a design for an AI staff member you run yourself: an agent at its own desk, and one ledger of everything it does. **v0.1: start a task on its site, get a merged pull request with a receipt.** Its six parts are listed in the [roadmap](../ROADMAP.md#v01); this page describes how they work.
+Dulystaff is being built as an AI staff member you run yourself: an agent at its own desk, and one ledger of everything it does. **v0.1: start a task on its site, get a merged pull request with a receipt.** Its six parts are listed in the [roadmap](../ROADMAP.md#v01); this page describes how they work.
 
 **It is for** anyone who builds with AI agents; the use cases are in the [README](../README.md#who-it-is-for). **v0.1 is for** people who already ship with Claude Code and GitHub, can give the agent a machine of its own and a domain on Cloudflare, and are willing to judge a pull request by its results. Each copy has one owner in v0.1; a shared agent for a small team is a later question. **It is not for** life admin, people who want a hosted service, or anyone who needs a guarantee that an agent cannot be fooled.
 
@@ -257,7 +257,7 @@ Dulystaff is not affiliated with or endorsed by Anthropic. Claude and Claude Cod
 
 ## The control plane
 
-The control plane is one long-running process under its own macOS user. It holds every token, serves the site and makes every call to GitHub. It never runs model-written code. Everything in this section is proposed. The build plan waits for the results of spikes S1 to S3 and for this design's approval.
+The control plane is one long-running process under its own macOS user. It holds every token, serves the site and makes every call to GitHub. It never runs model-written code. It is built, on `main`, except the runner link, which comes with the runner ([when](../ROADMAP.md#prove-it-first)).
 
 ### Processes and users
 

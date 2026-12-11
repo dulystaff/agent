@@ -1,6 +1,6 @@
 # Contributing
 
-Dulystaff is at the design stage. **There is no code yet**, so the most useful thing you can give is feedback on the design.
+The control plane and the site it serves are built, on `main`. The runner and the installer are still a design, so **there is nothing to install yet**, and the most useful thing you can give is feedback on the design.
 
 ## Feedback first
 
@@ -31,7 +31,7 @@ Rules for anything in this repo:
 
 ## Security issues
 
-There is no code to attack yet, but a flaw in the design is still worth reporting.
+There is nothing to install yet, but a flaw in the code or the design is still worth reporting.
 
 - **Design flaws** (a boundary that does not hold, a missing threat): open a normal issue. Design discussion is public on purpose.
 - **Something sensitive** (for example a leaked secret in this repo): use GitHub's private vulnerability reporting under the repo's **Security** tab if it is available. If it is not, open an issue that asks for a private contact, without the details.
