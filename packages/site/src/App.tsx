@@ -10,7 +10,6 @@ import { clock } from './format';
 import { href, navigate, useRoute, type Route } from './routes';
 import { Ledger } from './screens/Ledger';
 import { Locked } from './screens/Locked';
-import { NewTask } from './screens/NewTask';
 import { Passkeys } from './screens/Passkeys';
 import { QuestionPage } from './screens/QuestionPage';
 import { Setup } from './screens/Setup';
@@ -24,7 +23,7 @@ const ACCESS_RELOAD_MS = 30_000;
 const RETRY_MS = [2_000, 4_000, 8_000, 16_000, 30_000]; // Today again while nothing has loaded and Otto is down; the last repeats
 // What the tab says before the agent's name. Today is the agent's name alone.
 const PLACE: Record<Route['name'], string> = {
-  today: '', new: 'New task', ledger: 'Ledger', task: 'Task', decision: 'Decision', passkeys: 'Passkeys', setup: 'Passkeys', missing: 'No such page',
+  today: '', ledger: 'Ledger', task: 'Task', decision: 'Decision', passkeys: 'Passkeys', setup: 'Passkeys', missing: 'No such page',
 };
 const reloadPage = () => location.reload();
 
@@ -61,7 +60,6 @@ class PageBoundary extends Component<{ children: ReactNode }, { failed: boolean 
 export function screenFor(route: Route): ReactNode {
   switch (route.name) {
     case 'today': return <Today />;
-    case 'new': return <NewTask />;
     case 'ledger': return <Ledger seq={route.seq} />;
     case 'task': return <TaskPage id={route.id} />;
     case 'decision': return <QuestionPage id={route.id} />;

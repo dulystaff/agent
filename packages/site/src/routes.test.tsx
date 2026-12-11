@@ -5,7 +5,7 @@ import { href, navigate, parseRoute, useRoute } from './routes';
 afterEach(() => history.replaceState(null, '', '/'));
 
 it.each([
-  ['', { name: 'today' }], ['/', { name: 'today' }], ['/new', { name: 'new' }],
+  ['', { name: 'today' }], ['/', { name: 'today' }], ['/new', { name: 'today' }], // the old New task page: old links and home-screen icons open Today
   ['/ledger', { name: 'ledger' }], ['/ledger/2316', { name: 'ledger', seq: 2316 }], ['/ledger/x', { name: 'missing' }],
   ['/ledger/99999999999999999999', { name: 'missing' }],
   ['/tasks/13', { name: 'task', id: 13 }], ['/tasks/x', { name: 'missing' }], ['/tasks', { name: 'missing' }], ['/tasks/13/more', { name: 'missing' }],
@@ -26,12 +26,13 @@ it.each([
 ])('%s with hash %s is %o', (path, hash, route) => expect(parseRoute(path, hash)).toEqual(route));
 
 it('href gives paths, and they round-trip', () => {
-  expect([href.today, href.new, href.passkeys, href.ledger(), href.ledger(2316), href.task(13), href.decision(14)])
-    .toEqual(['/', '/new', '/passkeys', '/ledger', '/ledger/2316', '/tasks/13', '/decisions/14']);
+  expect([href.today, href.passkeys, href.ledger(), href.ledger(2316), href.task(13), href.decision(14)])
+    .toEqual(['/', '/passkeys', '/ledger', '/ledger/2316', '/tasks/13', '/decisions/14']);
   expect(parseRoute(href.task(13))).toEqual({ name: 'task', id: 13 });
   expect(parseRoute(href.decision(14))).toEqual({ name: 'decision', id: 14 });
   expect(parseRoute(href.ledger(2316))).toEqual({ name: 'ledger', seq: 2316 });
   expect(parseRoute(href.ledger())).toEqual({ name: 'ledger' });
+  expect(Object.keys(href)).not.toContain('new'); // New task is no longer a place
 });
 
 let renders = 0;

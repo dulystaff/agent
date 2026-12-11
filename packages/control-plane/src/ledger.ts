@@ -5,13 +5,15 @@ import { LEDGER_PAGE_DEFAULT, LEDGER_PAGE_MAX } from './constants.ts';
 import { afterCommit, tx, type Db } from './db.ts';
 import type { Clock } from './ports.ts';
 
-export type EntryKind = 'effect' | 'decision' | 'owner' | 'step' | 'system';
+// `reported`: a receipt the owner's Mac sent. Never undoable, never the agent's.
+export type EntryKind = 'effect' | 'decision' | 'owner' | 'step' | 'system' | 'reported';
 
 // What a receipt says. `undo` is `Revert: PR #<n>` (the merged PR a revert undoes), `Not undone by a revert` or `Nothing to undo`.
 // `data` is for the code that reads the ledger back; the site never sees it.
 export interface ReceiptBody {
   what: string; whoDecided: string; decidedBy: DecidedBy; repo: string | null; agent: Agent | null; evidence: string[]; cost: string | null;
   undo: string; model: string | null; charter: string | null; base: string | null; head: string | null; data?: Record<string, unknown>;
+  reported?: { device: string; session: string }; // kind `reported` only: the Mac that sent it, and your session's ID
 }
 
 // A row of `receipts`, as stored: `body` is the JSON text.
@@ -60,6 +62,8 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
 
   const ledger: Ledger = {
     append(e) {
+      // A reported entry without its field would read as the agent's own act, and the field on any other kind would claim your Mac sent it.
+      if ((e.kind === 'reported') !== (e.body.reported != null)) throw new Error('A reported entry carries its device and session, and no other entry does.');
       const body = canonical(e.body); // before the transaction: a body that cannot be hashed writes nothing
       const row = tx(db, () => {
         const prev = last.get() as { seq: number; hash: string } | undefined;
@@ -77,9 +81,10 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
       const filter = (sql: string, v: string | number | undefined) => { if (v !== undefined) { where.push(sql); args.push(v); } };
       filter('seq < ?', q.before);
       filter("json_extract(body, '$.repo') = ?", q.repo);
-      if (q.agent === 'none') where.push("json_extract(body, '$.agent') IS NULL"); // the agent's own acts
+      if (q.agent === 'none') where.push("json_extract(body, '$.agent') IS NULL AND kind <> 'reported'"); // the agent's own acts: your Mac's are not
       else filter("json_extract(body, '$.agent') = ?", q.agent);
       filter("json_extract(body, '$.decidedBy') = ?", q.decidedBy);
+      if (q.source !== undefined) where.push(q.source === 'reported' ? "kind = 'reported'" : "kind <> 'reported'"); // an unknown source fails closed
       const limit = Number.isFinite(q.limit) ? Math.min(Math.max(Math.trunc(q.limit!), 1), LEDGER_PAGE_MAX) : LEDGER_PAGE_DEFAULT;
       return db.prepare(`SELECT * FROM receipts ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY seq DESC LIMIT ?`).all(...args, limit) as unknown as ReceiptRow[];
     },
@@ -114,9 +119,9 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
         seq: r.seq, at: r.at, taskId: r.task, repo: b.repo, agent: b.agent, status: r.status, settles: r.settles,
         what: b.what, whoDecided: b.whoDecided, decidedBy: b.decidedBy, evidence: b.evidence, cost: b.cost, undo: b.undo,
         model: b.model, charter: b.charter, base: b.base, head: b.head,
-        // Never a revert's own merge: undoing it would bring the reverted change back as a clean revert, past asking and the watch.
+        // Only `effect` entries: a reported one (your Mac's) never. Never a revert's own merge: undoing it would bring the reverted change back as a clean revert, past asking and the watch.
         undoable: r.kind === 'effect' && happened && b.undo.startsWith('Revert:') && !reverted && (r.task === null || ofRevert.get(r.task) === undefined),
-        reverted, revertedBy, reported: null,
+        reverted, revertedBy, reported: r.kind === 'reported' && b.reported ? { device: b.reported.device, session: b.reported.session } : null,
       };
     },
   };

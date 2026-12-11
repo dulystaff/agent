@@ -1,15 +1,17 @@
 import type { RepoView } from '@dulystaff/contract';
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { ApiError } from '../api';
+import { percent } from '../format';
 import { href, navigate } from '../routes';
 import { useApp } from '../store';
 import { failed } from './Sheet';
 
-// Where the owner starts work. `roomy` is the New task page: a text area, and the repo on its own line. On Today it is one line.
-export function NewTaskForm({ roomy }: { roomy?: boolean }) {
+// The console on Today, where the owner starts work: what to do, in which repo, and Start or Plan first. The task page takes over from there.
+export function NewTaskForm() {
   const { api, today, reloadToday } = useApp();
   const name = today?.state.agentName ?? 'Otto';
   const paused = today?.state.paused;
+  const week = today?.state.planWeek;
   const [repos, setRepos] = useState<RepoView[]>();
   const [reposFailed, setReposFailed] = useState(false);
   const [repo, setRepo] = useState('');
@@ -64,31 +66,40 @@ export function NewTaskForm({ roomy }: { roomy?: boolean }) {
     setBusy(false);
   }
 
-  const field = (
-    <label className={roomy ? 'c-wide' : undefined}>
-      <span className="vh">{ask}</span>
-      {roomy
-        ? <textarea name="text" rows={5} required placeholder={ask} value={text} onChange={(e) => setText(e.target.value)} />
-        : <input type="text" name="text" required autoComplete="off" placeholder={ask} value={text} onChange={(e) => setText(e.target.value)} />}
-    </label>
-  );
-  const check = (
-    <label className="check"><input type="checkbox" checked={planFirst} onChange={(e) => setPlanFirst(e.target.checked)} />Plan first, ask me before starting</label>
-  );
-  const button = <button type="submit" className="btn pri" disabled={busy}>{paused ? 'Add to queue' : 'Start'}</button>;
+  // On a computer Enter sends, as in a chat, and Shift+Enter adds a line. A phone's keyboard has no Shift+Enter, so on a touch
+  // screen Return adds a line and Start sends. Cmd+Enter and Ctrl+Enter send everywhere. No matchMedia counts as a fine pointer.
+  const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+  // An input method's Enter picks a word and never sends: Safari reports that Enter with isComposing false, so its keyCode 229
+  // counts too. Enter submits the form, so Start's rules hold for it.
+  function enter(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (!e.metaKey && !e.ctrlKey && (e.shiftKey || touch)) return;
+    e.preventDefault();
+    const form = e.currentTarget.form!;
+    if (typeof form.requestSubmit === 'function') form.requestSubmit();
+    else form.querySelector<HTMLButtonElement>('button[type=submit]')!.click(); // Safari before 16 has no requestSubmit
+  }
 
   return (
-    <form className={roomy ? 'composer roomy' : 'composer'} onSubmit={(e) => void submit(e)}>
+    <form className="console" onSubmit={(e) => void submit(e)}>
+      <label className="c-ask">
+        {ask}
+        <textarea name="text" rows={4} required value={text} onChange={(e) => setText(e.target.value)} onKeyDown={enter} enterKeyHint={touch ? 'enter' : undefined} aria-describedby={isPublic ? noteId : undefined} />
+      </label>
+      {isPublic && <p className="fine" id={noteId}>{`${chosen} is public. What you write here becomes a public issue.`}</p>}
       <label className="c-repo">
-        <span className="lbl">{roomy ? 'Repo' : 'New task in'}</span>
+        <span className="lbl">Repo</span>
         <select name="repo" value={chosen} onChange={(e) => setRepo(e.target.value)} aria-describedby={isPublic ? noteId : undefined}>
           {repos.map((r) => <option key={r.fullName} value={r.fullName}>{r.fullName}</option>)}
         </select>
       </label>
-      {roomy ? <>{field}{check}{button}</> : <>{field}{button}{check}</>}
-      {isPublic && <p className="fine" id={noteId}>{`${chosen} is public. What you write here becomes a public issue.`}</p>}
+      <label className="check"><input type="checkbox" checked={planFirst} onChange={(e) => setPlanFirst(e.target.checked)} />Plan first, ask me before starting</label>
+      {/* aria-disabled, not disabled: a disabled button drops keyboard focus. submit ignores a press while busy. */}
+      <button type="submit" className="btn pri" aria-disabled={busy || undefined}>{paused ? 'Add to queue' : 'Start'}</button>
+      <p className="fine">Without "Plan first", work starts at once and runs until the first step that needs you. Stop is on the task page.</p>
       {paused && <p className="fine">Paused. A new task waits in the queue and starts when you resume.</p>}
       {problem && <p className="note" role="alert">{problem}</p>}
+      {week && <p className="fine">{`Runs on your Claude plan. This week: ${percent(week.used)} used, pace ${percent(week.pace)}.`}</p>}
     </form>
   );
 }

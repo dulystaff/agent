@@ -245,7 +245,7 @@ test('a request without a valid Access token gets 403, even straight on the sock
   assert.equal((await call('POST', '/api/pause', { access: false, session: cookie })).status, 403);
   assert.equal(control.state().paused, false);
   // An Access check that throws is a 403, and says nothing of why.
-  deps.access = { check: async () => { throw new Error('the certs exploded'); } };
+  deps.access = { ...deps.access, check: async () => { throw new Error('the certs exploded'); } };
   const r = await call('GET', '/api/today', { session: cookie });
   assert.deepEqual(pick(r), { status: 403, error: 'access' });
   assert.ok(!r.text.includes('exploded'));
@@ -500,6 +500,24 @@ test('the ledger route passes its filters and cursor', async () => {
     assert.deepEqual(pick(await call('GET', `/api/ledger?${bad}`, { session: cookie })), { status: 400, error: 'bad_request' }, bad);
 });
 
+test('the ledger route passes source, and refuses any other value with 400', async () => {
+  const agent = entry('The agent merged', { agent: 'coder' });
+  const plain = entry('A system line');
+  const mac = ledger.append({ task: null, kind: 'reported', status: 'done', settles: null,
+    body: body('Merged PR #43', { decidedBy: 'owner', undo: 'Revert: open a revert of PR #43', reported: { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' } }) });
+  const page = async (qs: string) => (await call('GET', `/api/ledger?${qs}`, { session: cookie })).json as LedgerPage;
+  const reportedPage = await page('source=reported');
+  assert.deepEqual(reportedPage.receipts.map((r) => [r.seq, r.undoable, r.reported]), [[mac, false, { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' }]]);
+  const seqs = async (qs: string) => (await page(qs)).receipts.map((r) => r.seq); // the ledger may hold earlier entries: check who is in and who is out
+  const whole = await seqs('');
+  assert.deepEqual(await seqs('source=agent'), whole.filter((s) => s !== mac));
+  assert.ok((await seqs('source=agent')).includes(agent) && (await seqs('source=agent')).includes(plain));
+  assert.ok(whole.includes(mac) && !(await seqs('agent=none')).includes(mac), 'agent=none does not list the Mac');
+  assert.ok((await seqs('agent=none')).includes(plain) && !(await seqs('agent=none')).includes(agent));
+  for (const bad of ['source=mac', 'source=', 'source=Reported'])
+    assert.deepEqual(pick(await call('GET', `/api/ledger?${bad}`, { session: cookie })), { status: 400, error: 'bad_request' }, bad);
+});
+
 // ---- cards and Face ID
 
 test('an answer with a stale nonce gets 409', async () => {
@@ -552,6 +570,16 @@ test('Undo calls the watch, and its refusals keep their words and are never a 50
   deps.watch = { undo: async (seq) => { seen.push(seq); return queue.summary(revert); } };
   const ok = await call('POST', `/api/receipts/${done}/undo`, { session: cookie });
   assert.deepEqual([ok.status, ok.json.id, seen], [200, revert, [done]]);
+});
+
+test('Undo on a reported entry is 400 and opens nothing, even when it names a merge and says Revert:', async () => {
+  const done = mergeReceipt(9);
+  const mac = ledger.append({ task: null, kind: 'reported', status: 'done', settles: ledger.get(done)!.settles, // as if it settled the merge's intended receipt
+    body: body('Merged PR #9', { decidedBy: 'owner', undo: 'Revert: PR #9', reported: { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' } }) });
+  const r = await call('POST', `/api/receipts/${mac}/undo`, { session: cookie });
+  assert.deepEqual([r.status, r.json], [400, { error: 'bad_request', message: 'Undo opens a revert only for a merge the agent made.' }]);
+  assert.equal(count("tasks WHERE type = 'revert'"), 0);
+  assert.equal(fake.calls.filter((c) => c.method !== 'GET').length, 0, 'nothing was written to GitHub');
 });
 
 test('Undo on an entry that does not exist is 404, and on a merge in a repo Otto lost it is refused, never a 500', async () => {
@@ -723,7 +751,7 @@ test('a client that hangs up while the Access check waits leaves no stream behin
   const counting: Bus = { ...bus, subscribe(fn) { subscribed++; const off = bus.subscribe(fn); return () => { subscribed--; off(); }; } };
   let pass!: () => void;
   const waiting = new Promise<void>((resolve) => { pass = resolve; });
-  const slow = createSiteServer({ ...deps, bus: counting, access: { check: async (token) => { await waiting; return deps.access.check(token); } } });
+  const slow = createSiteServer({ ...deps, bus: counting, access: { ...deps.access, check: async (token) => { await waiting; return deps.access.check(token); } } });
   t.after(() => { close(slow); slow.close(); });
   const socket = join(tempDir(), 'slow.sock');
   await listenOnSocket(slow, socket);
