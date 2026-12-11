@@ -199,6 +199,18 @@ Either way, Otto is the contributor everywhere: its branches, PRs and comments, 
 - **Signing.** On path B, the account has its own signing key. The control plane keeps it, out of the sessions' reach, and GitHub shows Otto's commits as verified. How a commit made in a session gets that signature without being rewritten is open; spike S5 decides. On path A, a test on 2026-12-11 showed that a commit the App makes through GitHub's API is signed by GitHub and shows as verified, with the App's bot as its author. So on path A the control plane can remake a session's commits through the API, and they show as verified, with new commit IDs. Whether that fits the bundle flow is still for S5 to decide.
 - **Check runs.** GitHub lets only GitHub Apps create check runs. On path B, a minimal App stays for them: `checks: write` and `metadata: read`, and no access to code. On path A, the same App can do both jobs, or a separate minimal App can stay for check runs. **Open plan item:** which one. One App is one thing to set up; a separate one keeps the check-run credential away from code. Either way the App posts the evidence-pack verdicts as check runs, and its key and short-lived tokens stay with the control plane.
 
+## Your own sessions on the record
+
+The record also takes in what your own agent sessions do with your accounts, so one ledger holds the work done by Otto and by you with an agent. This is planned. Claude Code on your Mac comes first; other tools come later ([why](decisions.md)). It needs the control plane, the site and the front door on the agent's machine, but not the runner, so it can run before spikes S2 and S3 pass.
+
+- **What gets a receipt.** One receipt for each action that reaches outside the working copy: a push, a PR opened, merged or commented on, an issue or a comment written, a deploy, a message sent, a file written outside the repo. One summary when a session ends: its cost, the files it changed and its commits. Reading, edits inside the repo and test runs get no receipt of their own; the summary counts them.
+- **How it gets there.** A small hook in your Claude Code user settings sees each tool call after it runs. It picks out the outward ones by a fixed list of commands and tool names, and sends them to the control plane on the agent's machine, through the same Cloudflare tunnel as the site. It never blocks or slows a session: it sends in the background, keeps what it could not send in a folder on your Mac, and sends that later.
+- **Its credential.** A Cloudflare Access service token. A second Access application covers only the path `/api/reported` and admits only that token; the control plane checks the token's Access JWT on that path and refuses it on every other. The token sits in your Mac's Keychain. It can add reported receipts and nothing else: it cannot read the record, answer a card or change a setting. You make it in Cloudflare's dashboard at setup, and revoke it there.
+- **How they show.** Reported receipts go into the same hash chain, marked "reported by your Mac", and "who decided" names your session. The control plane does not see or do these actions itself; it records what the hook sent. The site's Ledger shows them next to Otto's, with a filter by source.
+- **Undo.** Each reported receipt carries an undo line where one is known, such as "Revert: open a revert of PR #43" or "Delete the comment". You act on it yourself. Dulystaff holds no credential for your accounts and does not undo these for you.
+- **Secrets.** The hook sends a short form of each command, never its output, and removes known token patterns first. The control plane removes them again before it writes the receipt.
+- **Limits.** The control plane checks each batch against a schema, a size limit and a rate limit, and drops what fails, with a log line. It keeps recording while paused or locked down, since a reported receipt writes nothing outside the machine.
+
 ## Autonomy and approvals
 
 **Levels.**
@@ -320,6 +332,7 @@ JSON over HTTP, on the site's socket. Every request that changes something must 
 | `POST /api/release` | Session | Opens a Face ID decision, approved through the two routes above |
 | `GET /api/passkeys` | Session | Lists your passkeys: names, when added, last use |
 | `POST /api/passkeys/options`, `POST /api/passkeys`, `DELETE /api/passkeys/{id}` | Face ID, or a one-time setup link to add one | Adds or removes a passkey |
+| `POST /api/reported` | The service token from your Mac, for this path only | Adds a batch of reported receipts from your own sessions ([how](#your-own-sessions-on-the-record)) |
 
 A stale nonce or a moved head gets `409`, and the site reloads the card. While locked down, every route that changes something gets `423`, except sign-in, sign-out, `POST /api/release` and the two Face ID routes for the release decision. No response, event or log line carries a token or the Claude account's email.
 
