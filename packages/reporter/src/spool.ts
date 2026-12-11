@@ -13,8 +13,9 @@ export const UNNAMED = 'a folder with no name'; // the folder of a session at th
 // this machine only, as the secret goes out in a header.
 export interface ReporterConfig { url: string; clientId: string; device: string }
 const LOOPBACK = ['localhost', ['127', '0', '0', '1'].join('.'), '[::1]']; // the address built from parts, so none sits in the source
-export function readConfig(dir: string): ReporterConfig {
-  const c = JSON.parse(readFileSync(join(dir, 'reporter.json'), 'utf8')) as Partial<ReporterConfig>;
+export const readConfig = (dir: string): ReporterConfig => checkConfig(JSON.parse(readFileSync(join(dir, 'reporter.json'), 'utf8')) as Partial<ReporterConfig>);
+// The installer runs the same check before it writes reporter.json.
+export function checkConfig(c: Partial<ReporterConfig>): ReporterConfig {
   const url = new URL(String(c.url));
   if (!(url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK.includes(url.hostname)))) throw new Error('reporter.json: the url must be https');
   // A bad device name would get every batch refused, and its items set aside, so it stops the sender instead.
