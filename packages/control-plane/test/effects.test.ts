@@ -424,7 +424,7 @@ test('a write with no clear answer that GitHub does not show stays open, and fai
 
 test('settling stops on a GitHub error and reports what is pending', async () => {
   for (const text of ['One.', 'Two.']) { const c = crashing('before'); void c.fx.perform(comment(9, text), ctx()); }
-  fake.failNext('GET', '/repos/alex/site/issues/9/comments', 502);
+  fake.failNext('GET', '/repos/alex/site/issues/9/comments', 'network'); // no connection hits every read: it stops
   assert.deepEqual(await fx.settleUnfinished(), { settled: 0, pending: 2, waiting: 0 });
   assert.equal(ledger.unsettled().length, 2);
   guard.locked = true;
@@ -498,6 +498,22 @@ test('a marker counts only at the end of a post: an Otto post that quotes anothe
   assert.deepEqual([statusOf(seq), statusOf(upd)], ['failed', 'failed']);
 });
 
+test('a marker at the very end counts even when GitHub trimmed the blank lines before it', async () => {
+  void crashing('before').fx.perform(comment(9, ''), ctx()); const seq = lastIntended();
+  fake.state.repos[R]!.comments.push({ id: 96, issue: 9, body: MARKER(seq), userId: 4242, at: now() });
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 1, pending: 0, waiting: 0 });
+  assert.equal(statusOf(seq), 'done');
+});
+
+test('one receipt whose read keeps answering 502 does not starve the receipts after it', async () => {
+  void crashing('before').fx.perform(comment(), ctx()); const stuck = lastIntended();
+  void crashing('before').fx.perform(comment(7, 'On the issue.'), ctx()); const next = lastIntended();
+  fake.route('GET', '/repos/alex/site/issues/9/comments', () => ({ status: 502, body: { message: 'Server Error' } }));
+  fake.state.repos[R]!.comments.push({ id: 95, issue: 7, body: `On the issue.\n\n${MARKER(next)}`, userId: 4242, at: now() });
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 1, pending: 1, waiting: 0 });
+  assert.deepEqual([statusOf(stuck), statusOf(next)], ['unsettled', 'done']);
+});
+
 test('settling reads at most SETTLE_MAX_PAGES pages of a list: a list with more left settles unknown', async () => {
   void crashing('before').fx.perform(comment(), ctx()); const seq = lastIntended();
   for (let i = 0; i <= SETTLE_MAX_PAGES * 100; i++) fake.state.repos[R]!.comments.push({ id: 10_000 + i, issue: 9, body: 'Noise.', userId: 4242, at: now() });
@@ -556,10 +572,22 @@ test('no card for a task that has ended, and no stray card for an approval alrea
   db.prepare("UPDATE tasks SET state = 'stopped' WHERE id = ?").run(tasks.update);
   assert.equal((await fx.perform(comment(11), ctx(tasks.update))).status, 'needs_approval');
   assert.deepEqual(decisions.openCards(), []);
-  const { approval } = await approvedMerge();
-  assert.equal((await fx.perform(merge(), mergeCtx({ approvalId: approval }))).status, 'done');
-  assert.deepEqual(await fx.perform(merge(), mergeCtx({ approvalId: approval })), { status: 'needs_approval', rule: 'Rule: the first merge in a repo asks' });
-  assert.deepEqual(mergeCards(), [], 'the merge is done: no card asks for it again');
+  const close7: Effect = { kind: 'close_issue', repo: R, issue: 7 }; // outside the ledger repo: it asks, and it sets a state
+  assert.equal((await fx.perform(close7, ctx())).status, 'needs_approval');
+  const a = approveFaceId(decisions, decisions.openCards()[0]!.id);
+  assert.equal((await fx.perform(close7, ctx(tasks.pr, { approvalId: a }))).status, 'done');
+  assert.equal((await fx.perform(close7, ctx(tasks.pr, { approvalId: a }))).status, 'needs_approval');
+  assert.deepEqual(decisions.openCards(), [], 'its own action is done: no card asks for it again');
+  // The same used approval for another action: that action still gets its own card.
+  const close11: Effect = { kind: 'close_issue', repo: R, issue: 11 };
+  assert.equal((await fx.perform(close11, ctx(tasks.pr, { approvalId: a }))).status, 'needs_approval');
+  assert.deepEqual(decisions.openCards().map((c) => decisions.get(c.id)!.action_hash), [sha256hex(canonical(close11))]);
+});
+
+test('a merge done before for the task is answered from its receipt, not merged again', async () => {
+  const a = await fx.perform(merge(), mergeCtx()); const b = await fx.perform(merge(), mergeCtx()); // the gate's retry after a restart
+  assert.equal(a.status, 'done'); assert.deepEqual(b, a);
+  assert.equal(writes().filter((c) => c.path.endsWith('/merge')).length, 1);
 });
 
 test('an approval for a PR update, a PR or a push is bound to the task\'s head, so it covers the commits it was shown', async () => {
@@ -666,6 +694,16 @@ test('no merge after the Charter\'s no_merge_after time, from that minute on, ex
   assert.equal((await fx.perform(merge({ pr: 14, sha: H2 }), claims)).status, 'needs_approval', 'it asks like any merge after a revert');
   clock.set('2026-12-18T20:00:00Z'); // the next Friday, 15:00
   assert.deepEqual(await fx.perform(merge({ pr: 14, sha: H2 }), claims), { status: 'held', reason: 'no_merge_after' });
+  const E = 'e'.repeat(40);
+  fake.addPull(R, { number: 16, head: E, branch: 'revert-nothing' });
+  const noTarget = task(R, { pr: 16, head: E, type: 'revert' }); // a revert task that names no merge it reverts
+  assert.deepEqual(await fx.perform(merge({ pr: 16, sha: E }), ctx(noTarget, { what: 'Merge PR #16', undo: 'Nothing to undo', merge: { ...passing, head: E, cleanRevert: true } })),
+    { status: 'held', reason: 'no_merge_after' });
+  const F = 'f'.repeat(40);
+  fake.addPull(R, { number: 17, head: F, branch: 'agent/task-x' });
+  const notRevert = task(R, { pr: 17, head: F, revertsMerge: 1 }); // a change task that names a merge is still no revert
+  assert.deepEqual(await fx.perform(merge({ pr: 17, sha: F }), ctx(notRevert, { what: 'Merge PR #17', undo: 'Revert: PR #17', merge: { ...passing, head: F, cleanRevert: true } })),
+    { status: 'held', reason: 'no_merge_after' });
   const D = 'd'.repeat(40);
   fake.addPull(R, { number: 15, head: D, branch: 'revert-9' });
   const revertTask = task(R, { pr: 15, head: D, type: 'revert', revertsMerge: 1 });
@@ -737,7 +775,9 @@ test('every line is neutralized, fenced or not: mentions, the character referenc
     ['<pre>\n@bob closes #1\n</pre>', `<pre>\n@${Z}bob c${Z}loses #1\n</pre>`],
     ['&#64;bob &#064;bob &#x40;bob &#X40;bob &commat;bob &#64bob', `@${Z}bob @${Z}bob @${Z}bob @${Z}bob @${Z}bob @${Z}bob`],
     ['&#640; stays a letter', '&#640; stays a letter'],
-    ['_@bob_ and @&#98;ob', `_@${Z}bob_ and @${Z}&#98;ob`], // markup before the @, and a reference after it that spells a letter
+    ['_@bob_ and @&#98;ob', `_@${Z}bob_ and @${Z}bob`], // markup before the @, and a reference after it that spells a letter
+    ['&#38@bob and &amp@bob', `&#38@${Z}bob and &amp@${Z}bob`], // a reference with no ; right before the @
+    ['&#70;ixes #1, &#x46ixes #2 and F<!---->ixes #3', `F${Z}ixes #1, F${Z}ixes #2 and F${Z}ixes #3`], // a letter spelled as a reference, a comment inside
     ['<b>Fixes</b> #1, _Fixes_ #1 and **closed** #2', `<b>F${Z}ixes</b> #1, _F${Z}ixes_ #1 and **c${Z}losed** #2`],
     ['The fixture is fine; the fix is in.', `The fixture is fine; the f${Z}ix is in.`],
     [`Write to ${email('alex')}.`, `Write to ${email('alex')}.`],

@@ -47,10 +47,20 @@ interface Item { body?: unknown; user?: { login?: unknown }; state?: unknown; me
 // Every line, fenced or not: a zero-width space after each @ that an address does not hold (and in place of the character references that
 // spell one), and inside each closing keyword, wherever it stands. GitHub then neither notifies anyone nor closes an issue. A code sample
 // may show a zero-width space; that is the price.
+// Letters spelled as numeric character references are written as letters, and HTML comments are dropped, first, so neither can split a
+// keyword (`&#70;ixes`, `F<!---->ixes`). A reference with no `;` right before an @ or a keyword does not hide it either.
 const ZWSP = '\u200b';
-const AT = /(?<![A-Za-z0-9])@|&(?:#0*64(?![0-9])|#x0*40(?![0-9a-f])|commat);?/gi;
-const CLOSING = /(?<![A-Za-z0-9])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?![A-Za-z0-9])/gi;
-export const neutralize = (text: string): string => text.replace(AT, `@${ZWSP}`).replace(CLOSING, (k) => `${k[0]}${ZWSP}${k.slice(1)}`);
+const START = '(?:(?<![A-Za-z0-9])|(?<=&#?[A-Za-z0-9]+))';
+const AT = new RegExp(`${START}@|&(?:#0*64(?![0-9])|#x0*40(?![0-9a-f])|commat);?`, 'gi');
+const CLOSING = new RegExp(`${START}(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?![A-Za-z0-9])`, 'gi');
+const LETTER_REF = /&#(?:x([0-9a-f]+)|([0-9]+));?/gi;
+const COMMENT = /<!--(?:>|->|[\s\S]*?-->)/g;
+const letter = (ref: string, hex: string | undefined, dec: string | undefined) => {
+  const c = String.fromCodePoint(Math.min(parseInt(hex ?? dec!, hex ? 16 : 10), 0x10ffff));
+  return /^[A-Za-z]$/.test(c) ? c : ref;
+};
+export const neutralize = (text: string): string => text.replace(LETTER_REF, letter).replace(COMMENT, '')
+  .replace(AT, `@${ZWSP}`).replace(CLOSING, (k) => `${k[0]}${ZWSP}${k.slice(1)}`);
 
 // ---- the checks around the policy
 
@@ -79,7 +89,7 @@ function stricter(e: Effect, ledgerRepo: string): PolicyAnswer | null {
 }
 // Effects that add something: done once for a task, word for word, they are answered from their receipt. The rest set a state, which may
 // be set again. An effect with no task is never answered from an old receipt.
-const ADDS = new Set<Effect['kind']>(['open_issue', 'comment', 'open_pr', 'revert']);
+const ADDS = new Set<Effect['kind']>(['open_issue', 'comment', 'open_pr', 'revert', 'merge']); // a merge is done once: a retry would get a 405
 // Effects whose approval covers the commits the task had when it was given: the task's head is part of their action.
 const AT_HEAD = new Set<Effect['kind']>(['push_branch', 'open_pr', 'update_pr']);
 
@@ -101,9 +111,11 @@ const pick = (d: unknown): Data => {
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 // Errors that come before anything is sent, or GitHub's own refusal: the write did not happen.
 const notSent = (e: unknown) => e instanceof TokenRevoked || e instanceof NoToken || e instanceof WrongCredential || (e instanceof GitHubError && e.status > 0 && e.status < 500);
-// A read that may work later: the receipt stays open. Any other read error settles unknown, so it cannot block for good.
-const transient = (e: unknown) => e instanceof GuardRefused || e instanceof TokenRevoked
-  || (e instanceof GitHubError && (e.status === 0 || e.status === 429 || e.status >= 500 || (e.status === 403 && /rate limit/i.test(e.message))));
+// A read that may work later: the receipt stays open. Any other read error settles unknown, so it cannot block for good. Errors that hit
+// every read (paused or locked down, a revoked token, no connection, a rate limit) stop settling; a 5xx is one request's, and it goes on.
+const everywhere = (e: unknown) => e instanceof GuardRefused || e instanceof TokenRevoked
+  || (e instanceof GitHubError && (e.status === 0 || e.status === 429 || (e.status === 403 && /rate limit/i.test(e.message))));
+const transient = (e: unknown) => everywhere(e) || (e instanceof GitHubError && e.status >= 500);
 const FINAL = new Set(['done', 'stopped', 'failed']);
 const REVERT = 'mutation Revert($id: ID!, $title: String!, $body: String!) { revertPullRequest(input: { pullRequestId: $id, title: $title, body: $body }) { revertPullRequest { id number url } } }';
 const settling = (): EffectResult => ({ status: 'held', reason: 'settling' });
@@ -184,7 +196,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
     let approval: Approval | undefined;
     if (ctx.approvalId !== undefined) {
       approval = approvalQ.get(ctx.approvalId) as unknown as Approval | undefined;
-      if (approval?.used_at) return needs(e, action, head, ctx, t, a, false);
+      if (approval?.used_at && approval.action_hash === hash) return needs(e, action, head, ctx, t, a, false); // its own action is under way or done
       if (approval?.card !== card(e) || approval.method !== 'face_id' || approval.action_hash !== hash || approval.head !== head) return needs(e, action, head, ctx, t, a);
       try { decisions.markUsed(approval.id); } catch (err) { if (err instanceof StaleError) return needs(e, action, head, ctx, t, a); throw err; } // its card changed
     } else if (a.level === 'ask') return needs(e, action, head, ctx, t, a);
@@ -244,9 +256,9 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
   // What GitHub shows of an intended receipt's effect: done, unknown, or null for nothing. Throws when GitHub cannot be read.
   async function lookup(row: ReceiptRow): Promise<Seen> {
     const b = JSON.parse(row.body) as ReceiptBody & { data: { effect: Effect } };
-    const e = b.data.effect; const r = e.repo; const tail = `\n\n${MARKER(row.seq)}`;
+    const e = b.data.effect; const r = e.repo; const mark = MARKER(row.seq);
     const sinceMs = Date.parse(row.at) - SETTLE_SINCE_SLACK_MS; const since = encodeURIComponent(new Date(sinceMs).toISOString());
-    const marked = (body: unknown) => typeof body === 'string' && body.replace(/\r\n/g, '\n').trimEnd().endsWith(tail); // text() puts the marker last
+    const marked = (body: unknown) => typeof body === 'string' && body.trimEnd().endsWith(mark); // text() puts the marker last; GitHub may trim what comes before
     const ours = (x: Item) => marked(x.body) && String(x.user?.login).toLowerCase() === otto; // a marker someone else posted does not count
     const found = (x: Item | null | 'cut'): Seen => (x === 'cut' ? { status: 'unknown', error: `more than ${SETTLE_MAX_PAGES} pages to read` } : x === null ? null : { status: 'done', data: pick(x) });
     switch (e.kind) {
@@ -329,7 +341,8 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
     for (const row of rows) {
       let out: Outcome;
       try { out = conclude(row, await lookup(row)); } catch (err) {
-        if (transient(err)) break; // the rest wait for the next call
+        if (everywhere(err)) break; // the rest wait for the next call
+        if (transient(err)) continue; // this one waits; the next one may read
         out = { status: 'unknown', error: messageOf(err) };
       }
       if (out.status === 'wait') { waiting++; continue; }
