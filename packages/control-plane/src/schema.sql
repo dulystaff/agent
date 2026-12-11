@@ -54,3 +54,9 @@ CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, issue INTEGER, open INT
   -- the issue closes after ALERT_CLOSE_GRACE_MS of it. failing_since: when it first did not go out, null once it has.
   -- pending: the intended receipt of an open or a comment that has no answer yet; pending_kind: 'open' or 'comment', which it is;
   -- pending_announced: what `announced` becomes when it settles done.
+CREATE TABLE IF NOT EXISTS own_sessions (id TEXT NOT NULL PRIMARY KEY, device TEXT NOT NULL, folder TEXT NOT NULL, repo TEXT,
+  started_at TEXT NOT NULL, last_at TEXT NOT NULL, state TEXT NOT NULL, subagents TEXT NOT NULL);
+  -- The owner's own Claude Code sessions, as the Mac reports them. id: the session's ID. subagents: JSON text.
+CREATE TABLE IF NOT EXISTS reported_ids (id TEXT NOT NULL PRIMARY KEY, seq INTEGER NOT NULL REFERENCES receipts);
+  -- Each reported item's ID, and the receipt it became, so a batch sent twice writes once.
+  -- NOT NULL on both ids: SQLite lets a NULL past a TEXT PRIMARY KEY, and then write-once never sees it.
