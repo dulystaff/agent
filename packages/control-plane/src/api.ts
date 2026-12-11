@@ -24,7 +24,7 @@ import { planView } from './policy.ts';
 import type { Clock } from './ports.ts';
 import type { Queue, QueueSettings } from './queue.ts';
 import type { PlanReport } from './reports.ts';
-import type { Sessions } from './sessions.ts';
+import { SIGNED_OUT_COOKIE, type Sessions } from './sessions.ts';
 import type { StepUp } from './stepup.ts';
 import type { Watch } from './watch.ts';
 
@@ -76,6 +76,8 @@ function startTask(c: Ctx): TaskSummary {
   const { repo, text, mode, requestId } = c.body;
   if (typeof repo !== 'string' || typeof text !== 'string' || text.trim() === '' || (mode !== 'start' && mode !== 'plan_first') || typeof requestId !== 'string' || requestId === '')
     throw new BadRequestError('A task needs a repo, what to do, a mode (start or plan_first) and a request ID.');
+  const made = c.d.db.prepare('SELECT id FROM tasks WHERE request_id = ?').get(requestId);
+  if (made) return c.d.queue.summary(Number(made['id'])); // a retry gets the task it made, even if the repo was lost since
   const row = c.d.db.prepare('SELECT lost_at FROM repos WHERE full_name = ?').get(repo);
   if (!row || row['lost_at'] !== null) throw new BadRequestError('Otto cannot write to that repo. Pick one from the list.'); // fixed words: nothing from the request
   return c.d.queue.create({ repo, source: 'site', mode, text, requestId })!; // null is only for a task on an issue
@@ -145,7 +147,7 @@ export const routes: Record<Route, Handler> = {
     c.res.setHeader('set-cookie', s.setCookie);
     return OK;
   },
-  'DELETE /api/session': (c) => { c.d.sessions.end(sid(c)); return OK; },
+  'DELETE /api/session': (c) => { c.d.sessions.end(sid(c)); c.res.setHeader('set-cookie', SIGNED_OUT_COOKIE); return OK; },
   'GET /api/today': (c) => today(c.d),
   'GET /api/events': (c) => { c.stream(); return STREAMED; },
   'GET /api/repos': (c) => c.d.db.prepare('SELECT full_name, private FROM repos WHERE lost_at IS NULL ORDER BY full_name').all()

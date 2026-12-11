@@ -1,11 +1,14 @@
-import { createPublicKey, generateKeyPairSync, sign as rsaSign, type KeyObject } from 'node:crypto';
+import { createHmac, createPublicKey, generateKeyPairSync, sign as rsaSign, type KeyObject } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 export interface AccessSigner {
   teamDomain: string; aud: string;
-  // An Access token as Cloudflare signs it. alg goes in the header as given; a kid the certs do not hold signs with a key nobody serves.
-  sign(claims: object, o?: { alg?: string; kid?: string }): string;
+  // An Access token as Cloudflare signs it. alg goes in the header as given; a kid the certs do not hold signs with a key nobody serves,
+  // and a null kid leaves it out of the header.
+  sign(claims: object, o?: { alg?: string; kid?: string | null }): string;
+  hmacWithPublicKey(claims: object): string; // the old confusion attack: HS256, keyed with the served public key's PEM
+
   claims(now: number, email: string): Record<string, unknown>; // claims that pass: our issuer and audience, an hour left, this email
   addKey(kid: string): void; // the certs serve one more key, as when Cloudflare rotates them
   fetch: typeof fetch; // sends https://<teamDomain>/cdn-cgi/access/certs to the local server, and refuses any other URL
@@ -34,10 +37,15 @@ export async function accessSigner(): Promise<AccessSigner> {
   return {
     teamDomain, aud,
     sign(claims, o = {}) {
-      const alg = o.alg ?? 'RS256'; const kid = o.kid ?? 'k1';
-      const input = `${b64({ alg, kid, typ: 'JWT' })}.${b64(claims)}`;
+      const alg = o.alg ?? 'RS256'; const kid = o.kid === undefined ? 'k1' : o.kid;
+      const input = `${b64(kid === null ? { alg, typ: 'JWT' } : { alg, kid, typ: 'JWT' })}.${b64(claims)}`;
       if (alg === 'none') return `${input}.`;
-      return `${input}.${rsaSign('sha256', Buffer.from(input), keys.get(kid) ?? stranger).toString('base64url')}`;
+      return `${input}.${rsaSign('sha256', Buffer.from(input), (kid === null ? undefined : keys.get(kid)) ?? stranger).toString('base64url')}`;
+    },
+    hmacWithPublicKey(claims) {
+      const input = `${b64({ alg: 'HS256', kid: 'k1', typ: 'JWT' })}.${b64(claims)}`;
+      const pem = createPublicKey(keys.get('k1')!).export({ type: 'spki', format: 'pem' });
+      return `${input}.${createHmac('sha256', pem).update(input).digest('base64url')}`;
     },
     claims: (now, email) => ({ iss: `https://${teamDomain}`, aud: [aud], email, iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + 3600, sub: 'alex-id' }),
     addKey(kid) { keys.set(kid, newKey()); },

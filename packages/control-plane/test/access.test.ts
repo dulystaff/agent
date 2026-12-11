@@ -1,7 +1,7 @@
 import { after, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createAccess, type Access } from '../src/access.ts';
-import { ACCESS_CERTS_REFETCH_MS } from '../src/constants.ts';
+import { ACCESS_CERTS_REFETCH_MS, ACCESS_CLOCK_SKEW_S, ACCESS_KEYS_MAX_AGE_MS } from '../src/constants.ts';
 import { accessSigner, tamper, type AccessSigner } from './helpers/access.ts';
 import { fakeClock, type FakeClock } from './helpers/clock.ts';
 import { ALEX_EMAIL } from './helpers/config.ts';
@@ -25,8 +25,9 @@ test('the Access token must be signed, for our audience, unexpired, and yours', 
   const bad: [string, string | undefined][] = [
     ['no token', undefined], ['empty', ''], ['not a JWT', 'a.b.c'], ['tampered', tamper(signer.sign(good))],
     ['another audience', signer.sign({ ...good, aud: ['other'] })], ['no audience', signer.sign({ ...good, aud: undefined })],
-    ['expired', signer.sign({ ...good, exp: now - 1 })], ['no expiry', signer.sign({ ...good, exp: undefined })],
-    ['not yet valid', signer.sign({ ...good, nbf: now + 60 })],
+    ['expired', signer.sign({ ...good, exp: now - ACCESS_CLOCK_SKEW_S })], ['no expiry', signer.sign({ ...good, exp: undefined })],
+    ['not yet valid', signer.sign({ ...good, nbf: now + ACCESS_CLOCK_SKEW_S + 1 })], ['no key ID', signer.sign(good, { kid: null })],
+    ['HS256 keyed with the public key', signer.hmacWithPublicKey(good)],
     ['another issuer', signer.sign({ ...good, iss: 'https://evil.cloudflareaccess.com' })],
     ['someone else', signer.sign({ ...good, email: email('mallory') })], ['no email', signer.sign({ ...good, email: undefined })],
     ['alg none', signer.sign(good, { alg: 'none' })], ['alg HS256', signer.sign(good, { alg: 'HS256' })],
@@ -35,10 +36,34 @@ test('the Access token must be signed, for our audience, unexpired, and yours', 
   for (const [why, token] of bad) assert.equal(await access.check(token), false, why);
 });
 
-test('the email is compared without case', async () => {
+test('a minute of clock skew is allowed on exp and nbf, and no more', async () => {
+  const good = signer.claims(clock.now(), ALEX_EMAIL);
+  const now = Math.floor(clock.now() / 1000);
+  assert.equal(await access.check(signer.sign({ ...good, exp: now - ACCESS_CLOCK_SKEW_S + 1 })), true, 'expired less than a minute ago');
+  assert.equal(await access.check(signer.sign({ ...good, nbf: now + ACCESS_CLOCK_SKEW_S })), true, 'valid from a minute on');
+  assert.equal(await access.check(signer.sign({ ...good, exp: now - ACCESS_CLOCK_SKEW_S })), false);
+  assert.equal(await access.check(signer.sign({ ...good, nbf: now + ACCESS_CLOCK_SKEW_S + 1 })), false);
+});
+
+test('the email is compared without case, for ASCII letters only', async () => {
   const shouting = createAccess({ config: config(), ownerEmail: () => ALEX_EMAIL.toUpperCase(), fetch: signer.fetch, clock });
   assert.equal(await shouting.check(signer.sign(signer.claims(clock.now(), ALEX_EMAIL))), true);
   assert.equal(await access.check(signer.sign(signer.claims(clock.now(), ALEX_EMAIL.toUpperCase()))), true);
+  const kai = createAccess({ config: config(), ownerEmail: () => email('kai'), fetch: signer.fetch, clock });
+  assert.equal(await kai.check(signer.sign(signer.claims(clock.now(), email('KAI')))), true);
+  assert.equal(await kai.check(signer.sign(signer.claims(clock.now(), email('Kai')))), false, 'the Kelvin sign is not a k');
+});
+
+test('kept certs older than an hour are fetched again on their next use', async () => {
+  const before = signer.fetches;
+  const token = () => signer.sign(signer.claims(clock.now(), ALEX_EMAIL));
+  assert.equal(await access.check(token()), true);
+  clock.advance(ACCESS_KEYS_MAX_AGE_MS - 1);
+  assert.equal(await access.check(token()), true);
+  assert.equal(signer.fetches - before, 1, 'within the hour, the kept certs');
+  clock.advance(1);
+  assert.equal(await access.check(token()), true);
+  assert.equal(signer.fetches - before, 2, 'an hour on, fetched again');
 });
 
 test('with no owner email set, no token passes, not even one with an empty email', async () => {

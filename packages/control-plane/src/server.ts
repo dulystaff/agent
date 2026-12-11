@@ -2,15 +2,16 @@
 // Every request, in this order: the Access check (403); outside /api/, the built site; a change needs the site's Origin (400); the body
 // (413 over BODY_LIMIT); a session (401), except for sign-in and a passkey route with a setup token; while locked down, a change gets 423
 // except sign-in, sign-out, Release, the release card's Face ID and the setup link; then the route. Nothing here logs a request.
-import { chmodSync, lstatSync, statSync, unlinkSync, type Stats } from 'node:fs';
+import { chmodSync, lstatSync, rmSync, statSync, type Stats } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import { connect } from 'node:net';
 import { extname, join, resolve, sep } from 'node:path';
 import { ROUTES, SITE_CSP, STATUS, type ApiError, type ErrorCode, type Route } from '@dulystaff/contract';
 import { routes, STREAMED, type SiteDeps } from './api.ts';
 import { BODY_LIMIT, STREAM_SESSION_CHECK_MS } from './constants.ts';
 import { BadRequestError, HttpError, LockedError } from './errors.ts';
-import { GuardRefused } from './github.ts';
+import { GitHubError, GuardRefused } from './github.ts';
 import { createEventStream } from './sse.ts';
 
 const SECURITY = { 'content-security-policy': `${SITE_CSP}; frame-ancestors 'none'`, 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' };
@@ -20,6 +21,7 @@ const TYPES: Record<string, string> = {
 };
 const LOCKED = 'Locked down: only Release with Face ID works now.';
 const FAILED = 'Something went wrong on the agent\'s machine. The control plane\'s log has the details.';
+const GITHUB_FAILED = 'GitHub did not answer. Try again.';
 
 // Each contract route as a pattern; its {id} or {seq} is a positive whole number that fits a double exactly.
 const PATTERNS = ROUTES.map((route) => {
@@ -38,14 +40,31 @@ const json = (res: ServerResponse, status: number, body: unknown) => {
 const refuse = (res: ServerResponse, status: number, error: ErrorCode, message: string) => json(res, status, { error, message } satisfies ApiError);
 const stat = (p: string): Stats | null => { try { return statSync(p); } catch { return null; } };
 
-async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req as AsyncIterable<Buffer>) { size += chunk.length; if (size <= BODY_LIMIT) chunks.push(chunk); } // past the limit, read on and keep nothing
-  if (size > BODY_LIMIT) throw new HttpError(STATUS.tooLarge, 'too_large', `A request body may hold at most ${BODY_LIMIT / 1024} KB.`);
-  if (size === 0) return {};
+// A body over BODY_LIMIT, by its content-length or as its chunks arrive, is refused at once: reading stops and the connection closes after
+// the 413, so the rest is never read.
+function readBody(req: IncomingMessage, res: ServerResponse): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const tooLarge = () => {
+      req.pause(); res.setHeader('connection', 'close');
+      reject(new HttpError(STATUS.tooLarge, 'too_large', `A request body may hold at most ${BODY_LIMIT / 1024} KB.`));
+    };
+    if (Number(req.headers['content-length']) > BODY_LIMIT) return tooLarge();
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size <= BODY_LIMIT) chunks.push(chunk);
+      else { req.removeAllListeners('data'); tooLarge(); }
+    });
+    req.on('error', reject);
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+function parseBody(raw: Buffer): Record<string, unknown> {
+  if (raw.length === 0) return {};
   let v: unknown;
-  try { v = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new BadRequestError('The body must be JSON.'); }
+  try { v = JSON.parse(raw.toString('utf8')); } catch { throw new BadRequestError('The body must be JSON.'); }
   if (typeof v !== 'object' || v === null || Array.isArray(v)) throw new BadRequestError('The body must be a JSON object.');
   return v as Record<string, unknown>;
 }
@@ -58,9 +77,11 @@ export function createSiteServer(d: SiteDeps): http.Server {
   const sse = createEventStream(d.bus);
   const streams = new Map<() => void, string | undefined>(); // each open stream's end, and the cookie it was opened with
   // A stream lives only as long as its session. Sign-out, a passkey's removal and a setup link all end sessions through a change on this
-  // server, so this runs after every change, and on a timer for a session that expires.
+  // server, so this runs after every change that succeeded, and on a timer for a session that expires.
   const dropEnded = () => { for (const [end, cookie] of streams) if (!d.sessions.check(cookie)) end(); };
-  const timer = setInterval(dropEnded, STREAM_SESSION_CHECK_MS);
+  const timer = setInterval(() => {
+    try { dropEnded(); } catch (e) { d.log.error('site api: the timed check of open event streams failed', { error: e }); } // the log redacts
+  }, STREAM_SESSION_CHECK_MS);
   timer.unref();
 
   async function site(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
@@ -95,7 +116,7 @@ export function createSiteServer(d: SiteDeps): http.Server {
       }
       if (!route) return refuse(res, STATUS.notFound, 'not_found', 'No such route.');
       if (changes && req.headers.origin !== d.config.origin) return refuse(res, STATUS.badRequest, 'origin', 'A change must come from the site itself.');
-      const body = changes ? await readBody(req) : {};
+      const body = changes ? parseBody(await readBody(req, res)) : {};
       const setup = SETUP_LINK.has(route) && typeof body['setupToken'] === 'string'; // the passkeys module checks the token itself
       const session = d.sessions.check(req.headers.cookie);
       if (!session && !NO_SESSION.has(route) && !setup) throw new HttpError(STATUS.session, 'session', 'Sign in with Face ID first.');
@@ -104,7 +125,13 @@ export function createSiteServer(d: SiteDeps): http.Server {
       const cookie = req.headers.cookie;
       const out = await routes[route]({
         d, req, res, id, query: new URLSearchParams(q < 0 ? '' : url.slice(q + 1)), body, session,
-        stream: () => { const end = sse.handle(req, res); streams.set(end, cookie); res.on('close', () => streams.delete(end)); },
+        stream: () => {
+          if (res.destroyed) return; // the client left during the checks: nothing to send to, so nothing to hold
+          let end: (() => void) | undefined;
+          let ended = false; // a reload ends the stream inside handle()
+          end = sse.handle(req, res, () => { ended = true; if (end) streams.delete(end); });
+          if (!ended) streams.set(end, cookie);
+        },
         closeStreams: () => sse.closeAll(),
       });
       if (out !== STREAMED) json(res, 200, out);
@@ -113,9 +140,11 @@ export function createSiteServer(d: SiteDeps): http.Server {
       if (e instanceof HttpError) return refuse(res, e.status, e.code, e.message);
       if (e instanceof GuardRefused && d.control.state().lockedDown) return refuse(res, STATUS.lockedDown, 'locked_down', LOCKED); // a read that needs GitHub
       d.log.error('site api: a request failed', { route: route ?? 'site', error: e }); // the log redacts
-      json(res, 500, { message: FAILED }); // the contract has no error code for a 500: the site shows its own words for one
+      // The contract has no error code for these: the site shows its own words for a 5xx.
+      if (e instanceof GitHubError) json(res, 502, { message: GITHUB_FAILED });
+      else json(res, 500, { message: FAILED });
     } finally {
-      if (changes) dropEnded();
+      if (changes && res.statusCode >= 200 && res.statusCode < 300) dropEnded(); // a refused change ended no session
     }
   }
 
@@ -126,12 +155,21 @@ export function createSiteServer(d: SiteDeps): http.Server {
 }
 
 // Listens on the site's socket, mode 0600: only the control plane's user, which cloudflared runs as, can open it. A socket left by a
-// process that died is removed first; anything else at that path is left alone, and refused.
+// process that died (nothing answers on it) is removed first. A socket something still listens on, or anything that is not a socket,
+// is left alone, and refused.
 export async function listenOnSocket(server: http.Server, socketPath: string): Promise<void> {
   let st: Stats | null = null;
   try { st = lstatSync(socketPath); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
   if (st && !st.isSocket()) throw new Error(`${socketPath} is there and is not a socket: move it away, then start again`);
-  if (st) unlinkSync(socketPath);
+  if (st) {
+    const live = await new Promise<boolean>((resolve, reject) => {
+      const probe = connect(socketPath);
+      probe.once('connect', () => { probe.destroy(); resolve(true); });
+      probe.once('error', (e: NodeJS.ErrnoException) => (e.code === 'ECONNREFUSED' || e.code === 'ENOENT' ? resolve(false) : reject(e)));
+    });
+    if (live) throw new Error(`${socketPath} is in use: another control plane listens on it`);
+    rmSync(socketPath, { force: true });
+  }
   await new Promise<void>((done, fail) => {
     server.once('error', fail);
     server.listen(socketPath, () => { server.off('error', fail); done(); });

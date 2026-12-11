@@ -1,11 +1,13 @@
 import { createPublicKey, verify, type KeyObject } from 'node:crypto';
 import type { Config } from './config.ts';
-import { ACCESS_CERTS_REFETCH_MS, ACCESS_CERTS_TIMEOUT_MS } from './constants.ts';
+import { ACCESS_CERTS_REFETCH_MS, ACCESS_CERTS_TIMEOUT_MS, ACCESS_CLOCK_SKEW_S, ACCESS_KEYS_MAX_AGE_MS } from './constants.ts';
 import type { Clock } from './ports.ts';
 
 export interface Access { check(token: string | undefined): Promise<boolean> }
 
 type Json = Record<string, unknown>;
+// A-Z only: toLowerCase() would fold the Kelvin sign and other letters into a k or an i, so a lookalike address would pass.
+const asciiLower = (s: string) => s.replace(/[A-Z]/g, (ch) => ch.toLowerCase());
 const part = (s: string): Json => {
   const v: unknown = JSON.parse(Buffer.from(s, 'base64url').toString('utf8'));
   return typeof v === 'object' && v !== null ? v as Json : {};
@@ -20,7 +22,8 @@ export function createAccess(deps: { config: Pick<Config, 'access'>; ownerEmail:
   const issuer = `https://${teamDomain}`;
   const get = deps.fetch ?? fetch;
   let keys = new Map<string, KeyObject>();
-  let fetchedAt = -Infinity;
+  let keysAt = -Infinity; // when the kept certs were fetched
+  let fetchedAt = -Infinity; // when a fetch was last tried
   let fetching: Promise<void> | null = null; // requests that need the certs at once share one fetch
 
   async function fetchCerts(): Promise<void> {
@@ -33,10 +36,12 @@ export function createAccess(deps: { config: Pick<Config, 'access'>; ownerEmail:
       if (k?.['kty'] !== 'RSA' || typeof k['kid'] !== 'string') continue;
       try { next.set(k['kid'], createPublicKey({ key: k as JsonWebKey, format: 'jwk' })); } catch { /* a key that does not parse is left out */ }
     }
-    keys = next;
+    keys = next; keysAt = fetchedAt;
   }
+  // An unknown kid, or certs older than ACCESS_KEYS_MAX_AGE_MS (so a key Cloudflare dropped stops working), fetch again; never more than once a minute.
   async function keyFor(kid: string): Promise<KeyObject | undefined> {
-    if (!keys.has(kid) && (fetching || deps.clock.now() - fetchedAt >= ACCESS_CERTS_REFETCH_MS)) {
+    const stale = !keys.has(kid) || deps.clock.now() - keysAt >= ACCESS_KEYS_MAX_AGE_MS;
+    if (stale && (fetching || deps.clock.now() - fetchedAt >= ACCESS_CERTS_REFETCH_MS)) {
       fetching ??= fetchCerts().finally(() => { fetching = null; });
       try { await fetching; } catch { /* the kept keys stay */ }
     }
@@ -55,10 +60,10 @@ export function createAccess(deps: { config: Pick<Config, 'access'>; ownerEmail:
         const c = part(p);
         const now = deps.clock.now() / 1000;
         const auds = Array.isArray(c['aud']) ? c['aud'] : [c['aud']];
-        const owner = deps.ownerEmail().toLowerCase();
-        return c['iss'] === issuer && auds.includes(aud) && typeof c['exp'] === 'number' && c['exp'] > now
-          && (c['nbf'] === undefined || (typeof c['nbf'] === 'number' && c['nbf'] <= now))
-          && owner !== '' && typeof c['email'] === 'string' && c['email'].toLowerCase() === owner;
+        const owner = asciiLower(deps.ownerEmail());
+        return c['iss'] === issuer && auds.includes(aud) && typeof c['exp'] === 'number' && c['exp'] + ACCESS_CLOCK_SKEW_S > now
+          && (c['nbf'] === undefined || (typeof c['nbf'] === 'number' && c['nbf'] - ACCESS_CLOCK_SKEW_S <= now))
+          && owner !== '' && typeof c['email'] === 'string' && asciiLower(c['email']) === owner;
       } catch {
         return false;
       }

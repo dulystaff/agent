@@ -3,7 +3,8 @@ import type { Bus, BusEvent } from './bus.ts';
 import { KEEPALIVE_MS, SSE_BACKLOG_MAX_BYTES } from './constants.ts';
 
 export interface EventStream {
-  handle(req: IncomingMessage, res: ServerResponse): () => void; // returns what ends this stream: the site API ends it when its session ends
+  // Returns what ends this stream: the site API ends it when its session ends. onEnd runs once when the stream ends, whatever ends it.
+  handle(req: IncomingMessage, res: ServerResponse, onEnd?: () => void): () => void;
   closeAll(): void;
 }
 
@@ -17,12 +18,12 @@ export function createEventStream(bus: Bus): EventStream {
   const reload = (reason: 'too_old' | 'restarted') => frame({ id: bus.lastId(), name: 'reload', data: { reason } });
 
   return {
-    handle(req, res) {
+    handle(req, res, onEnd) {
       let off = (): void => {};
       let timer: ReturnType<typeof setInterval> | undefined;
       let done = false;
       // `release` frees what the stream holds; `finish` also ends the response. A closed response only needs `release`.
-      const release = () => { if (done) return; done = true; off(); clearInterval(timer); open.delete(finish); };
+      const release = () => { if (done) return; done = true; off(); clearInterval(timer); open.delete(finish); onEnd?.(); };
       const finish = (last?: string) => { if (!done) { release(); res.end(last); } };
       // A client that stops reading leaves bytes queued in `res`. Past the cap the stream ends with a reload, and the client reloads.
       const send = (chunk: string) => {

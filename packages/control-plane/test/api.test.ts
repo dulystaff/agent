@@ -293,11 +293,45 @@ test('a body over 64 KB gets 413', async () => {
     const head = `{"repo":"${R}","mode":"plan_first","requestId":"${requestId}","text":"`;
     return `${head}${'x'.repeat(n - head.length - 2)}"}`;
   };
-  assert.deepEqual(pick(await call('POST', '/api/tasks', { session: cookie, raw: sized(BODY_LIMIT + 1, 'big') })), { status: 413, error: 'too_large' });
+  // The server answers without reading the rest, so the client keeps the body open, as one that reads the answer must.
+  const over = await within(unfinished({}, [sized(BODY_LIMIT + 1, 'big')]), 'the 413');
+  assert.deepEqual([over.status, over.error], [413, 'too_large']);
   assert.equal(count('tasks'), 0);
   assert.equal((await call('POST', '/api/tasks', { session: cookie, raw: sized(BODY_LIMIT, 'fits') })).status, 200, 'exactly the limit is taken');
   assert.deepEqual(pick(await call('POST', '/api/tasks', { session: cookie, raw: '{"repo":' })), { status: 400, error: 'bad_request' });
   assert.deepEqual(pick(await call('POST', '/api/tasks', { session: cookie, raw: '[1, 2]' })), { status: 400, error: 'bad_request' });
+});
+
+// A POST /api/tasks that sends `chunks` and never ends its body. Resolves with the answer, and when the connection closes.
+function unfinished(headers: Record<string, string>, chunks: string[]): Promise<{ status: number; error: unknown; connection: unknown; closed: Promise<void> }> {
+  return new Promise((resolve, reject) => {
+    let closed: Promise<void> = Promise.resolve();
+    const req = http.request({ socketPath: config.siteSocket, method: 'POST', path: '/api/tasks', agent: false,
+      headers: { 'cf-access-jwt-assertion': accessToken, origin: ORIGIN, cookie, 'content-type': 'application/json', ...headers } }, (res) => {
+      const parts: Buffer[] = [];
+      res.on('data', (c: Buffer) => parts.push(c));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, error: JSON.parse(Buffer.concat(parts).toString('utf8')).error, connection: res.headers['connection'], closed }));
+      res.on('error', reject);
+    });
+    req.on('socket', (s) => { closed = new Promise((done) => s.on('close', () => done())); });
+    req.on('error', () => {}); // the server may close while the client still has a body to send
+    req.flushHeaders();
+    for (const c of chunks) req.write(c);
+  });
+}
+
+test('a body whose length says it is over the limit gets 413 at once, before any of it is read', async () => {
+  const r = await within(unfinished({ 'content-length': String(BODY_LIMIT + 1) }, []), 'the 413');
+  assert.deepEqual([r.status, r.error, r.connection], [413, 'too_large', 'close']);
+  await within(r.closed, 'the connection to close');
+  assert.equal(count('tasks'), 0);
+});
+
+test('a chunked body that passes the limit gets 413 at once, and the connection closes', async () => {
+  const r = await within(unfinished({}, [`{"text":"${'x'.repeat(BODY_LIMIT / 2)}`, 'x'.repeat(BODY_LIMIT / 2)]), 'the 413');
+  assert.deepEqual([r.status, r.error, r.connection], [413, 'too_large', 'close']);
+  await within(r.closed, 'the connection to close');
+  assert.equal(count('tasks'), 0);
 });
 
 test('every contract route is served', () => assert.deepEqual(Object.keys(routes).sort(), [...ROUTES].sort()));
@@ -347,6 +381,10 @@ test('start a task; a retry with the same request ID returns the same task', asy
   assert.deepEqual([a.json.repo, a.json.mode, a.json.source, a.json.title], [R, 'plan_first', 'site', 'Fix the footer']);
   const b = await call('POST', '/api/tasks', { session: cookie, body: req });
   assert.equal(b.json.id, a.json.id);
+  assert.equal(count('tasks'), 1);
+  db.prepare("UPDATE repos SET lost_at = '2026-12-10T14:05:00.000Z' WHERE full_name = ?").run(R);
+  const c = await call('POST', '/api/tasks', { session: cookie, body: req });
+  assert.deepEqual([c.status, c.json.id], [200, a.json.id], 'a retry gets the task it made, though the repo was lost since');
   assert.equal(count('tasks'), 1);
 });
 
@@ -515,6 +553,9 @@ test('locked down: Today comes back whole, and every change but sign-in, sign-ou
 
   const release = await call('POST', '/api/release', { session: newSession });
   assert.equal(release.status, 200);
+  const releaseNonce = decisions.get(release.json.decisionId)!.nonce;
+  assert.deepEqual(pick(await call('POST', `/api/decisions/${release.json.decisionId}/answer`, { session: newSession, body: { nonce: releaseNonce, head: null, choice: 'ok' } })),
+    { status: 423, error: 'locked_down' }, 'only the release card\'s Face ID routes are open, not its answer');
   assert.equal((await faceId(release.json.decisionId, newSession)).status, 200, 'the release card\'s challenge and approve go through');
   assert.deepEqual([control.state().lockedDown, control.state().paused], [false, true]);
   assert.equal((await call('DELETE', '/api/session', { session: newSession })).status, 200);
@@ -526,6 +567,13 @@ test('locked down: a setup link still adds a passkey and ends every session, and
   const spare = softAuthenticator({ origin: ORIGIN, rpId: RP_ID });
   assert.equal((await call('POST', '/api/passkeys/options', { session: s, body: {} })).status, 423);
   assert.equal(passkeys.list().length, 1);
+  const forgedAdd = await call('POST', '/api/passkeys', { body: { name: 'Forged key', setupToken: 'not-the-token', response: spare.register({ challenge: 'x', user: { id: 'u' } }) } });
+  assert.deepEqual(pick(forgedAdd), { status: 422, error: 'proof' }, 'a forged setup token adds nothing');
+  assert.equal(passkeys.list().length, 1);
+  assert.ok(sessions.check(s), 'and ends no session');
+  const linkToken = tokenOf(passkeys.setupLink());
+  assert.deepEqual(pick(await call('POST', '/api/pause', { body: { setupToken: linkToken } })), { status: 401, error: 'session' },
+    'a setup token opens only the passkey routes');
   const r = await addWithLink(spare, 'Spare key');
   assert.equal(r.status, 200);
   assert.equal(r.json.name, 'Spare key');
@@ -559,7 +607,9 @@ test('lock down closes open event streams', async () => {
 test('a stream of a session that signs out ends at once, and other sessions\' streams stay open', async () => {
   const mine = await openStream(cookie);
   const other = await signIn(); const theirs = await openStream(other);
-  assert.equal((await call('DELETE', '/api/session', { session: cookie })).status, 200);
+  const out = await call('DELETE', '/api/session', { session: cookie });
+  assert.equal(out.status, 200);
+  assert.match(String(out.headers['set-cookie']), /^__Host-dulystaff=; Path=\/; HttpOnly; Secure; SameSite=Strict; Max-Age=0$/, 'the browser drops the cookie');
   await within(mine.ended, 'the signed-out stream to end');
   await settle();
   assert.equal(theirs.closed(), false);
@@ -604,6 +654,58 @@ test('a stream of a session that expires ends at the next check', async (t) => {
   await within(s.ended, 'the expired session\'s stream to end');
 });
 
+test('only a change that succeeds checks the open streams', async () => {
+  const other = await signIn(); const theirs = await openStream(other);
+  db.prepare('UPDATE sessions SET ended_at = ? WHERE id = (SELECT max(id) FROM sessions)').run('2026-12-10T14:01:00.000Z'); // ended out of sight of the server
+  assert.equal((await call('POST', '/api/pause')).status, 401);
+  assert.equal((await call('POST', '/api/tasks', { session: cookie, body: { repo: 'alex/elsewhere', text: 'x', mode: 'start', requestId: 'r' } })).status, 400);
+  await settle();
+  assert.equal(theirs.closed(), false, 'a refused change sweeps nothing');
+  assert.equal((await call('POST', '/api/pause', { session: cookie })).status, 200);
+  await within(theirs.ended, 'the ended session\'s stream to end after a change that succeeded');
+});
+
+test('a client that hangs up while the Access check waits leaves no stream behind', async (t) => {
+  let subscribed = 0;
+  const counting: Bus = { ...bus, subscribe(fn) { subscribed++; const off = bus.subscribe(fn); return () => { subscribed--; off(); }; } };
+  let pass!: () => void;
+  const waiting = new Promise<void>((resolve) => { pass = resolve; });
+  const slow = createSiteServer({ ...deps, bus: counting, access: { check: async (token) => { await waiting; return deps.access.check(token); } } });
+  t.after(() => { close(slow); slow.close(); });
+  const socket = join(tempDir(), 'slow.sock');
+  await listenOnSocket(slow, socket);
+  const req = http.request({ socketPath: socket, path: '/api/events', headers: { 'cf-access-jwt-assertion': accessToken, cookie } });
+  req.on('error', () => {});
+  req.end();
+  await settle();
+  req.destroy(); // the phone leaves
+  await settle();
+  pass(); // the check passes after it left
+  await settle();
+  assert.equal(subscribed, 0, 'no bus subscription, and so no keep-alive timer, for a response nobody reads');
+});
+
+test('a failure in the timed stream check is logged, redacted, and stops nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const token = fake.ottoToken('alex');
+  let broken = false;
+  const timed = createSiteServer({ ...deps, sessions: { ...sessions, check: (c) => { if (broken) throw new Error(`the check failed with ${token}`); return sessions.check(c); } } });
+  t.after(() => { close(timed); timed.close(); });
+  const socket = join(tempDir(), 'timed.sock');
+  await listenOnSocket(timed, socket);
+  const opened = await new Promise<number>((resolve, reject) => {
+    const req = http.request({ socketPath: socket, path: '/api/events', headers: { 'cf-access-jwt-assertion': accessToken, cookie } }, (res) => { res.resume(); resolve(res.statusCode ?? 0); });
+    req.on('error', reject); req.end();
+  });
+  assert.equal(opened, 200);
+  broken = true;
+  assert.doesNotThrow(() => t.mock.timers.tick(STREAM_SESSION_CHECK_MS));
+  broken = false;
+  const logged = readFileSync(logFile, 'utf8');
+  assert.match(logged, /the check failed with \[redacted\]/);
+  assert.ok(!logged.includes(token));
+});
+
 test('close() ends the event streams and every connection, so the server can close', async () => {
   const s = await openStream(cookie);
   close(server);
@@ -611,6 +713,13 @@ test('close() ends the event streams and every connection, so the server can clo
 });
 
 // ---- the socket
+
+test('a socket another server still listens on is never taken', async (t) => {
+  const thief = createSiteServer(deps);
+  t.after(() => { close(thief); thief.close(); });
+  await assert.rejects(listenOnSocket(thief, config.siteSocket), /in use/);
+  assert.equal((await call('GET', '/')).status, 200, 'the first server still answers');
+});
 
 test('the socket is the control plane\'s own, and a stale one is replaced', async (t) => {
   assert.equal(statSync(config.siteSocket).mode & 0o777, 0o600);
@@ -641,6 +750,18 @@ test('an unexpected error is a 500 with a fixed message, and the log has it reda
   const logged = readFileSync(logFile, 'utf8');
   assert.match(logged, /could not read with \[redacted\]/);
   assert.ok(!logged.includes(token));
+});
+
+test('a GitHub failure that reaches a route is a 502 with fixed words, logged redacted', async () => {
+  const done = mergeReceipt(9);
+  const token = fake.ottoToken('alex');
+  fake.failNext('GET', `/repos/${R}`, 500, { message: `It broke near ${token}` }); // Undo reads main first
+  const r = await call('POST', `/api/receipts/${done}/undo`, { session: cookie });
+  assert.deepEqual([r.status, r.json], [502, { message: 'GitHub did not answer. Try again.' }]);
+  const logged = readFileSync(logFile, 'utf8');
+  assert.match(logged, /It broke near \[redacted\]/);
+  assert.ok(!logged.includes(token));
+  assert.equal(count("tasks WHERE type = 'revert'"), 0);
 });
 
 test('no response, event or log line holds a token, a key, the Access token or the session cookie', async () => {
