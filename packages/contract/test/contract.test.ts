@@ -226,6 +226,8 @@ test('redact hides secret values in a URL query and the value of a cookie header
   assert.equal(redact('curl --cookie "session=abc; theme=dark" https://x'), `curl --cookie "${REDACTED}" https://x`);
   assert.equal(redact('curl -b "a=b; c=d" https://x'), `curl -b "${REDACTED}" https://x`);
   assert.equal(redact("curl -b 'a=b; c=d' https://x"), `curl -b '${REDACTED}' https://x`);
+  assert.equal(redact('curl -b "sid = abc; theme =\tdark" https://x'), `curl -b "${REDACTED}" https://x`);
+  assert.equal(redact("curl --cookie 'sid  =  abc' https://x"), `curl --cookie '${REDACTED}' https://x`);
   assert.equal(redact('https://b/k?X-Amz-Date=1&X-Amz-Signature=f0f0&x=1'), `https://b/k?X-Amz-Date=1&X-Amz-Signature=${REDACTED}&x=1`);
   assert.equal(redact('https://b/k?X-Goog-Signature=a0a0'), `https://b/k?X-Goog-Signature=${REDACTED}`);
 });
