@@ -12,7 +12,7 @@
 > [!IMPORTANT]
 > **Status: nothing to install yet. Feedback wanted.**
 >
-> The control plane and the site it serves are built, and on `main` since [PR #9](https://github.com/dulystaff/agent/pull/9). The runner, which runs the agents' sessions, waits on the sandbox spikes, [S2](spikes/S2.md) and [S3](spikes/S3.md). The installer comes after it. Until both are built there is nothing to install, and feedback on the design is the most useful thing you can give. Sentences about the runner, the installer or the agents at work describe the plan.
+> The control plane and the site it serves are built, and on `main` since [PR #9](https://github.com/dulystaff/agent/pull/9). The runner, which runs the agents' sessions, waits on the sandbox spikes, [S2](spikes/S2.md) and [S3](spikes/S3.md). The full installer comes after it; a first one, for the control plane alone, is built ([how it runs](docs/setup.md#the-control-planes-first-installer)). Until the runner is built there is nothing to install for the agents' work, and feedback on the design is the most useful thing you can give. Sentences about the runner, the installer or the agents at work describe the plan.
 
 ## Vision and mission
 

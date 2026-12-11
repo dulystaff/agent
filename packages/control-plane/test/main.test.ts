@@ -2,7 +2,7 @@ import { after, afterEach, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -18,7 +18,7 @@ import { dbFile, getState, openDb, setState, type Db } from '../src/db.ts';
 import { createDecisions } from '../src/decisions.ts';
 import { git } from '../src/git.ts';
 import { createLedger, type Entry } from '../src/ledger.ts';
-import { start, type StartOptions } from '../src/main.ts';
+import { checkSiteDist, start, type StartOptions } from '../src/main.ts';
 import { newSetupLink } from '../src/passkeys.ts';
 import type { BranchPublisher } from '../src/ports.ts';
 import { accessSigner, type AccessSigner } from './helpers/access.ts';
@@ -1156,6 +1156,31 @@ test('a site folder another user could write to is refused', async () => {
   mkdirSync(join(cfg.siteDist, 'assets'));
   chmodSync(join(cfg.siteDist, 'assets'), 0o777);
   await assert.rejects(launch(), /siteDist/);
+});
+
+test('a site folder that root owns is served, as the installer leaves it, and one that a third user owns is not', () => {
+  const rootFolder = ['/var/empty', '/usr/share/zoneinfo', '/usr/share/misc'].find((p) => { try { return statSync(p).uid === 0; } catch { return false; } });
+  assert.ok(rootFolder, 'this machine has none of the root-owned folders the test knows: add one');
+  assert.equal(checkSiteDist(rootFolder), realpathSync(rootFolder));
+  // A folder of the process user's own is refused when the process is another user: not root's, not that user's.
+  if (process.getuid?.() !== 0) assert.throws(() => checkSiteDist(cfg.siteDist, (process.getuid?.() ?? 0) + 1), /siteDist: .* must belong to the control plane's user or to root, and be writable by no one else/);
+});
+
+test('a link inside the site folder that leaves it, or leads nowhere, is refused; one that stays inside is served', async () => {
+  const secret = join(dir, 'deploy-key'); writeFileSync(secret, 'PRIVATE');
+  const leak = join(cfg.siteDist, 'key.txt');
+  symlinkSync(secret, leak); // an absolute link out of the folder: root's links passed the owner check since root's files were allowed
+  await assert.rejects(launch(), /siteDist: .*key\.txt is a link that leaves the site folder/);
+  rmSync(leak);
+  symlinkSync('../deploy-key', leak); // a relative one
+  await assert.rejects(launch(), /siteDist: .*key\.txt is a link that leaves the site folder/);
+  rmSync(leak);
+  symlinkSync(join(dir, 'gone'), leak); // one that points nowhere
+  await assert.rejects(launch(), /siteDist: .*key\.txt is a link that leads nowhere/);
+  rmSync(leak);
+  mkdirSync(join(cfg.siteDist, 'assets'));
+  symlinkSync('../index.html', join(cfg.siteDist, 'assets', 'home.html')); // inside: fine
+  assert.equal(checkSiteDist(cfg.siteDist), realpathSync(cfg.siteDist));
 });
 
 test('a site folder that is a symlink is refused, written with a trailing slash too', async () => {
