@@ -51,7 +51,7 @@ body{margin:0;background:var(--paper);color:var(--ink);font:400 16px/1.55 var(--
 h1,h2,h3{margin:0;font-stretch:88%;text-wrap:balance}
 h1{font-size:clamp(34px,6.4vw,72px);font-weight:800;letter-spacing:-.02em;line-height:1}
 h2{font-size:clamp(30px,4.6vw,52px);font-weight:800;letter-spacing:-.015em;line-height:1.05}
-h1>span,h2>span{display:inline-block} /* one span per sentence: a line breaks between sentences, not inside one */
+h2>span{display:inline-block} /* one span per sentence: a line breaks between sentences, not inside one */
 h3{font-size:19px;font-weight:700;font-stretch:92%;line-height:1.25}
 p,ul,ol,dl,dd,figure{margin:0}
 ul,ol{padding:0;list-style:none}
@@ -97,7 +97,7 @@ a:hover{text-decoration-thickness:2px}
 .hero-sub>div{display:grid;gap:16px;align-content:start}
 .second{font-weight:600;max-width:36em}
 .ticks{display:flex;flex-wrap:wrap;gap:4px 22px;font:500 13px/1.6 var(--font-mono);color:var(--ink-2)}
-@media (min-width:960px){ /* the four checks take the second column, beside the pitch and the buttons */
+@media (min-width:960px){ /* the slip takes the second column, beside the pitch and the buttons */
   .hero-sub{grid-template-columns:7fr 5fr;grid-template-rows:auto 1fr;gap:24px 56px}
   .four{grid-column:2;grid-row:1/span 2}
 }
@@ -128,7 +128,7 @@ a:hover{text-decoration-thickness:2px}
 }
 @media (min-width:1100px) and (min-height:860px){.split>:last-child{position:sticky;top:84px}} /* the clip stays in view beside long copy, where it fits */
 
-/* the four checks, and Otto's five steps: counted things, so they are numbered */
+/* the five steps, and the five things that set it apart: counted things, so they are numbered */
 .steps{counter-reset:step;border-top:2px solid var(--ink)}
 .steps li{counter-increment:step;display:grid;grid-template-columns:28px minmax(0,1fr);gap:4px 8px;padding-block:18px;border-bottom:1px dotted var(--edge)}
 .steps li::before{content:counter(step);grid-row:span 2;font:500 13px/1.85 var(--font-mono);color:var(--ink-3)}
@@ -152,7 +152,7 @@ a:hover{text-decoration-thickness:2px}
 .own{display:grid;gap:32px 56px}
 @media (min-width:960px){.own{grid-template-columns:7fr 5fr;align-items:start}}
 
-/* a slip: a short numbered list on its own sheet. The four checks in the hero, and what it never does */
+/* a slip: a short numbered list on its own sheet. What sets it apart, in the hero, and what it never does */
 .slip{background:var(--sheet);border:1px solid var(--rule);border-radius:8px;padding:20px 20px 16px;display:grid;gap:12px}
 .slip>p{color:var(--ink-2);font-size:15px}
 .slip h2{font-size:19px;font-weight:700;font-stretch:92%;letter-spacing:0;line-height:1.25}
@@ -161,7 +161,7 @@ a:hover{text-decoration-thickness:2px}
 .slip li:first-child{border-top:1px solid var(--ink)}
 .slip li::before{content:counter(n);font:500 12px/1.9 var(--font-mono);color:var(--ink-3)}
 .four li span span{color:var(--ink-2)}
-@media (max-width:719px){.four li span span{display:none}} /* on a phone the four names fit the first screen; the checks section has the rest */
+@media (max-width:719px){.four li span span{display:none}} /* on a phone the names fit the first screen; the checks section has the rest */
 
 /* questions */
 .faq details{border-top:1px dotted var(--edge)}
@@ -341,7 +341,9 @@ video.stage{padding:0;height:auto}
 .ph-id small{font:400 10px/1 var(--font-mono);color:var(--ink-3)}
 .ph-stat{display:grid;justify-items:start;padding:5px 12px;background:var(--sheet);border-bottom:1px solid var(--rule);font:400 10px/1.5 var(--font-mono);color:var(--ink-3)}
 .ph-body{flex:1;padding:2px 12px 12px}
+.ph-stat b{font-weight:500;color:var(--ink)} /* the place you are in: Today, New task or Ledger */
 .ph-body>*{margin-top:8px}
+.ph-body>.swap{display:grid;justify-items:start;font-size:13px;line-height:1.3}
 .ph-body>.fold{margin-top:calc(var(--on)*8px)}
 .ph-body>.lbl{margin-top:12px}
 .msg{padding-left:9px;border-left:2px solid var(--edge)}
@@ -349,19 +351,13 @@ video.stage{padding:0;height:auto}
 .msg.you{border-color:var(--blue)}
 .msg.you b{color:inherit}
 .plan{display:grid;gap:3px;padding:8px 10px;font-size:12px}
-.plan ol{counter-reset:n;margin-bottom:3px}
-.plan li{counter-increment:n;display:flex;gap:8px;padding-block:3px;border-bottom:1px dotted var(--edge)}
-.plan li::before{content:counter(n);font:500 11px/1.6 var(--font-mono);color:var(--ink-3)}
 .plan .row{justify-content:space-between;margin-top:3px}
-.composer{display:flex;justify-content:space-between;align-items:center;gap:8px;margin:0 10px 10px;padding:7px 10px;border:1px solid var(--edge);border-radius:6px;background:var(--sheet);font-size:12px;color:var(--ink-3)}
-.composer .swap{display:grid;flex:1;min-width:0;justify-items:start}
-.typed{max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;background:var(--sheet);color:var(--ink)}
-.send{font-weight:600;color:var(--blue)}
 .card{display:grid;gap:6px;justify-items:start;padding:10px;border:2px solid var(--flag);font-size:12px;color:var(--ink-2)}
 .card b{font-size:13px;line-height:1.3;color:var(--ink)}
 .line{display:flex;justify-content:space-between;align-items:center;gap:8px;padding-block:5px;border-bottom:1px dotted var(--edge);font-size:12px}
 .line .row{flex-wrap:nowrap}
 .ph-body>.line{margin-top:0}
+#clip-loop .k.line.fold{padding-block:calc(var(--on)*5px);border-bottom-width:calc(var(--on)*1px)} /* a session that is not running leaves no gap in the list */
 .fold>.swap{display:grid;justify-items:stretch}
 .fold>.card{margin-bottom:4px}
 .k.sheet-up{position:absolute;inset:auto 0 0;display:grid;gap:8px;padding:14px 14px 16px;background:var(--sheet);border-top:1px solid var(--edge);border-radius:14px 14px 0 0;

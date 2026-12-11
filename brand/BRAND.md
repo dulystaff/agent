@@ -4,8 +4,8 @@
 
 ## Message
 
-- **Tagline:** One record of everything your AI agents do.
-- **Hero line** on the site: What your agents did. Who decided. How to undo it. The vision and mission are in the [README](../README.md#vision-and-mission).
+- **Tagline:** Hand work to a staff of coding agents.
+- **Hero line** on the site: the same. Under it: the rules and the record are built in, and code enforces them. The vision and mission are in the [README](../README.md#vision-and-mission).
 - **Core line:** the lines under the tagline in the [README](../README.md). Use them word for word.
 - **Audience:** anyone who builds with AI agents. A one-person company is one [use case](../README.md#who-it-is-for) among several, never the whole audience.
 
