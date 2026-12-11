@@ -14,7 +14,8 @@ export type PlanStepName = StepName | 'pr' | 'ci' | 'merge' | 'watch';
 export type StepState = 'queued' | 'running' | 'done' | 'question' | 'failed' | 'stopped' | 'over_budget' | 'interrupted';
 export type Proof = 'tap' | 'face_id';
 export type DecisionKind = 'question' | 'plan_ok' | 'merge_approval' | 'unknown_action' | 'release'
-  | 'end_return_to_asking' | 'passkey_change' | 'trusted_charter_commit' | 'signing_key_change';
+  | 'end_return_to_asking' | 'passkey_change' | 'trusted_charter_commit' | 'signing_key_change'
+  | 'resume_merges'; // a repo's merges stopped after a revert that could not run or land: you resume them before main passes again
 export type ReceiptStatus = 'intended' | 'done' | 'failed' | 'unknown' | 'reverted';
 export type Signal = 'pass' | 'fail' | 'pending' | 'skipped';
 export type Agent = 'coder' | 'verifier' | 'designer' | 'code_checks'; // which agent did the work a receipt records

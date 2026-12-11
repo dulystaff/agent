@@ -75,7 +75,7 @@ export interface FakeRepo {
   fullName: string; private: boolean; installation: number | null; defaultBranch: string;
   push: boolean; // Otto can push (GET /user/repos says so)
   accessible: boolean; // false after removeCollaborator: Otto gets 404 and the repo leaves GET /user/repos
-  protection: { checks: { context: string; app_id: number | null }[]; reviewRequired: boolean }; // classic branch protection, on every branch
+  protection: { checks: { context: string; app_id: number | null }[]; reviewRequired: boolean; strict?: boolean }; // classic branch protection, on every branch; strict: a PR must be up to date to merge
   rules: unknown[]; // rulesets, as GET /repos/{r}/rules/branches/{b} returns them
   branches: Record<string, { sha: string }>;
   issues: Record<number, FakeIssue>; pulls: Record<number, FakePull>; events: FakeEvent[]; comments: FakeComment[];
@@ -432,7 +432,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     const p = r.protection; const on = p.checks.length > 0 || p.reviewRequired;
     return { status: 200, body: {
       name, commit: { sha: b!.sha }, protected: on,
-      protection: { enabled: on, required_status_checks: { enforcement_level: on ? 'everyone' : 'off', contexts: p.checks.map((c) => c.context), checks: p.checks },
+      protection: { enabled: on, required_status_checks: { enforcement_level: on ? 'everyone' : 'off', contexts: p.checks.map((c) => c.context), checks: p.checks, strict: p.strict ?? false },
         ...(p.reviewRequired ? { required_pull_request_reviews: { required_approving_review_count: 1 } } : {}) },
     } };
   });
