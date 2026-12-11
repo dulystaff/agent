@@ -40,4 +40,5 @@ CREATE TABLE IF NOT EXISTS merges (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, t
 CREATE TABLE IF NOT EXISTS notices (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, text TEXT NOT NULL, link TEXT,
   at TEXT NOT NULL, cleared_at TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_notice ON notices(kind, key) WHERE cleared_at IS NULL;
-CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, issue INTEGER NOT NULL, open INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS alerts (key TEXT PRIMARY KEY, issue INTEGER NOT NULL, open INTEGER NOT NULL,
+  announced INTEGER NOT NULL DEFAULT 0, commented_at TEXT);  -- announced: the highest card the issue names; commented_at: its last comment, null before the first

@@ -118,3 +118,11 @@ export const SSH_ALIVE_INTERVAL_S = 15; // ssh -o ServerAliveInterval: seconds b
 // Settling reads back what GitHub lists since a receipt's time, less this, so a clock ahead of GitHub's hides no post (proposed).
 export const SETTLE_SINCE_SLACK_MS = 60 * 60_000; // and a write GitHub shows nothing of settles failed only once this long has passed since its receipt
 export const SETTLE_MAX_PAGES = 10; // proposed: settling reads at most this many pages of one list; a list with more left settles unknown
+
+// Task 21: alerts
+export const ALERT_COMMENT_MIN_MS = 10 * 60_000; // proposed: an alert issue gets at most one comment this often, after its first comment
+export const ALERT_RETRY_MS = 60_000; // proposed: an alert that failed waits this long, then twice as long after each failure
+export const ALERT_RETRY_MAX_MS = 60 * 60_000; // proposed: and never longer than this
+export const ALERT_STUCK_NOTICE_MS = 10 * 60_000; // proposed: an alert that has not gone out for this long, with the agent running, raises a notice on the site
+export const ALERT_TITLE_MAX = 120; // an alert issue's title is one line, cut at this many characters (GitHub's limit is 256)
+export const ALERT_TEXT_MAX = 1_000; // text quoted in an alert's body is cut at this many characters
