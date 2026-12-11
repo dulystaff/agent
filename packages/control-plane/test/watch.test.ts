@@ -2,11 +2,11 @@ import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
 import { createBus } from '../src/bus.ts';
 import { parseCharter, type Charter } from '../src/charter.ts';
-import { loadConfig } from '../src/config.ts';
+import { loadConfig, type Config } from '../src/config.ts';
 import { createControl, type Control } from '../src/control.ts';
 import type { Db } from '../src/db.ts';
 import { createDecisions, type Decisions } from '../src/decisions.ts';
@@ -19,7 +19,7 @@ import { createNotices, type Notices } from '../src/notices.ts';
 import { createQueue, type Queue } from '../src/queue.ts';
 import { createWatch, type Watch } from '../src/watch.ts';
 import { fakeClock, runActive, type FakeClock } from './helpers/clock.ts';
-import { configFixture } from './helpers/config.ts';
+import { appConfig, configFixture } from './helpers/config.ts';
 import { approveFaceId, insertTask, tempDb } from './helpers/db.ts';
 import { startFakeGitHub, type FakeFile, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakePublisher, fakeRunner } from './helpers/fake-runner.ts';
@@ -46,6 +46,7 @@ const doCharter: Charter = { ...example, repos: new Map([...example.repos, [R, {
 
 let fake: FakeGitHub, clock: FakeClock, db: Db, gh: GitHub, ledger: Ledger, notices: Notices, decisions: Decisions, control: Control;
 let q: Queue, effects: EffectsModule, gate: Gate, watch: Watch;
+let wire: (config: Config) => void; // the GitHub client and what uses it, for this config: path B in beforeEach, path A in its own tests
 let diffs: Map<string, FakeFile[]>; // a head's changed files
 
 beforeEach(async () => {
@@ -75,14 +76,17 @@ beforeEach(async () => {
   decisions = createDecisions(db, ledger, bus, clock, 'Alex', () => control.activeNow());
   const runner = fakeRunner();
   control = createControl({ db, decisions, ledger, notices, bus, clock, agentName: 'Otto', ownerName: 'Alex', runner, pace: () => null, sessionsRunning: () => 0 });
-  gh = createGitHub({ config, clock, guard: control, log: createLog(join(f.dir, 'agent.log'), () => gh.secrets()), onRevoked: async () => {}, onAppSuspended: () => {} });
-  effects = createEffects({ db, gh, ledger, decisions, guard: control, notices, clock, config, charter: () => doCharter, publisher: fakePublisher(headOf(1)) });
-  const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => ({ maxPlanShare: 0.05, maxMinutes: 20 }) };
-  q = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, ownerName: 'Alex', charterCommit: () => null,
-    baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); } });
-  gate = createGate({ db, gh, effects, decisions, queue: q, notices, control, charter: () => doCharter, clock, appId: fake.appId, ledgerRepo: config.ledgerRepo.fullName,
-    account: config.github.account });
-  watch = createWatch({ db, gh, gate, effects, queue: q, decisions, control, ledger, notices, charter: () => doCharter, clock, account: config.github.account });
+  wire = (c) => {
+    gh = createGitHub({ config: c, clock, guard: control, log: createLog(join(dirname(c.stateDir), 'agent.log'), () => gh.secrets()), onRevoked: async () => {}, onAppSuspended: () => {} });
+    effects = createEffects({ db, gh, ledger, decisions, guard: control, notices, clock, config: c, charter: () => doCharter, publisher: fakePublisher(headOf(1)) });
+    const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => ({ maxPlanShare: 0.05, maxMinutes: 20 }) };
+    q = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, ownerName: 'Alex', charterCommit: () => null,
+      baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); } });
+    gate = createGate({ db, gh, effects, decisions, queue: q, notices, control, charter: () => doCharter, clock, appId: fake.appId, ledgerRepo: c.ledgerRepo.fullName,
+      account: c.github.account });
+    watch = createWatch({ db, gh, gate, effects, queue: q, decisions, control, ledger, notices, charter: () => doCharter, clock, account: c.github.account });
+  };
+  wire(config);
   db.prepare("INSERT INTO repos (full_name, gh_id, installation, private, merges_total) VALUES (?, ?, 7, 0, 1)").run(R, fake.state.repos[R]!.id);
 });
 afterEach(async () => { await fake.close(); });
@@ -387,6 +391,15 @@ test('a revert whose answer was lost is bound to the head of its PR, read once f
   const [t] = revertTasks();
   assert.equal(t!['head'], sha(`revert ${t!['pr']}`));
   assert.deepEqual([prReads(Number(t!['pr'])), noticeKinds()], [1, []]);
+});
+
+test('path A: a revert whose answer was lost is the agent\'s when GitHub shows the App\'s bot opened it', async () => {
+  wire(appConfig(fake));
+  await merged(9); revertAnswerLost(); mainFails(); await watch.tick();
+  const [t] = revertTasks();
+  assert.equal(t!['head'], sha(`revert ${t!['pr']}`));
+  assert.deepEqual([prReads(Number(t!['pr'])), noticeKinds()], [1, []]);
+  assert.ok(fake.calls.every((c) => c.credential !== 'otto'));
 });
 
 test('a revert PR that does not show the agent\'s receipt marker is not taken as a clean revert', async () => {

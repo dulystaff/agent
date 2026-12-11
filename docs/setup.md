@@ -31,6 +31,7 @@ Setup offers path A, a GitHub App, by default. Path B, a machine user account, s
 
 - **Confirm the App.** Do this after the site is running. On the site's GitHub page, choose where the App will live: your own account or an organization. The page sends the App's manifest to GitHub. GitHub shows the App with its name and permissions filled in, and you confirm it.
 - **Install it** on the repos you choose, your ledger repo included. The control plane keeps the App's private key. There is no token to renew.
+- **One owner, by default.** The App stays private, so only the account that owns it can install it. For more owners, make the App public in its GitHub settings and list each owner in the config, under `github.owners`. Only the listed owners count.
 
 **Path B, a machine user account.** About 10 manual steps. GitHub allows one free machine account per person. You create it by hand:
 
