@@ -275,6 +275,7 @@ a.rrow:hover b{text-decoration:underline}
 .t-row.rev{margin-inline:-14px;padding-inline:14px}
 .rev b,.struck{text-decoration:line-through}
 .t-row .st{justify-self:start} /* a status that is not done: its own line, as wide as its words */
+.t-row .mark{justify-self:start;padding:1px 8px;border-radius:4px;background:var(--blue-wash);color:var(--blue);font:500 11px/1.6 var(--mono)} /* your Mac sent it: words, in your colour */
 .stamp{justify-self:start;padding:1px 8px;background:var(--pink);color:#5E1830;font:500 11px/1.6 var(--mono);text-decoration:none}
 a.stamp:hover{text-decoration:underline}
 .rcpt{padding:12px 14px 8px}
@@ -336,7 +337,8 @@ dialog.sheet .sheet-foot .pri{flex:1 1 220px;min-height:48px;font-size:15px}
 .prow b{font-weight:600}
 
 /* ---------- ledger: three lines a row on a phone, one line on a wide screen ---------- */
-.filters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 12px;align-items:end}
+.filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;align-items:end}
+.filters .fine{grid-column:1/-1}
 .filters label{display:grid;gap:2px;font:500 10.5px/1.6 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3)}
 .filters select{letter-spacing:0;text-transform:none;color:var(--ink)}
 .ledger{background:var(--sheet);border:1px solid var(--rule);border-radius:8px;font:400 12px/1.5 var(--mono);font-variant-numeric:tabular-nums;overflow:hidden}
@@ -363,13 +365,16 @@ dialog.sheet .sheet-foot .pri{flex:1 1 220px;min-height:48px;font-size:15px}
 .detail .fine{display:flex;flex-wrap:wrap;gap:0 16px}
 .empty{padding:16px 14px;color:var(--ink-2);border-top:1px dotted var(--edge)}
 @media (min-width:900px){
-  .filters{grid-template-columns:repeat(3,200px) minmax(0,1fr)}
-  .filters .fine{justify-self:end}
-  .lhead,.lrow>summary{display:grid;grid-template-columns:44px 88px 140px 68px minmax(0,1fr) 236px 190px;gap:0 12px;padding:8px 14px}
+  .filters{grid-template-columns:repeat(4,minmax(0,200px))} /* the count keeps its own row until there is room beside the four menus */
+  .lhead,.lrow>summary{display:grid;grid-template-columns:44px 88px 140px 92px minmax(0,1fr) 236px 190px;gap:0 12px;padding:8px 14px} /* 92 holds "Your session" */
   .lhead{font:500 10.5px/1.6 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3);border-bottom:1px solid var(--rule)}
   .lrow>summary>*{order:0;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
   .c-undo::before{content:none}
   .lrow .stamp{grid-column:5/-1}
   .detail{grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:12px 32px;padding:8px 14px 18px 114px}
   .detail>.acts,.detail>.fine{grid-column:1/-1}
+}
+@media (min-width:1040px){ /* 4 menus of 200 px, their gaps, a 32 px page edge each side and "1000 receipts" */
+  .filters{grid-template-columns:repeat(4,200px) minmax(0,1fr)}
+  .filters .fine{grid-column:auto;justify-self:end}
 }

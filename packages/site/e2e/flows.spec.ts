@@ -79,6 +79,66 @@ test('/new, the old New task page, opens Today with its console, and the top bar
   await expect(places.first()).toHaveAttribute('aria-current', 'page');
 });
 
+test('your own sessions run under Running with nothing to press, and the Ledger tells your Mac from Otto by source', async ({ page, request }, info) => {
+  await ready(page);
+  const own = fixtures.ownLarch;
+  const row = page.locator('.rrow.own');
+  await expect(row).toHaveCount(1);
+  // The page clock stands at 09:30 and the session was last active at 09:11: 19 minutes of silence, so Quiet, though the server said working.
+  await expect(row).toContainText('Quiet');
+  await expect(row).toContainText('last active 19 min ago');
+  await page.clock.setFixedTime(new Date('2026-12-10T09:12:00Z')); // a minute after its last activity
+  await page.reload();
+  await expect(row).toHaveCount(1);
+  for (const text of [own.repo!, `Your session on ${own.device}`, 'started 09:02', 'Working', 'Subagents: Explore']) await expect(row).toContainText(text);
+  await expect(row.getByRole('button')).toHaveCount(0); // Dulystaff shows it and does not run it: no Stop
+  await expect(row.getByRole('link')).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: /^Running 3 sessions$/ })).toBeVisible(); // Otto's two and yours
+  const reported = page.locator('.tape .t-row', { has: page.locator('.mark') });
+  await expect(reported).toHaveCount(1);
+  await expect(reported.locator('.mark')).toHaveText('Reported by your Mac');
+  await expect(reported.getByRole('button')).toHaveCount(0); // yours to undo, not Otto's
+
+  await page.goto('/ledger');
+  const rows = page.locator('details.lrow');
+  const total = fixtures.ledgerPage.receipts.length;
+  await expect(rows).toHaveCount(total);
+  const source = page.getByLabel('Source');
+  expect((await source.boundingBox())!.height).toBeGreaterThanOrEqual(44); // a thumb
+  await source.selectOption('reported');
+  await expect(rows).toHaveCount(2);
+  await expect(rows.locator('.c-agent')).toHaveText(['Your session', 'Your session']);
+  expect((await log(request)).map((c) => c.path)).toContain('/api/ledger?source=reported');
+  if (info.project.name === 'desktop-dark') { // on a wide screen "Your session" fits its column, with no ellipsis
+    for (const el of await rows.locator('.c-agent').all()) expect(await el.evaluate((e) => e.scrollWidth <= e.clientWidth)).toBe(true);
+  }
+  await source.selectOption('agent');
+  await expect(rows).toHaveCount(total - 2);
+  await expect(rows.locator('.c-agent', { hasText: 'Your session' })).toHaveCount(0);
+  await source.selectOption('');
+  await expect(rows).toHaveCount(total);
+});
+
+test('the Ledger filter row keeps the receipt count whole at 900, 960 and 1440 px, and nothing scrolls sideways', async ({ page }, info) => {
+  test.skip(info.project.name !== 'desktop-dark', 'a computer width');
+  await ready(page);
+  await page.goto('/ledger');
+  const count = page.locator('.filters .fine');
+  await expect(count).toHaveText(/^\d+ receipts$/);
+  for (const width of [900, 960, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    const seen = await count.evaluate((el) => {
+      const text = document.createRange();
+      text.selectNodeContents(el);
+      const box = el.getBoundingClientRect();
+      return { textWidth: text.getBoundingClientRect().width, boxWidth: box.width, boxHeight: box.height, sideways: document.documentElement.scrollWidth - innerWidth };
+    });
+    expect(seen.textWidth, `${width}px: the count is as wide as its words`).toBeLessThanOrEqual(seen.boxWidth + 0.5);
+    expect(seen.boxHeight, `${width}px: the count is one line`).toBeLessThan(24);
+    expect(seen.sideways, `${width}px`).toBeLessThanOrEqual(0);
+  }
+});
+
 test('answer a question with one tap', async ({ page, request }) => {
   await ready(page);
   await page.getByRole('button', { name: 'Use A' }).click();
