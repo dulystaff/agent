@@ -162,9 +162,10 @@ test('redact removes every known kind of token, and keeps the words around it', 
   const canaries = [part('gh', 'p_', 'a'.repeat(36)), part('github', '_pat_', 'b'.repeat(40)), part('sk', '-ant-', 'c'.repeat(30)), part('sk', '-', 'd'.repeat(40)),
     part('sk', '-proj-', 'D'.repeat(40)), part('AK', 'IA', 'E'.repeat(16)), part('AS', 'IA', 'E'.repeat(16)), part('xo', 'xb-', 'f'.repeat(20)),
     part('xa', 'pp-1-', 'A0'.repeat(5), '-', '1'.repeat(13), '-', 'f0'.repeat(32)), part('xa', 'pp-1-', 'F'.repeat(20)), part('np', 'm_', 'g'.repeat(36)), part('sk', '_live_', 'h'.repeat(24)),
-    part('rk', '_test_', 'i'.repeat(24)), part('wh', 'sec_', 'j'.repeat(32)), part('AI', 'za', 'k'.repeat(35)), part('gl', 'pat-', 'l'.repeat(20)),
+    part('rk', '_test_', 'i'.repeat(24)), part('wh', 'sec_', 'j'.repeat(32)), part('AI', 'za', 'k'.repeat(35)), part('gl', 'pat-', 'lM'.repeat(10)),
     part('gl', 'pat-', 'xK9-aB3dEf_Gh1-jKlMnOpQr'), part('hf', '_', 'm'.repeat(34)), part('sk', '-or-v1-', 'a1'.repeat(32)), part('sk', '-None-', 'Ab'.repeat(24)),
-    part('sk', '-lf-', '1234abcd-1234-1234-1234-123456789abc'), part('sk', '-', 'Ab_'.repeat(16))];
+    part('sk', '-lf-', '1234abcd-1234-1234-1234-123456789abc'), part('sk', '-', 'Ab_'.repeat(16)), part('sk', '-', 'aB-9'.repeat(10)),
+    part('sk', '-helicone-', 'q7xk2-Pm4vd-9wTz3-hb8nf')];
   for (const c of canaries) assert.equal(redact(`git push ${c} origin`), `git push ${REDACTED} origin`, c.slice(0, 6));
   assert.equal(redact(`curl https://alex:pw${at}example.com/x`), `curl https://${REDACTED}${at}example.com/x`); // before the email pattern
   assert.equal(redact('deploy --api-key=abc123 --verbose'), `deploy --api-key=${REDACTED} --verbose`);
@@ -172,6 +173,10 @@ test('redact removes every known kind of token, and keeps the words around it', 
   const hook = part('https://hooks.', 'slack.com/services/');
   assert.equal(redact(`curl -X POST ${hook}T000/B000/${'X'.repeat(24)} -d x`), `curl -X POST ${hook}${REDACTED} -d x`);
   assert.equal(redact('a -----BEGIN PGP PRIVATE KEY BLOCK-----\nlQ\n-----END PGP PRIVATE KEY BLOCK----- b'), `a ${REDACTED} b`);
+});
+test('redact hides a GitLab token whose random start reads like hyphenated words', () => {
+  for (const body of ['ab-cd-Ef3Gh7Jk9LmNpQ', 'xyz-qr-9fK2_mB7vL1pQ', 'kd-wq-zz_8RtYb2Nc4xA', 'mo-vi-ex-tr-a-bc-d3F'])
+    assert.equal(redact(`git push ${part('gl', 'pat-', body)} origin`), `git push ${REDACTED} origin`, body);
 });
 test('redact keeps the name of a secret setting and hides its value', () => {
   for (const name of ['GITHUB_TOKEN', 'client_secret', 'Password', 'passwd', 'api_key', 'x-api-key', 'STRIPE_APIKEY', 'passphrase', 'PRIVATE_KEY', 'ACCESS_KEY',
@@ -219,6 +224,8 @@ test('redact hides secret values in a URL query and the value of a cookie header
   assert.equal(redact('set-cookie:\tid=abc'), `set-cookie:\t${REDACTED}`);
   assert.equal(redact('curl -b sid=abc123 https://x'), `curl -b ${REDACTED} https://x`);
   assert.equal(redact('curl --cookie "session=abc; theme=dark" https://x'), `curl --cookie "${REDACTED}" https://x`);
+  assert.equal(redact('curl -b "a=b; c=d" https://x'), `curl -b "${REDACTED}" https://x`);
+  assert.equal(redact("curl -b 'a=b; c=d' https://x"), `curl -b '${REDACTED}' https://x`);
   assert.equal(redact('https://b/k?X-Amz-Date=1&X-Amz-Signature=f0f0&x=1'), `https://b/k?X-Amz-Date=1&X-Amz-Signature=${REDACTED}&x=1`);
   assert.equal(redact('https://b/k?X-Goog-Signature=a0a0'), `https://b/k?X-Goog-Signature=${REDACTED}`);
 });
@@ -233,6 +240,6 @@ test('redact leaves ordinary text alone', () => {
     'git checkout -b sk-1234-fix-the-footer-links-on-mobile', 'cd ~/code/sk-website-redesign-for-larch-shop', 'deploy --token --verbose', 'git push -u origin main',
     'https://example.com/a?keyboard=us&monkey=1&page=2', 'NPM_AUTH_TYPE=legacy', 'CI_BYPASS=1', 'git push origin xapp-config-loader-refactor',
     'git push origin glpat-rotation-script-for-ci', 'git push origin AIza-maps-wrapper-cleanup-for-shop-pages', 'git push origin sk-or-v1-migration',
-    'git checkout -b fix-footer-links', 'curl -b cookies.txt https://x', 'echo $OLDPWD'])
+    'git checkout -b fix-footer-links', 'curl -b cookies.txt https://x', 'echo $OLDPWD', 'git checkout -b "feature/x"', "git checkout -b 'fix/x'"])
     assert.equal(redact(text), text);
 });
