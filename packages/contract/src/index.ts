@@ -199,7 +199,8 @@ export const REPORTED_SESSION_PATTERN = /^[a-z0-9][a-z0-9_-]{0,99}$/;
 export const REPORTED_TIME_PATTERN = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/; // `at` and `startedAt`, as toISOString() writes them
 export const REPORTED_REPO_PATTERN = /^[\w.-]{1,100}\/[\w.-]{1,100}$/; // a repo's owner/name
 export const REPORTED_COMMIT_PATTERN = /^[0-9a-f]{7,40}$/; // a CommitSha
-export const REPORTED_FOLDER_PATTERN = new RegExp(`^[^/]{1,${REPORTED_FOLDER_MAX}}$`); // a folder's own name, never a path
+// A folder's own name: never a path, and no control character (C0, DEL or C1), as for the device name.
+export const REPORTED_FOLDER_PATTERN = new RegExp(`^[^/\\u0000-\\u001f\\u007f-\\u009f]{1,${REPORTED_FOLDER_MAX}}$`);
 
 export type CommitSha = string; // a commit's SHA, whole or cut to 7 or more characters: REPORTED_COMMIT_PATTERN
 export type ReportedKind = 'push' | 'pr_open' | 'pr_merge' | 'pr_comment' | 'issue_open' | 'issue_comment' | 'api_write' | 'deploy' | 'message' | 'file_outside';
