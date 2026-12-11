@@ -1,19 +1,19 @@
 // The hook, as Claude Code runs it: a process with JSON on stdin; and runHook in this process, with a fake clock and a fake git.
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_PATTERN, REPORTED_ID_PATTERN, REPORTED_SESSION_PATTERN, REPORTED_TEXT_MAX, type ReportedAction } from '@dulystaff/contract';
 import { COMMAND_MAX, OUTWARD_PER_COMMAND_MAX } from '../src/constants.ts';
-import { git, runHook, type HookEnv } from '../src/hook.ts';
+import { git, runHook, startSender, type HookEnv } from '../src/hook.ts';
 import { journalFile, type JournalLine } from '../src/spool.ts';
 import { readAllFiles, tempHome } from './helpers.ts';
 
-const HOOK = fileURLToPath(new URL('../src/hook.ts', import.meta.url));
+const HOOK = fileURLToPath(new URL('../src/hook-entry.ts', import.meta.url)); // the file Claude Code runs
 const S = randomUUID(); // a session's ID, as Claude Code names one
 const CANARY = ['ca', 'na', 'ry', '-', '7Qx', 'Zp'].join(''); // built from parts, so it is found only where the hook wrote it
 const fakeHome = ['', 'Users', 'alex'].join('/'); // no home folder sits in the source; this one does not exist, so realpath keeps it
@@ -217,4 +217,59 @@ test("the classifier's marks go out as they are, each a sentence that starts wit
   assert.equal(out.at(-1), '… and 2 more outward actions not recorded');
   // Every mark starts so; the control plane shows such an api_write in its own words (reported.ts).
   assert.ok(out.filter((c) => c.startsWith('…')).every((c) => c.startsWith('… and ')));
+});
+
+test('an entry that cannot load the hook prints nothing and exits 0', () => {
+  const alone = mkdtempSync(join(tmpdir(), 'entry-')); // the entry without the modules it loads: a broken checkout or install
+  copyFileSync(HOOK, join(alone, 'hook-entry.ts'));
+  for (const input of docsShapedInputs()) {
+    const r = spawnSync(process.execPath, [join(alone, 'hook-entry.ts')], { input, env: { HOME: home } });
+    assert.deepEqual([r.status, r.stdout.toString(), r.stderr.toString()], [0, '', '']);
+  }
+  assert.ok(!existsSync(dir));
+});
+
+test('a session outside any repo still reports risky writes: in the home folder, a settings edit and ~/.zshrc count', () => {
+  const none = { git: () => null };
+  run({ ...postTool('Edit', { file_path: join(fakeHome, '.claude', 'settings.json') }), cwd: fakeHome }, none);
+  run({ ...postTool('Edit', { file_path: join(fakeHome, '.zshrc') }), cwd: fakeHome }, none);
+  // A dotfiles repo whose root is the home folder is no repo to stay inside either.
+  run({ ...postTool('Write', { file_path: join(fakeHome, '.gitconfig') }), session_id: 'dotfiles', cwd: join(fakeHome, 'notes') },
+    { git: (_c, a) => (a[0] === 'rev-parse' ? fakeHome : null) });
+  assert.deepEqual(items().map((i) => i.command), ['Edited ~/.claude/settings.json', 'Edited ~/.zshrc', 'Wrote ~/.gitconfig']);
+  assert.deepEqual(tools().map((l) => l.file), [undefined, undefined], 'no repo, so no repo files');
+});
+
+test('a path through a symlink and .. is read where it really is, not where the text says', () => {
+  const outside = join(repo, '..', 'outside');
+  mkdirSync(join(outside, 'sub'), { recursive: true });
+  symlinkSync(join(outside, 'sub'), join(repo, 'link'));
+  writeFileSync(join(outside, 'x.txt'), ''); // where link/../x.txt really is
+  run(postTool('Write', { file_path: `${join(repo, 'link')}/../x.txt` }));
+  run(postTool('Write', { file_path: 'link/../y.txt' })); // relative, and y.txt not there yet
+  run(postTool('Write', { file_path: `${join(repo, 'src')}/../a.txt` })); // a plain .. inside the repo stays inside
+  assert.deepEqual(tools().map((l) => l.file), [undefined, undefined, 'a.txt']);
+});
+
+test('the sender starts detached in the support folder with only HOME and PATH, and not while one runs', () => {
+  const calls: { cmd: string; args: readonly string[]; opts: object }[] = [];
+  const fake = ((cmd: string, args: readonly string[], opts: object) => {
+    calls.push({ cmd, args, opts });
+    return { on() { return this; }, unref() {} } as unknown as ChildProcess;
+  }) as unknown as typeof spawn;
+  mkdirSync(dir, { recursive: true });
+  startSender(dir, home, fake);
+  assert.equal(calls.length, 1);
+  assert.deepEqual([calls[0]!.cmd, calls[0]!.args.map((a) => a.split('/').at(-1))], [process.execPath, ['sender.ts']]);
+  assert.deepEqual(calls[0]!.opts, { detached: true, stdio: 'ignore', cwd: dir, env: { HOME: home, PATH: process.env['PATH'] } });
+  writeFileSync(join(dir, 'sender.lock'), String(process.pid));
+  startSender(dir, home, fake);
+  assert.equal(calls.length, 1, 'one runs already');
+});
+
+test('a SessionEnd runs no git, so it stays within its time', () => {
+  let asked = 0;
+  run({ hook_event_name: 'SessionEnd', reason: 'other' }, { git: (c, a) => { asked++; return fakeGit(c, a); } });
+  assert.equal(asked, 0);
+  assert.deepEqual(lines().map((l) => [l.ev, l.root, l.folder, l.repo]), [['start', repo, 'larch-site', null], ['end', undefined, undefined, undefined]]);
 });

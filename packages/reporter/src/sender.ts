@@ -10,9 +10,11 @@ import {
   OWN_SESSION_GONE_MS, REPORTED_BATCH_MAX, REPORTED_BODY_MAX, REPORTED_COMMITS_MAX, REPORTED_COUNT_MAX, REPORTED_FILES_MAX, REPORTED_PATH, REPORTED_SESSION_PATTERN,
   REPORTED_SUBAGENTS_MAX, isReportedTime, type OwnSubagent, type ReportedItem, type ReportedSession, type ReportedSummary,
 } from '@dulystaff/contract';
-import { BACKOFF_FIRST_MS, BACKOFF_MAX_MS, SEND_TIMEOUT_MS, SENDER_LINGER_MS, SENDER_POLL_MS, SNAPSHOT_MIN_MS } from './constants.ts';
+import {
+  BACKOFF_FIRST_MS, BACKOFF_MAX_MS, END_SETTLE_MS, KEEP_MS, SEND_TIMEOUT_MS, SENDER_LINGER_MS, SENDER_POLL_MS, SNAPSHOT_MIN_MS,
+} from './constants.ts';
 import { readSecret } from './keychain.ts';
-import { readConfig, releaseLock, supportDir, takeLock, UNNAMED, writeItem, type JournalLine, type ReporterConfig } from './spool.ts';
+import { readConfig, releaseLock, supportDir, takeLock, touchLock, UNNAMED, writeItem, type JournalLine, type ReporterConfig } from './spool.ts';
 
 export interface SendOptions { dir: string; config: ReporterConfig; secret(): Promise<string>; fetch: typeof fetch; now(): number }
 
@@ -37,8 +39,8 @@ const SAID = {
 // backoff.json: when the next send may go, the last wait, and how many items a batch may hold now (fewer after a 413).
 interface Backoff { until: number; wait: number; max: number }
 const NONE: Backoff = { until: 0, wait: 0, max: REPORTED_BATCH_MAX };
-// A session's mark: the bytes of its journal the last snapshot sent covered, and when it went.
-interface Mark { size: number; at: number }
+// A session's mark: the bytes of its journal the last snapshot sent covered, when it went, and whether it said ended.
+interface Mark { size: number; at: number; ended: boolean }
 interface Due { item: ReportedSession; session: string; size: number }
 interface Batch { body: string; count: number; files: string[]; due: Due[] }
 
@@ -165,7 +167,7 @@ function settle(o: SendOptions, batch: Batch, to: string | null): void {
     else move(join(o.dir, 'out', name), join(to, name));
   }
   if (batch.due.length > 0) mkdirSync(join(o.dir, 'marks'), { recursive: true, mode: 0o700 });
-  for (const d of batch.due) writeFileSync(markFile(o.dir, d.session), JSON.stringify({ size: d.size, at: o.now() } satisfies Mark), { mode: 0o600 });
+  for (const d of batch.due) writeFileSync(markFile(o.dir, d.session), JSON.stringify({ size: d.size, at: o.now(), ended: d.item.state === 'ended' } satisfies Mark), { mode: 0o600 });
 }
 
 // Reads each journal that changed or went silent. One that ended, or had no line for OWN_SESSION_GONE_MS, is summed up; the others give
@@ -191,13 +193,16 @@ function look(dir: string, session: string, file: string, now: number): Due | nu
   const mark = readMark(dir, session);
   const st = statSync(file);
   const gone = st.mtimeMs <= now - OWN_SESSION_GONE_MS;
-  if (!gone && st.size === mark?.size) return null;
+  const settled = st.mtimeMs <= now - END_SETTLE_MS;
+  if (!gone && st.size === mark?.size && !(mark.ended && settled)) return null; // nothing new, and nothing to finish
   const all = readFileSync(file);
   const buf = all.subarray(0, all.lastIndexOf(10) + 1); // whole lines only: a hook may be writing the last one
   const lines = parse(buf);
   const ended = lines.some((l) => l.ev === 'end');
-  if (ended || gone) {
-    finish(dir, session, file, buf, lines, ended);
+  // An ended journal waits until it has been still for END_SETTLE_MS, so an async line that lands after the SessionEnd goes into it
+  // rather than into a journal of its own. Meanwhile its snapshots, which say ended, go as for any other.
+  if ((ended && settled) || gone) {
+    finish(dir, session, file, buf, lines, ended, buf.length !== mark?.size);
     return null;
   }
   if (lines.length === 0 || buf.length === mark?.size) return null;
@@ -219,15 +224,19 @@ function parse(buf: Buffer): JournalLine[] {
   });
 }
 
-// The summary goes to out/, then, for a session that ended, its last snapshot; then the journal moves to done/. The summary's ID comes
-// from the journal, so one made twice, after a crash or by two senders, is written once.
-function finish(dir: string, session: string, file: string, buf: Buffer, lines: JournalLine[], ended: boolean): void {
+// The summary goes to out/, then, for a session that ended, its last snapshot when the ones sent did not cover every line; then the
+// journal moves to done/. The summary's ID comes from the journal, so one made twice, after a crash or by two senders, is written once.
+function finish(dir: string, session: string, file: string, buf: Buffer, lines: JournalLine[], ended: boolean, changed: boolean): void {
   if (lines.length > 0) {
     writeItem(dir, summary(session, buf, lines, ended));
-    if (ended) writeItem(dir, snapshot(session, lines));
+    if (ended && changed) writeItem(dir, snapshot(session, lines));
   }
   mkdirSync(join(dir, 'done'), { recursive: true, mode: 0o700 });
-  renameSync(file, join(dir, 'done', basename(file)));
+  try {
+    renameSync(file, join(dir, 'done', basename(file)));
+  } catch {
+    rmSync(file, { force: true }); // its summary is out already: a journal that stays would be summed up at every look
+  }
   rmSync(markFile(dir, session), { force: true });
 }
 
@@ -239,13 +248,16 @@ function base(session: string, lines: JournalLine[]) {
   return { id: randomUUID(), at: last > startedAt ? last : startedAt, session, folder: start?.folder ?? UNNAMED, repo: start?.repo ?? null, startedAt };
 }
 
+// Ended stays ended: an async Stop or tool line that lands after the SessionEnd does not bring the session back. Only a start line, as
+// when the session is resumed, opens it again.
 function snapshot(session: string, lines: JournalLine[]): ReportedSession {
   let state: ReportedSession['state'] = 'working';
   const running = new Map<string, OwnSubagent>(); // in the order they started
   for (const l of lines) {
-    if (l.ev === 'sub_start' && l.agent) running.set(l.agent.id, l.agent);
-    else if (l.ev === 'sub_stop' && l.agent) running.delete(l.agent.id);
-    else if (l.ev !== 'sub_start' && l.ev !== 'sub_stop') state = l.ev === 'stop' ? 'idle' : l.ev === 'end' ? 'ended' : 'working';
+    if (l.ev === 'sub_start') { if (l.agent) running.set(l.agent.id, l.agent); }
+    else if (l.ev === 'sub_stop') { if (l.agent) running.delete(l.agent.id); }
+    else if (l.ev === 'start') state = 'working';
+    else if (state !== 'ended') state = l.ev === 'stop' ? 'idle' : l.ev === 'end' ? 'ended' : 'working';
   }
   return { type: 'session', ...base(session, lines), state, subagents: [...running.values()].slice(-REPORTED_SUBAGENTS_MAX) };
 }
@@ -262,24 +274,68 @@ function summary(session: string, buf: Buffer, lines: JournalLine[], ended: bool
     commits: commits.slice(0, REPORTED_COMMITS_MAX), moreCommits: count(Math.max(0, commits.length - REPORTED_COMMITS_MAX)) };
 }
 
-// Run as a script: the one sender. It sends until nothing is left, looks for new work for SENDER_LINGER_MS, then exits.
-export async function runSender(): Promise<void> {
-  const dir = supportDir(homedir());
-  if (!takeLock(dir)) return;
+// What runSender uses, each with its real default; tests pass their own.
+export interface SenderDeps { dir?: string; security?: string; fetch?: typeof fetch; now?(): number; linger?: number }
+const SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP'] as const;
+// The names, sizes and times of what waits in out/ and journal/: a change shows that a hook wrote.
+const stamp = (dir: string) => ['out', 'journal'].flatMap((f) => list(join(dir, f), '').map((n) => {
   try {
-    let config: ReporterConfig;
-    try {
-      config = readConfig(dir);
-    } catch {
-      return lastError({ dir, now: Date.now }, null, SAID.noConfig);
-    }
-    const o: SendOptions = { dir, config, secret: () => readSecret(config.clientId), fetch, now: Date.now };
-    for (let active = Date.now(); Date.now() - active < SENDER_LINGER_MS;) {
-      if ((await sendOnce(o)) === 'sent') active = Date.now();
-      else await sleep(SENDER_POLL_MS);
+    const s = statSync(join(dir, f, n));
+    return `${f}/${n}:${s.size}:${s.mtimeMs}`;
+  } catch {
+    return `${f}/${n}:gone`;
+  }
+})).join('\n');
+
+// Run as a script: the one sender. It sends until nothing is left, looks for new work for SENDER_LINGER_MS, then exits. A signal, as at
+// logout, lets go of the lock first.
+export async function runSender(d: SenderDeps = {}): Promise<void> {
+  const dir = d.dir ?? supportDir(homedir());
+  const now = d.now ?? Date.now;
+  const linger = d.linger ?? SENDER_LINGER_MS;
+  let config: ReporterConfig;
+  try {
+    config = readConfig(dir);
+  } catch {
+    return lastError({ dir, now }, null, SAID.noConfig);
+  }
+  const o: SendOptions = { dir, config, secret: () => readSecret(config.clientId, d.security), fetch: d.fetch ?? fetch, now };
+  const stop = () => { releaseLock(dir); process.exit(0); };
+  for (const s of SIGNALS) process.on(s, stop);
+  try {
+    prune(dir);
+    // A hook that writes while this sender holds the lock starts none, so before it exits, the sender looks once more for anything that
+    // came after its last look, and takes the lock again for it.
+    while (takeLock(dir)) {
+      let seen = '';
+      try {
+        for (let active = now(); ;) {
+          touchLock(dir);
+          seen = stamp(dir);
+          if ((await sendOnce(o)) === 'sent') active = now();
+          else if (now() - active >= linger) break;
+          else await sleep(Math.min(SENDER_POLL_MS, linger));
+        }
+      } finally {
+        releaseLock(dir);
+      }
+      if (stamp(dir) === seen) return;
     }
   } finally {
-    releaseLock(dir);
+    for (const s of SIGNALS) process.off(s, stop);
+  }
+}
+
+// Removes what done/ and rejected/ have kept for KEEP_MS: they are for looking into, not a store.
+function prune(dir: string): void {
+  for (const folder of ['done', 'rejected'].map((f) => join(dir, f))) {
+    for (const name of list(folder, '')) {
+      try {
+        if (statSync(join(folder, name)).mtimeMs < Date.now() - KEEP_MS) rmSync(join(folder, name), { force: true });
+      } catch {
+        // gone already
+      }
+    }
   }
 }
 

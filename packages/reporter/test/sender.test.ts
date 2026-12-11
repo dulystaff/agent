@@ -1,18 +1,21 @@
 // The sender, against a stand-in server on this machine that plays Cloudflare Access and the control plane.
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
   OWN_SESSION_GONE_MS, REPORTED_BODY_MAX, REPORTED_COMMITS_MAX, REPORTED_FILES_MAX, REPORTED_PATH, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX,
   type ReportedAction, type ReportedSession, type ReportedSummary,
 } from '@dulystaff/contract';
-import { BACKOFF_FIRST_MS, BACKOFF_MAX_MS, KEYCHAIN_SERVICE, SNAPSHOT_MIN_MS } from '../src/constants.ts';
+import { BACKOFF_FIRST_MS, BACKOFF_MAX_MS, END_SETTLE_MS, KEEP_MS, KEYCHAIN_SERVICE, LOCK_STALE_MS, SNAPSHOT_MIN_MS } from '../src/constants.ts';
+import { runHook } from '../src/hook.ts';
 import { readSecret } from '../src/keychain.ts';
-import { sendOnce } from '../src/sender.ts';
-import { appendLine, journalFile, lockHolder, readConfig, takeLock, writeItem, type JournalLine, type ReporterConfig } from '../src/spool.ts';
+import { runSender, sendOnce } from '../src/sender.ts';
+import { appendLine, journalFile, lockHolder, readConfig, takeLock, touchLock, writeItem, type JournalLine, type ReporterConfig } from '../src/spool.ts';
 import { fakeSecurity, LOOPBACK, readAllFiles, standIn, tempHome } from './helpers.ts';
 
 const S = randomUUID();
@@ -43,8 +46,17 @@ const lastError = () => JSON.parse(readFileSync(join(dir, 'last-error.json'), 'u
 const ids = (k: number) => server.seen[k]!.body.items.map((i) => i.id);
 const sent = () => server.seen.flatMap((s) => s.body.items);
 const START: Partial<JournalLine> = { ev: 'start', root: '/code/larch-site', folder: 'larch-site', repo: 'alex/larch-site' };
-const log = (ms: number, line: Partial<JournalLine>) => appendLine(journalFile(dir, S), { at: iso(T0 + ms), ev: 'tool', ...line } as JournalLine);
+// A journal line at T0 + ms; the file's mtime follows, as it would on a clock that ran.
+const log = (ms: number, line: Partial<JournalLine>) => {
+  const file = journalFile(dir, S);
+  appendLine(file, { at: iso(T0 + ms), ev: 'tool', ...line } as JournalLine);
+  utimesSync(file, new Date(T0 + ms), new Date(T0 + ms));
+};
 const drain = async () => { while ((await sendOnce(o)) === 'sent'); };
+const states = () => sent().filter((i): i is ReportedSession => i.type === 'session').map((i) => i.state);
+const summaries = () => sent().filter((i): i is ReportedSummary => i.type === 'summary');
+const writeConfig = () => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'reporter.json'), JSON.stringify({ url: server.url, clientId: CLIENT_ID, device: DEVICE })); };
+const lock = () => join(dir, 'sender.lock');
 
 test('a push reaches the server as one action, with the client ID and the secret in their headers', async () => {
   const push = action();
@@ -194,12 +206,58 @@ test('a summary made twice, after a crash or by two senders, has the same ID, so
   log(0, START);
   log(MINUTE, { ev: 'end' });
   const copy = readFileSync(journalFile(dir, S));
+  clock = T0 + 2 * MINUTE;
   assert.equal(await sendOnce(o), 'sent');
   mkdirSync(join(dir, 'journal'), { recursive: true });
   writeFileSync(journalFile(dir, S), copy); // as if the move to done/ never happened
+  utimesSync(journalFile(dir, S), new Date(T0 + MINUTE), new Date(T0 + MINUTE));
   assert.equal(await sendOnce(o), 'sent');
-  const summaries = sent().filter((i) => i.type === 'summary');
-  assert.deepEqual([summaries.length, summaries[0]!.id], [2, summaries[1]!.id]);
+  assert.deepEqual([summaries().length, summaries()[0]!.id], [2, summaries()[1]!.id]);
+});
+
+test('ended stays ended: a journal of start, end, stop gives ended', async () => {
+  log(0, START);
+  log(1_000, { ev: 'end' });
+  log(1_001, { ev: 'stop' }); // an async Stop that lands after the SessionEnd, which runs in step
+  log(1_002, { count: 'other' }); // and an async PostToolUse
+  clock = T0 + 1_500;
+  assert.equal(await sendOnce(o), 'sent');
+  assert.deepEqual(states(), ['ended']);
+  // A start line, as when the session is resumed at once, opens it again.
+  log(1_600, START);
+  clock = T0 + 1_600;
+  await drain();
+  assert.deepEqual(states(), ['ended', 'working']);
+});
+
+test('a late Stop after the end does not bring the session back: the journal waits a few seconds before it moves to done/', async () => {
+  const t0 = T0 + MINUTE;
+  const hook = (event: string) => {
+    runHook(JSON.stringify({ session_id: S, cwd: '/code/larch-site', hook_event_name: event }), { dir, home: '/code', now: () => clock, git: () => null, startSender() {} });
+    utimesSync(journalFile(dir, S), new Date(clock), new Date(clock));
+  };
+  clock = t0;
+  hook('SessionStart');
+  clock += 1_000;
+  hook('SessionEnd');
+  await drain();
+  assert.deepEqual([states(), summaries().length, readdirSync(join(dir, 'journal'))], [['ended'], 0, [`${S}.jsonl`]], 'it waits for late lines');
+  clock += 1_000;
+  hook('Stop');
+  await drain();
+  clock += END_SETTLE_MS;
+  await drain();
+  assert.deepEqual([states().every((s) => s === 'ended'), summaries().length], [true, 1]);
+  assert.deepEqual([readdirSync(join(dir, 'journal')), readdirSync(join(dir, 'done'))], [[], [`${S}.jsonl`]], 'the late Stop made no session of its own');
+});
+
+test('a journal that cannot move to done/ is deleted, as its summary is already out: six looks give one summary', async () => {
+  log(0, START);
+  log(MINUTE, { ev: 'end' });
+  mkdirSync(join(dir, 'done', `${S}.jsonl`, 'x'), { recursive: true }); // a folder where the journal would go
+  clock = T0 + 2 * MINUTE;
+  for (let k = 0; k < 6; k++) await sendOnce(o);
+  assert.deepEqual([summaries().length, readdirSync(join(dir, 'journal'))], [1, []]);
 });
 
 test('a session with no end for 12 hours gets a summary that says no end was seen', async () => {
@@ -290,6 +348,84 @@ test('one sender at a time: a lock held by a live process is kept, and one whose
   const gone = spawnSync(process.execPath, ['-e', '']).pid!;
   writeFileSync(lock, String(gone));
   assert.deepEqual([lockHolder(dir), takeLock(dir), readFileSync(lock, 'utf8')], [null, true, String(process.pid)]);
+});
+
+test('a lock that holds PID 1, a process of another user, is taken over: the sender always runs as the owner', () => {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(lock(), '1');
+  assert.deepEqual([lockHolder(dir), takeLock(dir), readFileSync(lock(), 'utf8')], [null, true, String(process.pid)]);
+});
+
+test('a lock untouched for 2 minutes is stale, whatever its PID; the sender touches it to keep it', () => {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(lock(), String(process.pid)); // a live process, but one that stopped looking
+  const old = new Date(Date.now() - LOCK_STALE_MS - 1_000);
+  utimesSync(lock(), old, old);
+  assert.equal(lockHolder(dir), null);
+  touchLock(dir);
+  assert.equal(lockHolder(dir), process.pid);
+  utimesSync(lock(), old, old);
+  assert.equal(takeLock(dir), true);
+});
+
+// runSender, in this process, with the stand-in server and a fake security, never the real one.
+test('the sender sends what waits, looks for more for its linger, then exits and lets go of its lock', async () => {
+  writeConfig();
+  const push = action();
+  writeItem(dir, push);
+  const start = Date.now();
+  await runSender({ dir, security: fakeSecurity(SECRET).path, linger: 300 });
+  assert.ok(Date.now() - start >= 300);
+  assert.deepEqual([ids(0), existsSync(lock())], [[push.id], false]);
+});
+
+test('the sender takes over a stale lock, even one that names a live process', async () => {
+  writeConfig();
+  writeItem(dir, action());
+  writeFileSync(lock(), String(process.pid));
+  const old = new Date(Date.now() - LOCK_STALE_MS - 1_000);
+  utimesSync(lock(), old, old);
+  await runSender({ dir, security: fakeSecurity(SECRET).path, linger: 0 });
+  assert.deepEqual([server.seen.length, existsSync(lock())], [1, false]);
+});
+
+test('SIGTERM, as at logout, lets go of the lock and ends the sender', async () => {
+  writeConfig();
+  const script = join(mkdtempSync(join(tmpdir(), 'sender-')), 'run.mjs');
+  writeFileSync(script, `import { runSender } from ${JSON.stringify(new URL('../src/sender.ts', import.meta.url).href)};\n`
+    + 'await runSender({ dir: process.argv[2], security: process.argv[3], linger: 60_000 });\n');
+  const p = spawn(process.execPath, [script, dir, fakeSecurity(SECRET).path], { stdio: 'ignore' });
+  const exited = new Promise<number | null>((resolve) => p.on('exit', (code) => resolve(code)));
+  for (let k = 0; k < 100 && !existsSync(lock()); k++) await sleep(50);
+  assert.ok(existsSync(lock()), 'it took the lock');
+  p.kill('SIGTERM');
+  assert.equal(await exited, 0);
+  assert.equal(existsSync(lock()), false);
+});
+
+test('work that comes just as the sender lets go is not left behind: it takes the lock again', async () => {
+  writeConfig();
+  const push = action();
+  let reads = 0;
+  // With nothing to send, the sender reads the clock: to start, once in its look, then to check its linger. The item comes at that
+  // check, after the look: the moment a hook would find the lock held and start no sender.
+  const now = () => { if (++reads === 3) writeItem(dir, push); return Date.now(); };
+  await runSender({ dir, security: fakeSecurity(SECRET).path, linger: 0, now });
+  assert.equal(reads >= 3, true);
+  assert.deepEqual([server.seen.length && ids(0), outNames()], [[push.id], []]);
+});
+
+test('files in done/ and rejected/ older than 7 days are removed when a sender starts', async () => {
+  writeConfig();
+  const old = new Date(Date.now() - KEEP_MS - 1_000);
+  for (const folder of ['done', 'rejected']) {
+    mkdirSync(join(dir, folder), { recursive: true });
+    writeFileSync(join(dir, folder, 'old.json'), '{}');
+    utimesSync(join(dir, folder, 'old.json'), old, old);
+    writeFileSync(join(dir, folder, 'new.json'), '{}');
+  }
+  await runSender({ dir, security: fakeSecurity(SECRET).path, linger: 0 });
+  assert.deepEqual([readdirSync(join(dir, 'done')), readdirSync(join(dir, 'rejected'))], [['new.json'], ['new.json']]);
 });
 
 test('every request goes to the reported path, as a POST', async () => {

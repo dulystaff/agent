@@ -45,9 +45,12 @@ function note(input: unknown, env: HookEnv): boolean {
   const at = new Date(env.now()).toISOString();
   const file = journalFile(env.dir, id);
   // A journal always starts with a start line, which says where the session runs: a session that began before the install gets one now.
+  // An end runs no git, so SessionEnd, which Claude Code waits for, stays within its time.
+  // shortcut: an event that comes more than END_SETTLE_MS after SessionEnd, once the journal has moved to done/, starts a journal of its
+  // own, which is summed up with no end seen 12 hours later; drop such a journal if one shows up.
   let start = ev === 'start' ? null : firstStart(file);
   if (start === null) {
-    start = { at, ev: 'start', ...place(cwd, env) };
+    start = { at, ev: 'start', ...place(cwd, ev === 'end' ? () => null : env.git) };
     appendLine(file, start);
   }
   if (ev === 'start') return true;
@@ -76,11 +79,14 @@ function tool(input: Obj, cwd: string, root: string, line: JournalLine, env: Hoo
     return classifyBash(c);
   }
   if ((name === 'Write' || name === 'Edit') && filePath !== null) {
-    const path = real(resolve(cwd, /^~(?:\/|$)/.test(filePath) ? env.home + filePath.slice(1) : filePath));
-    const r = relative(root, path);
-    if (r !== '' && r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r)) line.file = text(r, REPORTED_FILE_PATH_MAX);
+    // The path as written goes to realpath first: resolve or join would take link/.. as the folder the link is in, not where it points.
+    const path = real(isAbsolute(filePath) ? filePath : /^~(?:\/|$)/.test(filePath) ? env.home + filePath.slice(1) : `${cwd}/${filePath}`);
+    const home = real(env.home);
+    // A root that is the home folder, or holds it, is no repo to stay inside: every write there, ~/.zshrc too, would look inside.
+    const repo = within(root, home) ? '' : root;
+    if (repo !== '' && path !== repo && within(repo, path)) line.file = text(relative(repo, path), REPORTED_FILE_PATH_MAX);
     const scratch = absolute(str(input['scratchpad_dir']));
-    const w = classifyWrite({ tool: name, filePath: path, cwd, root, skip: scratch === null ? [] : [scratch], home: real(env.home),
+    const w = classifyWrite({ tool: name, filePath: path, cwd, root: repo, skip: scratch === null ? [] : [scratch], home,
       configDir: absolute(process.env['CLAUDE_CONFIG_DIR'] || join(env.home, CLAUDE_DIR)) });
     return w === null ? [] : [w];
   }
@@ -97,9 +103,9 @@ function subagent(input: Obj): OwnSubagent | null {
 
 // Where a session runs: its repo root, or its cwd outside a repo, by its real path; the root's own name; and its GitHub repo. A repo is
 // sent as a name, never redacted, so one that holds a token is left out.
-function place(cwd: string, env: HookEnv): { root: string; folder: string; repo: string | null } {
-  const root = real(env.git(cwd, ['rev-parse', '--show-toplevel']) ?? cwd);
-  const remote = env.git(root, ['config', '--get', 'remote.origin.url']);
+function place(cwd: string, git: HookEnv['git']): { root: string; folder: string; repo: string | null } {
+  const root = real(git(cwd, ['rev-parse', '--show-toplevel']) ?? cwd);
+  const remote = git(root, ['config', '--get', 'remote.origin.url']);
   const repo = remote === null ? null : repoFromRemote(remote);
   return { root, folder: text(basename(root).replace(CONTROL, ' '), REPORTED_FOLDER_MAX) || UNNAMED, repo: repo !== null && redact(repo) === repo ? repo : null };
 }
@@ -148,6 +154,8 @@ function real(p: string): string {
   }
 }
 const absolute = (p: string | null) => (p !== null && isAbsolute(p) ? real(p) : null);
+// Whether p is dir or inside it.
+const within = (dir: string, p: string) => { const r = relative(dir, p); return r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r); };
 
 // git's answer, trimmed, or null when it fails, says nothing or takes too long.
 export function git(cwd: string, args: string[]): string | null {
@@ -160,25 +168,24 @@ export function git(cwd: string, args: string[]): string | null {
 }
 
 const SENDER = fileURLToPath(new URL('./sender.ts', import.meta.url));
-// The detached sender, unless one runs already. It outlives this process, which exits at once.
-function startSender(dir: string): void {
+// The detached sender, unless one runs already. It outlives this process, which exits at once. It runs in the support folder, so it holds
+// no session's folder open, with only the environment it needs: none of the session's variables.
+export function startSender(dir: string, home: string, run = spawn): void {
   if (lockHolder(dir) !== null) return;
-  spawn(process.execPath, [SENDER], { detached: true, stdio: 'ignore' }).on('error', () => {}).unref();
+  const path = process.env['PATH'];
+  run(process.execPath, [SENDER], { detached: true, stdio: 'ignore', cwd: dir, env: path === undefined ? { HOME: home } : { HOME: home, PATH: path } })
+    .on('error', () => {}).unref();
 }
 
-if (import.meta.main) {
+// What hook-entry.ts runs: stdin to runHook. It throws nothing.
+export function main(): void {
+  const home = homedir();
+  const dir = supportDir(home);
+  let input = '';
   try {
-    const home = homedir();
-    const dir = supportDir(home);
-    let input = '';
-    try {
-      input = readFileSync(0, 'utf8');
-    } catch {
-      // no input: nothing to note
-    }
-    runHook(input, { dir, home, now: Date.now, git, startSender: () => startSender(dir) });
+    input = readFileSync(0, 'utf8');
   } catch {
-    // as in runHook: nothing reaches the session
+    // no input: nothing to note
   }
-  process.exit(0);
+  runHook(input, { dir, home, now: Date.now, git, startSender: () => startSender(dir, home) });
 }

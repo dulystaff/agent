@@ -1,9 +1,10 @@
 // The reporter's support folder on the Mac (docs/design.md, "Your own sessions on the record"): its config, a journal for each session,
 // the items waiting to go out, the marks of what the sender has sent, and the sender's lock.
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { REPORTED_DEVICE_PATTERN, REPORTED_SESSION_PATTERN, redact, type Iso, type OwnSubagent, type ReportedItem } from '@dulystaff/contract';
+import { LOCK_STALE_MS } from './constants.ts';
 
 export const supportDir = (home: string): string => join(home, 'Library', 'Application Support', 'dulystaff', 'reporter');
 export const UNNAMED = 'a folder with no name'; // the folder of a session at the top folder, or of a journal with no start line
@@ -51,27 +52,33 @@ export function writeItem(dir: string, item: ReportedItem): void {
   renameSync(join(out, `${name}.tmp`), join(out, name));
 }
 
-// The sender's lock: a file that holds its pid, made with wx.
+// The sender's lock: a file that holds its pid, made with wx, and touched at each look.
 const lockFile = (dir: string) => join(dir, 'sender.lock');
+// The sender always runs as the owner, so a pid this process may not signal (EPERM) is another user's: not a sender.
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
     return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM'; // it runs, as another user
+  } catch {
+    return false;
   }
 };
-// The pid in the lock, when that process still runs.
+// The pid in the lock, when that process still runs and has touched the lock within LOCK_STALE_MS. A lock left by a crash, whose pid
+// another process of the owner now has, is stale once it is that old.
 export function lockHolder(dir: string): number | null {
   let pid: number;
   try {
+    if (statSync(lockFile(dir)).mtimeMs < Date.now() - LOCK_STALE_MS) return null;
     pid = Number(readFileSync(lockFile(dir), 'utf8'));
   } catch {
     return null;
   }
   return Number.isInteger(pid) && pid > 0 && alive(pid) ? pid : null;
 }
-// shortcut: a lock left by a crash, whose pid another process now has, holds until that process ends; add a start time if one sticks.
+export function touchLock(dir: string): void {
+  const now = new Date();
+  utimesSync(lockFile(dir), now, now);
+}
 export function takeLock(dir: string): boolean {
   for (let k = 0; k < 2; k++) {
     try {

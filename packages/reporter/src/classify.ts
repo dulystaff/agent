@@ -417,9 +417,9 @@ export function classifyWrite(c: WriteCall): Outward | null {
     const r = relative(dir, path);
     return r !== '..' && !r.startsWith(`..${sep}`) && !isAbsolute(r);
   };
-  if ([c.root, ...c.skip, ...TEMP_DIRS].some(inside)) return null;
+  // The config folder first: its settings and hooks count wherever it sits, also inside the repo (a dotfiles repo, or a session in ~).
   const config = [join(c.home, CLAUDE_DIR), c.configDir ?? ''].find(inside);
-  if (config !== undefined && !CONFIG_COUNTED.test(relative(config, path))) return null;
+  if (config !== undefined ? !CONFIG_COUNTED.test(relative(config, path)) : [c.root, ...c.skip, ...TEMP_DIRS].some(inside)) return null;
   const shownPath = inside(c.home) ? join('~', relative(c.home, path)) : path;
   const verb = c.tool === 'Write' ? 'Wrote' : 'Edited';
   return { kind: 'file_outside', command: short(`${verb} ${shownPath}`, REPORTED_TEXT_MAX), target: short(shownPath, REPORTED_FILE_PATH_MAX) };

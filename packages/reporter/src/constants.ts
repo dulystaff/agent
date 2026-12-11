@@ -26,3 +26,6 @@ export const SEND_TIMEOUT_MS = 15_000; // one POST, its answer included
 export const BACKOFF_FIRST_MS = 5_000; // the wait after a failed send, doubled after each one that follows
 export const BACKOFF_MAX_MS = 30 * 60_000;
 export const START_LINE_MAX = 16 * 1024; // bytes of a journal's head read for its start line: a root path, a folder and a repo fit many times
+export const LOCK_STALE_MS = 2 * 60_000; // a lock the sender has not touched for this long is stale, whatever its pid: it touches it at each look
+export const END_SETTLE_MS = 5_000; // an ended journal moves to done/ once it has been still this long, so a late async line lands in it
+export const KEEP_MS = 7 * 24 * 3_600_000; // files in done/ and rejected/ older than this are removed when a sender starts
