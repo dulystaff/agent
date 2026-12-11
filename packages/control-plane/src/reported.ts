@@ -94,13 +94,14 @@ const listed = (label: string, items: string[], more: number) =>
   items.length + more === 0 ? [] : [`${label}: ${items.join(', ')}${more > 0 ? `${items.length > 0 ? ' and ' : ''}${more} more` : ''}`];
 
 const OWN_WORDS = /^(?:Wrote|Edited) /; // a file outside, in the hook's own words: "Wrote ~/notes/plan.md". Anything else reads as a command.
+const MARK = /^… and /; // an api_write that is the hook's note of what it left out: "… and 2 more outward actions not recorded"
 // The receipt an action or a summary becomes. The site adds the repo after `what`, so `what` names the folder only when there is no repo.
 function receiptOf(i: ReportedAction | ReportedSummary, device: string): ReceiptBody {
   const who = `Your session ${i.session.slice(0, 8)} on ${device}`;
   const seen = `Reported by your Mac at ${i.at}. Dulystaff did not see it happen.`;
   const common = { decidedBy: 'owner' as const, repo: i.repo, agent: null, model: null, charter: null, base: null, head: null, reported: { device, session: i.session } };
   if (i.type === 'action') return { ...common,
-    what: i.kind === 'file_outside' && OWN_WORDS.test(i.command) ? i.command : `Ran ${i.command}`,
+    what: (i.kind === 'file_outside' && OWN_WORDS.test(i.command)) || (i.kind === 'api_write' && MARK.test(i.command)) ? i.command : `Ran ${i.command}`,
     whoDecided: i.subagent === null ? who : `${who}, subagent ${i.subagent}`, evidence: [seen], cost: null,
     undo: i.kind === 'pr_merge' ? `Revert: open a revert of ${i.target === null ? 'the merged PR' : `PR ${i.target}`}` : UNDO[i.kind],
     data: { reportedId: i.id, kind: i.kind } };

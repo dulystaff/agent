@@ -104,6 +104,18 @@ test('each kind gets its undo line; a file outside the repo says what was writte
     ['Edited ~/notes/plan.md', 'Ran Otto merged PR #43 into main at 3f9c2a1', 'Ran Wrote', 'Ran Wrotes ~/x']);
 });
 
+test("the hook's notes of what it left out read in their own words, each a whole sentence", () => {
+  // The reporter's classifier (packages/reporter/src/classify.ts) adds these api_write actions; its tests check they start with "… and ".
+  const marks = ['… and 2 more outward actions not recorded', '… and the command ran over 1,000,000 characters, so it was not fully read',
+    '… and the command nests more text than the reporter reads, so it was not fully read'];
+  reported.take(batch(...marks.map((command) => push({ kind: 'api_write', command }))));
+  assert.deepEqual(views().slice(0, marks.length).reverse().map((v) => [v.what, v.undo]), marks.map((m) => [m, 'Not known. Check what the call changed.']));
+  // Only an api_write that starts so: anything else is a command.
+  const others: [ReportedKind, string][] = [['push', '… and more'], ['api_write', '…/gh api -X POST x'], ['api_write', '… andmore']];
+  reported.take(batch(...others.map(([kind, command]) => push({ kind, command }))));
+  assert.deepEqual(views().slice(0, others.length).reverse().map((v) => v.what), others.map(([, c]) => `Ran ${c}`));
+});
+
 test('a summary becomes one receipt with its minutes and tool calls as the cost, and nothing to undo', () => {
   const s = summary({ files: ['src/footer.ts', 'test/footer.test.ts'], moreFiles: 3, commits: ['3f9c2a1', 'b7e01d4'], moreCommits: 2 });
   assert.deepEqual(reported.take(batch(s)), ok(1));
