@@ -1,15 +1,14 @@
 // Path A's setup: the owner makes the agent's GitHub App from the site, with GitHub's manifest flow (docs/design.md, "Its identity on
 // GitHub"). form() gives the manifest to post to GitHub and a one-time state, kept as its hash with the organization asked for, for
 // GITHUB_APP_SETUP_MS; a newer form replaces it. GitHub makes the App and sends the owner back with a code and that state. finish()
-// spends the state, right or wrong, then trades the code for the App, with no credential. The App must be the one the form asked for:
-// the same permissions, no events, the organization chosen as its owner, and an RSA key. The key goes into a new file, mode 0600, as
-// config.ts and the GitHub client check it. It is never returned or logged, and the App's other secrets are dropped. Both files are written
+// spends the state, right or wrong, then trades the code for the App, with no credential. The App may do no more than the form asked:
+// no permission or level beyond the manifest's, no events, the organization chosen as its owner, and an RSA key. The key goes into a
+// new file, mode 0600, as config.ts and the GitHub client check it. It is never returned or logged, and the App's other secrets are dropped. Both files are written
 // under names of their own first and linked into place, the App's file last, with its owner entry in the ledger: a failure on the way
 // removes what this call made. Then the control plane restarts, as nothing switches to the App while it runs. Once the agent has a GitHub
 // identity, or the App's files are in the state folder, both are refused, so a stolen session cannot swap the identity.
 import { createPrivateKey, randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, linkSync, lstatSync, openSync, rmSync, writeSync } from 'node:fs';
-import { isDeepStrictEqual } from 'node:util';
 import { GITHUB_APP_SETUP_MS, paths, type AppMade, type AppManifestForm, type AppSetupRequest } from '@dulystaff/contract';
 import { sha256hex } from './canonical.ts';
 import { APP_SLUG, appFiles, hasIdentity, LOGIN, type Config } from './config.ts';
@@ -26,7 +25,13 @@ export interface AppSetup { form(org: string | null): AppManifestForm; finish(re
 const GITHUB = 'https://github.com'; // shortcut: github.com only; build these from the API's own URLs when GitHub Enterprise is supported
 const CODE = /^[A-Za-z0-9_-]{1,100}$/; // GitHub's code is hex: nothing that could change the path it goes into
 const CONVERSION = '/app-manifests/{code}/conversions'; // how errors, and so the log, name the call: never with the code
-const PERMISSIONS = { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }; // no administration, no workflows
+const PERMISSIONS: Record<string, string> = { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }; // no administration, no workflows
+const LEVEL: Record<string, number> = { read: 1, write: 2, admin: 3 };
+// Never more than the form asked: each permission GitHub gave is one the manifest names, at its level or lower. GitHub gives every App
+// metadata read. Fewer permissions, or a lower level, is less. No events at all: a missing list counts as none.
+const asked = (permissions: unknown, events: unknown) => (permissions === undefined || (typeof permissions === 'object' && permissions !== null
+  && Object.entries(permissions).every(([k, v]) => (k === 'metadata' && v === 'read') || (Object.hasOwn(PERMISSIONS, k) && (LEVEL[String(v)] ?? 9) <= LEVEL[PERMISSIONS[k]!]!))))
+  && (events === undefined || (Array.isArray(events) && events.length === 0));
 const there = (p: string) => { try { lstatSync(p); return true; } catch { return false; } }; // a link counts, even one to nowhere
 const rsa = (pem: string) => { try { return createPrivateKey(pem).asymmetricKeyType === 'rsa'; } catch { return false; } };
 // A new file only (never through a link or over another file), mode 0600, on the disk before it is linked into place.
@@ -82,7 +87,7 @@ export function createAppSetup(deps: { db: Db; config: Config; clock: Clock; log
       if (!Number.isSafeInteger(id) || (id as number) <= 0 || typeof slug !== 'string' || !APP_SLUG.test(slug) || typeof pem !== 'string' || !rsa(pem)
         || typeof owner !== 'string' || !LOGIN.test(owner))
         throw new GitHubError('POST', CONVERSION, res.status, null, `answered ${res.status} without the App's ID, slug, owner and RSA key`); // GitHub's words stay out of the log
-      if (!isDeepStrictEqual(app.permissions, PERMISSIONS) || !isDeepStrictEqual(app.events, []) || (kept.org !== null && owner.toLowerCase() !== kept.org.toLowerCase()))
+      if (!asked(app.permissions, app.events) || (kept.org !== null && owner.toLowerCase() !== kept.org.toLowerCase()))
         throw new GitHubError('POST', CONVERSION, res.status, null, 'answered with an App unlike the form: other permissions, events, or owner');
       notMade(); // again: another finish may have made the App while this one waited on GitHub
 

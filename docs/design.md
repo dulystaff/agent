@@ -338,7 +338,7 @@ JSON over HTTP, on the site's socket. Every request that changes something must 
 | `GET /api/passkeys` | Session | Lists your passkeys: names, when added, last use |
 | `POST /api/passkeys/options`, `POST /api/passkeys`, `DELETE /api/passkeys/{id}` | Face ID, or a one-time setup link to add one | Adds or removes a passkey |
 | `GET /api/setup/github-app` | Session | Path A: the App's manifest form for GitHub, for your account or an `org`, and a one-time state. Refused once Otto has a GitHub identity |
-| `POST /api/setup/github-app` | Session | Takes the `code` and `state` GitHub sends back, trades the code for the App's key on the machine, and answers with the App, its owner and the install link. The App must be the one the form asked for. An owner entry in the ledger records it. Then the control plane restarts with the App |
+| `POST /api/setup/github-app` | Session | Takes the `code` and `state` GitHub sends back, trades the code for the App's key on the machine, and answers with the App, its owner and the install link. The App may do no more than the form asked. An owner entry in the ledger records it. Then the control plane restarts with the App |
 | `POST /api/reported` | The service token from your Mac, for this path only | Adds a batch from your Mac: reported receipts and the state of your sessions ([how](#your-own-sessions-on-the-record)) |
 
 The session list on Today, the ledger's source filter, `POST /api/reported` and the two GitHub App setup routes are planned.

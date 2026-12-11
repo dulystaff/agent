@@ -191,9 +191,10 @@ test('a key with the right header and a broken body, or a key that is not RSA, w
   assert.deepEqual([stateFiles(), restarts], [[], 0]);
 });
 
-test('an App unlike the form is not saved: other permissions, any event, or an owner other than the organization chosen', async () => {
-  const unlike = [whole({ permissions: { ...PERMISSIONS, administration: 'write' } }), whole({ permissions: { ...PERMISSIONS, contents: 'read' } }),
-    whole({ permissions: undefined }), whole({ events: ['push'] }), whole({ events: undefined })];
+test('an App that may do more than the form asked is not saved: another permission, a higher level, any event, or another owner', async () => {
+  const unlike = [whole({ permissions: { ...PERMISSIONS, administration: 'write' } }), whole({ permissions: { ...PERMISSIONS, issues: 'admin' } }),
+    whole({ permissions: { ...PERMISSIONS, metadata: 'write' } }), whole({ permissions: { ...PERMISSIONS, contents: 'none' } }), whole({ permissions: 'all' }),
+    whole({ events: ['push'] }), whole({ events: 'push' })];
   for (const body of unlike) {
     fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body }));
     await assert.rejects(setup.finish({ code: 'c0de', state: setup.form(null).state }), GitHubError, JSON.stringify(body).slice(-120));
@@ -204,6 +205,19 @@ test('an App unlike the form is not saved: other permissions, any event, or an o
   // The organization's own login, in any case, is the owner asked for.
   fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body: whole({ owner: { login: 'Larch-Org' } }) }));
   assert.deepEqual(await setup.finish({ code: 'c0de', state: setup.form('larch-org').state }), { slug: 'otto', owner: 'Larch-Org', installUrl: 'https://github.com/apps/otto/installations/new' });
+});
+
+test('an App that may do the same or less than the form asked is saved: metadata read, which GitHub adds, a lower level, a missing permission, no events', async () => {
+  const { metadata: _, ...withoutMetadata } = PERMISSIONS;
+  const { issues: __, ...withoutIssues } = PERMISSIONS;
+  const like = [whole({ permissions: { contents: 'write', metadata: 'read' } }), whole({ permissions: { ...withoutMetadata, metadata: 'read' } }),
+    whole({ permissions: { ...PERMISSIONS, contents: 'read' } }), whole({ permissions: withoutIssues }), whole({ permissions: undefined }), whole({ events: undefined })];
+  for (const body of like) {
+    for (const f of Object.values(appFiles(config.stateDir))) fs.rmSync(f, { force: true }); // each one made in turn
+    fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body }));
+    assert.equal((await setup.finish({ code: 'c0de', state: setup.form(null).state })).slug, 'otto', JSON.stringify(body).slice(-120));
+  }
+  assert.equal(restarts, like.length);
 });
 
 test('a refusal from GitHub keeps its status, even when its body is not JSON', async () => {
