@@ -2,7 +2,7 @@ import type { Agent, AgentState, ProgressLine, RunningRow, Sha, StepName, StepSt
   TaskSummary, TaskType } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
-import { CAP_QUESTION_DEADLINE_MS, LOGIN_WARN_MS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX,
+import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, LOGIN_WARN_MS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX,
   TOOL_NAME_MAX, UI_CHECK_FILES_MAX } from './constants.ts';
 import type { Control } from './control.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
@@ -510,7 +510,7 @@ export function createQueue(deps: QueueDeps): Queue {
         '## Evidence', ...signals.map((s) => `- ${s.step}: pass`), '', '## Receipts',
         quote(receiptsOf.all(t.id).map((r) => `#${String(r['seq'])} ${(JSON.parse(String(r['body'])) as { what: string }).what}`).join('\n'))].join('\n');
       const ctx = { taskId: t.id, what: pr === null ? `Open the PR for: ${t.title}` : `Update PR #${pr} for ${head.slice(0, 7)}`, undo: 'Not undone by a revert', head };
-      const r = await post(t, pr === null ? { kind: 'open_pr', repo: t.repo, branch: t.branch!, base: 'main', title: t.title, body } // shortcut: the base branch is main; read the repo's default branch when a repo uses another
+      const r = await post(t, pr === null ? { kind: 'open_pr', repo: t.repo, branch: t.branch!, base: BASE_BRANCH, title: t.title, body }
         : { kind: 'update_pr', repo: t.repo, pr, body }, ctx, pr === null ? 'open the PR' : 'update the PR', 'working');
       if (!r) return;
       if (pr === null) {

@@ -106,3 +106,7 @@ import type { PlanStepName, TaskType } from '@dulystaff/contract'; // here, not 
 const FROM_CODER: PlanStepName[] = ['coder', 'code_checks', 'verifier_1', 'verifier_2', 'designer_review', 'pr', 'ci', 'merge', 'watch'];
 export const STEPS: Record<TaskType, PlanStepName[]> = { change: ['plan', ...FROM_CODER], new_design: ['plan', 'designer_directions', ...FROM_CODER], revert: ['ci', 'merge'] };
 export const BASE_BRANCH = 'main'; // shortcut: every PR goes into main; use the repo's default branch, from GitHub, when a repo has another
+
+// Task 16: effects
+// Settling reads back what GitHub lists since a receipt's time, less this, so a clock ahead of GitHub's hides no post (proposed).
+export const SETTLE_SINCE_SLACK_MS = 60 * 60_000;

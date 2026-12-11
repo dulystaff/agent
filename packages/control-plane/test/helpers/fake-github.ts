@@ -63,7 +63,7 @@ export interface FakePull {
 }
 export interface FakeComment { id: number; issue: number; body: string; userId: number; at: string }
 export interface FakeEvent { id: number; issue: number; event: 'labeled' | 'unlabeled'; actorId: number; label: string; at: string }
-export interface FakeCheckRun { id: number; head: string; name: string; conclusion: string | null; appId: number; at: string; output: unknown }
+export interface FakeCheckRun { id: number; head: string; name: string; conclusion: string | null; appId: number; at: string; output: unknown; externalId?: string | null }
 export interface FakeStatus { sha: string; context: string; state: 'success' | 'failure' | 'error' | 'pending' }
 // A changed file as GitHub's compare API lists it.
 export interface FakeFile { filename: string; status: string; previous_filename?: string; additions?: number; deletions?: number }
@@ -226,7 +226,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   const checkRunJson = (r: FakeRepo, c: FakeCheckRun) => ({
     id: c.id, name: c.name, head_sha: c.head, status: c.conclusion === null ? 'in_progress' : 'completed', conclusion: c.conclusion,
     app: { id: c.appId, slug: c.appId === appId ? 'dulystaff-checks' : `app-${c.appId}` }, started_at: c.at, completed_at: c.conclusion === null ? null : c.at,
-    output: c.output ?? { title: null, summary: null }, html_url: web(r, `runs/${c.id}`),
+    output: c.output ?? { title: null, summary: null }, html_url: web(r, `runs/${c.id}`), external_id: c.externalId ?? null,
   });
 
   // --- the public helpers ---
@@ -387,7 +387,8 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     if (!r || r.installation !== req.installation) fail(404, 'Not Found');
     const b = req.body;
     if (typeof b['name'] !== 'string' || typeof b['head_sha'] !== 'string') fail(422, 'Validation Failed');
-    const c: FakeCheckRun = { id: newId(), head: String(b['head_sha']), name: String(b['name']), conclusion: typeof b['conclusion'] === 'string' ? b['conclusion'] : null, appId, at: iso(now()), output: b['output'] };
+    const c: FakeCheckRun = { id: newId(), head: String(b['head_sha']), name: String(b['name']), conclusion: typeof b['conclusion'] === 'string' ? b['conclusion'] : null, appId, at: iso(now()), output: b['output'],
+      externalId: typeof b['external_id'] === 'string' ? b['external_id'] : null };
     r!.checkRuns.push(c);
     return { status: 201, body: checkRunJson(r!, c) };
   });
@@ -453,7 +454,8 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     if (fake.revertConflicts) return { status: 200, body: { data: { revertPullRequest: null }, errors: [{ type: 'UNPROCESSABLE', message: 'Could not revert: the changes conflict with later changes on the base branch' }] } };
     const { r } = hit; const number = r.next; claim(r, number); const branch = `revert-pull-request-${hit.p.number}`;
     r.branches[branch] = { sha: newSha() };
-    r.pulls[number] = { number, nodeId: `PR_${r.fullName}_${number}`, title: `Revert "${hit.p.title}"`, body: '', state: 'open', merged: false, mergeCommit: null, branch, head: r.branches[branch].sha, base: hit.p.base, approved: false };
+    const text = (k: string, or: string) => (typeof variables[k] === 'string' ? String(variables[k]) : or); // a title and body the caller sent, as GitHub takes them
+    r.pulls[number] = { number, nodeId: `PR_${r.fullName}_${number}`, title: text('title', `Revert "${hit.p.title}"`), body: text('body', ''), state: 'open', merged: false, mergeCommit: null, branch, head: r.branches[branch].sha, base: hit.p.base, approved: false };
     const made = { id: r.pulls[number].nodeId, number, url: web(r, `pull/${number}`) };
     return { status: 200, body: { data: { revertPullRequest: { pullRequest: { number: hit.p.number }, revertPullRequest: made } } } };
   });
