@@ -3,7 +3,7 @@ import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -258,6 +258,31 @@ test('a journal that cannot move to done/ is deleted, as its summary is already 
   clock = T0 + 2 * MINUTE;
   for (let k = 0; k < 6; k++) await sendOnce(o);
   assert.deepEqual([summaries().length, readdirSync(join(dir, 'journal'))], [1, []]);
+});
+
+test('a journal that can be neither moved nor deleted is noted as summed up: six looks give one summary, and it goes once it can', async () => {
+  log(0, START);
+  log(MINUTE, { ev: 'end' });
+  chmodSync(join(dir, 'journal'), 0o500);
+  clock = T0 + 2 * MINUTE;
+  try {
+    for (let k = 0; k < 6; k++) await sendOnce(o);
+  } finally {
+    chmodSync(join(dir, 'journal'), 0o700);
+  }
+  assert.equal(summaries().length, 1);
+  await drain();
+  assert.deepEqual([summaries().length, readdirSync(join(dir, 'journal')), readdirSync(join(dir, 'done'))], [1, [], [`${S}.jsonl`]]);
+});
+
+test('a session resumed after its end is not ended: start, end, start, a line, then 5 seconds still gives no summary', async () => {
+  log(0, START);
+  log(1_000, { ev: 'end' });
+  log(2_000, START);
+  log(3_000, { count: 'read' });
+  clock = T0 + 3_000 + END_SETTLE_MS + 1_000;
+  await drain();
+  assert.deepEqual([summaries().length, readdirSync(join(dir, 'journal')), states()], [0, [`${S}.jsonl`], ['working']]);
 });
 
 test('a session with no end for 12 hours gets a summary that says no end was seen', async () => {

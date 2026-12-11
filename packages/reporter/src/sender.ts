@@ -39,8 +39,9 @@ const SAID = {
 // backoff.json: when the next send may go, the last wait, and how many items a batch may hold now (fewer after a 413).
 interface Backoff { until: number; wait: number; max: number }
 const NONE: Backoff = { until: 0, wait: 0, max: REPORTED_BATCH_MAX };
-// A session's mark: the bytes of its journal the last snapshot sent covered, when it went, and whether it said ended.
-interface Mark { size: number; at: number; ended: boolean }
+// A session's mark: the bytes of its journal the last snapshot sent covered, when it went, whether it said ended, and whether the journal
+// was summed up but could not be moved.
+interface Mark { size: number; at: number; ended: boolean; summed?: boolean }
 interface Due { item: ReportedSession; session: string; size: number }
 interface Batch { body: string; count: number; files: string[]; due: Due[] }
 
@@ -166,8 +167,7 @@ function settle(o: SendOptions, batch: Batch, to: string | null): void {
     if (to === null) rmSync(join(o.dir, 'out', name), { force: true });
     else move(join(o.dir, 'out', name), join(to, name));
   }
-  if (batch.due.length > 0) mkdirSync(join(o.dir, 'marks'), { recursive: true, mode: 0o700 });
-  for (const d of batch.due) writeFileSync(markFile(o.dir, d.session), JSON.stringify({ size: d.size, at: o.now(), ended: d.item.state === 'ended' } satisfies Mark), { mode: 0o600 });
+  for (const d of batch.due) writeMark(o.dir, d.session, { size: d.size, at: o.now(), ended: d.item.state === 'ended' });
 }
 
 // Reads each journal that changed or went silent. One that ended, or had no line for OWN_SESSION_GONE_MS, is summed up; the others give
@@ -191,6 +191,10 @@ function sessions(dir: string, now: number): Due[] {
 
 function look(dir: string, session: string, file: string, now: number): Due | null {
   const mark = readMark(dir, session);
+  if (mark?.summed) { // summed up already, but journal/ could not be written: only try again to move it
+    if (retire(dir, file)) rmSync(markFile(dir, session), { force: true });
+    return null;
+  }
   const st = statSync(file);
   const gone = st.mtimeMs <= now - OWN_SESSION_GONE_MS;
   const settled = st.mtimeMs <= now - END_SETTLE_MS;
@@ -198,17 +202,22 @@ function look(dir: string, session: string, file: string, now: number): Due | nu
   const all = readFileSync(file);
   const buf = all.subarray(0, all.lastIndexOf(10) + 1); // whole lines only: a hook may be writing the last one
   const lines = parse(buf);
-  const ended = lines.some((l) => l.ev === 'end');
+  const ended = lines.findLastIndex((l) => l.ev === 'end') > lines.findLastIndex((l) => l.ev === 'start'); // a start after the end resumed it
   // An ended journal waits until it has been still for END_SETTLE_MS, so an async line that lands after the SessionEnd goes into it
   // rather than into a journal of its own. Meanwhile its snapshots, which say ended, go as for any other.
   if ((ended && settled) || gone) {
-    finish(dir, session, file, buf, lines, ended, buf.length !== mark?.size);
+    finish(dir, session, file, buf, lines, ended, buf.length !== mark?.size, now);
     return null;
   }
   if (lines.length === 0 || buf.length === mark?.size) return null;
   const fresh = mark === null || mark.size > buf.length ? lines : parse(buf.subarray(mark.size));
   if (mark !== null && now - mark.at < SNAPSHOT_MIN_MS && !fresh.some((l) => AT_ONCE.has(l.ev))) return null;
   return { item: snapshot(session, lines), session, size: buf.length };
+}
+
+function writeMark(dir: string, session: string, m: Mark): void {
+  mkdirSync(join(dir, 'marks'), { recursive: true, mode: 0o700 });
+  writeFileSync(markFile(dir, session), JSON.stringify(m), { mode: 0o600 });
 }
 
 function readMark(dir: string, session: string): Mark | null {
@@ -226,18 +235,31 @@ function parse(buf: Buffer): JournalLine[] {
 
 // The summary goes to out/, then, for a session that ended, its last snapshot when the ones sent did not cover every line; then the
 // journal moves to done/. The summary's ID comes from the journal, so one made twice, after a crash or by two senders, is written once.
-function finish(dir: string, session: string, file: string, buf: Buffer, lines: JournalLine[], ended: boolean, changed: boolean): void {
+function finish(dir: string, session: string, file: string, buf: Buffer, lines: JournalLine[], ended: boolean, changed: boolean, now: number): void {
   if (lines.length > 0) {
     writeItem(dir, summary(session, buf, lines, ended));
     if (ended && changed) writeItem(dir, snapshot(session, lines));
   }
-  mkdirSync(join(dir, 'done'), { recursive: true, mode: 0o700 });
+  // Its summary is out already, so a journal that stays must not be summed up again at the next look: one that cannot be moved or
+  // deleted is noted as summed up in its mark.
+  if (retire(dir, file)) rmSync(markFile(dir, session), { force: true });
+  else writeMark(dir, session, { size: buf.length, at: now, ended, summed: true });
+}
+
+// Moves a journal to done/, or deletes it. False when neither works: journal/ cannot be written.
+function retire(dir: string, file: string): boolean {
   try {
+    mkdirSync(join(dir, 'done'), { recursive: true, mode: 0o700 });
     renameSync(file, join(dir, 'done', basename(file)));
+    return true;
   } catch {
-    rmSync(file, { force: true }); // its summary is out already: a journal that stays would be summed up at every look
+    try {
+      rmSync(file, { force: true });
+      return true;
+    } catch {
+      return false;
+    }
   }
-  rmSync(markFile(dir, session), { force: true });
 }
 
 // What every item of a session says: the place from its start line, its first line's time, and its last line's time as `at`.
