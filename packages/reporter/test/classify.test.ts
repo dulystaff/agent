@@ -310,6 +310,15 @@ test('a relative path is read against the session folder, not the repo root', ()
   assert.equal(write('a.ts', { cwd: `${root}/src` }), null);
   assert.equal(write('x.ts', { cwd: `${home}/code/larch-shop` })?.target, '~/code/larch-shop/x.ts');
 });
+test("Claude Code's settings count even inside the repo, as when the config folder sits in a dotfiles repo; the rest of the folder still does not", () => {
+  const dotfiles = `${home}/code/dotfiles`;
+  const o = { root: dotfiles, cwd: dotfiles, configDir: `${dotfiles}/claude` };
+  assert.equal(write(`${dotfiles}/claude/settings.json`, o)?.command, 'Wrote ~/code/dotfiles/claude/settings.json');
+  assert.equal(write(`${dotfiles}/claude/CLAUDE.md`, o), null);
+  assert.equal(write(`${dotfiles}/README.md`, o), null);
+  assert.equal(write(`${home}/.claude/hooks/check.sh`, { root: home, cwd: home })?.command, 'Wrote ~/.claude/hooks/check.sh');
+});
+
 test("in Claude Code's config folder only settings and hooks count", () => {
   for (const p of ['settings.json', 'settings.local.json', 'hooks/check.sh']) assert.equal(write(`${home}/.claude/${p}`)?.target, `~/.claude/${p}`, p);
   for (const p of ['projects/p/memory/MEMORY.md', 'plans/a.md', 'settings-old/x', 'hooksx']) assert.equal(write(`${home}/.claude/${p}`), null, p);
