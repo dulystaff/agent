@@ -30,6 +30,7 @@ const there = (p: string) => { try { lstatSync(p); return true; } catch { return
 const stateFiles = () => readdirSync(config.stateDir).sort();
 const PERMISSIONS = { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' };
 const MADE = 'The App is made. Install it on the repos Otto may work on.';
+const SAVING = 'The App is being saved on the machine. Reload this page in a minute.';
 // The fake's App as GitHub's conversion answers it, with one field changed or taken out.
 const whole = (o: Record<string, unknown> = {}) => ({ id: 5, slug: 'otto', pem: readFileSync(fake.appKeyFile, 'utf8'), owner: { login: 'alex' }, permissions: PERMISSIONS, events: [], ...o });
 
@@ -227,16 +228,25 @@ test('a refusal from GitHub keeps its status, even when its body is not JSON', a
   await assert.rejects(s.finish({ code: 'c0de', state: s.form(null).state }), (e: unknown) => e instanceof GitHubError && e.status === 404);
 });
 
-test('two finishes at once: one writes the App, the other is refused and writes nothing', async () => {
-  const first = setup.form(null);
-  const a = setup.finish({ code: fake.manifestCode().code, state: first.state }); // spends its state before it waits on GitHub
-  const b = setup.finish({ code: fake.manifestCode().code, state: setup.form(null).state });
-  const [ra, rb] = await Promise.allSettled([a, b]);
-  assert.deepEqual([ra.status, rb.status].sort(), ['fulfilled', 'rejected']);
-  const refused = [ra, rb].find((r) => r.status === 'rejected') as PromiseRejectedResult;
-  assert.ok(refused.reason instanceof RefusedError && refused.reason.message === MADE);
-  assert.deepEqual([stateFiles(), restarts], [['github-app.json', 'github-app.pem'], 1]);
+test('while a finish waits on GitHub, a form and a second finish are refused: the App is being saved, and nothing else is spent', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  const s = make(config, { fetch: async (url, init) => { await gate; return fetch(url, init); } });
+  const first = s.finish({ code: fake.manifestCode().code, state: s.form(null).state }); // spends its state, then waits on GitHub
+  const saving = (e: unknown) => e instanceof RefusedError && e.status === 409 && e.message === SAVING;
+  assert.throws(() => s.form(null), saving, 'a reload of the return page asks for a form, which would bring the advice to delete');
+  await assert.rejects(s.finish({ code: fake.manifestCode().code, state: 'a-second-tab' }), saving);
+  release();
+  assert.equal((await first).slug, fake.appSlug);
+  assert.deepEqual([conversions().length, stateFiles(), restarts], [1, ['github-app.json', 'github-app.pem'], 1]);
   assert.equal(db.prepare('SELECT count(*) n FROM receipts').get()!['n'], 1);
+  assert.throws(() => s.form(null), (e: unknown) => e instanceof RefusedError && e.message === MADE);
+});
+
+test('a finish that fails lets the next form through: the App is no longer being saved', async () => {
+  fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 422, body: { message: 'Validation failed' } }));
+  await assert.rejects(setup.finish({ code: 'c0de', state: setup.form(null).state }), GitHubError);
+  assert.equal(setup.form(null).action, 'https://github.com/settings/apps/new');
 });
 
 test('a write that fails half way removes what it made, so no half App is left', async () => {
@@ -267,4 +277,12 @@ test('temp files left by a setup that stopped are removed when a form or a finis
   temps();
   await assert.rejects(setup.finish({ code: 'c0de', state: 'any' }), RefusedError); // refused, and still swept first
   assert.deepEqual(stateFiles(), kept.sort());
+  // A link under a temp name goes, and its target stays. A folder under one stays, and the routes still answer.
+  const outside = join(config.stateDir, '..', 'outside.txt');
+  writeFileSync(outside, 'keep');
+  symlinkSync(outside, join(config.stateDir, 'github-app.json.0123456789ab.new'));
+  mkdirSync(join(config.stateDir, 'github-app.pem.aaaaaaaaaaaa.new'));
+  assert.equal(setup.form(null).action, 'https://github.com/settings/apps/new');
+  assert.deepEqual(stateFiles(), [...kept, 'github-app.pem.aaaaaaaaaaaa.new'].sort());
+  assert.equal(readFileSync(outside, 'utf8'), 'keep');
 });

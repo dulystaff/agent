@@ -95,8 +95,8 @@ function Make() {
 // asks for a form: refused, it shows the control plane's words; a form means nothing was saved. The code and state leave the address
 // once the control plane has answered, but not when the sign-in or Access ended (the shell takes over) or nothing answered: a reload
 // then sends them again.
-type Failure = 'no_state' | 'expired' | 'bad' | 'server' | 'down'; // down: the machine did not answer, so the App may be saved
-const CAUSE: Record<Exclude<Failure, 'down'>, string> = {
+type Failure = 'no_state' | 'expired' | 'bad' | 'server' | 'down' | 'sign_in'; // down: the machine did not answer, so the App may be saved
+const CAUSE: Record<Exclude<Failure, 'down' | 'sign_in'>, string> = {
   no_state: 'The address GitHub sent you back to has no state, so it was not sent.',
   expired: `GitHub sent you back more than ${GITHUB_APP_SETUP_MS / 60_000} minutes after you started, or this page was opened twice.`,
   bad: 'The address GitHub sent you back to could not be used.',
@@ -115,16 +115,21 @@ function Back({ code, state, again }: { code: string; state?: string; again(): v
     if (sent.current) return;
     sent.current = true;
     const answered = () => navigate(paths.githubApp, { replace: true }); // the code and state leave the address and the history
+    const ended = (e: unknown) => e instanceof ApiError && (e.kind === 'signed-out' || e.kind === 'access');
+    // A sign-in or Access that ended: Today loaded again sets the store's error, which brings sign-in or a reload for Access. If Today
+    // loads after all, the page stays, and says what to do.
+    const signIn = async () => { if (!(await reloadToday())) setFailed('sign_in'); };
     const unless = async (failure: Failure) => {
       answered();
       try { await api.appForm(null); setFailed(failure); } catch (f) {
-        if (f instanceof ApiError && f.status === 409 && f.text) setSaved(f.text); else setFailed('down');
+        if (ended(f)) void signIn();
+        else if (f instanceof ApiError && f.status === 409 && f.text) setSaved(f.text); else setFailed('down');
       }
     };
     if (!state) return void unless('no_state');
     api.finishApp({ code, state }).then((m) => { answered(); setMade(m); }, (e: unknown) => {
       const error = e instanceof ApiError ? e : new ApiError('server', 0);
-      if (error.kind === 'signed-out' || error.kind === 'access') return void reloadToday(); // the store's error brings sign-in, or a reload for Access
+      if (ended(error)) return void signIn(); // the address keeps the code, so a reload sends it again
       if (error.kind === 'down') return setFailed('down');
       void unless(error.status === 409 ? 'expired' : error.status >= 400 && error.status < 500 ? 'bad' : 'server');
     });
@@ -145,7 +150,8 @@ function Back({ code, state, again }: { code: string; state?: string; again(): v
       )}
       {saved && <p className="note" role="status">{saved}</p>}
       {failed === 'down' && <p className="note" role="alert">The machine did not answer. Reload this page in a minute to see whether the App was saved.</p>}
-      {failed && failed !== 'down' && (
+      {failed === 'sign_in' && <p className="note" role="alert">Your sign-in was not accepted. Reload this page.</p>}
+      {failed && failed !== 'down' && failed !== 'sign_in' && (
         <section className="sec">
           <p className="note" role="alert">{`${CAUSE[failed]} GitHub made the App, but ${name} cannot use it. Delete it in your GitHub settings, then start again.`}</p>
           <div className="acts"><button type="button" className="btn" onClick={again}>Start again</button></div>

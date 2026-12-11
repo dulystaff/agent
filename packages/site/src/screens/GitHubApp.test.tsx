@@ -12,6 +12,8 @@ vi.mock('../events', () => ({ connectEvents: () => () => {} })); // the shell's 
 
 const CREATE = 'Create the App on GitHub';
 const MADE = 'The App is made. Install it on the repos Otto may work on.'; // the control plane's words, which the page shows as they are
+const SAVING = 'The App is being saved on the machine. Reload this page in a minute.';
+const SIGN_IN = 'Your sign-in was not accepted. Reload this page.';
 const formOf = async () => (await screen.findByRole('button', { name: CREATE })).closest('form')!;
 const hidden = (form: HTMLFormElement) => [...form.querySelectorAll('input')].map((i) => [i.type, i.name, i.value]);
 // GitHub's docs put the state in the query of the form's action, not in the body ("Registering a GitHub App from a manifest").
@@ -137,6 +139,24 @@ it('back from GitHub with no state, the page asks first, and a saved App gets no
   expect(api.calls.filter((c) => c.name === 'finishApp')).toEqual([]);
 });
 
+it('a reload while the first post still saves the App: the 409, then the refused form, show the saving words and never Delete', async () => {
+  const api = fakeApi({ finishApp: () => Promise.reject(new ApiError('refused', 409)), appForm: () => Promise.reject(new ApiError('refused', 409, SAVING)) });
+  renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s', api });
+  await waitFor(() => expect(screen.getByRole('status').textContent).toBe(SAVING));
+  expect(document.body.textContent).not.toMatch(/Delete/);
+});
+
+it('back from GitHub, a check that meets a sign-in or Access that ended hands over to sign-in, and never says the machine did not answer', async () => {
+  for (const error of [new ApiError('signed-out', 401), new ApiError('access', 403)]) {
+    const api = fakeApi({ finishApp: () => Promise.reject(new ApiError('refused', 409)), appForm: () => Promise.reject(error) });
+    const { unmount } = renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s', api });
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(SIGN_IN)); // Today loaded again here, so the shell kept the page
+    expect(api.calls.filter((c) => c.name === 'today').length, error.kind).toBe(2);
+    expect(document.body.textContent).not.toMatch(/did not answer|Delete/);
+    unmount();
+  }
+});
+
 it('back from GitHub, a 400 or a 500 asks first too: the advice to delete comes only when a form says nothing is saved', async () => {
   for (const error of [new ApiError('refused', 400), new ApiError('server', 500)]) {
     const api = fakeApi({ finishApp: () => Promise.reject(error), appForm: () => Promise.reject(new ApiError('refused', 409, MADE)) });
@@ -159,6 +179,9 @@ it('back from GitHub, the address keeps the code until the post has answered, an
     const { api, unmount } = renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s', api: fakeApi({ finishApp: () => Promise.reject(error) }) });
     await waitFor(() => expect(api.calls.filter((c) => c.name === 'today').length).toBe(2)); // the store loads Today again: the shell signs in, or reloads for Access
     expect(location.search, error.kind).toBe('?code=c0de&state=s');
+    // Today loaded here, so the shell kept the page: it says what to do, and a reload sends the code again.
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(SIGN_IN));
+    expect(screen.queryByText('Saving the App on the machine.')).toBeNull();
     expect(api.calls.filter((c) => c.name === 'appForm')).toEqual([]);
     expect(document.body.textContent).not.toMatch(/Delete/);
     unmount();
