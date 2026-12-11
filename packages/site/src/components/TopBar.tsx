@@ -9,7 +9,7 @@ import { Link } from './Link';
 import { LockSheet } from './LockSheet';
 import { failed } from './Sheet';
 
-const PLACES = [['today', href.today, 'Today'], ['new', href.new, 'New task'], ['ledger', href.ledger(), 'Ledger']] as const;
+const PLACES = [['today', href.today, 'Today'], ['ledger', href.ledger(), 'Ledger']] as const;
 
 // The time, kept fresh, so "2 min ago" does not stand still between events.
 function useNow(everyMs: number): Date {

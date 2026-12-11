@@ -1,7 +1,7 @@
 import { useMemo, useSyncExternalStore } from 'react';
 
 export type Route =
-  | { name: 'today' } | { name: 'new' } | { name: 'ledger'; seq?: number }
+  | { name: 'today' } | { name: 'ledger'; seq?: number }
   | { name: 'task'; id: number } | { name: 'decision'; id: number }
   | { name: 'passkeys' } | { name: 'setup'; token: string } | { name: 'missing' };
 
@@ -14,7 +14,7 @@ export function parseRoute(path: string, hash = ''): Route {
   const [a, b, ...rest] = path.split('/').filter(Boolean);
   if (rest.length) return MISSING;
   if (a === undefined) return { name: 'today' };
-  if (a === 'new' && b === undefined) return { name: 'new' };
+  if (a === 'new' && b === undefined) return { name: 'today' }; // New task folded into Today; old links and home-screen icons land there
   if (a === 'passkeys' && b === undefined) return { name: 'passkeys' };
   if (a === 'ledger') return b === undefined ? { name: 'ledger' } : num(b) === undefined ? MISSING : { name: 'ledger', seq: num(b) };
   if (a === 'tasks') return num(b) === undefined ? MISSING : { name: 'task', id: num(b)! };
@@ -27,7 +27,7 @@ export function parseRoute(path: string, hash = ''): Route {
 }
 
 export const href = {
-  today: '/', new: '/new', passkeys: '/passkeys',
+  today: '/', passkeys: '/passkeys',
   ledger: (seq?: number) => (seq === undefined ? '/ledger' : `/ledger/${seq}`),
   task: (id: number) => `/tasks/${id}`,
   decision: (id: number) => `/decisions/${id}`,

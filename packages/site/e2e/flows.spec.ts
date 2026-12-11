@@ -36,6 +36,16 @@ test('start a task from Today and land on its page', async ({ page, request }) =
   expect(started.body).toMatchObject({ repo: fixtures.repos[0]!.fullName, text: 'Fix the crash on empty config', mode: 'start', requestId: expect.any(String) });
 });
 
+test('/new, the old New task page, opens Today with its console, and the top bar has Today and Ledger', async ({ page }) => {
+  await ready(page);
+  await page.goto('/new');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText(fixtures.today.headline);
+  await expect(page.getByLabel('What should Otto do?')).toBeVisible();
+  const places = page.getByRole('navigation', { name: 'Main' }).filter({ visible: true }).getByRole('link');
+  await expect(places).toHaveText([/^Today/, 'Ledger']);
+  await expect(places.first()).toHaveAttribute('aria-current', 'page');
+});
+
 test('answer a question with one tap', async ({ page, request }) => {
   await ready(page);
   await page.getByRole('button', { name: 'Use A' }).click();

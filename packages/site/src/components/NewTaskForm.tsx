@@ -1,15 +1,17 @@
 import type { RepoView } from '@dulystaff/contract';
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { ApiError } from '../api';
+import { percent } from '../format';
 import { href, navigate } from '../routes';
 import { useApp } from '../store';
 import { failed } from './Sheet';
 
-// Where the owner starts work. `roomy` is the New task page: a text area, and the repo on its own line. On Today it is one line.
-export function NewTaskForm({ roomy }: { roomy?: boolean }) {
+// The console on Today, where the owner starts work: what to do, in which repo, and Start or Plan first. The task page takes over from there.
+export function NewTaskForm() {
   const { api, today, reloadToday } = useApp();
   const name = today?.state.agentName ?? 'Otto';
   const paused = today?.state.paused;
+  const week = today?.state.planWeek;
   const [repos, setRepos] = useState<RepoView[]>();
   const [reposFailed, setReposFailed] = useState(false);
   const [repo, setRepo] = useState('');
@@ -64,31 +66,24 @@ export function NewTaskForm({ roomy }: { roomy?: boolean }) {
     setBusy(false);
   }
 
-  const field = (
-    <label className={roomy ? 'c-wide' : undefined}>
-      <span className="vh">{ask}</span>
-      {roomy
-        ? <textarea name="text" rows={5} required placeholder={ask} value={text} onChange={(e) => setText(e.target.value)} />
-        : <input type="text" name="text" required autoComplete="off" placeholder={ask} value={text} onChange={(e) => setText(e.target.value)} />}
-    </label>
-  );
-  const check = (
-    <label className="check"><input type="checkbox" checked={planFirst} onChange={(e) => setPlanFirst(e.target.checked)} />Plan first, ask me before starting</label>
-  );
-  const button = <button type="submit" className="btn pri" disabled={busy}>{paused ? 'Add to queue' : 'Start'}</button>;
-
   return (
-    <form className={roomy ? 'composer roomy' : 'composer'} onSubmit={(e) => void submit(e)}>
+    <form className="console" onSubmit={(e) => void submit(e)}>
+      <label className="c-ask">
+        {ask}
+        <textarea name="text" rows={3} required value={text} onChange={(e) => setText(e.target.value)} />
+      </label>
       <label className="c-repo">
-        <span className="lbl">{roomy ? 'Repo' : 'New task in'}</span>
+        <span className="lbl">Repo</span>
         <select name="repo" value={chosen} onChange={(e) => setRepo(e.target.value)} aria-describedby={isPublic ? noteId : undefined}>
           {repos.map((r) => <option key={r.fullName} value={r.fullName}>{r.fullName}</option>)}
         </select>
       </label>
-      {roomy ? <>{field}{check}{button}</> : <>{field}{button}{check}</>}
+      <label className="check"><input type="checkbox" checked={planFirst} onChange={(e) => setPlanFirst(e.target.checked)} />Plan first, ask me before starting</label>
+      <button type="submit" className="btn pri" disabled={busy}>{paused ? 'Add to queue' : 'Start'}</button>
       {isPublic && <p className="fine" id={noteId}>{`${chosen} is public. What you write here becomes a public issue.`}</p>}
       {paused && <p className="fine">Paused. A new task waits in the queue and starts when you resume.</p>}
       {problem && <p className="note" role="alert">{problem}</p>}
+      {week && <p className="fine">{`Runs on your Claude plan. This week: ${percent(week.used)} used, pace ${percent(week.pace)}.`}</p>}
     </form>
   );
 }
