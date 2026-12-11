@@ -127,7 +127,7 @@ paths:
 | Stop a task, Undo, Pause, Resume after Pause, Lock down | Tap |
 | Approve a merge the gate asks about: the first merge in a repo, a repo set to ask, a PR that deletes or skips a test | Face ID |
 | Approve a PR that touches the irreversible set | Face ID |
-| Loosen: end a repo's return to asking after a revert; resume a repo's merges, stopped by a revert that could not run or land, before main passes again; allow, once, an action the policy does not know | Face ID |
+| Loosen: end a repo's return to asking after a revert; resume a repo's merges, stopped by a revert that could not run, land or help, before main passes again; allow, once, an action the policy does not know | Face ID |
 | Release Lock down | Face ID |
 | Add or remove a passkey; confirm a new trusted Charter commit; change the Charter signing key | Face ID. A key change also needs a commit signed by the old key ([how](security.md#approvals-in-v01)) |
 | Change the Charter | Not on the site. You edit it by hand, with commits you sign ([Knowledge](#knowledge)) |

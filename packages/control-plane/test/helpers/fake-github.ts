@@ -432,7 +432,8 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     const p = r.protection; const on = p.checks.length > 0 || p.reviewRequired;
     return { status: 200, body: {
       name, commit: { sha: b!.sha }, protected: on,
-      protection: { enabled: on, required_status_checks: { enforcement_level: on ? 'everyone' : 'off', contexts: p.checks.map((c) => c.context), checks: p.checks, strict: p.strict ?? false },
+      protection: { enabled: on, required_status_checks: { enforcement_level: on ? 'everyone' : 'off', contexts: p.checks.map((c) => c.context), checks: p.checks,
+        ...(p.strict === undefined ? {} : { strict: p.strict }) }, // GitHub's branch read may leave strict out: the fake sends it only when a test sets it
         ...(p.reviewRequired ? { required_pull_request_reviews: { required_approving_review_count: 1 } } : {}) },
     } };
   });

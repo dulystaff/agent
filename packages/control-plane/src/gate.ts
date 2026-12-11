@@ -65,6 +65,8 @@ const REVERT_WHY = {
   ci: { what: 'failed CI, so it was not merged', hint: `Look at the PR, and fix ${BASE_BRANCH} yourself if it still fails.` },
   moved: { what: 'has commits GitHub did not make for the revert. It is not a clean revert, and it was not merged', hint: 'Merge or close it yourself on GitHub.' },
   noHead: { what: 'has no head recorded from GitHub, so the gate cannot tell it is a clean revert. It was not merged', hint: 'Merge or close it yourself on GitHub.' },
+  // Also a repo that wants a PR up to date, where the branch read did not say so: the gate never updates a revert.
+  refused: { what: 'was not merged: GitHub refused it', hint: 'Merge or close it yourself on GitHub, or revert the merge by hand.' },
 } as const;
 const REVERT_FAILED = (r: string, pr: number | null, why: keyof typeof REVERT_WHY) => `The revert PR #${pr} in ${r} ${REVERT_WHY[why].what}. ${BASE_BRANCH} may still be broken: merges in ${r} stop until a run on ${BASE_BRANCH} passes again. ${REVERT_WHY[why].hint}`;
 const MERGE_UNKNOWN = (r: string, pr: number | null) => `PR #${pr} in ${r} was merged, but not at the head the merge gate asked for, or not by the agent's account. It is not counted as the agent's merge, and the watch does not cover it. Check ${BASE_BRANCH} of ${r}.`;
@@ -393,6 +395,7 @@ export function createGate(deps: GateDeps): Gate {
     if (r.status === 'done') { await recordDone(r.receipt, c, row); return true; }
     if (r.status === 'failed') { // settled failed: GitHub refused it; settled unknown: it may have merged, and a later tick reads it back
       if ((settledQ.get(r.receipt) as { status?: unknown } | undefined)?.status !== 'failed') return true;
+      if (t.type === 'revert') { await revertFailed(t, 'refused'); return false; } // tried again, it would only ask for Face ID
       refused.add(hash); return false;
     }
     if (r.status === 'refused') await stop(t, 'The policy refused the merge. Its receipt says why.');

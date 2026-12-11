@@ -120,6 +120,9 @@ async function revertMergesClean(): Promise<void> {
   await gate.tick(R);
 }
 const watchEnds = () => runActive(clock, control, WATCH_MS + 60_000);
+// A merge the gate writes down while merges are stopped (one that was in flight). Its receipt is borrowed: only its row matters here.
+const writtenWhileStopped = (pr: number) => db.prepare('INSERT INTO merges (repo, pr, merge_commit, receipt, watch_ends_active_ms, merged_at) VALUES (?, ?, ?, ?, ?, ?)')
+  .run(R, pr, sha(`merge of ${pr}`), Number(mergeOf(9)!['receipt']), control.activeNow() + WATCH_MS, new Date(clock.now()).toISOString());
 // GitHub makes the revert PR, with the body effects sent, and the answer is lost: effects finds it by reading GitHub back. `onRead`
 // replaces what a later read of that PR alone shows.
 function revertAnswerLost(onRead?: (pr: Record<string, unknown>) => void): void {
@@ -139,6 +142,7 @@ function revertAnswerLost(onRead?: (pr: Record<string, unknown>) => void): void 
 
 const revertCalls = () => fake.calls.filter((c) => c.method === 'POST' && c.path === '/graphql' && String((c.body as { query?: unknown }).query).includes('revertPullRequest'))
   .map((c) => Number(String((c.body as { variables: { id: string } }).variables.id).split('_').pop()));
+const mainReads = () => fake.calls.filter((c) => c.method === 'GET' && c.path.split('?')[0] === `/repos/${R}/branches/main`).length;
 const prReads = (pr: number) => fake.calls.filter((c) => c.method === 'GET' && c.path.split('?')[0] === `/repos/${R}/pulls/${pr}`).length;
 const mergeCards = () => decisions.openCards().filter((c) => c.kind === 'merge_approval');
 const cardsOf = (kind: string) => decisions.openCards().filter((c) => c.kind === kind);
@@ -163,8 +167,25 @@ test('a failing required check on main reverts the newest merge since the last g
   assert.deepEqual(revertCalls(), [10, 9]);
 });
 
+test('the newest merge is the one GitHub merged last, by its merge time', async () => {
+  await merged(9); await merged(10);
+  db.prepare("UPDATE merges SET merged_at = '2026-12-10T23:00:00.000Z' WHERE pr = 9").run(); // written down first, merged last
+  mainFails(); await watch.tick();
+  assert.deepEqual(revertCalls(), [9]);
+});
+
+test('a failure read again at the head that opened the last revert opens no new revert', async () => {
+  await merged(9); await merged(10); mainFails(); const red = mainSha(); await watch.tick();
+  await revertMergesClean(); const after = mainSha();
+  fake.state.repos[R]!.branches['main'] = { sha: red }; await watch.tick(); // GitHub still shows main at the head that failed
+  assert.deepEqual(revertCalls(), [10]);
+  fake.state.repos[R]!.branches['main'] = { sha: after }; mainFails(); await watch.tick();
+  assert.deepEqual(revertCalls(), [10, 9]);
+});
+
 test('the revert task is bound to the head GitHub made the revert with, and names the merge it reverts', async () => {
-  await merged(9); mainFails(); await watch.tick();
+  await merged(9); mainFails(); const reads = mainReads(); await watch.tick();
+  assert.equal(mainReads() - reads, 1, 'one read of main in the tick, the revert\'s included');
   const [t] = revertTasks(); const pr = fake.state.repos[R]!.pulls[Number(t!['pr'])]!;
   assert.deepEqual([t!['head'], t!['state'], t!['source'], t!['reverts_merge']], [pr.head, 'merging', 'watch', mergeOf(9)!['id']]);
   assert.equal(mergeOf(9)!['revert_task'], t!['id']);
@@ -224,6 +245,7 @@ test('after 5 clean merges one decision proposes ending it, and Face ID ends it'
     await merged(20 + i); mainGreen(); watchEnds(); await watch.tick();
     assert.equal(cardsOf('end_return_to_asking').length, i === 4 ? 1 : 0);
   }
+  await watch.tick(); // and again: still one card
   const cards = cardsOf('end_return_to_asking'); assert.equal(cards.length, 1); assert.equal(cards[0]!.proof, 'face_id');
   approveFaceId(decisions, cards[0]!.id);
   assert.deepEqual([repoRow()['asking_after_revert'], repoRow()['clean_merges_since']], [0, 0]);
@@ -260,6 +282,13 @@ test('the watch window stops while paused and goes on after resume', async () =>
   mainFails(); await watch.tick(); assert.deepEqual(revertCalls(), [9]);
 });
 
+test('the watch reads and writes nothing while locked down, and Undo is refused', async () => {
+  await merged(9); mainFails(); await control.lockDown();
+  const before = fake.calls.length; await watch.tick();
+  await assert.rejects(watch.undo(settledSeq(9)), /locked down/);
+  assert.deepEqual([fake.calls.length - before, revertTasks().length, repoRow()['merges_stopped']], [0, 0, null]);
+});
+
 test('Undo is refused while paused, and opens nothing', async () => {
   await merged(9); await control.pause('owner');
   await assert.rejects(watch.undo(settledSeq(9)), /paused/);
@@ -276,6 +305,21 @@ test('Undo opens a revert for a done merge, and refuses one that a revert cannot
   await merged(12, [file('migrations/0042_drop_legacy_token.sql', 'added')]);
   await assert.rejects(watch.undo(settledSeq(12)), /Not undone by a revert/);
   await assert.rejects(watch.undo(Number(mergeOf(12)!['receipt'])), /only for a merge/, 'the intended receipt is not the one Undo takes');
+  assert.deepEqual([revertCalls(), revertTasks().length], [[9], 1]);
+});
+
+test('Undo and a tick at the same time make one revert PR', async () => {
+  await merged(9); mainFails();
+  const [, s] = await Promise.all([watch.tick(), watch.undo(settledSeq(9))]); // the tick reads main first, then reaches effects first
+  assert.deepEqual([revertCalls(), revertTasks().length, s.id], [[9], 1, revertTasks()[0]!['id']]);
+});
+
+test('Undo of a revert\'s own merge is refused, and the site offers none: a new task brings the change back', async () => {
+  await merged(9); mainFails(); await watch.tick(); await revertMergesClean(); await watch.tick();
+  const rev = mergesRows().at(-1)!; assert.equal(rev['is_revert'], 1);
+  const seq = settledSeq(Number(rev['pr']));
+  assert.equal(ledger.toView(ledger.get(seq)!).undoable, false);
+  await assert.rejects(watch.undo(seq), /start a new task/);
   assert.deepEqual([revertCalls(), revertTasks().length], [[9], 1]);
 });
 
@@ -354,7 +398,67 @@ test('a revert the gate could not merge stops merges; Face ID resumes them, the 
   assert.equal(repoRow()['merges_stopped'], null);
   assert.ok(ledger.page({ limit: 1 })[0]!.body.includes(`Approved: Resume merges in ${R}`));
   await watch.tick(); // main still fails, at the same head: the merges it failed with are yours now
-  assert.deepEqual([repoRow()['merges_stopped'], revertCalls(), revertTasks().length], [null, [9], 1]);
+  assert.deepEqual([repoRow()['merges_stopped'], revertCalls(), revertTasks().length, noticeKinds()], [null, [9], 1, ['main_failing']]);
+});
+
+test('after Face ID resumes merges with main red, a failing main reverts nothing until it passes, even a later merge', async () => {
+  await merged(9); fake.revertConflicts = true; mainFails(); await watch.tick();
+  approveFaceId(decisions, cardsOf('resume_merges')[0]!.id);
+  assert.deepEqual(noticeKinds(), [], 'resuming clears the notices of the stop');
+  fake.revertConflicts = false;
+  await watch.tick(); assert.deepEqual(noticeKinds(), ['main_failing']);
+  await merged(12); mainFails(); await watch.tick();
+  assert.deepEqual([revertCalls(), noticeKinds(), repoRow()['merges_stopped']], [[9], ['main_failing'], null], 'not blamed for a failure that was there');
+  pushToMain('a fix by hand'); mainGreen(); await watch.tick();
+  assert.deepEqual([mergeOf(12)!['green'], noticeKinds()], [1, []]);
+  await merged(13); mainFails(); await watch.tick();
+  assert.deepEqual(revertCalls(), [9, 13], 'once main has passed, the usual rules apply again');
+});
+
+test('the resume card names the merges it exempts, and a merge written after it stays watched', async () => {
+  await merged(9); fake.revertConflicts = true; mainFails(); await watch.tick();
+  const [card] = cardsOf('resume_merges');
+  assert.deepEqual(card!.evidence.map((e) => [e.name, e.result]), [['PR #9', 'fail']]);
+  writtenWhileStopped(12);
+  approveFaceId(decisions, card!.id);
+  assert.deepEqual([mergeOf(9)!['green'], mergeOf(12)!['green'], mergeOf(12)!['watch_done']], [1, 0, 0]);
+});
+
+test('the resume card is opened once across ticks, and a merge written since replaces it', async () => {
+  await merged(9); fake.revertConflicts = true; mainFails(); await watch.tick(); await watch.tick();
+  const first = cardsOf('resume_merges'); assert.equal(first.length, 1);
+  writtenWhileStopped(12); await watch.tick();
+  const now = cardsOf('resume_merges');
+  assert.equal(now.length, 1); assert.notEqual(now[0]!.id, first[0]!.id); assert.deepEqual(now[0]!.evidence.map((e) => e.name), ['PR #9', 'PR #12']);
+});
+
+test('merges stopped while main is green get no resume card: the read clears the stop first', async () => {
+  await merged(9); mainGreen();
+  db.prepare('UPDATE repos SET merges_stopped = ? WHERE full_name = ?').run('2026-12-10T13:00:00.000Z', R);
+  await watch.tick();
+  assert.deepEqual([repoRow()['merges_stopped'], db.prepare("SELECT COUNT(*) AS n FROM decisions WHERE kind = 'resume_merges'").get()!['n']], [null, 0]);
+});
+
+test('a failure after a merge a revert cannot undo opens no revert: merges stop, and a notice says to look at main', async () => {
+  await merged(12, [file('migrations/0042_drop_legacy_token.sql', 'added')]);
+  mainFails(); await watch.tick();
+  assert.deepEqual([revertCalls(), revertTasks().length, noticeKinds()], [[], 0, ['revert_cannot_help']]);
+  assert.ok(repoRow()['merges_stopped']);
+  const text = notices.open()[0]!.text; assert.ok(oneSo(text), text); assert.match(text, /Look at main yourself\./);
+  pushToMain('a fix by hand'); mainGreen(); await watch.tick();
+  assert.deepEqual([repoRow()['merges_stopped'], noticeKinds()], [null, []], 'merges resume, and the notice goes');
+});
+
+test('a revert whose result is unknown is never sent again, from the watch or from Undo: merges stop, and a notice says to look for its PR', async () => {
+  await merged(9);
+  fake.route('POST', '/graphql', () => { fake.failNext('GET', '/repos/alex/site/pulls?', 404); return { status: 502, body: { message: 'Bad Gateway' } }; });
+  mainFails(); await watch.tick();
+  assert.deepEqual([revertCalls(), revertTasks().length, noticeKinds()], [[9], 0, ['revert_failed']]);
+  assert.match(notices.open()[0]!.text, /open revert PR/); assert.ok(repoRow()['merges_stopped']);
+  assert.equal(await watch.openRevert(Number(mergeOf(9)!['id']), 'again'), null);
+  approveFaceId(decisions, cardsOf('resume_merges')[0]!.id);
+  await assert.rejects(watch.undo(settledSeq(9)), /Could not open a revert/);
+  assert.deepEqual(revertCalls(), [9]);
 });
 
 test('Face ID cannot resume merges that are no longer stopped', async () => {

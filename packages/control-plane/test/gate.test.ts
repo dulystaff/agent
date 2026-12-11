@@ -371,6 +371,16 @@ test('a revert whose CI fails is not sent to a coder: it fails, merges stop, and
   assert.ok(oneSo(notices.open()[0]!.text), notices.open()[0]!.text);
 });
 
+test('a revert GitHub refuses to merge fails with a notice and asks no Face ID, as in a repo that wants PRs up to date though its branch read says nothing of it', async () => {
+  assert.equal((await gate.main(R)).strict, false, 'the branch read names no strict');
+  const t = revertTask(11, H2, H2);
+  fake.route('PUT', '/repos/:o/:r/pulls/:n/merge', () => ({ status: 405, body: { message: 'Head branch is not up to date with the base branch' } }));
+  await gate.tick(R); await gate.tick(R);
+  assert.deepEqual([mergeCalls(), taskRow(t)['state'], mergeCards().length, noticeKinds()], [1, 'failed', 0, ['revert_failed']]);
+  assert.ok(repoRow()['merges_stopped']);
+  const text = notices.open()[0]!.text; assert.match(text, /GitHub refused/); assert.ok(oneSo(text), text);
+});
+
 test('a PR whose base is no longer main is not merged', async () => {
   const t = readyToMerge(9); fake.state.repos[R]!.pulls[9]!.base = 'develop'; fake.state.repos[R]!.branches['develop'] = { sha: mainSha() };
   await gate.tick(R);
