@@ -14,3 +14,15 @@ export const READ_BUDGET = 8 * COMMAND_MAX;
 // not read again at every level. A token that starts in the first REPORTED_TEXT_MAX characters is hidden unless it runs on longer.
 export const SHORT_FORM_SCAN_MAX = 4_096;
 export const MCP_NAME_MAX = 256; // characters of an MCP tool name that are read
+
+// Task 8: the hook and the sender.
+export const KEYCHAIN_SERVICE = 'dulystaff-reported'; // the Keychain item that holds the service token's Client Secret
+export const KEYCHAIN_TIMEOUT_MS = 10_000; // a `security` call that takes longer (a locked Keychain waiting on its prompt) fails
+export const GIT_TIMEOUT_MS = 2_000; // a git call from the hook that takes longer gives no answer
+export const SNAPSHOT_MIN_MS = 15_000; // one session snapshot per this long, unless a start, stop, end or subagent changed it
+export const SENDER_LINGER_MS = 30_000; // the sender waits this long for new work, then exits
+export const SENDER_POLL_MS = 1_000; // how often a waiting sender looks for new work
+export const SEND_TIMEOUT_MS = 15_000; // one POST, its answer included
+export const BACKOFF_FIRST_MS = 5_000; // the wait after a failed send, doubled after each one that follows
+export const BACKOFF_MAX_MS = 30 * 60_000;
+export const START_LINE_MAX = 16 * 1024; // bytes of a journal's head read for its start line: a root path, a folder and a repo fit many times

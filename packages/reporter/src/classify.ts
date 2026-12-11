@@ -387,7 +387,7 @@ function quoted(w: string): string {
   return `${name}${q}${escaped}${q}`;
 }
 
-const cut = (s: string, n: number) => { const r = s.slice(0, n); return /[\uD800-\uDBFF]$/.test(r) ? r.slice(0, -1) : r; }; // never half a character
+export const cut = (s: string, n: number) => { const r = s.slice(0, n); return /[\uD800-\uDBFF]$/.test(r) ? r.slice(0, -1) : r; }; // never half a character
 // New lines become spaces, as redact's quoted patterns stop at one; then redact, then the cut to n.
 const short = (text: string, n: number) => cut(redact(text.replace(/[\r\n]+/g, ' ')), n);
 
