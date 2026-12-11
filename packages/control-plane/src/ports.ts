@@ -17,7 +17,7 @@ export type Effect =
   | { kind: 'revert'; repo: string; pr: number }
   | { kind: 'push_branch'; repo: string; ref: string; force: boolean }; // judged by policy here; pushed by the runner-link plan
 export interface MergeFacts { evidencePass: boolean; failing: string[]; irreversible: string[]; testsWeakened: boolean;
-  firstMerge: boolean; askingAfterRevert: boolean; mergeMode: 'do' | 'ask'; cleanRevert: boolean }
+  firstMerge: boolean; askingAfterRevert: boolean; mergeMode: 'do' | 'ask'; cleanRevert: boolean; head: Sha } // head: the commit the evidence is for
 export interface EffectContext { taskId: number | null; what: string; undo: string; evidence?: string[]; approvalId?: number;
   merge?: MergeFacts; model?: string | null; base?: Sha | null; head?: Sha | null }
 export type EffectResult =

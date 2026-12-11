@@ -100,6 +100,13 @@ export const ISSUE_READ_LIST_MAX = 100; // the body edits or title renames one r
 // 300 files against 57 long negated classes in the ui paths took about 0.3 s (5.3 s before classes were built once).
 export const UI_CHECK_FILES_MAX = 300;
 
+// Task 15: the policy core
+// Code fixes the steps of each task type; a plan's text cannot add or skip one. pr, ci, merge and watch are the merge gate's.
+import type { PlanStepName, TaskType } from '@dulystaff/contract'; // here, not at the top, so parallel tasks still merge cleanly
+const FROM_CODER: PlanStepName[] = ['coder', 'code_checks', 'verifier_1', 'verifier_2', 'designer_review', 'pr', 'ci', 'merge', 'watch'];
+export const STEPS: Record<TaskType, PlanStepName[]> = { change: ['plan', ...FROM_CODER], new_design: ['plan', 'designer_directions', ...FROM_CODER], revert: ['ci', 'merge'] };
+export const BASE_BRANCH = 'main'; // shortcut: every PR goes into main; use the repo's default branch, from GitHub, when a repo has another
+
 // Task 13: the heartbeat (ledger-repo/heartbeat-check.mjs keeps its own copies of HEARTBEAT_STALE_MS and TUNNEL_DOWN_ALERT_MS; a test holds them equal)
 export const METRICS_FETCH_TIMEOUT_MS = 5_000; // one read of cloudflared's metrics gives up after this, and the tunnel is unknown
 export const METRICS_MAX_BYTES = 1024 * 1024; // the most bytes of cloudflared's metrics page read; a longer page gives unknown
