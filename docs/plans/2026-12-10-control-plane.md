@@ -1477,7 +1477,8 @@ git commit -m "The ledger copy in the private ledger repo, and the chain check a
 - Consumes: `LedgerRepo` (Task 12), `Control` (Task 6), `Config`, `Clock` (Task 3).
 - Produces:
   - `createHeartbeat(deps: { db; config; repo: LedgerRepo; control; clock }): { beat(): Promise<void> }`. It writes `heartbeat.json` = `{ at, tunnel: 'connected' | 'down' | 'unknown', tunnelDownSince: Iso | null, paused, lockedDown, claudeSignedIn: boolean | null }`, sets the `tunnel_connected`, `tunnel_down_since` and `heartbeat_at` state keys after a push that worked, and publishes `state`. It runs every `HEARTBEAT_MS`, paused or locked down. It writes no receipt: the heartbeat is housekeeping, not an action.
-  - `heartbeat-check.mjs` (plain JavaScript, no dependencies, runs in GitHub Actions): `export function verdict(hb, nowMs): { title: string; body: string } | null`. Run as a script, it reads `heartbeat.json`, lists open issues labelled `heartbeat`, and opens one only if `verdict` says so and none is open.
+  - `heartbeat-check.mjs` (plain JavaScript, no dependencies, runs in GitHub Actions): `export function verdict(hb, nowMs): { title: string; body: string } | null`. Run as a script, it reads `heartbeat.json` from the `heartbeat` branch through the contents API, and opens an issue only if `verdict` says so and no open issue it opened has the same title.
+  - Review rulings: `heartbeat.json` lives on its own `heartbeat` branch, so main keeps a short history; it also carries `agent` and `tunnelUnknownSince`, and unknown or down for `TUNNEL_DOWN_ALERT_MS` opens the tunnel issue. The check runs hourly at a fixed minute, so it stays well inside GitHub Free's Actions minutes.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1516,7 +1517,7 @@ Expected: FAIL, modules not found.
 name: Heartbeat check
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "23 * * * *"
   workflow_dispatch:
 permissions:
   contents: read
@@ -1524,6 +1525,10 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 2
+    concurrency:
+      group: heartbeat
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -2394,7 +2399,7 @@ git commit -m "Site API on the unix socket: Access on every request, sessions, o
 
 **Interfaces:**
 - Consumes: every module above.
-- Produces: `start(configFile: string, o?: { runner?: RunnerPort; publisher?: BranchPublisher; clock?: Clock }): Promise<{ server: http.Server; stop(): Promise<void> }>`. Without a runner it uses a null runner that starts nothing and raises the notice "The runner is not connected." The launchd job runs `node packages/control-plane/src/main.ts <stateDir>/config.json`.
+- Produces: `start(configFile: string, o?: { runner?: RunnerPort & { attach(e: RunnerEvents): void; close?(): Promise<void> }; publisher?: BranchPublisher; clock?: Clock; fetch?: typeof fetch; every?: (ms: number, fn: () => Promise<void>) => () => void; exit?: (code: number) => void; signal?: AbortSignal }): Promise<{ server: http.Server; stop(): Promise<void> }>`. `fetch`, `every` and `exit` are for tests: no network, timers fired by hand, and the exit a closed database makes. `signal` is the process's SIGTERM and SIGINT, set before the start's first await: aborted, it stops and exits with code 0. Without a runner it uses a null runner that starts nothing and raises the notice "The runner is not connected." The launchd job runs `node packages/control-plane/src/main.ts <stateDir>/config.json`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -2440,11 +2445,11 @@ Start order:
 3. Create every module; register the decision handlers; wire `onRevoked` to `control.pause('token_revoked')` (it also raises the notice `token_revoked`, which a new token does not clear until you resume), `onAppSuspended` to the notice `check_runs_stopped` (it pauses nothing), `decisions`' active clock to `() => control.activeNow()`, and `StepUp.liveHead` to `gate.liveHead`; create the server and listen on `siteSocket`.
 4. Heartbeat and ledger copy start at once, whatever the state; then `ledgerCopy.check()`.
 5. Locked down: wait for release before step 6.
-6. `gh.repos()` into `repos`; `effects.settleUnfinished()` until `pending` is 0, retried every `POLL_MS`; no step starts before this finishes.
+6. `poller.refreshRepos()` (main never writes `repos` itself); then `effects.settleUnfinished()`, retried every `POLL_MS`, until it reports `pending === waiting`: only receipts GitHub may still show are left, and each holds only its own action. No step starts before this. `settleUnfinished` then runs every `POLL_MS` for as long as the process runs, so a write in doubt never blocks the queue until a restart.
 7. `charter.refresh()`; `queue.recover()`.
-8. Loops: `control.tick` every `ACTIVE_TICK_MS`; `poller.pollOnce` and `alerts.reconcile` every `POLL_MS`; `queue.tick` after every runner event and every `ACTIVE_TICK_MS`; `watch.tick` every `WATCH_POLL_MS`; `heartbeat.beat` every `HEARTBEAT_MS`; `charter.refresh` every `CHARTER_REFRESH_MS`; `poller.refreshRepos` every `REPOS_REFRESH_MS`; `terms.run` and `ledgerCopy.check` once per `DAY_MS` of active time.
+8. Loops: `control.tick` every `ACTIVE_TICK_MS`; `poller.pollOnce` and `alerts.reconcile` every `POLL_MS`; `queue.tick` after every runner event and every `ACTIVE_TICK_MS`; `watch.tick` every `WATCH_POLL_MS`; `heartbeat.beat` every `HEARTBEAT_MS`; `charter.refresh` every `CHARTER_REFRESH_MS`; `poller.refreshRepos` every `REPOS_REFRESH_MS`; `terms.run` and `ledgerCopy.check` every `DAY_MS` on the wall clock, not the active clock (daily jobs use the wall clock).
 
-`stop()` clears every timer, closes the event streams, the server and the database.
+`stop()` clears every timer, calls `close(server)` (the event streams and the connections), then `server.close()`, stops the runner link, and closes the database last.
 
 - [ ] **Step 4: Run the tests and see them pass**
 
