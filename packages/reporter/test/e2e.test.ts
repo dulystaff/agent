@@ -6,11 +6,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { admin } from '@dulystaff/control-plane/src/admin.ts';
 import { LEDGER_PUSH_DEBOUNCE_MS } from '@dulystaff/control-plane/src/constants.ts';
@@ -18,7 +18,6 @@ import { git } from '@dulystaff/control-plane/src/git.ts';
 import { start } from '@dulystaff/control-plane/src/main.ts';
 import { accessSigner } from '@dulystaff/control-plane/test/helpers/access.ts';
 import { ORIGIN, RP_ID, softAuthenticator, tokenOf } from '@dulystaff/control-plane/test/helpers/authenticator.ts';
-import { fakeClock } from '@dulystaff/control-plane/test/helpers/clock.ts';
 import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD } from '@dulystaff/control-plane/test/helpers/config.ts';
 import { bareRemote, charterRemote, sshKeyPair } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
 import { tempDir } from '@dulystaff/control-plane/test/helpers/tmp.ts';
@@ -26,8 +25,8 @@ import { END_SETTLE_MS } from '../src/constants.ts';
 import { install } from '../src/install.ts';
 import { readSecret } from '../src/keychain.ts';
 import { runSender } from '../src/sender.ts';
-import { releaseLock, takeLock } from '../src/spool.ts';
-import { fakeSecurity, LOOPBACK, tempHome } from './helpers.ts';
+import { lockHolder, releaseLock, takeLock } from '../src/spool.ts';
+import { fakeSecurity, LOOPBACK, readAllFiles, tempHome } from './helpers.ts';
 
 const SECRET = ['e2', 'e-', 'se', 'cr', 'et', 'Zq9'.repeat(4)].join(''); // built from parts at run time
 const S = randomUUID(); // the session's ID, as Claude Code names one
@@ -72,7 +71,10 @@ test('a session on the Mac shows on Today while it runs, and leaves a push recei
   writeFileSync(cfgFile, JSON.stringify(cfg));
   await admin(['init', '--config', cfgFile, '--owner-github-id', '1001', '--owner-access-email', ALEX_EMAIL, '--owner-name', 'Alex',
     '--signing-key', `${alexKey.file}.pub`, '--trusted-charter', charter.head]);
-  const clock = fakeClock(Date.now());
+  // The machines' clocks read the real time, so the control plane's moves on between batches as in production. `ahead` is time that has
+  // passed for both, beyond the test's own.
+  let ahead = 0;
+  const clock = { now: () => Date.now() + ahead };
   const timers: { ms: number; fn: () => Promise<void> }[] = []; // fired by hand
   const exits: number[] = [];
   const cp = await start(cfgFile, { clock, fetch: signer.fetch, exit: (code) => { exits.push(code); },
@@ -99,9 +101,12 @@ test('a session on the Mac shows on Today while it runs, and leaves a push recei
   // Alex's Mac: a repo, the service token's secret in the Keychain, and the reporter's installer, which checks the path both ways.
   const mac = tempHome();
   const repo = join(realpathSync(mkdtempSync(join(tmpdir(), 'repo-'))), 'larch-site');
-  execFileSync('git', ['init', '-q', repo]);
-  execFileSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://github.com/alex/larch-site.git']);
   const security = fakeSecurity(SECRET);
+  for (const d of [mac.home, dirname(repo), dirname(security.path)]) t.after(() => rmSync(d, { recursive: true, force: true }));
+  // No GIT_ variable, as a git hook running the tests would set, may point these at another repo.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+  execFileSync('git', ['init', '-q', repo], { env });
+  execFileSync('git', ['-C', repo, 'remote', 'add', 'origin', 'https://github.com/alex/larch-site.git'], { env });
   const access = await accessStandIn({ clientId: CLIENT_ID, secret: SECRET, socket: cfg.siteSocket, teamDomain: signer.teamDomain,
     jwt: () => signer.sign({ type: 'app', iss: `https://${signer.teamDomain}`, aud: [REPORTED_AUD], iat: Math.floor(clock.now() / 1000),
       exp: Math.floor(clock.now() / 1000) + 3600, common_name: CLIENT_ID, sub: '' }) });
@@ -118,16 +123,13 @@ test('a session on the Mac shows on Today while it runs, and leaves a push recei
   // starts none, so no sender reads the real Keychain.
   const hooks = JSON.parse(readFileSync(settingsFile, 'utf8')).hooks;
   const hook = (input: Record<string, unknown>) => {
+    assert.equal(lockHolder(mac.dir), process.pid, 'the test is still the only sender');
     const r = spawnSync('/bin/sh', ['-c', hooks[input['hook_event_name'] as string][0].hooks[0].command], { input: JSON.stringify(input), encoding: 'utf8',
-      env: { HOME: mac.home, PATH: process.env['PATH'] } });
+      env: { HOME: mac.home, PATH: process.env['PATH'] }, timeout: 10_000 });
     assert.deepEqual([r.status, r.stdout, r.stderr], [0, '', ''], 'the hook neither slows nor steers the session');
   };
   assert.ok(takeLock(mac.dir));
-  let ahead = 0; // time that has passed for both machines, beyond the test's own
   const sendAll = async () => {
-    // The agent's machine's clock moves on as the Mac's does. Left at its start, it would take every snapshot as dated ahead, count each
-    // as that same moment, and so never take the one that says ended.
-    clock.set(new Date(Date.now() + ahead).toISOString());
     releaseLock(mac.dir);
     await runSender({ dir: mac.dir, security: security.path, now: () => Date.now() + ahead, linger: 0 });
     assert.ok(takeLock(mac.dir));
@@ -140,10 +142,11 @@ test('a session on the Mac shows on Today while it runs, and leaves a push recei
   hook({ hook_event_name: 'PostToolUse', session_id: S, cwd: repo, tool_name: 'Bash', tool_input: { command: 'git push origin fix-footer' }, tool_use_id: 't1' });
   await sendAll();
   const running = (await api('GET', '/api/today')).json.ownSessions;
-  assert.deepEqual([running.length, running[0].folder, running[0].repo, running[0].subagents[0].type], [1, 'larch-site', 'alex/larch-site', 'Explore']);
+  assert.deepEqual([running.length, running[0].folder, running[0].repo, running[0].state, running[0].subagents[0].type],
+    [1, 'larch-site', 'alex/larch-site', 'working', 'Explore']);
 
   hook({ hook_event_name: 'SessionEnd', session_id: S, cwd: repo, reason: 'other' });
-  ahead = END_SETTLE_MS; // the sender, lingering, sees the ended journal still for this long, then sums it up and sends the summary
+  ahead = END_SETTLE_MS + 1_000; // the sender, lingering, sees the ended journal still for longer than this, then sums it up and sends the summary
   await sendAll();
   assert.deepEqual((await api('GET', '/api/today')).json.ownSessions, []);
   const mine = (await api('GET', '/api/ledger?source=reported')).json.receipts;
@@ -151,7 +154,13 @@ test('a session on the Mac shows on Today while it runs, and leaves a push recei
 
   // The record's copy off the machine, in the ledger repo, holds both.
   for (const timer of timers.filter((x) => x.ms === LEDGER_PUSH_DEBOUNCE_MS)) await timer.fn();
-  const copied = (await git(['show', 'main:ledger.jsonl'], { cwd: ledgerRemote.dir })).split('\n').filter(Boolean).map((l) => JSON.parse(l) as { seq: number; kind: string });
+  const copy = await git(['show', 'main:ledger.jsonl'], { cwd: ledgerRemote.dir });
+  const copied = copy.split('\n').filter(Boolean).map((l) => JSON.parse(l) as { seq: number; kind: string });
   assert.deepEqual(copied.filter((l) => l.kind === 'reported').map((l) => l.seq), mine.map((r: { seq: number }) => r.seq).reverse());
   assert.deepEqual(exits, []);
+
+  // The service token's secret is on no disk: not on the Mac, not on the agent's machine, not in the copy.
+  for (const [where, text] of [['the Mac', readAllFiles(mac.home)], ["the control plane's state folder", readAllFiles(stateDir)], ['the copy', copy]]) {
+    assert.ok(!text!.includes(SECRET), `the secret is in ${where}`);
+  }
 });
