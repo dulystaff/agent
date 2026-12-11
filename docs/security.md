@@ -1,6 +1,6 @@
 # Security
 
-**Dulystaff makes no security promise.** Only the control plane and its site are built; the runner and the installer are not, so most of this page describes planned mechanisms and their limits. It is an agent with credentials on a machine, and prompt injection is not solved. The design aims to make the damage smaller and the record clearer. Give it nothing you cannot afford to lose. To report a problem, see [CONTRIBUTING.md](../CONTRIBUTING.md#security-issues).
+**Dulystaff makes no security promise.** Only the control plane and its site are built; the runner and the full installer are not, so most of this page describes planned mechanisms and their limits. It is an agent with credentials on a machine, and prompt injection is not solved. The design aims to make the damage smaller and the record clearer. Give it nothing you cannot afford to lose. To report a problem, see [CONTRIBUTING.md](../CONTRIBUTING.md#security-issues).
 
 ## Boundaries
 

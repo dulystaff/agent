@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The control plane's process. launchd runs it: `node packages/control-plane/src/main.ts <stateDir>/config.json`. It wires every module to
+// The control plane's process. launchd runs it: `node packages/control-plane/src/main.ts <stateDir>/config.yaml`. It wires every module to
 // one database, one bus and one clock, and runs them in this order (docs/design.md, "Operations"):
 //   1. the config, the database and the log, which redacts every secret the GitHub client holds;
 //   2. the local hash chain, checked whole (control.checkRecord): a broken one pauses with the reason ledger_broken, raises its notice, and
@@ -89,10 +89,9 @@ const nullRunner: NonNullable<StartOptions['runner']> = {
 const nullPublisher: BranchPublisher = { publish: () => Promise.reject(new Error(RUNNER_MISSING)) };
 const interval = (ms: number, fn: () => Promise<void>) => { const t = setInterval(() => { void fn(); }, ms); return () => clearInterval(t); };
 
-// Static reads follow symlinks, so the built site must belong to this user and be writable by it alone: a link or a file another user
-// put there would be served. Returns its real path, which the site is served from.
-function checkSiteDist(written: string): string {
-  const uid = process.getuid?.();
+// Static reads follow symlinks, so the built site must belong to this user or to root (the installer's copy is root's, read-only) and be
+// writable by no one else: a link or a file another user put there would be served. Returns its real path, which the site is served from.
+export function checkSiteDist(written: string, uid = process.getuid?.()): string {
   const given = written.replace(/(?<=.)\/+$/, ''); // lstat of "link/" follows the link: without the slash it sees the link itself
   if (!lstatSync(given).isDirectory()) throw new Error(`siteDist: ${given} must be a folder, not a link to one`);
   const dir = realpathSync(given);
@@ -107,7 +106,8 @@ function checkSiteDist(written: string): string {
   }
   for (const p of [dir, ...readdirSync(dir, { recursive: true, encoding: 'utf8' }).map((f) => join(dir, f))]) {
     const st = lstatSync(p);
-    if ((uid !== undefined && st.uid !== uid) || (!st.isSymbolicLink() && (st.mode & 0o022) !== 0)) throw new Error(`siteDist: ${p} must belong to the control plane's user and be writable by it alone`);
+    // Root's too: the installer leaves the app folder to root, read-only, so the control plane's user cannot change what it serves.
+    if ((uid !== undefined && st.uid !== uid && st.uid !== 0) || (!st.isSymbolicLink() && (st.mode & 0o022) !== 0)) throw new Error(`siteDist: ${p} must belong to the control plane's user or to root, and be writable by no one else`);
   }
   return dir;
 }

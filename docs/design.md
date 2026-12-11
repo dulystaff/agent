@@ -1,6 +1,6 @@
 # Design
 
-How v0.1 is designed to work. The control plane and the site it serves are built, on `main`. The runner and the installer are not built yet, so what this page says about them, and about the agents at work, is the plan. What ships when is in [ROADMAP.md](../ROADMAP.md). Example names: the owner is **Alex** (they/them), the agent is **Otto**.
+How v0.1 is designed to work. The control plane and the site it serves are built, on `main`. The runner and the full installer are not built yet (a first installer, for the control plane alone, is), so what this page says about them, and about the agents at work, is the plan. What ships when is in [ROADMAP.md](../ROADMAP.md). Example names: the owner is **Alex** (they/them), the agent is **Otto**.
 
 ## The idea
 
