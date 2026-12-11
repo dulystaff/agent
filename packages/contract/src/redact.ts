@@ -14,7 +14,11 @@ const SETTING = String.raw`(?:${WORD}[\w-]{0,64}|${ENDING})["']?[ \t]{0,8}[=:][ 
 const SPACED = String.raw`(?:(?:(?:^|\s)--?|\bset[ \t]{1,8}|\blogin[ \t]{1,8}\S{1,100}[ \t]{1,8})[\w.-]{0,32}(?:${WORD}[\w.-]{0,32}|${ENDING})[ \t]{1,8}`
   + String.raw`|(?:^|\s)--?auth(?:[ \t]{1,8}|=))`;
 const COOKIE_FLAG = String.raw`(?:^|\s)(?:-b|--cookie)(?:[ \t]{1,8}|=)`; // curl's cookie flags
-const NAMED = `(?:${SETTING}|${SPACED}|${COOKIE_FLAG})`;
+const PAIR = String.raw`(?=[\w.-]{1,64}=)`; // a cookie flag's value starts with name=; without it, it is a cookie file or git checkout -b's branch
+const NAMED = `(?:${SETTING}|${SPACED})`;
+// A quoted value after a name, whole up to 256 characters (an escaped quote does not end it).
+const QUOTED = (name: string, start = '') =>
+  String.raw`(?<=${name}")${start}(?:[^"\\\n]|\\.){1,256}(?=")|(?<=${name}')${start}(?:[^'\\\n]|\\.){1,256}(?=')`;
 const VALUE = String.raw`[^\s'",;&]+`; // an unquoted value ends at a space, a quote, or the , ; & that end one in a list or a URL query
 // An Authorization header's name, and a known scheme, which stays in sight.
 const SCHEME = String.raw`(?:basic|bearer|token|digest)`;
@@ -26,8 +30,9 @@ const PATTERNS = [
   /gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}/g, // GitHub tokens
   // The ones below start only where a run of their characters starts, or right after a fixed word (the lookbehinds), so a long run is
   // scanned once, not from every position in it: linear time on text that comes from outside.
-  // sk- keys (Anthropic, OpenAI, OpenRouter, Langfuse and others); not a name such as sk-learn-upgrade
-  /(?<![\w-])sk-(?:(?:ant|proj|svcacct|admin|or-v1|None|lf)-[\w-]{20,}|\w{20,})/g,
+  // sk- keys (Anthropic, OpenAI, OpenRouter, Langfuse and others), and any other sk- run with an uppercase letter in its first 65
+  // characters (urlsafe keys); not a name such as sk-learn-upgrade, as branch names are lowercase
+  /(?<![\w-])sk-(?:(?:ant|proj|svcacct|admin|or-v1|None|lf)-[\w-]{20,}|\w{20,}|(?=[\w-]{0,64}[A-Z])[\w-]{20,})/g,
   // AWS access key IDs, lasting and temporary. shortcut: a bare AWS secret access key has no prefix to find it by, so it is hidden only
   // after a secret name (aws_secret_access_key=); add a check of its 40-character shape if one is seen bare.
   /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
@@ -39,14 +44,16 @@ const PATTERNS = [
   // them if a publishable key ever needs hiding.
   /\b(?:[sr]k_(?:live|test)_|whsec_)[A-Za-z0-9]{10,}/g,
   /\bAIza[\w-]{35}(?![\w-])/g, // Google API keys: AIza and 35 more
-  // GitLab tokens: glpat- and 20 or more, but not hyphenated words, so a branch such as glpat-rotation-script stays
-  /\bglpat-(?![a-z]{2,12}-[a-z]{2,12}-)[\w-]{20,}/g,
+  // GitLab tokens: glpat- and 20 or more, but not when the first 20 are all lowercase letters and hyphens, so a branch such as
+  // glpat-rotation-script stays. About 1 in a million random tokens starts that way, against 1 in 25,000 for two hyphenated words.
+  /\bglpat-(?![a-z-]{20})[\w-]{20,}/g,
   /\bhf_[A-Za-z0-9]{30,}/g, // Hugging Face tokens
   // The whole value of an Authorization header, whatever its scheme: inside quotes up to the closing one (an escaped quote does not
-  // close it), otherwise to the end of the line.
-  new RegExp(String.raw`(?<="${AUTHORIZATION})(?!${SCHEME}[ \t]|[\s"'])(?:[^"\\\r\n]|\\.)+`, 'gi'),
-  new RegExp(String.raw`(?<='${AUTHORIZATION})(?!${SCHEME}[ \t]|[\s"'])(?:[^'\\\r\n]|\\.)+`, 'gi'),
-  new RegExp(String.raw`(?<=(?:^|[^\w"'])${AUTHORIZATION})(?!${SCHEME}[ \t])[^\s"'][^\r\n]*`, 'gi'),
+  // close it), otherwise to the end of the line. Here and in the two value patterns below, a lookahead for the value's first character
+  // runs before the lookbehind, so a run of spaces does not run the lookbehind at every position.
+  new RegExp(String.raw`(?![\s"'])(?<="${AUTHORIZATION})(?!${SCHEME}[ \t])(?:[^"\\\r\n]|\\.)+`, 'gi'),
+  new RegExp(String.raw`(?![\s"'])(?<='${AUTHORIZATION})(?!${SCHEME}[ \t])(?:[^'\\\r\n]|\\.)+`, 'gi'),
+  new RegExp(String.raw`(?=[^\s"'])(?<=(?:^|[^\w"'])${AUTHORIZATION})(?!${SCHEME}[ \t])[^\s"'][^\r\n]*`, 'gi'),
   /(?<=\bbearer[ \t]{1,8})[\w.~+/-]{20,}=*/gi, // a bearer token anywhere else
   /(?<=:\/\/)[^\s/@:]+:[^\s/@]+(?=@)/g, // a URL's user:password; before the email pattern, which would take password@host
   // a secret value in a URL query, signed S3 and Cloud Storage URLs included
@@ -54,15 +61,15 @@ const PATTERNS = [
   /(?<=\bcookie["']?[ \t]{0,8}:[ \t]{0,8}["']?)[^\s"'][^\r\n"']*/gi, // the whole value of a Cookie or Set-Cookie header, to the end of its line
   // the password of curl's -u user:password, also attached as -ualex:pw
   /(?<=(?:^|\s)(?:-u[ \t]{0,8}|--user(?:[ \t]{1,8}|=))["']?[^\s:'"]{1,100}:)[^\s'"]+/g,
-  // A named value; the name stays. A quoted one first, whole up to 256 characters (an escaped quote does not end it); a longer one is
-  // hidden to its first space below.
-  new RegExp(String.raw`(?<=${NAMED}")(?:[^"\\\n]|\\.){1,256}(?=")|(?<=${NAMED}')(?:[^'\\\n]|\\.){1,256}(?=')`, 'gi'),
-  // curl -b or --cookie with name=value pairs; -b with no = is a cookie file, or git checkout -b's branch
-  new RegExp(String.raw`(?<=${COOKIE_FLAG})(?=[\w.-]{1,64}=)[^\s'"]+`, 'g'),
+  // A named value; the name stays. A quoted one first; a longer one is hidden to its first space below.
+  new RegExp(QUOTED(NAMED), 'gi'),
+  // curl -b or --cookie with name=value pairs, quoted or not. Each branch checks one character first, so a run of spaces
+  // or of word characters does not run its lookbehind at every position.
+  new RegExp(String.raw`(?<=["'])(?:${QUOTED(COOKIE_FLAG, PAIR)})|(?=[\w.-])(?<=${COOKIE_FLAG})${PAIR}[^\s'"]+`, 'g'),
   // A flag's value, never the next flag, as in `--token --verbose`. shortcut: a password attached to -p (mysql -phunter22) is kept, as
   // it looks like -p8080; hide it if a command that takes one shows up in the record.
-  new RegExp(String.raw`(?<=${SPACED}["']?)(?!-)${VALUE}`, 'gi'),
-  new RegExp(String.raw`(?<=${SETTING}["']?)${VALUE}`, 'gi'),
+  new RegExp(String.raw`(?=[^\s'",;&-])(?<=${SPACED}["']?)${VALUE}`, 'gi'),
+  new RegExp(String.raw`(?=[^\s'",;&])(?<=${SETTING}["']?)${VALUE}`, 'gi'),
   /(?<![\w-])eyJ[\w-]*\.eyJ[\w-]*\.[\w-]*/g, // JWTs
   /(?<![A-Za-z0-9._%+-])(?!git@)[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b/g, // email addresses; git@ is the SSH user, not one
 ];
