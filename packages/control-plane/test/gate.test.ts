@@ -17,6 +17,7 @@ import { createGitHub, type GitHub } from '../src/github.ts';
 import { createLedger, type Ledger } from '../src/ledger.ts';
 import { createLog } from '../src/log.ts';
 import { createNotices, type Notices } from '../src/notices.ts';
+import { createPoller } from '../src/poller.ts';
 import { createQueue, type Queue } from '../src/queue.ts';
 import { fakeClock, runActive, type FakeClock } from './helpers/clock.ts';
 import { configFixture } from './helpers/config.ts';
@@ -134,15 +135,28 @@ function revertTask(pr: number, prHead: Sha, recorded: Sha | undefined, ci = 'su
   fake.checkRun(R, prHead, 'test', ci); diffs.set(prHead, { files: [file('src/footer.ts')], base: mainSha() });
   return q.create({ repo: R, source: 'watch', mode: 'start', text: 'Revert PR #9: main failed', type: 'revert', pr, revertsMerge: 1, ...(recorded ? { head: recorded } : {}) })!.id;
 }
-// GitHub merges PR n as asked, then the answer is lost (a 500). `then` runs before the answer goes out.
-function mergeThenLose(then: (p: { mergedBy?: number }) => void = () => {}) {
+// GitHub merges PR n as asked, at MERGED_AT, then the answer is lost (a 500). `then` runs before the answer goes out.
+const MERGED_AT = '2026-12-10T13:59:30Z';
+function mergeThenLose(then: (p: { mergedBy?: number; head: string }) => void = () => {}) {
   fake.route('PUT', '/repos/:o/:r/pulls/:n/merge', (req) => {
     const r = fake.state.repos[R]!; const p = r.pulls[Number(req.params['n'])]!;
-    p.merged = true; p.state = 'closed'; p.mergeCommit = sha(`merge of ${p.number}`);
+    p.merged = true; p.state = 'closed'; p.mergeCommit = sha(`merge of ${p.number}`); p.mergedAt = MERGED_AT;
     then(p);
     return { status: 500, body: { message: 'Server Error' } };
   });
 }
+// One poll, as main runs it: the poller with this gate. The owner's account is set, so labels are read and start nothing.
+const pollOnce = () => createPoller({ db, gh, queue: q, decisions, guard: control, notices, clock, onRevoked: async () => {}, gate, label: () => null,
+  ownerId: () => 1001 }).pollOnce();
+// The merge done through effects, as the gate would have asked for it, and then the control plane stopped before the gate wrote it down.
+async function mergedThenCrashed(t: number) {
+  const pack = await gate.evidence(t);
+  const r = await effects.perform({ kind: 'merge', repo: R, pr: 9, sha: H1 }, { taskId: t, what: 'Merge PR #9 into main at 1111111', undo: 'Revert: PR #9',
+    merge: { evidencePass: true, failing: [], irreversible: pack.irreversible, testsWeakened: false, firstMerge: false, askingAfterRevert: false, mergeMode: 'do', cleanRevert: false, head: H1 } });
+  assert.equal(r.status, 'done');
+}
+// Every sentence of a notice says "so" at most once.
+const oneSo = (text: string) => text.split(/(?<=\.) /).every((s) => (s.match(/\bso\b/g) ?? []).length <= 1);
 async function askedFor(files: FakeFile[], o: Ready = {}) {
   readyToMerge(9, { files, ...o }); await gate.tick(R);
   const cards = mergeCards(); assert.equal(cards.length, 1); return cards[0]!;
@@ -245,10 +259,44 @@ test('a designer review still pending after DESIGNER_PENDING_NOTICE_MS of active
   assert.deepEqual([noticeKinds(), mergeCalls()], [[], 1]);
 });
 
+test('the designer notice comes only when the designer review is all that is left', async () => {
+  const t = readyToMerge(9, { files: [file('web/footer.css')] });
+  db.prepare("DELETE FROM steps WHERE task = ? AND step = 'verifier_2'").run(t); // verifier 2 has not run either
+  await gate.tick(R); runActive(clock, control, DESIGNER_PENDING_NOTICE_MS); await gate.tick(R);
+  assert.deepEqual(noticeKinds(), []);
+  step(t, 'verifier_2', H1); await gate.tick(R); runActive(clock, control, DESIGNER_PENDING_NOTICE_MS); await gate.tick(R);
+  assert.deepEqual(noticeKinds(), ['designer_pending']);
+});
+
+test('the designer notice goes when its task leaves merging, for any reason', async () => {
+  const t = readyToMerge(9, { files: [file('web/footer.css')] });
+  await gate.tick(R); runActive(clock, control, DESIGNER_PENDING_NOTICE_MS); await gate.tick(R);
+  assert.deepEqual(noticeKinds(), ['designer_pending']);
+  await q.stop(t, 'Changed my mind'); await pollOnce(); // no task left in merging: the poller still wakes the gate for it
+  assert.deepEqual(noticeKinds(), []);
+  const t2 = readyToMerge(10, { files: [file('web/footer.css')] });
+  await gate.tick(R); runActive(clock, control, DESIGNER_PENDING_NOTICE_MS); await gate.tick(R);
+  assert.deepEqual(noticeKinds(), ['designer_pending']);
+  fake.setHead(R, 10, H2); await gate.tick(R); // a new head: the task is judged again
+  assert.deepEqual([taskRow(t2)['state'], noticeKinds()], ['working', []]);
+});
+
+test('the designer wait starts again on a new head', async () => {
+  const t = readyToMerge(9, { files: [file('web/footer.css')] });
+  await gate.tick(R); runActive(clock, control, DESIGNER_PENDING_NOTICE_MS / 2);
+  fake.setHead(R, 9, H2); db.prepare('UPDATE tasks SET head = ? WHERE id = ?').run(H2, t); passes(t, H2, { files: [file('web/footer.css')] }); // judged again on H2
+  await gate.tick(R); runActive(clock, control, DESIGNER_PENDING_NOTICE_MS / 2 + 60_000); await gate.tick(R);
+  assert.deepEqual(noticeKinds(), [], 'H2 has waited only half as long');
+  runActive(clock, control, DESIGNER_PENDING_NOTICE_MS / 2); await gate.tick(R);
+  assert.deepEqual(noticeKinds(), ['designer_pending']);
+});
+
 test('a required check that names the check-run App raises one notice, since it can never pass', async () => {
   fake.state.repos[R]!.protection.checks.push({ context: 'dulystaff/verifier_1', app_id: fake.appId });
   readyToMerge(9); await gate.tick(R); await gate.tick(R);
   assert.deepEqual(noticeKinds(), ['required_check_unpassable']); assert.equal(mergeCalls(), 0);
+  fake.state.repos[R]!.protection.checks.pop(); await gate.tick(R);
+  assert.deepEqual(noticeKinds(), []); assert.equal(mergeCalls(), 1);
 });
 
 test('the task gets its kind from the diff', async () => {
@@ -294,12 +342,25 @@ test('a push to the revert branch before the first poll is not merged, and a not
   await gate.tick(R);
   assert.equal(mergeCalls(), 0); assert.equal(taskRow(t)['state'], 'failed'); assert.deepEqual(noticeKinds(), ['revert_failed']);
   assert.ok(repoRow()['merges_stopped'], 'main may still be broken: merges stop');
+  const text = notices.open()[0]!.text;
+  assert.ok(oneSo(text), text); assert.match(text, /Merge or close it yourself on GitHub\.$/); assert.match(String(taskRow(t)['stop_reason']), /Merge or close it yourself on GitHub/);
 });
 
 test('a revert with no head recorded from GitHub is not merged', async () => {
   const t = revertTask(11, H2, undefined);
   await gate.tick(R);
   assert.equal(mergeCalls(), 0); assert.equal(taskRow(t)['state'], 'failed'); assert.deepEqual(noticeKinds(), ['revert_failed']);
+  const text = notices.open()[0]!.text; assert.ok(oneSo(text), text); assert.match(text, /Merge or close it yourself on GitHub\.$/);
+});
+
+test('a revert that fails keeps the time merges first stopped', async () => {
+  revertTask(11, H2, H2);
+  fake.route('GET', '/repos/:o/:r/commits/:ref/check-runs', () => {
+    db.prepare('UPDATE repos SET merges_stopped = ? WHERE full_name = ?').run('2026-12-10T13:00:00.000Z', R); // the watch stopped merges meanwhile
+    return { status: 200, body: { total_count: 1, check_runs: [{ id: 1, name: 'test', head_sha: H2, status: 'completed', conclusion: 'failure', app: { id: ACTIONS_APP_ID } }] } };
+  });
+  await gate.tick(R);
+  assert.equal(repoRow()['merges_stopped'], '2026-12-10T13:00:00.000Z'); assert.deepEqual(noticeKinds(), ['revert_failed']);
 });
 
 test('a revert whose CI fails is not sent to a coder: it fails, merges stop, and a notice says so', async () => {
@@ -307,6 +368,7 @@ test('a revert whose CI fails is not sent to a coder: it fails, merges stop, and
   await gate.tick(R); // no coder step exists for a revert: this threw on every tick
   assert.deepEqual([mergeCalls(), taskRow(t)['state'], coderSteps(t).length], [0, 'failed', 0]);
   assert.ok(repoRow()['merges_stopped']); assert.deepEqual(noticeKinds(), ['revert_failed']);
+  assert.ok(oneSo(notices.open()[0]!.text), notices.open()[0]!.text);
 });
 
 test('a PR whose base is no longer main is not merged', async () => {
@@ -340,12 +402,44 @@ test('a merge writes its merges row after effects says done, and the task is don
 
 test('a merge done before a crash is recorded from its receipt', async () => {
   const t = readyToMerge(9);
-  const pack = await gate.evidence(t);
-  const r = await effects.perform({ kind: 'merge', repo: R, pr: 9, sha: H1 }, { taskId: t, what: 'Merge PR #9 into main at 1111111', undo: 'Revert: PR #9',
-    merge: { evidencePass: true, failing: [], irreversible: pack.irreversible, testsWeakened: false, firstMerge: false, askingAfterRevert: false, mergeMode: 'do', cleanRevert: false, head: H1 } });
-  assert.equal(r.status, 'done'); // and the control plane stopped before the gate wrote the merge down
+  await mergedThenCrashed(t);
   await gate.tick(R);
   assert.equal(mergeCalls(), 1, 'not merged again'); assert.equal(mergesRows().length, 1); assert.equal(taskRow(t)['state'], 'done');
+});
+
+test('a done merge whose task was stopped, in a repo with no other merging task, is written down at the next poll', async () => {
+  const t = readyToMerge(9);
+  await mergedThenCrashed(t); await q.stop(t, 'Changed my mind');
+  await pollOnce();
+  assert.deepEqual(mergesRows().map((m) => [m['task'], m['pr'], m['head']]), [[t, 9, H1]]); assert.equal(taskRow(t)['state'], 'stopped');
+  assert.equal(gate.owes(R), false);
+});
+
+test('a done merge whose task was stopped is written down at the next poll while merges are stopped too', async () => {
+  const t = readyToMerge(9);
+  await mergedThenCrashed(t); await q.stop(t, 'Changed my mind');
+  db.prepare('UPDATE repos SET merges_stopped = ? WHERE full_name = ?').run('2026-12-10T13:00:00.000Z', R);
+  await pollOnce();
+  assert.deepEqual(mergesRows().map((m) => [m['task'], m['pr']]), [[t, 9]]); assert.equal(mergeCalls(), 1, 'only written down: nothing merges');
+  assert.equal(repoRow()['merges_stopped'], '2026-12-10T13:00:00.000Z');
+});
+
+test('an unknown merge of a stopped task is read back and written down, merged at GitHub\'s time', async () => {
+  const t = readyToMerge(9);
+  mergeThenLose(() => fake.failNext('GET', '/repos/alex/site/pulls/9', 404));
+  await gate.tick(R); await q.stop(t, 'Changed my mind');
+  clock.advance(60_000); await pollOnce();
+  assert.deepEqual(mergesRows().map((m) => [m['task'], m['head'], m['merge_commit'], m['merged_at']]), [[t, H1, sha('merge of 9'), '2026-12-10T13:59:30.000Z']]);
+});
+
+test('an unknown merge Otto made at another head is not the gate\'s: a notice, the task fails, and it is read back only once', async () => {
+  const t = readyToMerge(9);
+  mergeThenLose((p) => { p.head = H2; fake.failNext('GET', '/repos/alex/site/pulls/9', 404); }); // a push landed just before GitHub merged
+  await gate.tick(R); await gate.tick(R);
+  assert.deepEqual([mergesRows().length, taskRow(t)['state']], [0, 'failed']); assert.ok(noticeKinds().includes('merge_unknown'));
+  assert.equal(gate.owes(R), false);
+  const reads = calls('GET', /\/pulls\/9$/).length; await pollOnce();
+  assert.equal(calls('GET', /\/pulls\/9$/).length, reads);
 });
 
 test('a PR merged or closed outside the gate fails its task', async () => {
@@ -387,6 +481,26 @@ test('merges stopped, or the repo lost, during a tick\'s reads: nothing merges',
   await gate.tick(R); assert.equal(mergeCalls(), 0);
   whileReading(() => {}); db.prepare('UPDATE repos SET lost_at = NULL WHERE full_name = ?').run(R);
   await gate.tick(R); assert.equal(mergeCalls(), 1, 'the test can fail: with nothing stopped, it merges');
+});
+
+test('merges stopped while the head is read again before an approved merge: nothing merges, and the approval keeps', async () => {
+  const card = await askedMerge(); approveFaceId(decisions, card);
+  let reads = 0;
+  fake.route('GET', '/repos/:o/:r/pulls/:n', () => {
+    if (++reads === 2) db.prepare('UPDATE repos SET merges_stopped = ? WHERE full_name = ?').run('2026-12-10T14:00:00.000Z', R);
+    const p = fake.state.repos[R]!.pulls[9]!;
+    return { status: 200, body: { number: 9, state: p.state, merged: p.merged, html_url: 'https://github.com/alex/site/pull/9', head: { sha: p.head },
+      base: { ref: 'main', sha: mainSha(), repo: { id: fake.state.repos[R]!.id } } } };
+  });
+  await gate.tick(R);
+  assert.equal(reads, 2); assert.equal(mergeCalls(), 0); assert.ok(decisions.unusedApproval(card));
+});
+
+test('no Face ID card opens while merges are stopped', async () => {
+  readyToMerge(9, { firstMerge: true });
+  whileReading(() => db.prepare('UPDATE repos SET merges_stopped = ? WHERE full_name = ?').run('2026-12-10T14:00:00.000Z', R));
+  await gate.tick(R);
+  assert.deepEqual(mergeCards(), []);
 });
 
 test('a merge GitHub made while the task was stopped is still written down', async () => {

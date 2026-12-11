@@ -28,12 +28,13 @@ const H1 = '1'.repeat(40) as Sha, H2 = '2'.repeat(40) as Sha;
 let fake: FakeGitHub, clock: FakeClock, db: Db, gh: GitHub, notices: Notices, decisions: Decisions, control: Control, q: Queue;
 let guard: { locked: boolean; paused: boolean; allows(a: GuardAction): boolean };
 let created: TaskSummary[], headMoved: [number, string][], gateTicks: string[], revokedOwners: string[];
+let owed: Set<string>; // repos the gate says still hold merges to write down
 let sameDeps: PollerDeps, poller: Poller, OTTO_ID: number, ledger: Ledger;
 let skewMs = 0; // how far GitHub's clock is behind the control plane's
 
 beforeEach(async () => {
   clock = fakeClock(); db = tempDb(); skewMs = 0;
-  created = []; headMoved = []; gateTicks = []; revokedOwners = [];
+  created = []; headMoved = []; gateTicks = []; revokedOwners = []; owed = new Set();
   fake = await startFakeGitHub({ clock: { now: () => clock.now() - skewMs } });
   OTTO_ID = fake.state.otto.id;
   fake.addRepo(R, { installation: 7 });
@@ -62,7 +63,7 @@ beforeEach(async () => {
   // The real queue, watched: `created` holds each task it made, `headMoved` each head it was told of.
   const queue = { create: (n: NewTask) => { const t = q.create(n); if (t) created.push(t); return t; }, headMoved: (id: number, h: Sha) => { headMoved.push([id, h]); q.headMoved(id, h); } };
   sameDeps = { db, gh, queue, decisions, guard, notices, clock, onRevoked: async (owner) => { revokedOwners.push(owner); },
-    gate: { tick: async (repo) => { gateTicks.push(repo); } }, label: () => 'otto', ownerId: () => ALEX };
+    gate: { tick: async (repo) => { gateTicks.push(repo); }, owes: (repo) => owed.has(repo) }, label: () => 'otto', ownerId: () => ALEX };
   poller = createPoller(sameDeps);
   await poller.refreshRepos(); // the repos the owner allowed: what Otto can push to
   fake.calls.length = 0;
@@ -464,9 +465,15 @@ test('a repo GitHub keeps failing on raises one notice, polling never throws, an
   await poller.pollOnce(); assert.deepEqual(openOf('poll_failed'), []);
 });
 
+test('a repo with no task in merging wakes the gate only while the gate still owes it something', async () => {
+  await poller.pollOnce(); assert.deepEqual(gateTicks, []);
+  owed.add(R); await poller.pollOnce(); assert.deepEqual(gateTicks, [R]); // a merge of a stopped task still to write down
+  owed.clear(); await poller.pollOnce(); assert.deepEqual(gateTicks, [R]);
+});
+
 test('a failure in the merge gate gets its own words, not GitHub\'s', async () => {
   mergingTask();
-  await pollFor(createPoller({ ...sameDeps, gate: { tick: async () => { throw new Error('a bug in the gate'); } } }), POLL_FAIL_NOTICE_MS);
+  await pollFor(createPoller({ ...sameDeps, gate: { tick: async () => { throw new Error('a bug in the gate'); }, owes: () => false } }), POLL_FAIL_NOTICE_MS);
   const n = openOf('poll_failed'); assert.equal(n.length, 1);
   assert.match(n[0]!.text, /merge gate/); assert.doesNotMatch(n[0]!.text, /GitHub|bug/);
 });

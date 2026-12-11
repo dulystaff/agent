@@ -60,7 +60,7 @@ export type FakeWho = number | 'bot'; // a user's account ID, or an account that
 export interface FakePull {
   number: number; nodeId: string; title: string; body: string; state: 'open' | 'closed'; merged: boolean; mergeCommit: string | null;
   branch: string; head: string; base: string; approved: boolean; // base: the branch it merges into; approved: a GitHub review approved it
-  mergedBy?: number; at?: string; // who merged it (Otto when not set), and when it was opened
+  mergedBy?: number; at?: string; mergedAt?: string; // who merged it (Otto when not set), when it was opened, and when it was merged
 }
 export interface FakeComment { id: number; issue: number; body: string; userId: number; at: string }
 export interface FakeEvent { id: number; issue: number; event: 'labeled' | 'unlabeled'; actorId: number; label: string; at: string }
@@ -225,6 +225,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   const pullJson = (r: FakeRepo, p: FakePull) => ({
     number: p.number, node_id: p.nodeId, title: p.title, body: p.body, state: p.state, merged: p.merged, merge_commit_sha: p.mergeCommit, draft: false,
     user: user(state.otto.id), html_url: web(r, `pull/${p.number}`), mergeable: true, merged_by: p.merged ? user(p.mergedBy ?? state.otto.id) : null, created_at: p.at ?? iso(now()),
+    merged_at: p.merged ? p.mergedAt ?? null : null,
     head: { ref: p.branch, sha: p.head }, base: { ref: p.base, sha: branchSha(r, p.base), repo: { id: r.id ?? repoId(r.fullName) } },
   });
   const commentJson = (r: FakeRepo, c: FakeComment) => ({ id: c.id, body: c.body, user: user(c.userId), created_at: c.at, html_url: web(r, `issues/${c.issue}#issuecomment-${c.id}`), issue_url: `${url()}/repos/${r.fullName}/issues/${c.issue}` });
@@ -362,7 +363,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     if (typeof req.body['sha'] === 'string' && req.body['sha'] !== p.head) fail(409, 'Head branch was modified. Review and try the merge again.');
     if (r.protection.reviewRequired && !p.approved) fail(405, 'At least 1 approving review is required by reviewers with write access.');
     const sha = newSha();
-    p.merged = true; p.state = 'closed'; p.mergeCommit = sha; p.mergedBy = state.otto.id; r.branches[p.base] = { sha };
+    p.merged = true; p.state = 'closed'; p.mergeCommit = sha; p.mergedBy = state.otto.id; p.mergedAt = iso(now()); r.branches[p.base] = { sha };
     return { status: 200, body: { sha, merged: true, message: 'Pull Request successfully merged' } };
   });
   add('PUT', '/repos/:o/:r/pulls/:n/update-branch', 'otto', (req) => { // the head moves to a new commit at once; GitHub does it a moment later
