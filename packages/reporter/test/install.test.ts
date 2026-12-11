@@ -3,13 +3,16 @@
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REPORTED_DEVICE_MAX } from '@dulystaff/contract';
 import { KEYCHAIN_SERVICE } from '../src/constants.ts';
-import { atLeast, HOOK_EVENTS, hookCommand, install, mergeHooks, options } from '../src/install.ts';
+import { atLeast, HOOK_EVENTS, hookCommand, install, mergeHooks, options, stableNode, writeWhole } from '../src/install.ts';
+import { readSecret } from '../src/keychain.ts';
 import { readConfig } from '../src/spool.ts';
 import { fakeSecurity, readAllFiles, standIn, tempHome } from './helpers.ts';
 
@@ -38,14 +41,16 @@ beforeEach(async () => {
   sec = fakeSecurity(SECRET);
   calls = [];
   runCode = 0;
-  o = { url: server.url, clientId: CLIENT_ID, device: DEVICE, settingsFile, dir, node: NODE, hookFile: HOOK_FILE, fetch, security: sec.path,
+  o = { url: server.url, clientId: CLIENT_ID, device: DEVICE, settingsFile, dir, node: NODE, hookFile: HOOK_FILE, fetch, secret: (id) => readSecret(id, sec.path),
     run: async (cmd, args, stdio) => { calls.push({ cmd, args, stdio }); return runCode; } };
 });
 afterEach(() => server.close());
 
-// Every path and content under the temp home, so a test can see that nothing changed.
-const state = () => JSON.stringify(readdirSync(home, { recursive: true, encoding: 'utf8' }).sort()
-  .map((n) => [n, statSync(join(home, n)).isFile() ? readFileSync(join(home, n), 'utf8') : 'folder']));
+// Every path and content under the temp home, links as where they point, so a test can see that nothing changed.
+const state = () => JSON.stringify(readdirSync(home, { recursive: true, encoding: 'utf8' }).sort().map((n) => {
+  const f = join(home, n), s = lstatSync(f);
+  return [n, s.isFile() ? readFileSync(f, 'utf8') : s.isSymbolicLink() ? `link to ${readlinkSync(f)}` : 'folder'];
+}));
 async function refusedBeforeAnything(p: Promise<unknown>, why: RegExp): Promise<void> {
   const before = state();
   await assert.rejects(p, why);
@@ -104,15 +109,48 @@ test('a backup of the old settings is kept beside them, and the new file is writ
   assert.equal(statSync(settingsFile).mode & 0o777, 0o600);
   assert.deepEqual(JSON.parse(readFileSync(settingsFile, 'utf8')), mergeHooks(JSON.parse(old), CMD));
 
-  // A write that cannot be made leaves the settings as they were.
+  // A write that cannot be made leaves the settings as they were, and says what is in place and what to do.
   chmodSync(claude, 0o500);
   try {
-    await assert.rejects(install(o));
+    await assert.rejects(install(o), (e: Error) => {
+      assert.match(e.message, new RegExp(`^The secret is in the Keychain\\. The reporter's config is in ${join(dir, 'reporter.json')}\\. Your settings are unchanged\\. `));
+      assert.match(e.message, /run the installer again\.$/);
+      return true;
+    });
   } finally {
     chmodSync(claude, 0o700);
   }
   assert.deepEqual(readdirSync(claude).sort(), names);
   assert.deepEqual(JSON.parse(readFileSync(settingsFile, 'utf8')), mergeHooks(JSON.parse(old), CMD));
+});
+
+test("a change to the settings made while security's prompt is open is kept, and the backup holds it", async () => {
+  writeFileSync(settingsFile, '{ "model": "x" }', { mode: 0o600 });
+  const changed = '{ "model": "x", "permissions": { "allow": ["Bash(npm test)"] } }';
+  await install({ ...o, run: async () => { writeFileSync(settingsFile, changed); return 0; } });
+  assert.deepEqual(JSON.parse(readFileSync(settingsFile, 'utf8')), mergeHooks(JSON.parse(changed), CMD));
+  const backup = readdirSync(claude).find((n) => n.startsWith('settings.json.dulystaff-backup-'))!;
+  assert.equal(readFileSync(join(claude, backup), 'utf8'), changed);
+  assert.equal(statSync(join(claude, backup)).mode & 0o777, 0o600);
+});
+
+test("settings that stop parsing while security's prompt is open stop the install there, and are left as they are", async () => {
+  writeFileSync(settingsFile, '{ "model": "x" }');
+  const broken = '{ "model": "x", ';
+  await assert.rejects(install({ ...o, run: async () => { writeFileSync(settingsFile, broken); return 0; } }), (e: Error) => {
+    assert.match(e.message, /^The secret is in the Keychain\. The reporter's config is in .*\. Your settings are unchanged\. .* does not parse as settings\./);
+    assert.match(e.message, /run the installer again\.$/);
+    return true;
+  });
+  assert.deepEqual(readdirSync(claude), ['settings.json']); // no backup, no temp file
+  assert.equal(readFileSync(settingsFile, 'utf8'), broken);
+  assert.equal(server.seen.length, 0);
+});
+
+test('a settings link that points at nothing is refused before anything changes, and stays a link', async () => {
+  symlinkSync(join(home, 'dotfiles', 'settings.json'), settingsFile);
+  await refusedBeforeAnything(install(o), /is a link to .*dotfiles\/settings\.json, which does not exist/);
+  assert.ok(lstatSync(settingsFile).isSymbolicLink());
 });
 
 test('settings kept elsewhere through a link stay linked: the file the link points to gets the hooks', async () => {
@@ -153,6 +191,8 @@ test('a Keychain that does not store the secret stops the install, with the sett
 });
 
 test('the config goes to reporter.json, 0600, in a support folder only the owner can open', async () => {
+  mkdirSync(dir, { recursive: true });
+  chmodSync(dir, 0o755); // there already, from an earlier install or by hand, and open to others
   await install(o);
   assert.deepEqual(readConfig(dir), { url: server.url, clientId: CLIENT_ID, device: DEVICE });
   assert.equal(statSync(join(dir, 'reporter.json')).mode & 0o777, 0o600);
@@ -175,22 +215,38 @@ test('the check sends an empty batch with the token, and one without, and says w
 
 test('a failed check says what to fix, in plain words', async () => {
   const redirect = { status: 302, headers: { location: 'https://alex.cloudflareaccess.com/cdn-cgi/access/login' } };
-  const cases: { answers: Parameters<typeof server.answer>; secret?: boolean; says: string[] }[] = [
+  const ok = { status: 200, body: { accepted: 0, dropped: 0 } };
+  const theirs = { status: 403, body: { error: 'access', message: 'Cloudflare Access did not let this request through.' } }; // the control plane's own ApiError
+  const tunnel = (s: number) => `Cloudflare answered ${s}: it could not reach the control plane at ${server.url} through its tunnel. Check that the tunnel and the control plane run.`;
+  const missing = fakeSecurity('', 44).path; // security's answer for an item that is not there
+  const waiting = mkdtempSync(join(tmpdir(), 'dialog-')); // a security that waits, as for an access dialog no one answers
+  writeFileSync(join(waiting, 'security'), '#!/bin/sh\nexec sleep 5\n', { mode: 0o700 });
+  const cases: { answers: Parameters<typeof server.answer>; secret?: (id: string) => Promise<string>; says: string[] }[] = [
     { answers: [{ status: 403 }, { status: 403 }], says: [NOT_TAKEN, REFUSES] },
     { answers: [redirect, redirect], says: [NOT_TAKEN, REFUSES] },
     { answers: [{ status: 404 }, { status: 401 }], says: ['The control plane has no reported section in its config yet.', REFUSES] },
-    { answers: [{ status: 200, body: { accepted: 0, dropped: 0 } }, { status: 200, body: { accepted: 0, dropped: 0 } }],
-      says: [REACHES, 'Without the token, the path answered 200. Check that a Cloudflare Access application covers /api/reported.'] },
+    { answers: [ok, ok], says: [REACHES, 'Without the token, the path answered 200. Check that a Cloudflare Access application covers /api/reported.'] },
     { answers: ['drop', 'drop'], says: [`The control plane did not answer at ${server.url}. Check the url, and that its tunnel runs.`,
       'Without the token, the control plane did not answer.'] },
-    { answers: [{ status: 403 }], secret: false,
+    { answers: [{ status: 502 }, redirect], says: [tunnel(502), REFUSES] },
+    { answers: [{ status: 503 }, redirect], says: [tunnel(503), REFUSES] },
+    { answers: [{ status: 504 }, redirect], says: [tunnel(504), REFUSES] },
+    { answers: [{ status: 530 }, redirect], says: [tunnel(530), REFUSES] },
+    { answers: [ok, theirs], says: [REACHES,
+      'Without the token, the control plane itself refused the path, so Cloudflare Access does not cover /api/reported. Add the path to the second Access application.'] },
+    { answers: [{ status: 403 }], secret: (id) => readSecret(id, missing),
       says: ["The service token's secret could not be read back from the Keychain. Run the installer again to store it.", REFUSES] },
+    { answers: [{ status: 403 }], secret: (id) => readSecret(id, join(waiting, 'security'), 100),
+      says: ['security did not read the secret back in time: a Keychain dialog may be waiting. In Keychain Access, allow /usr/bin/security '
+        + 'to use the dulystaff-reported item, then run the installer again.', REFUSES] },
   ];
+  const wrong: string[] = []; // every case that fails, not only the first
   for (const [i, c] of cases.entries()) {
     server.answer(...c.answers);
-    const lines = await install({ ...o, settingsFile: join(claude, `s${i}.json`), security: c.secret === false ? fakeSecurity('', 44).path : sec.path });
-    for (const line of c.says) assert.ok(lines.includes(line), `case ${i}: ${line}\n${lines.join('\n')}`);
+    const lines = await install({ ...o, settingsFile: join(claude, `s${i}.json`), ...(c.secret ? { secret: c.secret } : {}) });
+    wrong.push(...c.says.filter((line) => !lines.includes(line)).map((line) => `case ${i}: ${line}`));
   }
+  assert.deepEqual(wrong, []);
 });
 
 test('a path with a single quote is refused before anything changes', async () => {
@@ -224,6 +280,49 @@ test('a url the sender would refuse stops the install before anything changes', 
   for (const url of ['http://otto.example.com', 'ftp://otto.example.com', 'otto.example.com']) {
     await refusedBeforeAnything(install({ ...o, url }), /url/i);
   }
+});
+
+test('a client ID that is not visible ASCII, or holds a space, stops the install before anything changes', async () => {
+  for (const clientId of ['', 'abc\nx.access', 'abc x.access', 'abcé.access', 'abc\tx']) {
+    await refusedBeforeAnything(install({ ...o, clientId }), /clientId must be visible ASCII/);
+  }
+});
+
+test('a Node older than .node-version stops the install before anything changes', async () => {
+  const want = readFileSync(new URL('../../../.node-version', import.meta.url), 'utf8').trim();
+  writeFileSync(settingsFile, '{ "model": "x" }');
+  await refusedBeforeAnything(install({ ...o, nodeVersion: '26.9.0' }), new RegExp(`The reporter needs Node ${want} or later\\. This is Node 26\\.9\\.0\\.`));
+  await install({ ...o, nodeVersion: want }); // the version it names is enough
+});
+
+test('the hooks run Node by a path that outlives an upgrade, when one leads to the same Node', () => {
+  const cellar = '/opt/homebrew/Cellar/node/26.14.0/bin/node';
+  const links: Record<string, string> = { '/opt/homebrew/bin/node': cellar, '/opt/homebrew/opt/node/bin/node': cellar, [cellar]: cellar,
+    '/usr/local/bin/node': '/usr/local/Cellar/node/25.0.0/bin/node', "/opt/it's/node": cellar, '/x/nvm/v26.14.0/bin/node': '/x/nvm/v26.14.0/bin/node',
+    'bin/node': cellar }; // a relative PATH entry leads there from the installer's folder only, not from where a session runs
+  const real = (p: string) => links[p] ?? null;
+  const noBrewLink = (p: string) => (p === '/opt/homebrew/opt/node/bin/node' ? null : real(p));
+  // The link on PATH, past one that leads to another Node.
+  assert.equal(stableNode(cellar, '/usr/bin:/usr/local/bin:/opt/homebrew/bin', real), '/opt/homebrew/bin/node');
+  assert.equal(stableNode(cellar, '/usr/bin', real), '/opt/homebrew/opt/node/bin/node'); // Homebrew's own link, when PATH has none
+  assert.equal(stableNode(cellar, "/opt/it's:bin:/usr/bin", noBrewLink), cellar); // a path with a quote, or a relative one, is passed over
+  assert.equal(stableNode('/x/nvm/v26.14.0/bin/node', '/x/nvm/v26.14.0/bin:/opt/homebrew/bin', real), '/x/nvm/v26.14.0/bin/node'); // no other path to it
+});
+
+test('the install names the Node and the checkout the hooks run, and says when to run it again', async () => {
+  const lines = await install(o);
+  assert.ok(lines.includes(`The hooks run ${NODE} with ${HOOK_FILE}. If you upgrade or remove this Node, or move this checkout, run the installer again.`), lines.join('\n'));
+});
+
+test('a whole write that fails leaves no temp file, and the file it was to replace as it was', () => {
+  const at = mkdtempSync(join(tmpdir(), 'whole-'));
+  mkdirSync(join(at, 'settings.json')); // a folder: the rename onto it fails after the temp file is written
+  writeFileSync(join(at, 'settings.json', 'inside'), 'kept');
+  assert.throws(() => writeWhole(join(at, 'settings.json'), '{}', 0o600));
+  assert.deepEqual(readdirSync(at), ['settings.json']);
+  assert.equal(readFileSync(join(at, 'settings.json', 'inside'), 'utf8'), 'kept');
+  writeWhole(join(at, 'reporter.json'), '{"a":1}', 0o600);
+  assert.deepEqual([readFileSync(join(at, 'reporter.json'), 'utf8'), statSync(join(at, 'reporter.json')).mode & 0o777], ['{"a":1}', 0o600]);
 });
 
 test('Node is compared with .node-version as numbers', () => {
