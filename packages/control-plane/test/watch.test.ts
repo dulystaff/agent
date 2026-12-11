@@ -80,7 +80,7 @@ beforeEach(async () => {
     gh = createGitHub({ config: c, clock, guard: control, log: createLog(join(dirname(c.stateDir), 'agent.log'), () => gh.secrets()), onRevoked: async () => {}, onAppSuspended: () => {} });
     effects = createEffects({ db, gh, ledger, decisions, guard: control, notices, clock, config: c, charter: () => doCharter, publisher: fakePublisher(headOf(1)) });
     const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => ({ maxPlanShare: 0.05, maxMinutes: 20 }) };
-    q = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, ownerName: 'Alex', charterCommit: () => null,
+    q = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, agentName: 'Otto', ownerName: 'Alex', charterCommit: () => null,
       baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); } });
     gate = createGate({ db, gh, effects, decisions, queue: q, notices, control, charter: () => doCharter, clock, appId: fake.appId, ledgerRepo: c.ledgerRepo.fullName,
       account: c.github.account });

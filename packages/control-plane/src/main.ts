@@ -231,7 +231,7 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       if (e.kind === 'check_run' && r.status === 'done' && !github.appSuspended()) notices.clear('check_runs_stopped', 'app'); // and no installation is still suspended
       return r;
     } };
-    queue = createQueue({ db, bus, ledger, decisions, control, notices, effects: sent, runner: link, publisher: effects.publisher, settings, clock, ownerName: config.ownerName,
+    queue = createQueue({ db, bus, ledger, decisions, control, notices, effects: sent, runner: link, publisher: effects.publisher, settings, clock, agentName: config.agentName, ownerName: config.ownerName,
       charterCommit: () => charter.current()?.commit ?? null,
       baseOf: async (repo) => { // tried again after a 5xx or no answer; a branch that is not there is not
         for (const wait of BASE_READ_WAITS_MS) {

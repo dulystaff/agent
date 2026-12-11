@@ -85,7 +85,7 @@ function startTask(c: Ctx): TaskSummary {
   const made = c.d.db.prepare('SELECT id FROM tasks WHERE request_id = ?').get(requestId);
   if (made) return c.d.queue.summary(Number(made['id'])); // a retry gets the task it made, even if the repo was lost since
   const row = c.d.db.prepare('SELECT lost_at FROM repos WHERE full_name = ? AND lower(full_name) <> lower(?)').get(repo, c.d.config.ledgerRepo.fullName);
-  if (!row || row['lost_at'] !== null) throw new BadRequestError('Otto cannot write to that repo. Pick one from the list.'); // fixed words: nothing from the request
+  if (!row || row['lost_at'] !== null) throw new BadRequestError(`${c.d.config.agentName} cannot write to that repo. Pick one from the list.`); // fixed words and the config's name: nothing from the request
   return c.d.queue.create({ repo, source: 'site', mode, text, requestId })!; // null is only for a task on an issue
 }
 

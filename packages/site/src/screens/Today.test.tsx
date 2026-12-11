@@ -4,6 +4,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { ApiError, type SiteEvent } from '../api';
 import css from '../app.css?raw';
 import { resetPrompting } from '../components/ApprovalSheet';
+import { NewTaskForm } from '../components/NewTaskForm';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
 import { expectBusyKeepsFocus, grabApp, renderWithApp } from '../test/render';
@@ -842,4 +843,17 @@ it('keeps the buttons on the tape, in a running row and the Plan first box on th
   expect(phone).toMatch(/\.t-row \.btn\.sm[^{}]*\{[^}]*min-height:44px/);
   expect(phone).toMatch(/\.rrow \.btn\.sm[^{}]*\{[^}]*min-height:44px/);
   expect(phone).toMatch(/\.console>\.check[^{}]*\{[^}]*min-height:44px/);
+});
+// Before Today loads there is no name: the console says "the agent", and "The agent" where a sentence starts. No example name.
+it('the console starts a sentence with "The agent" before Today has loaded', async () => {
+  const createTask = vi.fn((_body: StartTaskRequest) => Promise.reject(new ApiError('down', 0)));
+  renderWithApp(<NewTaskForm />, { api: fakeApi({ today: () => new Promise(() => {}), createTask }) });
+  fireEvent.change(await screen.findByLabelText('What should the agent do?'), { target: { value: 'Fix it' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+  expect(await screen.findByText('The agent did not answer. Try again; the task will not start twice.')).toBeTruthy();
+  expect(screen.queryByText(/Otto/)).toBeNull();
+});
+it('the console says whose account cannot write, as a sentence start, before Today has loaded', async () => {
+  renderWithApp(<NewTaskForm />, { api: fakeApi({ today: () => new Promise(() => {}), repos: async () => [] }) });
+  expect(await screen.findByText("The agent's GitHub account cannot write to any repo yet.")).toBeTruthy();
 });

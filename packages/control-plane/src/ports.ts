@@ -21,7 +21,7 @@ export interface MergeFacts { evidencePass: boolean; failing: string[]; irrevers
 // approvalId: an approval row's id (decisions.unusedApproval). merge: the gate's evidence for a merge, `irreversible` from policy's
 // irreversibleFor; effects reads firstMerge and askingAfterRevert again from the repos table, and the stricter wins. The merge mode is
 // the Charter's alone, and the policy reads it there.
-// byOwner: the owner asked for this write with a tap, as in "by Undo". Its receipts then name the owner ("Alex, by Undo") where a rule
+// byOwner: the owner asked for this write with a tap, as in "by Undo". Its receipts then name the owner (the owner's name, by Undo) where a rule
 // would stand. It is attribution only: the policy still decides, and no approval is made or used.
 export interface EffectContext { taskId: number | null; what: string; undo: string; evidence?: string[]; approvalId?: number;
   merge?: MergeFacts; model?: string | null; base?: Sha | null; head?: Sha | null; byOwner?: string }

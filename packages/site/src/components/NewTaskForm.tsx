@@ -1,7 +1,7 @@
 import type { RepoView } from '@dulystaff/contract';
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { ApiError } from '../api';
-import { percent } from '../format';
+import { agentName, percent } from '../format';
 import { href, navigate } from '../routes';
 import { useApp } from '../store';
 import { failed } from './Sheet';
@@ -9,7 +9,8 @@ import { failed } from './Sheet';
 // The console on Today, where the owner starts work: what to do, in which repo, and Start or Plan first. The task page takes over from there.
 export function NewTaskForm() {
   const { api, today, reloadToday } = useApp();
-  const name = today?.state.agentName ?? 'Otto';
+  const name = agentName(today);
+  const first = agentName(today, 'start'); // where the name starts a sentence
   const paused = today?.state.paused;
   const week = today?.state.planWeek;
   const [repos, setRepos] = useState<RepoView[]>();
@@ -35,7 +36,7 @@ export function NewTaskForm() {
       ? <p className="note" role="alert">Could not load the repos. <button type="button" className="btn" onClick={load}>Try again</button></p>
       : <p className="fine" role="status">Loading repos.</p>;
   }
-  if (repos.length === 0) return <p className="calm">{`${name}'s GitHub account cannot write to any repo yet.`}</p>;
+  if (repos.length === 0) return <p className="calm">{`${first}'s GitHub account cannot write to any repo yet.`}</p>;
 
   const chosen = repo || repos[0]!.fullName;
   const isPublic = repos.find((r) => r.fullName === chosen)?.private === false;
@@ -61,7 +62,7 @@ export function NewTaskForm() {
       // A refusal means nothing started. With no answer, or a server error, it may have: the retry says so, and is safe.
       const refused = err instanceof ApiError && ['refused', 'signed-out', 'access'].includes(err.kind);
       if (refused) void reloadToday(); // a 423 or a 401 changes what the whole site shows
-      setProblem(refused ? failed(err, 'The task was not started.') : `${name} did not answer. Try again; the task will not start twice.`);
+      setProblem(refused ? failed(err, 'The task was not started.') : `${first} did not answer. Try again; the task will not start twice.`);
     }
     setBusy(false);
   }

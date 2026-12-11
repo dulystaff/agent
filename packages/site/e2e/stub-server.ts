@@ -1,6 +1,7 @@
-// A stand-in for the control plane, for the end-to-end flows and `npm run dev`. Test code, not product code.
+// A stand-in for the control plane, for the end-to-end flows and `npm run test:ui`. Test code, not product code: it serves example data, so it
+// starts only with DULYSTAFF_TEST=1 in its environment (Playwright's webServer and the `test:stub` script set it), and otherwise exits 1.
 // `node e2e/stub-server.ts <port>` serves dist/ (build first) under the contract's SITE_CSP, and the contract's routes under /api/ from one
-// in-memory world cloned from the fixtures. It never redirects. Set STUB_DEV=1 (the `stub` script does) to also accept WebAuthn from
+// in-memory world cloned from the fixtures. It never redirects. Set STUB_DEV=1 (the `test:stub` script does) to also accept WebAuthn from
 // Vite's dev server on port 5173; the flows' stub accepts only its own origin.
 // WebAuthn: it checks the challenge it issued (once), the ceremony type, the origin, the rp ID hash and the user-verified flag in the
 // authenticator data, and, for sign-in and approvals, a passkey it knows. It does NOT check signatures, attestation, the sign count or a
@@ -18,6 +19,11 @@ import {
   type WebAuthnJSON,
 } from '@dulystaff/contract';
 import { fixtures } from '../src/test/fixtures.ts';
+
+if (process.env['DULYSTAFF_TEST'] !== '1') {
+  console.error('The stub server is test code. It serves example data and is never part of an install.');
+  process.exit(1);
+}
 
 const port = Number(process.argv[2]);
 const origin = `http://localhost:${port}`;

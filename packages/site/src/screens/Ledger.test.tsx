@@ -112,6 +112,14 @@ it('the Source filter names the agent as Today does', async () => {
   renderWithApp(<Ledger />, { api: fakeApi({ today: async () => ({ ...fixtures.today, state }) }) });
   await waitFor(() => expect(options(sourceMenu())[1]).toEqual(['agent', 'Tilly']));
 });
+it('before Today has loaded, the filter labels and a row with no agent say "The agent", and no example name', async () => {
+  renderWithApp(<Ledger />, { api: fakeApi({ today: () => new Promise(() => {}) }) });
+  await screen.findAllByRole('group');
+  expect(screen.getByLabelText('Agent').querySelector('option[value="none"]')!.textContent).toBe('The agent');
+  expect(options(sourceMenu())[1]).toEqual(['agent', 'The agent']);
+  expect(rowOf(2321).querySelector('.c-agent')!.textContent).toBe('The agent');
+  expect(document.body.textContent).not.toContain('Otto');
+});
 it('Source adds to the other filters, and Show all clears it with them', async () => {
   const api = fakeApi({ ledger: async (q: LedgerQuery) => (q.source ? page([]) : structuredClone(fixtures.ledgerPage)) });
   renderWithApp(<Ledger />, { api });

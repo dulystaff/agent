@@ -21,7 +21,7 @@ export interface NewTask { repo: string; source: TaskSource; mode: TaskMode; tex
   head?: Sha } // a revert's head: the one GitHub made it with, from the revert's receipt. The gate merges a revert only at that head.
 export interface QueueDeps {
   db: Db; bus: Bus; ledger: Ledger; decisions: Decisions; control: Control; notices: Notices; effects: Effects; runner: RunnerPort; publisher: BranchPublisher;
-  settings: () => QueueSettings; clock: Clock; ownerName: string;
+  settings: () => QueueSettings; clock: Clock; agentName: string; ownerName: string;
   charterCommit(): Sha | null; // the trusted Charter's commit, which each entry the queue writes records; null before one is trusted
   baseOf(repo: string): Promise<Sha>; // the head of the repo's main branch: the commit a task starts from
   repoFile(repo: string, base: Sha): Promise<RepoFile>; // .dulystaff/repo.yaml at the base commit (Task 8's readRepoFile), for the code checks
@@ -475,7 +475,7 @@ export function createQueue(deps: QueueDeps): Queue {
       return fail(t, e instanceof NoBase ? e.message : step.step === 'code_checks' ? 'Could not read .dulystaff/repo.yaml at the base commit.' : 'Could not reach GitHub to start the step.');
     }
     const from = step.from_commit ?? t.base;
-    const prompt = rf ? '' : buildPrompt({ step: step.step, task: { ...summaryOf(t), text: t.text }, plan: t.plan ? JSON.parse(t.plan) as PlanReport : null,
+    const prompt = rf ? '' : buildPrompt({ agentName: deps.agentName, step: step.step, task: { ...summaryOf(t), text: t.text }, plan: t.plan ? JSON.parse(t.plan) as PlanReport : null,
       answers: answersFor(t.id), lastCommit: from, findings: resultOf(step).findings });
     // The guard again, in the same synchronous block as the start (ruling 3): a Pause or a Stop that landed during the awaits above starts nothing.
     if (!control.allows('start_step') || stepRow(step.id)?.state !== 'queued' || FINAL.has(taskRow(t.id)!.state)) return;

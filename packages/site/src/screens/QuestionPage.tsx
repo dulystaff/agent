@@ -8,15 +8,16 @@ import { DeadlineLines, DecisionCard, foldedLine, readOnlyNote, ref } from '../c
 import { Link } from '../components/Link';
 import { failed } from '../components/Sheet';
 import { Slip } from '../components/Slip';
-import { clock, httpsOnly } from '../format';
+import { agentName, clock, httpsOnly } from '../format';
 import { href } from '../routes';
 import { useApp } from '../store';
 
 // A tap question with its form. The instruction in the box is the chosen option's own until you edit it; `note` is undefined until then,
 // so an unedited answer sends no instruction and the server uses the option's. The state lives here, so lock down and release keep your edit.
-function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDecided(line: string): void }) {
+export function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDecided(line: string): void }) {
   const { api, today, reloadToday } = useApp();
-  const name = today?.state.agentName ?? 'Otto';
+  const name = agentName(today);
+  const first = agentName(today, 'start'); // where the name starts a sentence or a line
   const [pick, setPick] = useState<string>();
   const [note, setNote] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -62,7 +63,7 @@ function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDe
     <Slip tone="wait" stub={<><b>{ref(d)}</b><span>{`asked ${clock(d.openedAt)}`}</span></>}>
       <h1>{d.title}</h1>
       <div className="msg">
-        <span className="who">{`${name}, ${clock(d.openedAt)}`}</span>
+        <span className="who">{`${first}, ${clock(d.openedAt)}`}</span>
         {d.why && <p>{d.why}</p>}
         {sources.length > 0 && (
           <p className="fine">
@@ -76,7 +77,7 @@ function Question({ d, locked, onDecided }: { d: Decision; locked: boolean; onDe
       {readOnly ? (
         <>
           {d.options.length > 0 && <dl className="opts">{d.options.map((o) => <div key={o.id}><dt>{o.id}</dt><dd>{o.label}</dd></div>)}</dl>}
-          {locked && <p className="fine">{readOnlyNote(name)}</p>}
+          {locked && <p className="fine">{readOnlyNote(first)}</p>}
         </>
       ) : (
         <>

@@ -7,7 +7,7 @@ import { resetPrompting } from '../components/ApprovalSheet';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
 import { expectBusyKeepsFocus, grabApp, renderWithApp } from '../test/render';
-import { QuestionPage } from './QuestionPage';
+import { Question, QuestionPage } from './QuestionPage';
 
 beforeEach(() => { // times are relative to today, so today is fixed
   resetPrompting();
@@ -23,6 +23,20 @@ const withCard = (card: Partial<DecisionCard>) => withToday({ waiting: [{ ...Q, 
 const box = () => screen.getByLabelText('What Otto will do. Edit it before you answer') as HTMLTextAreaElement;
 const radio = (id: string) => screen.findByRole('radio', { name: new RegExp(`^${id}: `) }) as Promise<HTMLInputElement>;
 const answers = (api: { calls: { name: string; args: unknown[] }[] }) => api.calls.filter((c) => c.name === 'answer');
+
+// ---- before Today has loaded ----
+// The page waits for Today, so these render the form itself, with a Today that never arrives: the name starts a line or a sentence, and no example name.
+const noToday = fakeApi({ today: () => new Promise(() => {}) });
+it('the byline says "The agent" before Today has loaded', () => {
+  const { container } = renderWithApp(<Question d={Q} locked={false} onDecided={vi.fn()} />, { api: noToday });
+  expect(container.querySelector('.who')!.textContent).toMatch(/^The agent, /);
+  expect(container.textContent).not.toContain('Otto');
+});
+it('the read-only note says "The agent" before Today has loaded', () => {
+  const { container } = renderWithApp(<Question d={Q} locked onDecided={vi.fn()} />, { api: noToday });
+  expect(screen.getByText('Read-only. The agent does not poll GitHub while locked down, so this may be out of date.')).toBeTruthy();
+  expect(container.textContent).not.toContain('Otto');
+});
 
 // ---- the question ----
 it('preselects the recommended option and fills in its instruction', async () => {

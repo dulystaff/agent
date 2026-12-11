@@ -32,7 +32,7 @@ let baseOf: (repo: string) => Promise<Sha>; // main's head on GitHub, as the que
 let trusted: Sha | null; // the trusted Charter commit, as main reads it from the Charter loader
 
 const makeQueue = () => {
-  const queue = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher, settings: () => settings, clock, ownerName: 'Alex', charterCommit: () => trusted,
+  const queue = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher, settings: () => settings, clock, agentName: 'Otto', ownerName: 'Alex', charterCommit: () => trusted,
     baseOf: (r) => baseOf(r), repoFile: async () => repoFile });
   runner.attach(queue.events);
   return queue;
