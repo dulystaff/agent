@@ -94,7 +94,7 @@ const ADDS = new Set<Effect['kind']>(['open_issue', 'comment', 'open_pr', 'rever
 const AT_HEAD = new Set<Effect['kind']>(['push_branch', 'open_pr', 'update_pr']);
 
 // The Charter's no_merge_after: on that weekday, from that minute on, in the Charter's time zone. An error holds.
-function noMergeNow(c: Charter, now: number): boolean {
+export function noMergeNow(c: Charter, now: number): boolean {
   try {
     const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: c.rules.timezone, weekday: 'long', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
       .formatToParts(now).map((x) => [x.type, x.value]));

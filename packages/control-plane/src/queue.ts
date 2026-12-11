@@ -32,6 +32,8 @@ export interface Queue {
   toMerging(taskId: number): void;
   ciFailed(taskId: number, head: Sha, failing: string[]): void;
   headMoved(taskId: number, head: Sha): void;
+  fail(taskId: number, reason: string): Promise<void>; // a fixed reason: the gate's, never text from outside
+  merged(taskId: number, what: string): void; // the gate merged the task's PR: done, its cards close and its worktree goes after the commit
   summary(id: number): TaskSummary;
   steps(id: number): StepView[];
   progress(id: number): ProgressLine[];
@@ -168,7 +170,7 @@ export function createQueue(deps: QueueDeps): Queue {
 
   // Marks the task ended, its live steps stopped (so a late end from the runner is dropped), and closes its cards, approved ones included.
   // Returns the steps that were running, for the runner.
-  function endTask(id: number, state: 'stopped' | 'failed', reason: string | null, what: string, owner: boolean): number[] {
+  function endTask(id: number, state: 'done' | 'stopped' | 'failed', reason: string | null, what: string, owner: boolean): number[] {
     const running = stepsOf(id).filter((s) => s.state === 'running').map((s) => s.id);
     for (const r of db.prepare("UPDATE steps SET state = 'stopped', ended_at = ? WHERE task = ? AND state IN ('queued', 'running') RETURNING id").all(iso(), id)) {
       publishStep(Number(r['id'])); pausesAtStart.delete(Number(r['id']));
@@ -695,10 +697,20 @@ export function createQueue(deps: QueueDeps): Queue {
       if (!isSha(head)) return;
       tx(db, () => {
         const t = taskRow(taskId);
-        if (!t || t.type === 'revert' || t.state !== 'merging' || t.head === head) return;
+        if (!t || t.state !== 'merging' || t.head === head) return;
+        if (t.type === 'revert') { if (t.head === null) setTask(taskId, { head }); return; } // GitHub made its PR: the first head is the revert, a later one is not
         setTask(taskId, { head, state: 'working' });
         entry(taskId, `The PR's head moved to ${head.slice(0, 7)}: its checks run again, and approvals for the old head no longer count`);
         queueStep(t, 'code_checks', head, [], head); // the evidence is bound to the head
+      });
+    },
+    async fail(id, reason) { const t = taskRow(id); if (t) await fail(t, reason); },
+    merged(id, what) {
+      tx(db, () => {
+        const t = taskRow(id);
+        if (!t || FINAL.has(t.state)) return;
+        const running = endTask(id, 'done', null, what, false);
+        afterCommit(db, () => { letGo(id, running).catch(() => {}); }); // a cleanup that fails leaves only a worktree
       });
     },
     summary: (id) => summaryOf(found(id)),

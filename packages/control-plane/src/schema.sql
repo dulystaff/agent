@@ -36,7 +36,8 @@ CREATE TRIGGER IF NOT EXISTS receipts_no_delete BEFORE DELETE ON receipts BEGIN 
 CREATE TABLE IF NOT EXISTS merges (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, task INTEGER REFERENCES tasks, pr INTEGER NOT NULL,
   merge_commit TEXT NOT NULL, receipt INTEGER NOT NULL REFERENCES receipts, is_revert INTEGER NOT NULL DEFAULT 0,
   watch_ends_active_ms INTEGER NOT NULL, green INTEGER NOT NULL DEFAULT 0, watch_done INTEGER NOT NULL DEFAULT 0,
-  reverted_by INTEGER REFERENCES merges, revert_task INTEGER REFERENCES tasks);
+  reverted_by INTEGER REFERENCES merges, revert_task INTEGER REFERENCES tasks, head TEXT, merged_at TEXT);
+  -- head: the PR head that was merged; merged_at: when the merge's done receipt was written. Both from that receipt (the merge gate).
 CREATE TABLE IF NOT EXISTS notices (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, text TEXT NOT NULL, link TEXT,
   at TEXT NOT NULL, cleared_at TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_notice ON notices(kind, key) WHERE cleared_at IS NULL;
