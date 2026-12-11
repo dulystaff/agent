@@ -713,7 +713,8 @@ test('R7: a Link to another host is not followed, and a Link that never ends sto
   assert.deepEqual(await gh.repos(), []); // a request to that host would fail, and so would this call
   fake.calls.length = 0;
   let served = 0; // the list does end, a few pages after the cap, so a client with no cap fails this test and does not run for ever
-  fake.route('GET', '/user/repos', () => ({ status: 200, body: [], headers: ++served > GITHUB_MAX_PAGES + 5 ? {} as Record<string, string> : { link: `<${fake.url}/user/repos?page=2>; rel="next"` } }));
+  // each link names a new page (one naming the same page again is refused at once: R10)
+  fake.route('GET', '/user/repos', () => ({ status: 200, body: [], headers: ++served > GITHUB_MAX_PAGES + 5 ? {} as Record<string, string> : { link: `<${fake.url}/user/repos?page=${served + 1}>; rel="next"` } }));
   await assert.rejects(gh.repos(), (e: unknown) => e instanceof GitHubError && /pages/.test(e.message));
   assert.equal(fake.calls.filter((c) => c.path.startsWith('/user/repos') && c.auth.endsWith(fake.ottoToken('alex'))).length, GITHUB_MAX_PAGES);
 });
@@ -724,4 +725,126 @@ test('R7: request returns the path of the next page from the Link header, and a 
   const first = await get(1); assert.equal(first.next, '/repos/alex/site/issues/events?per_page=2&page=2');
   assert.equal((await get(1)).next, first.next); // from the copy on a 304
   const last = await get(2); assert.equal(last.next, null);
+});
+
+const appCalls = () => fake.calls.filter((c) => c.credential === 'jwt' || c.credential === 'installation');
+
+test('R8: the App allowlist is matched on the path as it resolves, so a dot segment never takes the App to another route', async () => {
+  const bad: [string, string, { repo?: string }][] = [
+    ['GET', '/app/../user/repos', {}], ['GET', '/app/%2e%2e/user/repos', {}], ['GET', '/app/installations/../../user/repos', {}],
+    ['GET', '/installation/../repos/alex/site', { repo: 'alex/site' }], ['GET', '/installation/%2E%2E/repos/alex/site', { repo: 'alex/site' }],
+    ['GET', '/installation/%2e%2e%2frepos/alex/site', { repo: 'alex/site' }], // not a dot segment to the URL, but a server may decode it
+    ['POST', '/repos/alex/%2e%2e/check-runs', { repo: 'alex/site' }], // resolves to /repos/check-runs
+  ];
+  for (const [method, path, o] of bad) {
+    const body = method === 'GET' ? undefined : { name: 'x', head_sha: HEAD };
+    await assert.rejects(gh.request(method, path, { ...o, as: 'app', write: method !== 'GET', body }), WrongCredential, path);
+  }
+  assert.equal(fake.calls.length, 0); // no call at all, so none with the App's JWT or an installation token
+  await gh.request('GET', '/app/installations', { as: 'app' }); await checkRun();
+  assert.ok(appCalls().length > 0);
+});
+
+test('R8: a next page the App follows stays inside its allowlist, for its JWT and for an installation token', async () => {
+  fake.route('GET', '/installation/repositories', () => ({
+    status: 200, body: { total_count: 0, repositories: [] }, headers: { link: `<${fake.url}/installation/../repos/alex/site?page=2>; rel="next"` },
+  }));
+  await assert.rejects(gh.installations(), WrongCredential);
+  assert.equal(fake.calls.filter((c) => c.path.startsWith('/repos/')).length, 0);
+  fake.route('GET', '/app/installations', () => ({ status: 200, body: [], headers: { link: `<${fake.url}/app/../user/repos?page=2>; rel="next"` } }));
+  await assert.rejects(gh.installations(), WrongCredential);
+  assert.equal(fake.calls.filter((c) => c.path.startsWith('/user/')).length, 0);
+  assert.ok(appCalls().length > 0 && appCalls().every((c) => /^\/(?:app|installation)\//.test(c.path)));
+});
+
+test('R8: with a path prefix in apiUrl, a path that resolves outside it is refused, for Otto and for the App', async () => {
+  setup((raw) => { raw.github['apiUrl'] = `${fake.url}/api/v3`; });
+  await assert.rejects(gh.request('GET', '/../../repos/larch-org/shop', { owner: 'alex' }), WrongCredential);
+  await assert.rejects(gh.request('GET', '/../v3x/user/repos', { owner: 'alex' }), WrongCredential); // shares the prefix, but is not under it
+  await assert.rejects(gh.request('GET', '/app/../../../app/installations', { as: 'app' }), WrongCredential);
+  assert.equal(fake.calls.length, 0);
+});
+
+test('R9: Otto\'s token never goes to a repo named by id, to the org of another owner, or to a write under /users', async () => {
+  fake.route('GET', '/orgs/:o/repos', () => ({ status: 200, body: [] }));
+  fake.route('GET', '/users/:u', (req) => ({ status: 200, body: { login: req.params['u'] } }));
+  const bad: [string, string, { repo?: string; owner?: string }][] = [
+    ['GET', '/repositories/123/compare/a...b', { repo: 'alex/site' }], ['GET', '/repositories/123', { owner: 'alex' }], ['GET', '/repositories', { owner: 'alex' }],
+    ['GET', '/repos/alex/../../repositories/123', { repo: 'alex/site' }], // the owner of an id is unknown without a lookup
+    ['GET', '/orgs/larch-org/repos', { owner: 'alex' }], ['GET', '/orgs/%6Carch-org/repos', { owner: 'alex' }], ['GET', '/orgs/alex/../larch-org/repos', { owner: 'alex' }],
+    ['POST', '/orgs/larch-org/repos', { owner: 'alex' }], ['GET', '/orgs//repos', { owner: 'alex' }],
+    ['POST', '/users/someone/x', { owner: 'alex' }], ['PUT', '/users/someone/following', { owner: 'alex' }], ['DELETE', '/users/someone', { owner: 'alex' }],
+  ];
+  for (const [method, path, o] of bad) {
+    await assert.rejects(gh.request(method, path, { ...o, body: method === 'GET' ? undefined : {} }), WrongCredential, `${method} ${path}`);
+  }
+  assert.equal(fake.calls.length, 0);
+  await gh.request('GET', '/orgs/larch-org/repos', { owner: 'larch-org' }); await gh.request('GET', '/orgs/LARCH-ORG/repos', { owner: 'larch-org' });
+  await gh.request('GET', '/users/someone', { owner: 'alex' }); await gh.request('GET', '/repositoriesx', { owner: 'alex' }).catch(() => {}); // another route
+  assert.equal(fake.calls.length, 4);
+});
+
+test('R9: a check run goes only to the repo the caller named, whatever the path resolves to', async () => {
+  const body = { name: 'dulystaff', head_sha: HEAD, status: 'completed', conclusion: 'success' };
+  const bad: [string, string | undefined][] = [
+    ['/repos/alex/site/../../larch-org/shop/check-runs', 'alex/site'], ['/repos/larch-org/shop/check-runs', 'alex/site'], ['/repos/alex/site/check-runs', undefined],
+  ];
+  for (const [path, repo] of bad) {
+    await assert.rejects(gh.request('POST', path, { ...(repo ? { repo } : {}), as: 'app', write: true, body }), WrongCredential, path);
+  }
+  assert.equal(fake.calls.length, 0); assert.deepEqual(fake.state.repos['larch-org/shop']!.checkRuns, []);
+  await gh.request('POST', '/repos/Larch-Org/shop/check-runs', { repo: 'larch-org/shop', as: 'app', write: true, body });
+  assert.equal(fake.state.repos['larch-org/shop']!.checkRuns.length, 1);
+});
+
+test('R10: GitHub\'s next link by repo id is followed on the original path with only its paging query, and that URL is never called', async () => {
+  for (let n = 1; n <= 5; n++) fake.label('alex/site', n, 5, 'otto'); // the fake, like GitHub, names the next page /repositories/{id}/...
+  const first = await gh.request('GET', '/repos/alex/site/issues/events?per_page=2', { repo: 'alex/site' });
+  assert.equal(first.next, '/repos/alex/site/issues/events?per_page=2&page=2');
+  const second = await gh.request('GET', first.next!, { repo: 'alex/site' });
+  assert.equal(second.next, '/repos/alex/site/issues/events?per_page=2&page=3');
+  assert.ok(fake.calls.length === 2 && !fake.calls.some((c) => c.path.startsWith('/repositories')));
+  const id = fake.state.repos['alex/site']!.id;
+  const linked = (link: string) => { fake.route('GET', '/repos/alex/site/issues', () => ({ status: 200, body: [], headers: { link: `<${fake.url}${link}>; rel="next"` } })); };
+  linked(`/repositories/${id}/issues?state=closed&page=4&per_page=5&after=Y2&before=X1&labels=evil`); // only page, per_page, after and before are taken
+  assert.equal((await gh.request('GET', '/repos/alex/site/issues?state=all', { repo: 'alex/site' })).next, '/repos/alex/site/issues?state=all&page=4&per_page=5&after=Y2&before=X1');
+  linked('/repos/ALEX/Site/issues?page=2'); // the same path in another case
+  assert.equal((await gh.request('GET', '/repos/alex/site/issues', { repo: 'alex/site' })).next, '/repos/alex/site/issues?page=2');
+  linked(`/repositories/${id}/issues?page=5`); // a paging key the link leaves out goes too
+  assert.equal((await gh.request('GET', '/repos/alex/site/issues?after=X&page=4&state=open', { repo: 'alex/site' })).next, '/repos/alex/site/issues?page=5&state=open');
+});
+
+test('R10: a next link that is neither the same path nor /repositories/{id} with the same rest is refused, and not followed', async () => {
+  const id = fake.state.repos['alex/site']!.id;
+  for (const link of [`/repositories/${id}/pulls`, `/repositories/${id}/issues/extra`, '/repositories/abc/issues', '/repositories/1e3/issues', '/repos/alex/other/issues',
+    '/repos/larch-org/shop/issues', '/user/repos', '/repositories//issues', `/repositories/${id}`]) {
+    fake.calls.length = 0;
+    fake.route('GET', '/repos/alex/site/issues', () => ({ status: 200, body: [], headers: { link: `<${fake.url}${link}?page=2>; rel="next"` } }));
+    await assert.rejects(gh.request('GET', '/repos/alex/site/issues', { repo: 'alex/site' }), WrongCredential, link);
+    assert.equal(fake.calls.length, 1, link);
+  }
+});
+
+test('R10: a next link that names the same page again is refused, so a since-only link cannot read one page GITHUB_MAX_PAGES times', async () => {
+  const id = fake.state.repos['alex/site']!.id;
+  for (const [asked, link] of [['/repos/alex/site/issues', `/repositories/${id}/issues?since=2026-01-01`], ['/repos/alex/site/issues?page=2', `/repositories/${id}/issues?page=2`],
+    ['/repos/alex/site/issues?state=all&page=3', '/repos/alex/site/issues?page=3&state=closed']] as const) {
+    fake.calls.length = 0;
+    fake.route('GET', '/repos/alex/site/issues', () => ({ status: 200, body: [], headers: { link: `<${fake.url}${link}>; rel="next"` } }));
+    await assert.rejects(gh.request('GET', asked, { repo: 'alex/site' }), (e: unknown) => e instanceof WrongCredential && /same page/.test(e.message), link);
+    assert.equal(fake.calls.length, 1, link);
+  }
+});
+
+test('R10: a redirect is never followed: a renamed or moved repo is an error that says so, and the token goes nowhere else', async () => {
+  const to = { location: `${fake.url}/repositories/42/pulls/1` };
+  fake.failNext('GET', '/repos/alex/site', 301, { message: 'Moved Permanently', url: to.location }, to);
+  await assert.rejects(gh.request('GET', '/repos/alex/site/pulls/1', { repo: 'alex/site' }),
+    (e: unknown) => e instanceof GitHubError && e.status === 301 && e.message.includes('alex/site') && /renamed or moved/.test(e.message) && /settings/.test(e.message));
+  fake.failNext('POST', '/repos/alex/site', 307, { message: 'Temporary Redirect' }, to);
+  await assert.rejects(gh.request('POST', '/repos/alex/site/issues', { repo: 'alex/site', body: { title: 'x' } }), (e: unknown) => e instanceof GitHubError && e.status === 307);
+  fake.failNext('PATCH', '/repos/alex/site', 308, { message: 'Permanent Redirect' }, to);
+  await assert.rejects(gh.request('PATCH', '/repos/alex/site/issues/1', { repo: 'alex/site', body: { title: 'x' } }), (e: unknown) => e instanceof GitHubError && e.status === 308);
+  assert.equal(fake.calls.length, 3); assert.ok(!fake.calls.some((c) => c.path.startsWith('/repositories')));
+  assert.equal((await read()).status, 200); // nothing else changed
 });

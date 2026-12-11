@@ -76,8 +76,9 @@ export interface GitHubDeps {
 }
 
 const API_VERSION = '2022-11-28';
+// Both are matched on the path as it resolves. A lookup path is plain segments only: no %, which a server could decode into a / or a dot.
 const CHECK_RUN_PATH = /^\/repos\/([^/]+\/[^/]+)\/check-runs$/;
-const APP_LOOKUP_PATH = /^\/(?:app|installation)(?:\/|$)/;
+const APP_LOOKUP_PATH = /^\/(?:app|installation)(?:\/[\w.-]+)*\/?$/;
 // Only a document that clearly starts as a query, and has no word "mutation" anywhere in it, is a read. Anything else is a write.
 const GRAPHQL_READ = /^[ \t\r\n]*(?:query\b|\{)/;
 
@@ -107,22 +108,27 @@ export function createGitHub(deps: GitHubDeps): GitHub {
 
   const ask = (action: GuardAction) => { if (!guard.allows(action)) throw new GuardRefused(action); };
 
-  // One HTTP request, and the only place that sends one: it asks the guard first. Never throws for an HTTP status; throws GitHubError
-  // with status 0 when there is no answer.
+  // One HTTP request, and the only place that sends one: it asks the guard first. Throws GitHubError with status 0 when there is no
+  // answer, and for a redirect, which is never followed: the token would go with it, unchecked. Any other HTTP status is returned.
   async function http(method: string, path: string, bearer: string, action: GuardAction, o: { body?: unknown; ifNoneMatch?: string } = {}): Promise<Raw> {
     ask(action);
     const headers: Record<string, string> = { accept: 'application/vnd.github+json', 'x-github-api-version': API_VERSION, 'user-agent': 'dulystaff', authorization: `Bearer ${bearer}` };
     if (o.body !== undefined) headers['content-type'] = 'application/json';
     if (o.ifNoneMatch) headers['if-none-match'] = o.ifNoneMatch;
+    let res: Response; let text: string;
     try {
-      const res = await fetch(base + path, { method, headers, body: o.body === undefined ? undefined : JSON.stringify(o.body), signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS) });
-      const text = await res.text();
-      let data: unknown = null;
-      if (text !== '') { try { data = JSON.parse(text); } catch { data = text; } }
-      return { status: res.status, headers: res.headers, data };
+      res = await fetch(base + path, { method, headers, body: o.body === undefined ? undefined : JSON.stringify(o.body), redirect: 'manual', signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS) });
+      text = await res.text();
     } catch {
       throw new GitHubError(method, path, 0, null, 'got no answer (no connection, or it took too long)');
     }
+    if (res.status >= 300 && res.status < 400 && res.status !== 304) { // GitHub redirects the API calls of a renamed or moved repo
+      const repo = /^\/repos\/([^/]+\/[^/?#]+)/.exec(path)?.[1] ?? 'the repo';
+      throw new GitHubError(method, path, res.status, null, `answered ${res.status}, a redirect, which is not followed: ${repo} was renamed or moved, so update the repo name in the settings`);
+    }
+    let data: unknown = null;
+    if (text !== '') { try { data = JSON.parse(text); } catch { data = text; } }
+    return { status: res.status, headers: res.headers, data };
   }
   const okOrThrow = (method: string, path: string, r: Raw): Raw => { if (r.status >= 400) throw new GitHubError(method, path, r.status, r.data); return r; };
 
@@ -262,13 +268,13 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   let loading: Promise<Installation[]> | null = null;
   async function loadInstallations(): Promise<Installation[]> {
     const found = await walk<AppInstallation>(`/app/installations?per_page=${GITHUB_PAGE_SIZE}`, async (p) => {
-      const r = await callJwt('GET', p); return { data: r.data as AppInstallation[], next: nextOf(r.headers) };
+      const r = await callJwt('GET', appPage(p)); return { data: r.data as AppInstallation[], next: nextOf(r.headers) };
     });
     const out: Installation[] = [];
     for (const i of found) {
       setSuspended(i.id, i.suspended_at !== null); // a suspended installation gives no token, so no repos
       const repos = i.suspended_at !== null ? [] : await walk<{ full_name: string }>(`/installation/repositories?per_page=${GITHUB_PAGE_SIZE}`, async (p) => {
-        const r = okOrThrow('GET', p, await callInstallation(i.id, 'GET', p, 'github_read')); return { data: (r.data as { repositories: { full_name: string }[] }).repositories, next: nextOf(r.headers) };
+        const r = okOrThrow('GET', p, await callInstallation(i.id, 'GET', appPage(p), 'github_read')); return { data: (r.data as { repositories: { full_name: string }[] }).repositories, next: nextOf(r.headers) };
       });
       out.push({ id: i.id, account: i.account.login, repos: repos.map((r) => r.full_name) });
     }
@@ -282,18 +288,44 @@ export function createGitHub(deps: GitHubDeps): GitHub {
   const refreshInstallations = () => (loading ??= loadInstallations().finally(() => { loading = null; }));
 
   // --- request ---
-  // The path as the HTTP call will take it: the URL resolves dot segments and %2e, so the owner is read from what really goes out.
-  function ownerInPath(path: string): string | null {
-    const resolved = new URL(base + path).pathname.slice(basePath.length);
-    const m = /^\/repos\/([^/]*)/.exec(resolved);
-    return m ? decodeURIComponent(m[1]!) : null;
+  // The path as the HTTP call will take it, below the API's base path: the URL resolves dot segments and %2e, so every check reads
+  // what really goes out. Null when it resolves outside the base path, or is not a URL at all.
+  function resolve(path: string): string | null {
+    let p: string;
+    try { p = new URL(base + path).pathname; } catch { return null; }
+    return p.startsWith(`${basePath}/`) ? p.slice(basePath.length) : null;
+  }
+  // A page of a list the App walks itself (the Link header names it) stays inside the App's allowlist, like any path it is given.
+  const appPage = (path: string): string => {
+    const at = resolve(path);
+    if (at === null || !APP_LOOKUP_PATH.test(at)) throw new WrongCredential(`the check-run App may not call GET ${path.split('?')[0]}`);
+    return path;
+  };
+  // The next page of a list Otto's token reads. GitHub names a repo's own next page by the repo's id (/repositories/{id}/...), a path
+  // whose owner only a lookup could tell, so that URL is never called: the next page is the path asked for (`at`, resolved) asked again,
+  // with the link's paging query in place of its own. A link to any other path is refused.
+  function ottoNext(verb: string, route: string, at: string, path: string, link: string): string {
+    const next = new URL(link, baseUrl.origin); const lower = next.pathname.toLowerCase();
+    const rest = /^\/repos\/[^/]+\/[^/]+(\/.*)?$/.exec(at.toLowerCase());
+    const byId = /^\/repositories\/\d+(\/.*)?$/.exec(lower);
+    if (lower !== at.toLowerCase() && !(rest && byId && (byId[1] ?? '') === (rest[1] ?? ''))) {
+      throw new WrongCredential(`GitHub ${verb} ${route}: the next page it names, ${next.pathname}, is not this list`);
+    }
+    const query = new URL(base + path).searchParams; const asked = query.toString();
+    for (const k of ['page', 'per_page', 'after', 'before']) { const v = next.searchParams.get(k); if (v === null) query.delete(k); else query.set(k, v); }
+    // a link that pages by anything else (since, say) maps back to this very page: following it would read it GITHUB_MAX_PAGES times
+    if (query.toString() === asked) throw new WrongCredential(`GitHub ${verb} ${route}: the next page it names is the same page again`);
+    return query.size > 0 ? `${at}?${query}` : at;
   }
 
   async function request<T>(method: string, path: string, o: RequestOptions = {}): Promise<GitHubResponse<T>> {
     const verb = method.toUpperCase(); const route = path.split('?')[0]!; const as = o.as ?? 'otto';
     if (!path.startsWith('/')) throw new WrongCredential(`GitHub ${verb} ${route}: a path starts with /`); // base + path must stay on GitHub's host
-    const checkRepo = verb === 'POST' ? CHECK_RUN_PATH.exec(route)?.[1] : undefined;
-    if (as === 'app' && !checkRepo && !(verb === 'GET' && APP_LOOKUP_PATH.test(route))) throw new WrongCredential(`the check-run App may not call ${verb} ${route}`);
+    const at = resolve(path);
+    if (at === null) throw new WrongCredential(`GitHub ${verb} ${route}: the path leaves the API`);
+    const checkRepo = verb === 'POST' ? CHECK_RUN_PATH.exec(at)?.[1] : undefined;
+    if (as === 'app' && !checkRepo && !(verb === 'GET' && APP_LOOKUP_PATH.test(at))) throw new WrongCredential(`the check-run App may not call ${verb} ${route}`);
+    if (as === 'app' && checkRepo && checkRepo.toLowerCase() !== o.repo?.toLowerCase()) throw new WrongCredential(`a check run for ${o.repo ?? 'no repo'} may not go to ${route}`);
     const write = o.write ?? (verb !== 'GET' && verb !== 'HEAD');
     const action: GuardAction = write ? 'github_write' : 'github_read';
     ask(action);
@@ -301,10 +333,16 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     let send: (ifNoneMatch?: string) => Promise<Raw>; let key: string;
     if (as === 'otto') {
       const owner = o.owner ?? o.repo?.split('/')[0] ?? null;
-      if (owner !== null) { // the token of one owner never goes to the path of another
-        let seen: string | null;
-        try { seen = ownerInPath(path); } catch { throw new WrongCredential(`GitHub ${verb} ${route}: not a path the token of ${owner} may call`); }
-        if (seen !== null && seen.toLowerCase() !== owner.toLowerCase()) throw new WrongCredential(`the token for ${owner} may not call ${verb} ${route}`);
+      // The token of one owner never goes to the repos or the org of another. A repo named by id has an owner only a lookup could
+      // tell, so no token goes there; a path under /users names another account, so only a read goes there.
+      const m = /^\/(repos|repositories|orgs|users)(?=\/|$)(?:\/([^/]*))?/.exec(at);
+      let seen: string | null;
+      try { seen = m?.[2] === undefined ? null : decodeURIComponent(m[2]); }
+      catch { throw new WrongCredential(`GitHub ${verb} ${route}: not a path the token of ${owner} may call`); }
+      if (m?.[1] === 'repositories') throw new WrongCredential(`GitHub ${verb} ${route}: a repo named by id has no owner to check`);
+      if (m?.[1] === 'users' && verb !== 'GET') throw new WrongCredential(`GitHub ${verb} ${route}: Otto's token only reads under /users`);
+      if (owner !== null && seen !== null && (m?.[1] === 'repos' || m?.[1] === 'orgs') && seen.toLowerCase() !== owner.toLowerCase()) {
+        throw new WrongCredential(`the token for ${owner} may not call ${verb} ${route}`);
       }
       send = (ifNoneMatch) => callOtto(verb, path, owner, action, { body: o.body, ifNoneMatch }); key = `otto:${owner?.toLowerCase()} ${path}`;
     } else if (checkRepo) {
@@ -312,7 +350,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
       const id = installed?.byRepo.get(checkRepo.toLowerCase());
       if (id === undefined) throw new AppNotInstalled(checkRepo);
       send = () => callInstallation(id, verb, path, action, o.body); key = `app:${id} ${path}`;
-    } else if (route.startsWith('/app')) {
+    } else if (at.startsWith('/app/') || at === '/app') {
       send = async () => http(verb, path, makeJwt(), action); key = `jwt ${path}`;
     } else { // /installation/...: the installation of the repo, or of the owner's account
       if (!installed) await refreshInstallations();
@@ -328,7 +366,8 @@ export function createGitHub(deps: GitHubDeps): GitHub {
       log.warn('github call failed', { method: verb, path: route, status: r.status, as });
       throw new GitHubError(verb, path, r.status, r.data);
     }
-    const etag = r.headers.get('etag'); const next = nextOf(r.headers);
+    const etag = r.headers.get('etag'); const link = nextOf(r.headers);
+    const next = link !== null && as === 'otto' ? ottoNext(verb, route, at, path, link) : link;
     if (o.etag && verb === 'GET' && etag) { // the copy kept is not the one returned, so a caller cannot change what the next 304 returns
       etags.delete(key); etags.set(key, { etag, data: structuredClone(r.data), next });
       if (etags.size > GITHUB_ETAG_CACHE_MAX) etags.delete(etags.keys().next().value!);
