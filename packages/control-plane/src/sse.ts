@@ -3,7 +3,7 @@ import type { Bus, BusEvent } from './bus.ts';
 import { KEEPALIVE_MS, SSE_BACKLOG_MAX_BYTES } from './constants.ts';
 
 export interface EventStream {
-  handle(req: IncomingMessage, res: ServerResponse): void;
+  handle(req: IncomingMessage, res: ServerResponse): () => void; // returns what ends this stream: the site API ends it when its session ends
   closeAll(): void;
 }
 
@@ -39,11 +39,12 @@ export function createEventStream(bus: Bus): EventStream {
 
       const header = req.headers['last-event-id'];
       const since = bus.since(typeof header === 'string' ? header : null);
-      if ('reload' in since) return finish(reload(since.reload));
+      if ('reload' in since) { finish(reload(since.reload)); return finish; }
       for (const e of since.events) send(frame(e));
-      if (done) return; // the replay alone went over the cap
+      if (done) return finish; // the replay alone went over the cap
       off = bus.subscribe((e) => send(frame(e)));
       timer = setInterval(() => send(': keep-alive\n\n'), KEEPALIVE_MS);
+      return finish;
     },
     closeAll() {
       for (const finish of [...open]) finish();
