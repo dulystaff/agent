@@ -19,7 +19,7 @@ function setPrompting(id: number, on: boolean) {
   for (const watcher of [...watchers]) watcher();
 }
 const watch = (watcher: () => void) => { watchers.add(watcher); return () => void watchers.delete(watcher); };
-// For tests: a test that fails mid-prompt must not leave its card disabled for the tests after it.
+// For tests: a test that fails mid-prompt must not leave its card busy for the tests after it.
 export function resetPrompting() {
   prompting.clear();
   for (const watcher of [...watchers]) watcher();
@@ -73,7 +73,8 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
   };
 
   async function approve() {
-    setPrompting(id, true); // the button is disabled from here on, in every sheet for this card
+    if (prompting.has(id) || approved) return;
+    setPrompting(id, true); // the button is busy from here on, in every sheet for this card
     setSaid(undefined);
     let outcome: PasskeyOutcome | undefined;
     try {
@@ -110,7 +111,7 @@ export function ApprovalSheet({ decision, onClose, onApproved }: { decision?: De
           {said && <p className={said.alert ? 'note' : 'fine'} role={said.alert ? 'alert' : 'status'}>{said.text}</p>}
           <div className="acts">
             <span className="flag">Sign here</span>
-            <button className="btn pri" disabled={promptOpen || approved} onClick={approve}><Icon name="face" />Approve with {label}</button>
+            <button className="btn pri" aria-disabled={promptOpen || approved || undefined} onClick={approve}><Icon name="face" />Approve with {label}</button>
             <button className="btn quiet" onClick={onClose}>Not now</button>
           </div>
           <p className="fine">{adds ? ADD_WAITS : 'No deadline. If you do nothing, nothing happens.'}</p>

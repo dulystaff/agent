@@ -36,3 +36,17 @@ export async function ready(page: Page): Promise<Authenticator> {
   await expect(page.getByRole('heading', { level: 1, name: fixtures.today.headline })).toBeVisible();
   return phone;
 }
+
+// Lock down from the top bar, confirm in its sheet, and wait for sign-in: Lock down signs every browser out, this one too.
+export async function lockDown(page: Page) {
+  await page.getByRole('button', { name: 'Lock down' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Lock down' }).click();
+  await expect(page.getByRole('button', { name: /^Sign in with/ })).toBeVisible();
+}
+
+// Lock down, then sign in again: the locked screen, Today read-only under Release.
+export async function lockDownAndSignIn(page: Page) {
+  await lockDown(page);
+  await page.getByRole('button', { name: /^Sign in with/ }).click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Locked down.');
+}

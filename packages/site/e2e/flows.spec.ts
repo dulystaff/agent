@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import { expect, test, type APIRequestContext } from '@playwright/test';
 import { fixtures } from '../src/test/fixtures.ts';
-import { addAuthenticator, makePasskey, ready, type Authenticator } from './authenticator.ts';
+import { addAuthenticator, lockDown, lockDownAndSignIn, makePasskey, ready, type Authenticator } from './authenticator.ts';
 import type { Entry } from './stub-server.ts';
 
 const log = async (request: APIRequestContext) => (await (await request.get('/__test/log')).json()) as Entry[];
@@ -112,10 +112,7 @@ test('Lock down asks first; sign-in shows Today read-only with only Release; rel
   await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   expect((await log(request)).some((c) => c.path === '/api/lockdown')).toBe(false);
-  await page.getByRole('button', { name: 'Lock down' }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Lock down' }).click();
-  await page.getByRole('button', { name: /^Sign in with/ }).click();
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Locked down.');
+  await lockDownAndSignIn(page);
   await expect(page.getByRole('heading', { name: fixtures.today.headline })).toBeVisible();
   await expect(page.getByRole('button')).toHaveCount(1);
   await expect(page.getByRole('link')).toHaveCount(0);
@@ -137,9 +134,7 @@ test('Lock down asks first; sign-in shows Today read-only with only Release; rel
 
 test('a setup link works while locked down: the passkey is added, sign-in shows Today read-only, and Release still needs Face ID', async ({ page, request }) => {
   const phone = await ready(page);
-  await page.getByRole('button', { name: 'Lock down' }).click();
-  await page.getByRole('dialog').getByRole('button', { name: 'Lock down' }).click();
-  await expect(page.getByRole('button', { name: /^Sign in with/ })).toBeVisible();
+  await lockDown(page);
   // Alex has lost every passkey. The admin command on the machine makes a new link.
   await phone.cdp.send('WebAuthn.clearCredentials', { authenticatorId: phone.authenticatorId });
   const { token } = (await (await request.post('/__test/setup-link')).json()) as { token: string };

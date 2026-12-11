@@ -20,6 +20,7 @@ export function Locked() {
   const [problem, setProblem] = useState<string>();
 
   async function release() {
+    if (busy) return;
     setBusy(true);
     setProblem(undefined);
     try {
@@ -43,7 +44,8 @@ export function Locked() {
           <p>{`Every session stopped. ${name} does not poll GitHub and uses no token except the key for the ledger copy.`}</p>
           <div className="acts">
             <span className="flag">Sign here</span>
-            <button type="button" className="btn pri" disabled={busy} onClick={() => void release()}><Icon name="face" />Release with {label}</button>
+            {/* aria-disabled, not disabled: a disabled button drops keyboard focus, so the sheet could not give it back */}
+            <button type="button" className="btn pri" aria-disabled={busy || undefined} onClick={() => void release()}><Icon name="face" />Release with {label}</button>
           </div>
           {problem && <p className="note" role="alert">{problem}</p>}
           <p className="fine">{`No deadline. After release ${name} stays paused until you tap Resume.`}</p>

@@ -4,7 +4,7 @@ import { ApiError } from '../api';
 import { approveWithPasskey } from '../passkey';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
-import { grabApp, renderWithApp } from '../test/render';
+import { expectBusyKeepsFocus, grabApp, renderWithApp } from '../test/render';
 import { resetPrompting } from './ApprovalSheet';
 import { DecisionCard, foldedLine } from './DecisionCard';
 import { ReceiptRow } from './ReceiptRow';
@@ -26,13 +26,15 @@ it('a question answers with one tap, without an edited instruction', async () =>
   fireEvent.click(screen.getByRole('button', { name: 'Use A' }));
   await waitFor(() => expect(api.calls.find((c) => c.name === 'answer')?.args).toStrictEqual([14, { nonce: 'n14', head: null, choice: 'A' }]));
 });
-it('answer buttons are disabled while one sends', async () => {
+it('answer buttons say they are busy while one sends, and keep focus', async () => {
   let finish!: () => void;
   const { api } = renderWithApp(<DecisionCard decision={fixtures.question14} />, { api: fakeApi({ answer: () => new Promise<void>((r) => (finish = r)) }) });
+  screen.getByRole('button', { name: 'Use A' }).focus();
   fireEvent.click(screen.getByRole('button', { name: 'Use A' }));
-  expect(screen.getByRole('button', { name: 'Use B' }).hasAttribute('disabled')).toBe(true);
-  expect(screen.getByRole('button', { name: 'Use A' }).hasAttribute('disabled')).toBe(true);
+  expectBusyKeepsFocus(screen.getByRole('button', { name: 'Use A' }));
+  expect(screen.getByRole('button', { name: 'Use B' }).getAttribute('aria-disabled')).toBe('true');
   fireEvent.click(screen.getByRole('button', { name: 'Use B' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Use A' }));
   finish();
   await waitFor(() => expect(todayCalls(api)).toBe(2)); // reloaded after the answer
   expect(api.calls.filter((c) => c.name === 'answer')).toHaveLength(1);
@@ -43,7 +45,9 @@ it('a stale answer reloads the card and says so', async () => {
   const said = await screen.findByText('This card changed. Read it again.');
   expect(said.getAttribute('role')).toBe('alert');
   expect(todayCalls(api)).toBe(2);
-  expect(screen.getByRole('button', { name: 'Use B' }).hasAttribute('disabled')).toBe(false); // it can be answered again
+  expect(screen.getByRole('button', { name: 'Use B' }).getAttribute('aria-disabled')).toBeNull(); // it can be answered again
+  fireEvent.click(screen.getByRole('button', { name: 'Use B' }));
+  await waitFor(() => expect(api.calls.filter((c) => c.name === 'answer')).toHaveLength(2));
 });
 it('says when the site refused the answer, and when it cannot know', async () => {
   const refuse = renderWithApp(<DecisionCard decision={fixtures.question14} />, { api: fakeApi({ answer: () => Promise.reject(new ApiError('refused', 423)) }) });

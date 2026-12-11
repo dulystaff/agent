@@ -7,7 +7,7 @@ import css from '../app.css?raw';
 import { approveWithPasskey, registerPasskey } from '../passkey';
 import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
-import { grabApp, renderWithApp } from '../test/render';
+import { expectBusyKeepsFocus, grabApp, renderWithApp } from '../test/render';
 import { Passkeys } from './Passkeys';
 
 vi.mock('../passkey', () => ({ registerPasskey: vi.fn(), approveWithPasskey: vi.fn() }));
@@ -463,7 +463,7 @@ describe('Add', () => {
       fireEvent.click(screen.getByRole('button', { name: REVIEW }));
       const sheet = await screen.findByRole('dialog', { name: addCard.title });
       expect(within(sheet).getByText(KEY_LINE)).toBeTruthy();
-      expect((screen.getByRole('button', { name: REVIEW }) as HTMLButtonElement).disabled).toBe(true); // one prompt at a time
+      expect(screen.getByRole('button', { name: REVIEW }).getAttribute('aria-disabled')).toBe('true'); // one prompt at a time
       fireEvent.click(await approve());
       expect(await screen.findByText('Passkey added.')).toBeTruthy();
       expect(await screen.findByText(NAME)).toBeTruthy();
@@ -679,9 +679,11 @@ describe('Add', () => {
 
   describe('Today cannot be loaded right after the card opened', () => {
     let down = false;
-    const todayApi = () => withAdd({ today: async () => { if (down) throw new ApiError('down', 0); return { ...structuredClone(fixtures.today), waiting: openCard ? [structuredClone(openCard)] : [] }; } });
+    let held: Promise<void> | undefined; // while set, Today does not answer yet
+    const todayApi = () => withAdd({ today: async () => { await held; if (down) throw new ApiError('down', 0); return { ...structuredClone(fixtures.today), waiting: openCard ? [structuredClone(openCard)] : [] }; } });
     async function tapWhileDown() {
       down = false;
+      held = undefined;
       vi.mocked(registerPasskey).mockImplementationOnce(addOpens);
       const view = renderWithApp(<Passkeys />, { api: todayApi() });
       await typeName(NAME);
@@ -711,6 +713,22 @@ describe('Add', () => {
       fireEvent.click(screen.getByRole('button', { name: REVIEW }));
       const sheet = await screen.findByRole('dialog', { name: addCard.title });
       expect(within(sheet).getByText(KEY_LINE)).toBeTruthy();
+    });
+    it('Review the card says it is busy while Today reloads, keeps focus, and reloads once', async () => {
+      const { api } = await tapWhileDown();
+      await screen.findByText(TODAY_DOWN);
+      let answer!: () => void;
+      held = new Promise<void>((r) => { answer = r; });
+      const review = screen.getByRole('button', { name: REVIEW });
+      const loads = callsOf(api, 'today').length;
+      review.focus();
+      fireEvent.click(review);
+      expectBusyKeepsFocus(review);
+      fireEvent.click(review);
+      await act(async () => { held = undefined; answer(); });
+      expect((await screen.findByRole('alert')).textContent).toBe(REVIEW_DOWN);
+      expect(callsOf(api, 'today').length).toBe(loads + 1);
+      expect(screen.getByRole('button', { name: REVIEW }).getAttribute('aria-disabled')).toBeNull();
     });
     it('only a load that works and shows the card gone counts as closed', async () => {
       await tapWhileDown();

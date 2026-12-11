@@ -61,6 +61,7 @@ export function DecisionCard({ decision: d, onDecided, readOnly: asked }: { deci
   const answers = plan ? d.options.slice(0, 1) : [...d.options].sort((a, b) => Number(b.recommended) - Number(a.recommended)); // the recommended answer first
 
   async function answer(choice: string) {
+    if (busy) return;
     setBusy(true);
     setProblem(undefined);
     try {
@@ -92,7 +93,7 @@ export function DecisionCard({ decision: d, onDecided, readOnly: asked }: { deci
             </button>
           )}
           {answers.map((o) => (
-            <button key={o.id} type="button" className={plan || o.recommended ? 'btn pri' : 'btn'} disabled={busy} aria-describedby={titleId} onClick={() => void answer(o.id)}>
+            <button key={o.id} type="button" className={plan || o.recommended ? 'btn pri' : 'btn'} aria-disabled={busy || undefined} aria-describedby={titleId} onClick={() => void answer(o.id)}>
               {plan ? 'Start' : `Use ${o.id}`}
             </button>
           ))}
