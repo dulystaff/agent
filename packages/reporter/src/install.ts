@@ -6,7 +6,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
-  chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+  chmodSync, closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -39,6 +39,8 @@ export interface InstallOptions {
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
 const parse = (s: string): unknown => { try { return JSON.parse(s); } catch { return null; } };
+// An error's message as a sentence: Node's own, such as EACCES, end without a full stop.
+const sentence = (e: unknown) => { const m = (e as Error).message; return /[.!?]$/.test(m) ? m : `${m}.`; };
 
 // Claude Code runs the command with a shell. Both paths go in single quotes, so a space or a $ in them is taken as it is.
 export function hookCommand(node: string, hookFile: string): string {
@@ -81,28 +83,48 @@ export function atLeast(have: string, want: string): boolean {
 }
 
 // The path the hooks run Node by. execPath sits in a folder named for its version under Homebrew, nvm and the like, and goes when that
-// version does. A `node` on PATH, or Homebrew's own link, that leads to the same Node stays put across an upgrade, so it is taken first.
-export function stableNode(execPath: string, path: string, real: (p: string) => string | null): string {
-  const want = real(execPath) ?? execPath;
-  const tries = [...path.split(':').filter((d) => d.startsWith('/')).map((d) => join(d, 'node')), ...BREW_NODE];
-  return tries.find((p) => p !== want && !p.includes("'") && real(p) === want) ?? execPath;
+// version does. The node the shell runs, the first on PATH, or else Homebrew's own link, stays put across an upgrade: it is taken when
+// it leads to the same Node and no one but the owner or root could change it or its folder.
+export interface NodePaths { real(p: string): string | null; lstat(p: string): Owned | null; stat(p: string): Owned | null }
+type Owned = { uid: number; mode: number };
+export function stableNode(execPath: string, path: string, fs: NodePaths): string {
+  const want = fs.real(execPath) ?? execPath;
+  const me = process.getuid?.();
+  const safe = (o: Owned | null) => o !== null && (o.mode & 0o022) === 0 && (o.uid === me || o.uid === 0);
+  const first = path.split(':').filter((d) => d.startsWith('/')).map((d) => join(d, 'node')).find((p) => fs.real(p) !== null);
+  return [...(first === undefined ? [] : [first]), ...BREW_NODE].find((p) => p !== want && !p.includes("'") && fs.real(p) === want
+    && safe(fs.lstat(p)) && safe(fs.stat(dirname(p)))) ?? execPath;
 }
 
-// Through a temp file beside it, flushed to disk, and a rename, so the file is the old one or the new one, never half of one.
-export function writeWhole(file: string, text: string, mode: number): void {
+// Through a temp file beside it, flushed to disk, then `put` it in place. The temp file never stays.
+function viaTemp(file: string, data: string | Buffer, mode: number, put: (tmp: string, file: string) => void): void {
   const tmp = `${file}.dulystaff-${randomUUID()}.tmp`;
   try {
     const fd = openSync(tmp, 'wx', mode);
     try {
-      writeFileSync(fd, text);
+      writeFileSync(fd, data);
       fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
-    renameSync(tmp, file);
-  } catch (e) {
+    put(tmp, file);
+  } finally {
     rmSync(tmp, { force: true });
-    throw e;
+  }
+}
+// A rename: the file is the old one or the new one, never half of one.
+export const writeWhole = (file: string, text: string, mode: number): void => viaTemp(file, text, mode, renameSync);
+// A hard link, which fails when the name is taken: a file that is there is never written over, and one that is half written never has the name.
+export const writeNew = (file: string, data: Buffer, mode: number): void => viaTemp(file, data, mode, linkSync);
+
+// Whether this file is the script Node was started with. import.meta.main came in Node 24.2; before it, argv[1] is compared by its real
+// path, as Node runs the real path of a script started through a link or from /tmp.
+export function isMain(main: boolean | undefined, argv1: string | undefined, self: string): boolean {
+  if (main !== undefined) return main;
+  try {
+    return realpathSync(argv1 ?? '') === self;
+  } catch {
+    return false;
   }
 }
 
@@ -140,7 +162,7 @@ export async function install(o: InstallOptions): Promise<string[]> {
   try {
     readSettings(o.settingsFile, command); // settings that will not take the hooks stop the install here, before the Keychain
   } catch (e) {
-    throw new Error(`${(e as Error).message} Nothing was changed. Fix that, then run the installer again.`);
+    throw new Error(`${sentence(e)} Nothing was changed. Fix that, then run the installer again.`);
   }
 
   const code = await o.run(SECURITY, ['add-generic-password', '-U', '-s', KEYCHAIN_SERVICE, '-a', config.clientId, '-T', SECURITY, '-w'], 'inherit');
@@ -158,12 +180,12 @@ export async function install(o: InstallOptions): Promise<string[]> {
     mkdirSync(dirname(s.target), { recursive: true });
     if (s.bytes !== null) {
       const backup = `${o.settingsFile}.dulystaff-backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-      writeFileSync(backup, s.bytes, { mode: s.mode, flag: 'wx' });
+      writeNew(backup, s.bytes, s.mode);
       lines.push(`Your settings as they were are in ${backup}.`);
     }
     writeWhole(s.target, `${JSON.stringify(s.merged, null, 2)}\n`, s.mode);
   } catch (e) {
-    throw new Error(`${lines.join(' ')} Your settings are unchanged. ${(e as Error).message} Fix that, then run the installer again.`);
+    throw new Error(`${lines.join(' ')} Your settings are unchanged. ${sentence(e)} Fix that, then run the installer again.`);
   }
   lines.push(`Dulystaff's hooks are in ${o.settingsFile}, beside yours. Sessions you start from now on use them.`,
     `The hooks run ${o.node} with ${o.hookFile}. If you upgrade or remove this Node, or move this checkout, run the installer again.`);
@@ -226,13 +248,14 @@ export function options(argv: string[], env: NodeJS.ProcessEnv, computerName: ()
 const run = (cmd: string, args: string[], stdio: 'inherit' | 'pipe') => new Promise<number>((resolve) => {
   spawn(cmd, args, { stdio }).on('error', () => resolve(1)).on('close', (code) => resolve(code ?? 1));
 });
-const real = (p: string) => { try { return realpathSync(p); } catch { return null; } };
+const owned = (look: typeof statSync) => (p: string) => { try { const s = look(p); return { uid: s.uid, mode: s.mode }; } catch { return null; } };
+const nodePaths: NodePaths = { real: (p) => { try { return realpathSync(p); } catch { return null; } }, lstat: owned(lstatSync), stat: owned(statSync) };
 
-// import.meta.main came in Node 24.2. On an older Node that runs TypeScript, the script still runs, so the Node check can say so.
-if (import.meta.main ?? process.argv[1] === fileURLToPath(import.meta.url)) {
+// On an older Node that runs TypeScript, the script still runs, so the Node check can say so.
+if (isMain(import.meta.main, process.argv[1], fileURLToPath(import.meta.url))) {
   try {
     const o = options(process.argv.slice(2), process.env, () => execFileSync('/usr/sbin/scutil', ['--get', 'ComputerName'], { encoding: 'utf8' }).trim());
-    const lines = await install({ ...o, dir: supportDir(homedir()), node: stableNode(process.execPath, process.env['PATH'] ?? '', real),
+    const lines = await install({ ...o, dir: supportDir(homedir()), node: stableNode(process.execPath, process.env['PATH'] ?? '', nodePaths),
       hookFile: fileURLToPath(new URL('./hook-entry.ts', import.meta.url)), fetch,
       run: (cmd, args, stdio) => { // the one command it runs is security, which asks for the secret
         console.log("security now asks for the service token's Client Secret, twice. Paste it at each prompt. It does not show as you type.");

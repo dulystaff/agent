@@ -4,14 +4,14 @@ import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { REPORTED_DEVICE_MAX } from '@dulystaff/contract';
 import { KEYCHAIN_SERVICE } from '../src/constants.ts';
-import { atLeast, HOOK_EVENTS, hookCommand, install, mergeHooks, options, stableNode, writeWhole } from '../src/install.ts';
+import { atLeast, HOOK_EVENTS, hookCommand, install, isMain, mergeHooks, options, stableNode, writeNew, writeWhole } from '../src/install.ts';
 import { readSecret } from '../src/keychain.ts';
 import { readConfig } from '../src/spool.ts';
 import { fakeSecurity, readAllFiles, standIn, tempHome } from './helpers.ts';
@@ -94,6 +94,11 @@ test('settings that do not parse stop the install and change nothing', async () 
   }
 });
 
+test('settings that cannot be read stop the install, and the raw error reads as a sentence', async () => {
+  mkdirSync(settingsFile); // a folder where the file should be
+  await refusedBeforeAnything(install(o), /EISDIR: [^\n]*[^.]\. Nothing was changed\. Fix that, then run the installer again\.$/);
+});
+
 test('a backup of the old settings is kept beside them, and the new file is written whole or not at all', async () => {
   const old = '{\n    "model": "x",\n    "env": { "A": "b" }\n}\n';
   writeFileSync(settingsFile, old, { mode: 0o600 });
@@ -114,7 +119,7 @@ test('a backup of the old settings is kept beside them, and the new file is writ
   try {
     await assert.rejects(install(o), (e: Error) => {
       assert.match(e.message, new RegExp(`^The secret is in the Keychain\\. The reporter's config is in ${join(dir, 'reporter.json')}\\. Your settings are unchanged\\. `));
-      assert.match(e.message, /run the installer again\.$/);
+      assert.match(e.message, /^.* EACCES: .*'\. Fix that, then run the installer again\.$/); // the raw error gets its full stop
       return true;
     });
   } finally {
@@ -299,14 +304,43 @@ test('the hooks run Node by a path that outlives an upgrade, when one leads to t
   const cellar = '/opt/homebrew/Cellar/node/26.14.0/bin/node';
   const links: Record<string, string> = { '/opt/homebrew/bin/node': cellar, '/opt/homebrew/opt/node/bin/node': cellar, [cellar]: cellar,
     '/usr/local/bin/node': '/usr/local/Cellar/node/25.0.0/bin/node', "/opt/it's/node": cellar, '/x/nvm/v26.14.0/bin/node': '/x/nvm/v26.14.0/bin/node',
-    'bin/node': cellar }; // a relative PATH entry leads there from the installer's folder only, not from where a session runs
-  const real = (p: string) => links[p] ?? null;
-  const noBrewLink = (p: string) => (p === '/opt/homebrew/opt/node/bin/node' ? null : real(p));
-  // The link on PATH, past one that leads to another Node.
-  assert.equal(stableNode(cellar, '/usr/bin:/usr/local/bin:/opt/homebrew/bin', real), '/opt/homebrew/bin/node');
-  assert.equal(stableNode(cellar, '/usr/bin', real), '/opt/homebrew/opt/node/bin/node'); // Homebrew's own link, when PATH has none
-  assert.equal(stableNode(cellar, "/opt/it's:bin:/usr/bin", noBrewLink), cellar); // a path with a quote, or a relative one, is passed over
-  assert.equal(stableNode('/x/nvm/v26.14.0/bin/node', '/x/nvm/v26.14.0/bin:/opt/homebrew/bin', real), '/x/nvm/v26.14.0/bin/node'); // no other path to it
+    'bin/node': cellar, // a relative PATH entry leads there from the installer's folder only, not from where a session runs
+    '/tmp/open/node': cellar, '/home/eve/bin/node': cellar, '/opt/wide/node': cellar };
+  const me = process.getuid!();
+  // Owners and modes: a link is the owner's, 0755; a folder is root's, 0755; unless named here.
+  const odd: Record<string, { uid: number; mode: number }> = {
+    '/tmp/open': { uid: 0, mode: 0o41777 }, // a folder anyone may write to, as /tmp
+    '/home/eve/bin/node': { uid: me + 1, mode: 0o120755 }, // a link another user owns
+    '/opt/wide/node': { uid: me, mode: 0o120777 }, // a link others may change
+  };
+  const fs = (gone: string[] = []) => ({ real: (p: string) => (gone.includes(p) ? null : links[p] ?? null),
+    lstat: (p: string) => odd[p] ?? { uid: me, mode: 0o120755 }, stat: (p: string) => odd[p] ?? { uid: 0, mode: 0o40755 } });
+  const noBrewLink = fs(['/opt/homebrew/opt/node/bin/node']);
+  assert.equal(stableNode(cellar, '/usr/bin:/opt/homebrew/bin', fs()), '/opt/homebrew/bin/node'); // the link the shell runs
+  assert.equal(stableNode(cellar, '/usr/bin', fs()), '/opt/homebrew/opt/node/bin/node'); // Homebrew's own link, when PATH has no node
+  // The shell runs the first node on PATH; a later one never runs, so one there is not taken, from a folder anyone may write to least of all.
+  assert.equal(stableNode(cellar, '/usr/bin:/usr/local/bin:/opt/homebrew/bin', fs()), '/opt/homebrew/opt/node/bin/node');
+  assert.equal(stableNode(cellar, '/usr/local/bin:/tmp/open', noBrewLink), cellar);
+  // A first node on PATH that others could change is passed over: its folder open to all, a link another user owns, a link others may write.
+  for (const d of ['/tmp/open', '/home/eve/bin', '/opt/wide']) assert.equal(stableNode(cellar, `${d}:/usr/bin`, noBrewLink), cellar, d);
+  assert.equal(stableNode(cellar, '/tmp/open', fs()), '/opt/homebrew/opt/node/bin/node');
+  assert.equal(stableNode(cellar, "bin:/opt/it's:/usr/bin", noBrewLink), cellar); // a relative PATH entry, or a path with a quote, is passed over
+  assert.equal(stableNode('/x/nvm/v26.14.0/bin/node', '/x/nvm/v26.14.0/bin:/opt/homebrew/bin', fs()), '/x/nvm/v26.14.0/bin/node'); // no other path to it
+});
+
+test('the script runs when started through a link or a folder that is a link, as on a Node without import.meta.main', () => {
+  const self = realpathSync(fileURLToPath(new URL('../src/install.ts', import.meta.url)));
+  const at = mkdtempSync(join(tmpdir(), 'start-')); // under /var/folders, itself a link to /private/var/folders
+  symlinkSync(self, join(at, 'install.ts'));
+  assert.equal(isMain(undefined, join(at, 'install.ts'), self), true);
+  const copy = join(at, 'copy.ts');
+  writeFileSync(copy, '');
+  assert.equal(isMain(undefined, copy, realpathSync(copy)), true); // the folder is a link: argv[1] is not the real path
+  assert.equal(isMain(undefined, copy, self), false);
+  assert.equal(isMain(undefined, undefined, self), false);
+  assert.equal(isMain(undefined, join(at, 'missing.ts'), self), false);
+  assert.equal(isMain(false, self, self), false); // import.meta.main, where there is one, decides
+  assert.equal(isMain(true, copy, self), true);
 });
 
 test('the install names the Node and the checkout the hooks run, and says when to run it again', async () => {
@@ -323,6 +357,25 @@ test('a whole write that fails leaves no temp file, and the file it was to repla
   assert.equal(readFileSync(join(at, 'settings.json', 'inside'), 'utf8'), 'kept');
   writeWhole(join(at, 'reporter.json'), '{"a":1}', 0o600);
   assert.deepEqual([readFileSync(join(at, 'reporter.json'), 'utf8'), statSync(join(at, 'reporter.json')).mode & 0o777], ['{"a":1}', 0o600]);
+});
+
+test('a backup name that is taken already is never written over: the install stops there, with the settings unchanged', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-11T09:00:00.000Z') }); // so the backup's name is known
+  writeFileSync(settingsFile, '{ "model": "x" }');
+  const taken = `${settingsFile}.dulystaff-backup-2026-12-11T09-00-00-000Z`;
+  writeFileSync(taken, 'an earlier backup');
+  await assert.rejects(install(o), /EEXIST: [^\n]*\. Fix that, then run the installer again\.$/);
+  assert.deepEqual([readFileSync(taken, 'utf8'), readFileSync(settingsFile, 'utf8')], ['an earlier backup', '{ "model": "x" }']);
+  assert.equal(readdirSync(claude).length, 2); // no temp file left
+});
+
+test('a backup is written whole under a name that was free, never over one, and leaves no temp file', () => {
+  const at = mkdtempSync(join(tmpdir(), 'backup-'));
+  writeNew(join(at, 'b'), Buffer.from('{"model":"x"}'), 0o640);
+  assert.deepEqual([readdirSync(at), readFileSync(join(at, 'b'), 'utf8'), statSync(join(at, 'b')).mode & 0o777, statSync(join(at, 'b')).nlink],
+    [['b'], '{"model":"x"}', 0o640, 1]);
+  assert.throws(() => writeNew(join(at, 'b'), Buffer.from('{}'), 0o600), /EEXIST/);
+  assert.deepEqual([readdirSync(at), readFileSync(join(at, 'b'), 'utf8')], [['b'], '{"model":"x"}']);
 });
 
 test('Node is compared with .node-version as numbers', () => {
