@@ -7,6 +7,9 @@ export const CLAUDE_DIR = '.claude'; // Claude Code's config folder under the ho
 export const SUBSTITUTION_DEPTH_MAX = 10;
 export const COMMAND_MAX = 1_000_000; // characters of one command that are read; an outward command after them is not seen
 export const OUTWARD_PER_COMMAND_MAX = 20; // outward actions one command gives at most
+// Characters one command may have read in all, its shell strings read again included; past it, the rest is not read and the record
+// says so.
+export const READ_BUDGET = 8 * COMMAND_MAX;
 // Characters of each word that a short form reads before redact and the cut to REPORTED_TEXT_MAX, so a huge word nested in $( ) is
 // not read again at every level. A token that starts in the first REPORTED_TEXT_MAX characters is hidden unless it runs on longer.
 export const SHORT_FORM_SCAN_MAX = 4_096;

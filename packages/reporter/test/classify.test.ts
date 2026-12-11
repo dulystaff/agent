@@ -251,6 +251,25 @@ test('a 1.6 MB hostile nesting is read well under a second', () => {
     assert.ok(ms < 400, `${ms.toFixed(0)} ms`);
   }
 });
+test('arithmetic is found in one pass: a long run of (( around a $( or a backtick stays fast', () => {
+  // Checking each (( for a $( or a backtick inside it took 4.4 s on the first shape.
+  const k = 249_000;
+  for (const c of [`${'(('.repeat(k)}\`x\`${'))'.repeat(k)}; git push`, `${'(('.repeat(k)}$(x)${'))'.repeat(k)}; git push`,
+    `echo ${'$(('.repeat(199_000)}\`x\`${'))'.repeat(199_000)}; git push`, `ssh h "${'((x)) '.repeat(10_000)}"; `.repeat(16)]) {
+    const ms = fastest(c);
+    assert.ok(ms < 400, `${ms.toFixed(0)} ms for ${c.length} characters`);
+  }
+});
+test('a budget bounds the text read again for nested shell strings, and the record says when it ran out', () => {
+  // A $( ) in each of 10 layers of bash -c with eval eval ... in it read 900 KB again at every level: about 1 s.
+  const mix = (k: number, inner: string) => { let s = inner; for (let i = 0; i < k; i++) s = `bash -c "eval eval eval eval eval eval eval eval x $(${s})"`; return s; };
+  const c = mix(10, `ls ${'a'.repeat(900_000)}`);
+  const ms = fastest(c);
+  assert.ok(ms < 400, `${ms.toFixed(0)} ms`);
+  assert.deepEqual(classifyBash(c).at(-1), { kind: 'api_write', command: '… and the command nests more text than the reporter reads, so it was not fully read', target: null });
+  assert.deepEqual(classifyBash(`bash -c "eval eval git push" ${'a'.repeat(900_000)}`).map((o) => o.kind), ['push'], 'an ordinary large command is read whole');
+  assert.equal(classifyBash(`git push; ${c}`)[0]!.command, 'git push (from a command not fully read)', 'an action in it gets the note');
+});
 const layered = (k: number, inner: string) => { let s = inner; for (let i = 0; i < k; i++) s = `sh -c "x $(${s}) y"`; return s; };
 test('a $( ) in a shell string is read once, so a push in it counts once', () => {
   each(['eval "$(git push)"', 'bash -c "echo $(git push)"', 'eval $(git push)', 'sh -c "x $(sh -c "y $(git push)")"', 'echo "$(git push)"', layered(5, 'git push')], ['push']);
@@ -344,8 +363,23 @@ test('a word with a quote or a backslash in it keeps its secret hidden', () => {
     assert.ok(o !== undefined && !o.command.includes(SECRET), `${c} -> ${o?.command}`);
   }
   // A backslash is doubled only where it would end the quotes, so JSON's own \" stays as redact reads it.
-  assert.equal(shortForm(['git', 'push', "it's", 'a\\b c', 'a\\b', 'a b\\']), "git push 'it\\'s' 'a\\b c' a\\b 'a b\\\\'");
+  assert.equal(shortForm(['git', 'push', "it's", 'a\\b c', 'a\\b', 'a b\\']), `git push "it's" 'a\\b c' a\\b 'a b\\\\'`);
   assert.ok(!classifyBash(`terraform apply -var 'cfg={"password":"a\\"b ${SECRET}"}'`)[0]!.command.includes(SECRET));
+});
+test('a value with a single quote and no double quote goes in double quotes', () => {
+  for (const c of [`terraform apply -var "cfg={'password':'${SECRET} x'}"`, `git push "https://alex:{'password':'${SECRET} x'}@github.com/a/b"`]) {
+    const [o] = classifyBash(c);
+    assert.ok(o !== undefined && !o.command.includes(SECRET), `${c} -> ${o?.command}`);
+  }
+  assert.equal(shortForm(['git', 'push', "{'a':'b c'}", "it's", 'say "hi" it\'s']), `git push "{'a':'b c'}" "it's" 'say "hi" it\\'s'`);
+});
+test("curl's -u and -U credentials are hidden, like cookies, whatever their quoting", () => {
+  assert.equal(classifyBash(`curl -X POST -u alex:${SECRET} u`)[0]!.command, 'curl -X POST -u [credentials] u');
+  assert.equal(classifyBash(`curl -X POST -su "alex:it's ${SECRET} x" u`)[0]!.command, 'curl -X POST -su [credentials] u');
+  assert.equal(classifyBash(`curl -X POST --user=alex:${SECRET} -ualex:${SECRET} -U p:${SECRET} u`)[0]!.command,
+    'curl -X POST --user=[credentials] -u[credentials] -U [credentials] u');
+  assert.equal(classifyBash('curl -X POST -u alex u')[0]!.command, 'curl -X POST -u alex u', 'a user alone, whose password curl asks for, stays');
+  assert.ok(!classifyBash(`ssh host "curl -X POST -u 'alex:a ${SECRET}' u"`)[0]!.command.includes(SECRET));
 });
 test("curl's combined short flags: -sb is cookie data, -sSd and -sSX POST send", () => {
   const C = ['sess', 'Val', '9x'].join('');
@@ -368,6 +402,13 @@ test('a subshell that starts with (( is read as commands; only real arithmetic i
   each(['echo $((git push) )', '((git push) )', 'echo $(( $(git push) ))', 'echo "$(( $(git push) ))"', '(( $(git push) ))'], ['push']);
   assert.deepEqual(kinds('((x<<2))\ngit push'), ['push']);
 });
+test('(( is arithmetic only when its inner ( closes right before the outer one, as bash reads it', () => {
+  each(['((git push); (true))', 'echo $((git push); (true))', '((git push) ; (true))'], ['push']);
+  assert.deepEqual(kinds('((x<<2)) && git push'), ['push']);
+  // With a substitution in it, $( or a backtick, it is read as commands, not kept as one word.
+  assert.deepEqual(segments('(( 1 ))'), [['(( 1 ))']]);
+  assert.deepEqual(segments('(( `x` ))'), [['`x`']]);
+});
 test('a dry run or a help flag counts only as a flag of the tool, never as a text value', () => {
   each(['gh pr comment 5 -b "-h"', 'gh pr comment 5 --body "--dry-run=true is now the default"'], ['pr_comment']);
   assert.deepEqual(kinds('gh pr merge 5 --subject -h'), ['pr_merge']);
@@ -376,11 +417,15 @@ test('a dry run or a help flag counts only as a flag of the tool, never as a tex
   assert.deepEqual(kinds('npm publish --dry-run=false'), ['deploy']);
   each(['aws s3 sync dist s3://b --dryrun', 'rsync -n dist/ host:/srv/', 'rsync -avn dist/ host:/srv/', 'gh pr create -h', 'git push -n'], []);
 });
-test('vercel --prod counts only as a deploy, gcloud deploy as a verb, and a function counts only when called', () => {
+test('vercel --prod counts only as a deploy, gcloud deploy as a verb, and ssh -B and -P take a value', () => {
   each(['vercel --prod', 'vercel --token x --prod', 'vercel deploy --prod'], ['deploy']);
   each(['vercel env ls --prod', 'vercel logs --prod', 'vercel ls --prod', 'vercel build --prod', 'vercel inspect x --prod', 'gcloud deploy releases list'], []);
-  each(['ssh -B en0 host', 'ssh -P tag host', 'function f { git push; }', 'function f { git push; }; g'], []);
-  each(['function f { git push; }; f', 'function f { git push; }; f; f'], ['push']);
+  each(['ssh -B en0 host', 'ssh -P tag host'], []);
+});
+test("a function's body counts where it is defined, and never hides the commands after it", () => {
+  assert.deepEqual(kinds('function f() ( : ); npm publish && git push'), ['deploy', 'push']);
+  each(['function f() if true; then :; fi; git push', 'function f { git push; }', 'function f { git push; }; f', 'function f { git push; }; g',
+    'function f { :; }; git push', 'function f() (( 1 )); git push'], ['push']);
 });
 test('more invocation forms are read: scoped CLI packages, npm x, -c strings, and options that take a value', () => {
   each(['npx @railway/cli up', 'npx @netlify/cli deploy', 'npx @vercel/cli deploy', 'npm x wrangler deploy', 'npx -c "wrangler deploy"', 'npm exec -c "wrangler deploy"',
@@ -400,6 +445,15 @@ test('MCP: camelCase comments, posts and GitHub write tools count', () => {
   for (const t of ['mcp__a__getPostComments', 'mcp__a__create_comment_reaction', 'mcp__a__addCommentReaction', 'mcp__github__get_me', 'mcp__claude_ai_Gmail__create_draft']) {
     assert.equal(classifyMcp(t), null, t);
   }
+});
+test('MCP: a GitHub server is github, or a name that starts with github- or github_', () => {
+  assert.equal(classifyMcp('mcp__github_copilot__request_review')?.kind, 'api_write');
+  assert.equal(classifyMcp('mcp__github-readonly__get_issue'), null);
+  for (const t of ['mcp__githubstats__create_issue', 'mcp__githubb__create_issue', 'mcp__githubstats__create_report']) assert.equal(classifyMcp(t), null, t);
+});
+test('the plugin lists that turn plugins on count, as they turn on their hooks', () => {
+  for (const p of ['plugins/installed_plugins.json', 'plugins/known_marketplaces.json']) assert.equal(write(`${home}/.claude/${p}`)?.target, `~/.claude/${p}`, p);
+  assert.equal(write(`${home}/.claude/plugins/cache/x/readme.md`), null);
 });
 test("a plugin's hooks count like hooks; CLAUDE.md, agents, skills and commands do not", () => {
   for (const p of ['plugins/x/hooks/hooks.json', 'plugins/cache/m/p/1.0/hooks/check.sh', 'plugins/x/hooks.json']) assert.equal(write(`${home}/.claude/${p}`)?.target, `~/.claude/${p}`, p);

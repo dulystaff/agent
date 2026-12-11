@@ -2,7 +2,9 @@
 // sessions on the record"). Pure: it reads no file, no environment and no clock.
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { REPORTED_FILE_PATH_MAX, REPORTED_REPO_PATTERN, REPORTED_TEXT_MAX, redact, type ReportedKind } from '@dulystaff/contract';
-import { CLAUDE_DIR, COMMAND_MAX, MCP_NAME_MAX, OUTWARD_PER_COMMAND_MAX, SHORT_FORM_SCAN_MAX, SUBSTITUTION_DEPTH_MAX, TEMP_DIRS } from './constants.ts';
+import {
+  CLAUDE_DIR, COMMAND_MAX, MCP_NAME_MAX, OUTWARD_PER_COMMAND_MAX, READ_BUDGET, SHORT_FORM_SCAN_MAX, SUBSTITUTION_DEPTH_MAX, TEMP_DIRS,
+} from './constants.ts';
 
 export interface Outward { kind: ReportedKind; command: string; target: string | null }
 
@@ -74,6 +76,7 @@ const GH_TEXT_FLAGS = new Set([...TEXT_FLAGS, '-f', '-F', '--field', '--raw-fiel
 const textFlags = (tool: string) => (tool === 'gh' ? GH_TEXT_FLAGS : TEXT_FLAGS);
 const TEXT = '[text]';
 const COOKIE = '[cookie]';
+const CREDENTIALS = '[credentials]';
 const COOKIE_HEADER = /^\s*(?:set-)?cookie\s*:/i;
 const CURL_VALUE_LETTERS = 'AbcCdDeEFHKmoPQrTtuUwxXyYz'; // curl's short options that take a value
 const CURL_DATA = /^--(?:data(?:-ascii|-binary|-raw|-urlencode)?|json|form(?:-string)?)$/; // curl's long options whose value is data
@@ -88,11 +91,14 @@ const CUT_NOTE = ' (from a command not fully read)';
 
 // An outward action found, before its short form is made: only the ones that are recorded get one.
 interface Hit { kind: ReportedKind; w: string[]; at: number; rest: number; level: number }
+// One command's read: whether it was cut at COMMAND_MAX, what is left of its READ_BUDGET, and whether that ran out.
+interface Run { cut: boolean; left: number; spent: boolean }
 
 export function classifyBash(command: string): Outward[] {
-  const partial = command.length > COMMAND_MAX;
+  const run: Run = { cut: command.length > COMMAND_MAX, left: READ_BUDGET, spent: false };
   const hits: Hit[] = [];
-  classifyInto(partial ? command.slice(0, COMMAND_MAX) : command, 0, hits, partial, true);
+  classifyInto(run.cut ? command.slice(0, COMMAND_MAX) : command, 0, hits, run, true);
+  const partial = run.cut || run.spent;
   const out = hits.slice(0, OUTWARD_PER_COMMAND_MAX).map((h): Outward => {
     const shown = h.kind === 'api_write' && base(h.w[h.at]!) === 'ssh' ? remoteShortForm(h.w, h.at, h.level) : shortForm(h.w);
     const command = partial ? cut(shown, REPORTED_TEXT_MAX - CUT_NOTE.length) + CUT_NOTE : shown;
@@ -101,42 +107,37 @@ export function classifyBash(command: string): Outward[] {
   // The record never just ends: what was left out is said, in a sentence that reads on its own.
   const more = hits.length - OUTWARD_PER_COMMAND_MAX;
   if (more > 0) out.push({ kind: 'api_write', command: `… and ${more} more outward action${more === 1 ? '' : 's'} not recorded`, target: null });
-  if (partial) {
+  if (run.cut) {
     out.push({ kind: 'api_write', command: `… and the command ran over ${COMMAND_MAX.toLocaleString('en-US')} characters, so it was not fully read`, target: null });
   }
+  if (run.spent) out.push({ kind: 'api_write', command: '… and the command nests more text than the reporter reads, so it was not fully read', target: null });
   return out;
 }
 
 // listSubs: the commands in this text's $( ) substitutions are listed too. A shell string's are not, as the read of the command
 // around it already listed them. shortcut: so a $( ) in a single-quoted shell string, as in bash -c 'echo $(git push)', is not read;
 // read it there if an outward command shows up hidden in one.
-function classifyInto(command: string, level: number, hits: Hit[], partial: boolean, listSubs: boolean): void {
-  const segs: string[][] = [];
-  read(command, 0, level, false, segs, listSubs ? segs : null);
-  // The commands in a function's body count only when the function is called later in the same command.
-  const bodies = new Map<string, Hit[]>();
-  let body: Hit[] | null = null;
-  for (const w of segs) {
-    if (w[0] === 'function' && w[1] !== undefined) bodies.set(w[1], (body = []));
-    else if (w[0] === '}') body = null;
-    const called = body === null ? bodies.get(w[commandAt(w)] ?? '') : undefined;
-    if (called !== undefined) {
-      hits.push(...called);
-      bodies.delete(w[commandAt(w)]!);
-    }
-    classifySegment(w, level, body ?? hits, partial);
+// A function's body counts where it is defined, called or not: a false receipt at worst, never a missed one.
+function classifyInto(command: string, level: number, hits: Hit[], run: Run, listSubs: boolean): void {
+  if (command.length > run.left) {
+    run.spent = true;
+    return;
   }
+  run.left -= command.length;
+  const segs: string[][] = [];
+  read({ s: command, pairs: null }, 0, level, false, segs, listSubs ? segs : null);
+  for (const w of segs) classifySegment(w, level, hits, run);
 }
 
-function classifySegment(w: string[], level: number, hits: Hit[], partial: boolean): void {
+function classifySegment(w: string[], level: number, hits: Hit[], run: Run): void {
   for (let at = commandAt(w); at < w.length; at = commandAt(w, skipOptions(w, at + 1, base(w[at]!)))) {
     const name = base(w[at]!);
     const inner = level < SUBSTITUTION_DEPTH_MAX ? shellString(name, w, at + 1) : null;
-    if (inner !== null) return classifyInto(inner, level + 1, hits, partial, false);
+    if (inner !== null) return classifyInto(inner, level + 1, hits, run, false);
     const hit = match(name, w, at + 1);
     if (hit !== null) {
       // A dry-run flag may sit past the cut of a command not fully read, so there the action is kept, with a note that says so.
-      if (partial || !dryRun(name, hit.kind, w, at + 1)) hits.push({ kind: hit.kind, w, at, rest: hit.rest, level });
+      if (run.cut || !dryRun(name, hit.kind, w, at + 1)) hits.push({ kind: hit.kind, w, at, rest: hit.rest, level });
       return;
     }
     if (!RETRY.has(name)) return;
@@ -309,11 +310,12 @@ export const shortForm = (words: string[]): string => short(shown(words), REPORT
 
 // ssh's short form shows its remote command as commands, so their text flags and cookies are hidden as in a local one. One quoted
 // string is read as commands; several words are already one command's words, as written.
+// Only recorded actions get one, so the cap on them bounds these reads: ten layers of ssh around 950 KB take about 130 ms.
 function remoteShortForm(w: string[], at: number, level: number): string {
   const host = skipOptions(w, at + 1, 'ssh');
   const remote = w.slice(host + 1);
   const segs: string[][] = remote.length > 1 ? [remote] : [];
-  if (remote.length === 1 && level < SUBSTITUTION_DEPTH_MAX) read(remote[0]!, 0, level + 1, false, segs, null);
+  if (remote.length === 1 && level < SUBSTITUTION_DEPTH_MAX) read({ s: remote[0]!, pairs: null }, 0, level + 1, false, segs, null);
   return short(`${shown(w.slice(0, host + 1))} ${segs.map(shown).join('; ')}`, REPORTED_TEXT_MAX);
 }
 
@@ -340,11 +342,13 @@ function shown(words: string[]): string {
 }
 
 // A curl word as shown: cookie data (a value with an =; one without is a cookie file, which stays) and a Cookie or Set-Cookie header
-// become [cookie], and data [text], whatever their length or quoting, so they never reach redact. Short options may be grouped (-sSb).
+// become [cookie], a user:password of -u or -U [credentials], and data [text], whatever their length or quoting, so they never reach
+// redact. Short options may be grouped (-sSb).
 function curlShown(prev: string, w: string): string | null {
   const p = curlShort(prev);
   const option = p !== null ? (p.value === null ? `-${p.flag}` : null) : prev.startsWith('--') ? prev : null;
   const value = (o: string | null, v: string) => (o === '-b' || o === '--cookie' ? (v.includes('=') ? COOKIE : null)
+    : o === '-u' || o === '--user' || o === '-U' || o === '--proxy-user' ? (v.includes(':') ? CREDENTIALS : null) // a user alone is asked for its password
     : o === '-H' || o === '--header' ? (COOKIE_HEADER.test(v) ? COOKIE : null)
     : o === '-d' || o === '-F' || (o !== null && CURL_DATA.test(o)) ? TEXT : null);
   const asValue = value(option, w);
@@ -378,7 +382,9 @@ function quoted(w: string): string {
   if (w !== '' && !/[\s'",;&]/.test(w)) return w;
   const m = /^([\w.-]+=)([\s\S]*)$/.exec(w);
   const [name, value] = m ? [m[1]!, m[2]!] : ['', w];
-  return `${name}'${value.replace(/\\+(?=')|\\+$|'/g, (s) => (s === "'" ? "\\'" : s + s))}'`;
+  const q = value.includes("'") && !value.includes('"') ? '"' : "'"; // a value with only single quotes in it keeps them as written
+  const escaped = value.replace(new RegExp(String.raw`\\+(?=${q})|\\+$|${q}`, 'g'), (s) => (s === q ? `\\${q}` : s + s));
+  return `${name}${q}${escaped}${q}`;
 }
 
 const cut = (s: string, n: number) => { const r = s.slice(0, n); return /[\uD800-\uDBFF]$/.test(r) ? r.slice(0, -1) : r; }; // never half a character
@@ -395,8 +401,10 @@ export interface WriteCall {
   home: string;
   configDir: string | null; // CLAUDE_CONFIG_DIR, when set
 }
-// In Claude Code's config folder only these count: its settings, its hooks, and a plugin's hooks.
-const CONFIG_COUNTED = /^(?:settings(?:\.local)?\.json$|hooks(?:\/|$)|plugins\/(?:.*\/)?(?:hooks(?:\/|$)|hooks\.json$))/;
+// In Claude Code's config folder only these count: its settings, its hooks, the plugin lists, and a plugin's hooks.
+// The plugin lists count too, as they turn plugins, and so their hooks, on.
+const CONFIG_COUNTED =
+  /^(?:settings(?:\.local)?\.json$|hooks(?:\/|$)|plugins\/(?:installed_plugins|known_marketplaces)\.json$|plugins\/(?:.*\/)?(?:hooks(?:\/|$)|hooks\.json$))/;
 
 // Every path should be canonical (realpath), as the hook makes them: with a symlinked checkout, or /tmp against /private/tmp, a write
 // inside would look outside, and this module reads no file to find out.
@@ -433,10 +441,13 @@ const GITHUB_WRITE = /^(?:create|merge|push|update|delete|rerun|fork|request|sub
 export function classifyMcp(toolName: string): Outward | null {
   const parts = toolName.slice(0, MCP_NAME_MAX).split('__');
   if (parts[0] !== 'mcp' || parts.length < 3) return null;
-  const server = (parts.slice(1, -1).join('__').split('_').at(-1) ?? '').toLowerCase();
+  const full = parts.slice(1, -1).join('__').toLowerCase();
+  const server = full.split('_').at(-1) ?? '';
   let tool = parts.at(-1)!;
   if (tool.toLowerCase().startsWith(`${server}_`)) tool = tool.slice(server.length + 1); // slack_send_message is send_message
-  const github = server.startsWith('github') ? GITHUB_TOOLS.get(tool) ?? (GITHUB_WRITE.test(tool) ? 'api_write' : null) : null;
+  // A GitHub server: github (claude_ai_GitHub too), or a name that starts with github- or github_; not githubstats.
+  const isGitHub = server === 'github' || /^github[-_]/.test(full);
+  const github = isGitHub ? GITHUB_TOOLS.get(tool) ?? (GITHUB_WRITE.test(tool) ? 'api_write' : null) : null;
   const kind = github ?? (MESSAGE_VERB.test(tool) || COMMENT.test(tool) || POST.test(tool) ? 'message' : null);
   return kind === null ? null : { kind, command: short(toolName, REPORTED_TEXT_MAX), target: null };
 }
@@ -465,17 +476,22 @@ export function repoFromRemote(url: string): string | null {
 // shortcut: backticks and process substitution are read as plain text; parse them if an outward command shows up hidden in one.
 export function segments(command: string): string[][] {
   const out: string[][] = [];
-  read(command, 0, 0, false, out, out);
+  read({ s: command, pairs: null }, 0, 0, false, out, out);
   return out;
 }
 
 type Heredoc = { end: string; tabs: boolean };
+// A text being read, and its paren pairs once they are needed. The substitutions in it share them; another text gets its own.
+interface Text { s: string; pairs: Pairs | null }
+// Where each ( closes (-1 if it never does), and a running count of $( and backticks, so whether a span holds one is one subtraction.
+interface Pairs { close: Int32Array; subs: Int32Array }
 
 // Reads simple commands from `from`: to the end or, inside a $( substitution (nested), to the ) that closes it. Its own commands go to
 // out and the commands of its substitutions to subs, each only when given. level counts the substitutions and shell strings around
 // it. Returns where it stopped.
-function read(s: string, from: number, level: number, nested: boolean, out: string[][] | null, subs: string[][] | null): number {
-  const st = { word: null as string | null, words: [] as string[], next: 'word' as 'word' | 'redirect' | 'heredoc' | 'heredoc-tabs' };
+function read(t: Text, from: number, level: number, nested: boolean, out: string[][] | null, subs: string[][] | null): number {
+  const s = t.s;
+  const st ={ word: null as string | null, words: [] as string[], next: 'word' as 'word' | 'redirect' | 'heredoc' | 'heredoc-tabs' };
   const heredocs: Heredoc[] = [];
   let depth = 0;
   const add = (t: string) => { st.word = (st.word ?? '') + t; };
@@ -493,16 +509,20 @@ function read(s: string, from: number, level: number, nested: boolean, out: stri
     st.words = [];
   };
   const substitution = (i: number) => {
-    const end = level < SUBSTITUTION_DEPTH_MAX ? read(s, i + 2, level + 1, true, subs, subs) : i + 1; // too deep: $( is plain text
+    const end = level < SUBSTITUTION_DEPTH_MAX ? read(t, i + 2, level + 1, true, subs, subs) : i + 1; // too deep: $( is plain text
     add(s.slice(i, end + 1));
     return end + 1;
   };
-  // (( or $(( at i, when it is real arithmetic: its end, past the )). Otherwise null, and the ( opens a subshell.
+  // (( or $(( at i, when it is real arithmetic, as bash reads it: the inner ( closes right before the outer one, and no $( or backtick
+  // is inside. Its end, past the )), or null, and the ( opens a subshell, as in ((git push); (true)).
   const arithmetic = (i: number) => {
     const open = s[i] === '$' ? i + 1 : i;
     if (s[open] !== '(' || s[open + 1] !== '(' || (s[i] === '(' && st.word !== null)) return null;
-    const end = closeParen(s, open);
-    return s[end - 1] === ')' && s[end - 2] === ')' && !/\$\(|`/.test(s.slice(open, end)) ? end : null;
+    const p = (t.pairs ??= pairsOf(s));
+    const inner = p.close[open + 1]!;
+    if (inner < 0 || s[inner + 1] !== ')') return null;
+    const end = inner + 2;
+    return p.subs[end]! - p.subs[open]! === 0 ? end : null;
   };
   let i = from;
   while (i < s.length) {
@@ -574,21 +594,18 @@ function read(s: string, from: number, level: number, nested: boolean, out: stri
   return s.length;
 }
 
-// The index after the ) that closes the ( at open, or s.length. One pass over s finds every pair, and is kept for the next call on the
-// same text, so a long run of ( costs no more than one read.
-let parens: { s: string; close: Int32Array } | null = null;
-function closeParen(s: string, open: number): number {
-  if (parens?.s !== s) {
-    const close = new Int32Array(s.length).fill(-1);
-    const stack: number[] = [];
-    for (let i = 0; i < s.length; i++) {
-      if (s[i] === '(') stack.push(i);
-      else if (s[i] === ')' && stack.length > 0) close[stack.pop()!] = i;
-    }
-    parens = { s, close };
+// One pass over a text, the first time a (( is met in it: so a long run of (( costs no more than one read.
+function pairsOf(s: string): Pairs {
+  const close = new Int32Array(s.length).fill(-1);
+  const subs = new Int32Array(s.length + 1);
+  const stack: number[] = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    subs[i + 1] = subs[i]! + (c === '`' || (c === '$' && s[i + 1] === '(') ? 1 : 0);
+    if (c === '(') stack.push(i);
+    else if (c === ')' && stack.length > 0) close[stack.pop()!] = i;
   }
-  const end = parens.close[open]!;
-  return end < 0 ? s.length : end + 1;
+  return { close, subs };
 }
 
 // A $'...' string from i: a backslash escapes the next character, so \' does not end it. Returns the index after its closing quote.
