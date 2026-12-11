@@ -349,12 +349,30 @@ test('a reported entry carries its device and session to the view; every other e
   assert.equal(ledger.toView(ledger.get(ledger.append(entry()))!).reported, null);
 });
 
-test('only the kind decides: a reported field on any other kind shows as null, and a reported entry without one shows null', () => {
+test('the kind and the field go together: append refuses a reported field on any other kind, and a reported entry without one, and writes nothing', () => {
   const { ledger } = setup();
   const stray = { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' };
-  assert.equal(ledger.toView(ledger.get(ledger.append(entry({ reported: stray })))!).reported, null);
+  assert.throws(() => ledger.append(entry({ reported: stray })), /reported/);
+  assert.throws(() => ledger.append(entry({ kind: 'system', reported: stray })), /reported/);
   const bare = reported(); delete bare.body.reported; // canonical JSON refuses undefined, so the field is removed, not set to it
-  assert.equal(ledger.toView(ledger.get(ledger.append(bare))!).reported, null);
+  assert.throws(() => ledger.append(bare), /reported/);
+  assert.throws(() => ledger.append(reported({ reported: null as never })), /reported/); // null reads as no field
+  assert.deepEqual(ledger.page({}), []); // a reported entry without its field would read as the agent's own act
+});
+
+test('a stored row whose kind and field disagree still shows null: only the kind decides', () => {
+  const { db, ledger } = setup();
+  const body = canonical(entry({ reported: { device: "Alex's Mac", session: 's' } as never }).body); // past append, as only a tampered database could
+  db.prepare("INSERT INTO receipts (seq, at, task, kind, status, settles, body, prev_hash, hash) VALUES (1, 'x', NULL, 'effect', 'done', NULL, ?, ?, ?)").run(body, ZEROS, ZEROS);
+  assert.equal(ledger.toView(ledger.get(1)!).reported, null);
+});
+
+test('the view copies only the device and the session, so no other key of the body reaches the site', () => {
+  const { ledger } = setup();
+  const wide = { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000', note: 'not for the site' };
+  const v = ledger.toView(ledger.get(ledger.append(reported({ reported: wide })))!);
+  assert.deepEqual(v.reported, { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' });
+  assert.ok(!JSON.stringify(v).includes('not for the site'));
 });
 
 test('source=reported lists only reported entries; source=agent and agent=none leave them out', () => {
@@ -375,6 +393,20 @@ test('the source filter combines with the other filters and the cursor', () => {
   assert.deepEqual(ledger.page({ source: 'reported', agent: 'coder' }).map((x) => x.seq), []); // a reported entry has no agent
 });
 
+test('source=reported with agent=none lists nothing: a reported entry is not the agent\'s act', () => {
+  const { ledger } = setup();
+  ledger.append(reported()); ledger.append(entry({ agent: null }));
+  assert.deepEqual(ledger.page({ source: 'reported', agent: 'none' }), []);
+});
+
+test('an unknown source fails closed: it leaves reported entries out, and only reported lists them', () => {
+  const { ledger } = setup();
+  const a = ledger.append(entry({ agent: null })); const r = ledger.append(reported());
+  assert.deepEqual(ledger.page({ source: 'mac' as never }).map((x) => x.seq), [a]);
+  assert.deepEqual(ledger.page({ source: '' as never }).map((x) => x.seq), [a]);
+  assert.deepEqual(ledger.page({ source: 'reported' }).map((x) => x.seq), [r]);
+});
+
 test('reported entries chain like any other, and the whole chain verifies', () => {
   const { db, ledger } = setup();
   ledger.append(entry()); const r = ledger.append(reported()); ledger.append(entry());
@@ -385,11 +417,14 @@ test('reported entries chain like any other, and the whole chain verifies', () =
 });
 
 test('the schema has the own_sessions and reported_ids tables, and a reported id points at its receipt', () => {
-  const { db } = setup();
+  const { db, ledger } = setup();
   const cols = (t: string) => db.prepare(`pragma table_info(${t})`).all().map((c) => [c['name'], c['type'], c['notnull'], c['pk']]);
-  assert.deepEqual(cols('own_sessions'), [['id', 'TEXT', 0, 1], ['device', 'TEXT', 1, 0], ['folder', 'TEXT', 1, 0], ['repo', 'TEXT', 0, 0],
+  assert.deepEqual(cols('own_sessions'), [['id', 'TEXT', 1, 1], ['device', 'TEXT', 1, 0], ['folder', 'TEXT', 1, 0], ['repo', 'TEXT', 0, 0],
     ['started_at', 'TEXT', 1, 0], ['last_at', 'TEXT', 1, 0], ['state', 'TEXT', 1, 0], ['subagents', 'TEXT', 1, 0]]);
-  assert.deepEqual(cols('reported_ids'), [['id', 'TEXT', 0, 1], ['seq', 'INTEGER', 1, 0]]);
+  assert.deepEqual(cols('reported_ids'), [['id', 'TEXT', 1, 1], ['seq', 'INTEGER', 1, 0]]);
+  ledger.append(entry()); // a NULL id gets past a TEXT PRIMARY KEY unless it is also NOT NULL, and then the write-once check never sees it
+  assert.throws(() => db.prepare('INSERT INTO reported_ids (id, seq) VALUES (NULL, 1)').run(), /NOT NULL/);
+  assert.throws(() => db.prepare("INSERT INTO own_sessions (id, device, folder, started_at, last_at, state, subagents) VALUES (NULL, 'd', 'f', 't', 't', 's', '[]')").run(), /NOT NULL/);
   assert.deepEqual(db.prepare('pragma foreign_key_list(reported_ids)').all().map((f) => [f['table'], f['from']]), [['receipts', 'seq']]);
 });
 

@@ -572,6 +572,16 @@ test('Undo calls the watch, and its refusals keep their words and are never a 50
   assert.deepEqual([ok.status, ok.json.id, seen], [200, revert, [done]]);
 });
 
+test('Undo on a reported entry is 400 and opens nothing, even when it names a merge and says Revert:', async () => {
+  const done = mergeReceipt(9);
+  const mac = ledger.append({ task: null, kind: 'reported', status: 'done', settles: ledger.get(done)!.settles, // as if it settled the merge's intended receipt
+    body: body('Merged PR #9', { decidedBy: 'owner', undo: 'Revert: PR #9', reported: { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' } }) });
+  const r = await call('POST', `/api/receipts/${mac}/undo`, { session: cookie });
+  assert.deepEqual([r.status, r.json], [400, { error: 'bad_request', message: 'Undo opens a revert only for a merge the agent made.' }]);
+  assert.equal(count("tasks WHERE type = 'revert'"), 0);
+  assert.equal(fake.calls.filter((c) => c.method !== 'GET').length, 0, 'nothing was written to GitHub');
+});
+
 test('Undo on an entry that does not exist is 404, and on a merge in a repo Otto lost it is refused, never a 500', async () => {
   assert.deepEqual(pick(await call('POST', '/api/receipts/987654/undo', { session: cookie })), { status: 404, error: 'not_found' });
   const done = mergeReceipt(9);

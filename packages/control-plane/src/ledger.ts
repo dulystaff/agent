@@ -62,6 +62,8 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
 
   const ledger: Ledger = {
     append(e) {
+      // A reported entry without its field would read as the agent's own act, and the field on any other kind would claim your Mac sent it.
+      if ((e.kind === 'reported') !== (e.body.reported != null)) throw new Error('A reported entry carries its device and session, and no other entry does.');
       const body = canonical(e.body); // before the transaction: a body that cannot be hashed writes nothing
       const row = tx(db, () => {
         const prev = last.get() as { seq: number; hash: string } | undefined;
@@ -82,8 +84,7 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
       if (q.agent === 'none') where.push("json_extract(body, '$.agent') IS NULL AND kind <> 'reported'"); // the agent's own acts: your Mac's are not
       else filter("json_extract(body, '$.agent') = ?", q.agent);
       filter("json_extract(body, '$.decidedBy') = ?", q.decidedBy);
-      if (q.source === 'reported') where.push("kind = 'reported'");
-      else if (q.source === 'agent') where.push("kind <> 'reported'");
+      if (q.source !== undefined) where.push(q.source === 'reported' ? "kind = 'reported'" : "kind <> 'reported'"); // an unknown source fails closed
       const limit = Number.isFinite(q.limit) ? Math.min(Math.max(Math.trunc(q.limit!), 1), LEDGER_PAGE_MAX) : LEDGER_PAGE_DEFAULT;
       return db.prepare(`SELECT * FROM receipts ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY seq DESC LIMIT ?`).all(...args, limit) as unknown as ReceiptRow[];
     },
@@ -120,7 +121,7 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
         model: b.model, charter: b.charter, base: b.base, head: b.head,
         // Only `effect` entries: a reported one (your Mac's) never. Never a revert's own merge: undoing it would bring the reverted change back as a clean revert, past asking and the watch.
         undoable: r.kind === 'effect' && happened && b.undo.startsWith('Revert:') && !reverted && (r.task === null || ofRevert.get(r.task) === undefined),
-        reverted, revertedBy, reported: r.kind === 'reported' ? (b.reported ?? null) : null,
+        reverted, revertedBy, reported: r.kind === 'reported' && b.reported ? { device: b.reported.device, session: b.reported.session } : null,
       };
     },
   };

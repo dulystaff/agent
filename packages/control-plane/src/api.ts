@@ -126,6 +126,7 @@ async function taskDetail(d: SiteDeps, id: number): Promise<TaskDetail> {
 
 const AGENTS = ['coder', 'verifier', 'designer', 'code_checks', 'none'] as const satisfies readonly (Agent | 'none')[];
 const DECIDED_BY = ['owner', 'rule'] as const satisfies readonly DecidedBy[];
+const SOURCES = ['agent', 'reported'] as const satisfies readonly NonNullable<LedgerQuery['source']>[];
 function ledgerPage(d: SiteDeps, q: URLSearchParams): LedgerPage {
   const whole = (k: string, max: number) => {
     const v = q.get(k);
@@ -138,7 +139,7 @@ function ledgerPage(d: SiteDeps, q: URLSearchParams): LedgerPage {
     return (v ?? undefined) as T | undefined;
   };
   const query: LedgerQuery = { before: whole('before', Number.MAX_SAFE_INTEGER), limit: whole('limit', LEDGER_PAGE_MAX), repo: q.get('repo') ?? undefined,
-    agent: oneOf('agent', AGENTS), decidedBy: oneOf('decidedBy', DECIDED_BY), source: oneOf('source', ['agent', 'reported'] as const) };
+    agent: oneOf('agent', AGENTS), decidedBy: oneOf('decidedBy', DECIDED_BY), source: oneOf('source', SOURCES) };
   const rows = d.ledger.page(query);
   const last = rows.at(-1);
   const more = last !== undefined && d.ledger.page({ ...query, before: last.seq, limit: 1 }).length > 0;
