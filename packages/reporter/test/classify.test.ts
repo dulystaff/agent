@@ -241,11 +241,11 @@ test('past COMMAND_MAX characters, the record says the command was not fully rea
   assert.deepEqual(classifyBash(`git push --dry-run; echo ${'a'.repeat(COMMAND_MAX)}`), [
     { kind: 'push', command: 'git push --dry-run (from a command not fully read)', target: null }, { kind: 'api_write', command: over, target: null }]);
 });
-// Each shape at half its size and at its size, timed as tests/linear.ts says, with the times in the test's diagnostics.
+// Each shape at a quarter of its size and at its size, timed as tests/linear.ts says, with the times in the test's diagnostics.
 const linear = (t: { diagnostic(s: string): void }, shapes: ((k: number) => string)[]) => {
   for (const make of shapes) {
-    const r = linearity(make, (c) => classifyBash(c), 0.5, 1);
-    t.diagnostic(`${(make(1).length / 1e6).toFixed(2)} MB: half ${r.small.toFixed(1)} ms, whole ${r.large.toFixed(1)} ms, ratio ${r.ratio.toFixed(2)}`);
+    const r = linearity(make, (c) => classifyBash(c), 0.25, 1);
+    t.diagnostic(`${(make(1).length / 1e6).toFixed(2)} MB: quarter ${r.small.toFixed(1)} ms, whole ${r.large.toFixed(1)} ms, ratio ${r.ratio.toFixed(2)}`);
     assert.equal(r.problem, null, `${make(1).slice(0, 40)}...`);
   }
 };

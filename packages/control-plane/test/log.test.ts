@@ -145,16 +145,16 @@ let sink = 0;
 const spin = (n: number) => { for (let i = 0; i < n; i++) sink += i % 7; };
 test('the linear-time check passes a linear shape and catches a quadratic one', () => {
   assert.equal(linearity((k) => 4_000_000 * k, spin, 1).problem, null);
-  assert.match(linearity((k) => 4_000 * k, (n) => { for (let i = 0; i < n; i++) spin(n); }, 1).problem ?? '', /not linear/);
+  assert.match(linearity((k) => 1_500 * k, (n) => { for (let i = 0; i < n; i++) spin(n); }, 1).problem ?? '', /not linear/);
   assert.ok(sink > 0);
 });
 
-// Each shape at 0.5 MB and at 1 MB: tests/linear.ts says how the two times are judged.
+// Each shape at 0.25 MB and at 1 MB: tests/linear.ts says how the two times are judged.
 for (const [name, make, whole] of hostile) {
   test(`redact stays linear on ${name}`, (t) => {
     const mb = (n: number) => make((n * 1_000_000) / make(1).length); // the shape at n MB
-    const r = linearity(mb, (text) => redact(text, ['CANARY-1']), 0.5, 1);
-    t.diagnostic(`0.5 MB ${r.small.toFixed(1)} ms, 1 MB ${r.large.toFixed(1)} ms, ratio ${r.ratio.toFixed(2)}`);
+    const r = linearity(mb, (text) => redact(text, ['CANARY-1']), 0.25, 1);
+    t.diagnostic(`0.25 MB ${r.small.toFixed(1)} ms, 1 MB ${r.large.toFixed(1)} ms, ratio ${r.ratio.toFixed(2)}`);
     assert.equal(r.problem, null);
     if (!whole) assert.notEqual(redact(mb(1), ['CANARY-1']), REDACTED, 'the whole text came back as the fallback');
   });
