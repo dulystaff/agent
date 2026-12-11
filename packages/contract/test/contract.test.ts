@@ -23,8 +23,12 @@ test('every route in the design table is listed once, plus notice dismissal', ()
     'DELETE /api/passkeys/{id}', 'POST /api/notices/{id}/dismiss'];
   assert.deepEqual([...ROUTES].sort(), design.sort());
 });
+// The Mac's hook path: served before the site's own checks and never called by the site, so it is not a site route
+// (docs/plans/2026-12-11-own-sessions.md, Task 5).
+const NOT_SITE_ROUTES = ['POST /api/reported'];
 test('the routes are the ones in docs/design.md, plus notice dismissal', () => {
-  const fromDesign = tableRows.flatMap((cells) => spans(cells[1] ?? '')).filter((s) => /^(GET|POST|DELETE) \/api\//.test(s));
+  const fromDesign = tableRows.flatMap((cells) => spans(cells[1] ?? ''))
+    .filter((s) => /^(GET|POST|DELETE) \/api\//.test(s) && !NOT_SITE_ROUTES.includes(s));
   assert.ok(fromDesign.length >= 22, `read ${fromDesign.length} routes from docs/design.md; did the table move?`);
   assert.deepEqual([...ROUTES].sort(), [...fromDesign, 'POST /api/notices/{id}/dismiss'].sort());
 });
