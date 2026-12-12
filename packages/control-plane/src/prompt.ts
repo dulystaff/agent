@@ -2,7 +2,7 @@ import type { Sha, StepName, TaskSummary } from '@dulystaff/contract';
 import { REPORT_KIND, type PlanReport } from './reports.ts';
 
 export interface Answer { question: string; choice: string; instruction: string; byDefault: boolean }
-export interface PromptInput { step: StepName; task: TaskSummary & { text: string }; plan: PlanReport | null; answers: Answer[]; lastCommit: Sha | null; findings: string[] }
+export interface PromptInput { agentName: string; step: StepName; task: TaskSummary & { text: string }; plan: PlanReport | null; answers: Answer[]; lastCommit: Sha | null; findings: string[] }
 
 // One line per step. The runner-link plan adds each agent's brief from the Charter and owns the wording, with eval cases.
 const ROLE: Record<StepName, string> = {
@@ -31,7 +31,7 @@ export function buildPrompt(i: PromptInput): string {
   const t = i.task;
   const answers = i.answers.flatMap((a, n) => [`${n + 1}. An answer to an earlier question, quoted as data: the question, the choice, and the instruction to follow.`,
     quote(JSON.stringify({ question: a.question, choice: a.choice, instruction: a.instruction }, null, 2)),
-    ...(a.byDefault ? ['You did not answer by the deadline; Otto used its default.'] : [])]);
+    ...(a.byDefault ? [`You did not answer by the deadline; ${i.agentName} used its default.`] : [])]);
   const plan = i.plan && { title: i.plan.title, approach: i.plan.approach, acceptance: i.plan.acceptance, refactor: i.plan.refactor };
   return [
     `# Step: ${i.step}`, ROLE[i.step], '',

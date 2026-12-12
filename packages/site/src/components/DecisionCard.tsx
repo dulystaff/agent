@@ -1,7 +1,7 @@
 import type { AgentState, DecisionCard as Decision } from '@dulystaff/contract';
 import { useId, useState } from 'react';
 import { ApiError } from '../api';
-import { ADD_WAITS, clock, passkeyLabel } from '../format';
+import { ADD_WAITS, agentName, clock, passkeyLabel } from '../format';
 import { href } from '../routes';
 import { useApp } from '../store';
 import { ApprovalSheet } from './ApprovalSheet';
@@ -30,7 +30,7 @@ export function foldedLine(d: Decision, choice?: string): string {
 // A question's default shows with how to undo it; an approval or a plan OK says that nothing happens by itself.
 export function DeadlineLines({ decision: d }: { decision: Decision }) {
   const { today } = useApp();
-  const name = today?.state.agentName ?? 'Otto';
+  const name = agentName(today);
   const halted = haltedWord(today?.state);
   const deadline = d.deadline ?? undefined;
   if (!deadline && d.passkeyChange === 'add') return <p className="fine">{ADD_WAITS}</p>; // a new passkey waits 10 minutes

@@ -112,7 +112,7 @@ it('a sheet open when lock down lands does not survive it', async () => {
   expect(screen.getAllByRole('button').map((b) => b.textContent)).toEqual([expect.stringMatching(/^Release with/)]);
 });
 it.each([
-  ['/', { level: 1, name: fixtures.today.headline }], ['/new', { level: 1, name: 'New task' }],
+  ['/', { level: 1, name: fixtures.today.headline }], ['/new', { level: 1, name: fixtures.today.headline }],
   ['/ledger', { level: 1, name: 'Ledger' }], ['/tasks/13', { level: 1, name: fixtures.task13.task.title }],
   ['/passkeys', { level: 1, name: 'Passkeys' }], ['/nope', { level: 1, name: 'No such page.' }],
 ])('%s shows its screen under the top bar', async (route, heading) => {
@@ -128,7 +128,7 @@ it('a page that does not exist links back to Today', async () => {
   expect(await screen.findByRole('heading', { level: 1, name: fixtures.today.headline })).toBeTruthy();
   expect(location.pathname).toBe('/');
 });
-it.each([['/', 'Otto'], ['/ledger', 'Ledger, Otto'], ['/tasks/13', 'Task, Otto'], ['/nope', 'No such page, Otto']])('the title on %s is "%s"', async (route, title) => {
+it.each([['/', 'Otto'], ['/new', 'Otto'], ['/ledger', 'Ledger, Otto'], ['/tasks/13', 'Task, Otto'], ['/nope', 'No such page, Otto']])('the title on %s is "%s"', async (route, title) => {
   renderWithApp(<App />, { route });
   await screen.findByRole('heading', { level: 1 });
   await waitFor(() => expect(document.title).toBe(title));
@@ -289,7 +289,7 @@ it('loads Today again when the page comes back into view, the watch for a stream
 
 // ---- the page ----
 it('the page runs under the one strict policy, and has nothing inline for it to refuse', () => {
-  expect(page).toContain(`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'">`);
+  expect(page).toContain(`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self' https://github.com">`);
   const scripts = [...page.matchAll(/<script\b[^>]*>/gi)].map((m) => m[0]);
   expect(scripts).toEqual(['<script type="module" src="./src/main.tsx">']);
   expect(page).not.toMatch(/<style|\sstyle=|\son[a-z]+=|javascript:/i);

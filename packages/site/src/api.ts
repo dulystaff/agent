@@ -1,7 +1,7 @@
 // The site's view of the control plane's API: what each call takes and gives, and how it fails.
 // Every shape comes from @dulystaff/contract; nothing here redefines one.
 import type {
-  AddPasskeyRequest, AnswerRequest, ApproveRequest, EventName, Events, LedgerPage, LedgerQuery, Opened, PasskeyOptionsRequest,
+  AddPasskeyRequest, AnswerRequest, AppMade, AppManifestForm, AppSetupRequest, ApproveRequest, EventName, Events, LedgerPage, LedgerQuery, Opened, PasskeyOptionsRequest,
   PasskeyView, RepoView, SignInRequest, StartTaskRequest, StopTaskRequest, TaskDetail, TaskSummary, Today,
 } from '@dulystaff/contract';
 import type {
@@ -16,11 +16,13 @@ export type ApiErrorKind = 'signed-out' | 'access' | 'stale' | 'down' | 'refused
 export class ApiError extends Error {
   kind: ApiErrorKind;
   status: number; // 0 when there was no HTTP answer
-  constructor(kind: ApiErrorKind, status: number) {
+  text?: string; // a 409's own words from the control plane: fixed text, for a page that shows them as they are
+  constructor(kind: ApiErrorKind, status: number, text?: string) {
     super(`${kind} (${status})`);
     this.name = 'ApiError';
     this.kind = kind;
     this.status = status;
+    this.text = text;
   }
 }
 
@@ -51,6 +53,8 @@ export interface Api {
   addPasskey(body: AddPasskeyRequest): Promise<PasskeyView | Opened>; // PasskeyView with a setup token; Opened when signed in: the card that activates it
   removePasskey(id: number): Promise<Opened>;
   dismissNotice(id: number): Promise<void>; // hides the notice for good
+  appForm(org: string | null): Promise<AppManifestForm>; // the GitHub App's manifest form, for the owner's account (null) or an organization
+  finishApp(body: AppSetupRequest): Promise<AppMade>; // GitHub's code and state, from the address GitHub sent the owner back to
 }
 
 // 502, 503, 504 and Cloudflare's own 520 to 530: the tunnel, or the machine behind it, does not answer.
@@ -80,8 +84,8 @@ export function httpApi(fetchImpl: typeof fetch = fetch): Api {
     if (res.type === 'opaqueredirect') throw new ApiError('access', res.status);
     if (!res.ok) {
       // Only a 409 needs its error code: 'refused' and 'stale' share the status. A body that cannot be read counts as stale.
-      const code = res.status === 409 ? await res.json().then((b: { error?: unknown } | null) => b?.error, () => undefined) : undefined;
-      throw new ApiError(kindOf(res.status, code), res.status);
+      const body = res.status === 409 ? await res.json().then((b: { error?: unknown; message?: unknown } | null) => b, () => null) : null;
+      throw new ApiError(kindOf(res.status, body?.error), res.status, typeof body?.message === 'string' ? body.message : undefined);
     }
     if (res.status === 204) return undefined as T;
     try {
@@ -123,5 +127,7 @@ export function httpApi(fetchImpl: typeof fetch = fetch): Api {
     addPasskey: (body) => call('POST', '/api/passkeys', body),
     removePasskey: (id) => call('DELETE', `/api/passkeys/${enc(id)}`),
     dismissNotice: (id) => done('POST', `/api/notices/${enc(id)}/dismiss`),
+    appForm: (org) => call('GET', org === null ? '/api/setup/github-app' : `/api/setup/github-app?org=${enc(org)}`),
+    finishApp: (body) => call('POST', '/api/setup/github-app', body),
   };
 }

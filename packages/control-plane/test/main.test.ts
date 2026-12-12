@@ -1,29 +1,31 @@
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { connect } from 'node:net';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import type { Sha, StepName } from '@dulystaff/contract';
+import { REPORTED_PATH, type ReportedAction, type ReportedBatch, type Sha, type StepName } from '@dulystaff/contract';
 import { admin } from '../src/admin.ts';
 import { createBus } from '../src/bus.ts';
-import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_MS, REPOS_REFRESH_MS,
-  SETTLE_SINCE_SLACK_MS } from '../src/constants.ts';
+import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, HEARTBEAT_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_FAIL_NOTICE_MS, POLL_MS,
+  REPOS_REFRESH_MS, SETTLE_SINCE_SLACK_MS, WATCH_POLL_MS } from '../src/constants.ts';
+import { HEARTBEAT_BRANCH } from '../src/heartbeat.ts';
 import { dbFile, getState, openDb, setState, type Db } from '../src/db.ts';
+import { writableAbove } from '../src/folders.ts';
 import { createDecisions } from '../src/decisions.ts';
 import { git } from '../src/git.ts';
 import { createLedger, type Entry } from '../src/ledger.ts';
-import { start, type StartOptions } from '../src/main.ts';
+import { checkSiteDist, start, type StartOptions } from '../src/main.ts';
 import { newSetupLink } from '../src/passkeys.ts';
 import type { BranchPublisher } from '../src/ports.ts';
 import { accessSigner, type AccessSigner } from './helpers/access.ts';
 import { ORIGIN, RP_ID, softAuthenticator, tokenOf, type SoftAuthenticator } from './helpers/authenticator.ts';
 import { fakeClock, type FakeClock } from './helpers/clock.ts';
-import { ALEX_EMAIL } from './helpers/config.ts';
+import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD, writeAppFiles } from './helpers/config.ts';
 import { insertTask, question } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
@@ -96,7 +98,7 @@ beforeEach(async () => {
   cfg = {
     stateDir, siteSocket: join(stateDir, 'site', 'site.sock'), siteDist, origin: ORIGIN, agentName: 'Otto', ownerName: 'Alex',
     access: { teamDomain: signer.teamDomain, aud: signer.aud },
-    github: { apiUrl: fake.url, account: 'otto-agent', tokens: [{ owner: 'alex', kind: 'classic', file: tokenFile }], app: { appId: fake.appId, privateKeyFile: fake.appKeyFile } },
+    github: { apiUrl: fake.url, identity: 'account', account: 'otto-agent', tokens: [{ owner: 'alex', kind: 'classic', file: tokenFile }], app: { appId: fake.appId, privateKeyFile: fake.appKeyFile } },
     ledgerRepo: { fullName: LEDGER, url: ledgerRemote.url, deployKeyFile: secret('ledger.key', 'not used: the remote is a file URL\n') },
     charterRepo: { url: charter.url, deployKeyFile: secret('charter.key', 'not used: the remote is a file URL\n'), branch: 'main' },
     knownHostsFile: secret('known_hosts', 'not used: the remotes are file URLs\n'),
@@ -198,8 +200,8 @@ async function until(ok: () => boolean, what: string, ms = 3_000): Promise<void>
 // ---- the site, over its socket
 
 interface Res { status: number; headers: http.IncomingHttpHeaders; json: any } // eslint-disable-line @typescript-eslint/no-explicit-any
-function api(method: string, path: string, body?: unknown): Promise<Res> {
-  const headers: Record<string, string> = { 'cf-access-jwt-assertion': signer.sign(signer.claims(clock.now(), ALEX_EMAIL)) };
+function api(method: string, path: string, body?: unknown, token = signer.sign(signer.claims(clock.now(), ALEX_EMAIL))): Promise<Res> {
+  const headers: Record<string, string> = { 'cf-access-jwt-assertion': token };
   if (cookie) headers['cookie'] = cookie;
   if (method !== 'GET') headers['origin'] = ORIGIN;
   const data = body === undefined ? undefined : JSON.stringify(body);
@@ -224,6 +226,11 @@ async function signIn(): Promise<void> {
   const options = await api('POST', '/api/passkeys/options', { setupToken });
   assert.equal(options.status, 200);
   assert.equal((await api('POST', '/api/passkeys', { name: 'Alex\'s phone', setupToken, response: auth.register(options.json) })).status, 200);
+  await signInAgain();
+}
+// A Face ID sign-in with the passkey made above, as after Lock down ended the session.
+async function signInAgain(): Promise<void> {
+  cookie = '';
   const signInOptions = await api('POST', '/api/session/options');
   const r = await api('POST', '/api/session', { response: auth.sign(signInOptions.json) });
   assert.equal(r.status, 200);
@@ -235,7 +242,7 @@ async function faceId(id: number): Promise<Res> {
   return api('POST', `/api/decisions/${id}/approve`, { response: auth.sign(options.json) });
 }
 const today = async () => (await api('GET', '/api/today')).json as { state: { paused: boolean; lockedDown: boolean; pauseReason: string | null; ledgerBroken: string | null;
-  notices: { id: number; kind: string; text: string }[] }; waiting: { id: number; kind: string; proof: string }[] };
+  notices: { id: number; kind: string; text: string; link: string | null }[] }; waiting: { id: number; kind: string; proof: string }[] };
 const noticeKinds = async () => (await today()).state.notices.map((n) => n.kind);
 // The event stream, as the site opens it. Its text so far, for the names of the events it carried.
 function openStream(): Promise<{ text(): string; ended(): boolean; close(): void }> {
@@ -299,6 +306,20 @@ async function toPR(): Promise<number> {
   return taskId;
 }
 
+test('a fresh start shows an empty Today: no card, no session, no receipt', async () => {
+  await launch();
+  assert.deepEqual(allSeqs(), [], 'the start itself writes nothing to the record');
+  await signIn(); // the one receipt below is this sign-in's own: the first passkey
+  const t = (await api('GET', '/api/today')).json as { headline: string; waiting: unknown[]; running: unknown[]; ownSessions: unknown[]; doneToday: { what: string }[];
+    state: { notices: { kind: string }[] } };
+  assert.equal(t.headline, 'Nothing needs you. Otto is not working.');
+  assert.deepEqual([t.waiting, t.running, t.ownSessions], [[], [], []]);
+  // This config's terms page is not https, so the terms watch raises its one notice. Any other would be one nothing happened to raise.
+  assert.deepEqual(t.state.notices.map((n) => n.kind), ['terms_fetch_failed']);
+  assert.deepEqual(t.doneToday.map((r) => r.what), ['Passkey added: Alex\'s phone']);
+  assert.equal(((await api('GET', '/api/ledger')).json as { receipts: unknown[] }).receipts.length, 1);
+});
+
 test('end to end: your label becomes a merged PR with receipts and a copy off the machine', STREAMED, async () => {
   await launch();
   await signIn();
@@ -332,6 +353,42 @@ test('end to end: your label becomes a merged PR with receipts and a copy off th
   assert.deepEqual(ledgerVerify(), { ok: true });
   const names = eventNames(stream.text());
   for (const name of ['task', 'step', 'decision', 'receipt']) assert.ok(names.has(name), `the site's stream carried ${name} events from the one bus`);
+  await cp!.stop();
+});
+
+// A batch as the Mac sends it: the service token, which has no email, on the one path that takes it.
+const serviceToken = () => signer.sign({ type: 'app', iss: `https://${signer.teamDomain}`, aud: [REPORTED_AUD], iat: Math.floor(clock.now() / 1000), exp: Math.floor(clock.now() / 1000) + 3600,
+  common_name: CLIENT_ID, sub: '' });
+
+test('a batch through the socket shows on Today and in the ledger, and is copied off the machine', STREAMED, async () => {
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, reported: { aud: REPORTED_AUD, clientId: CLIENT_ID } }));
+  await launch();
+  await flushCopy(); // the push, then the alerts the start raised: they are written and sent before the batch comes
+  await signIn();
+  const stream = await openStream();
+  const at = new Date(clock.now()).toISOString();
+  const session = 'c0ffee00-0000-4000-8000-000000000000';
+  const batch: ReportedBatch = { v: 1, device: "Alex's Mac", items: [
+    { type: 'session', id: '5e550000-0000-4000-8000-000000000001', at, session, folder: 'larch-site', repo: 'alex/larch-site', startedAt: new Date(clock.now() - 60_000).toISOString(),
+      state: 'working', subagents: [{ id: 'agent-1', type: 'Explore' }] },
+    { type: 'action', id: '5e550000-0000-4000-8000-000000000002', at, session, folder: 'larch-site', repo: 'alex/larch-site', kind: 'push', command: 'git push origin fix-footer',
+      target: null, subagent: null }] };
+  const sent = await api('POST', REPORTED_PATH, batch, serviceToken());
+  assert.deepEqual([sent.status, sent.json], [200, { accepted: 2, dropped: 0 }]);
+
+  const t = (await api('GET', '/api/today')).json;
+  assert.deepEqual(t.ownSessions, [{ id: session, device: "Alex's Mac", folder: 'larch-site', repo: 'alex/larch-site', startedAt: new Date(clock.now() - 60_000).toISOString(), lastAt: at,
+    state: 'working', subagents: [{ id: 'agent-1', type: 'Explore' }] }]);
+  assert.equal(t.doneToday[0].reported.device, "Alex's Mac");
+  assert.equal(t.doneToday[0].what, 'Ran git push origin fix-footer');
+  assert.ok(eventNames(stream.text()).has('own_session'), "the site's stream carried the session's event from the one bus");
+
+  await flushCopy();
+  const receipt = peek((db) => Number(db.prepare("SELECT seq FROM receipts WHERE kind = 'reported'").get()!['seq']));
+  const copied = await remoteSeqs();
+  assert.ok(copied.includes(receipt), 'the reported receipt is in the copy off the machine');
+  assert.deepEqual(copied, allSeqs(), 'every receipt is in the copy off the machine');
+  assert.deepEqual(ledgerVerify(), { ok: true });
   await cp!.stop();
 });
 
@@ -724,6 +781,190 @@ test('a revoked token pauses with its reason, a new token does not resume, and R
   assert.ok(!(await noticeKinds()).includes('token_revoked'), 'Resume clears it');
 });
 
+// Path A: Otto is the fake's App, which alex owns, and larch-org is listed as an owner too. The ledger repo is in alex's installation.
+function asApp(): void {
+  writeAppFiles(cfg.stateDir, { appId: fake.appId, slug: fake.appSlug, botId: fake.state.otto.id, pem: readFileSync(fake.appKeyFile, 'utf8') });
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, github: { apiUrl: fake.url, owners: ['larch-org'] } })); // identity app is the default
+  fake.oneApp = true; fake.installApp(LEDGER, 7);
+}
+const APP_WORDS = (owner: string) => `GitHub no longer lets Otto work on ${owner}: the App was uninstalled there or suspended, so Otto is paused. Install the App again or unsuspend it, then resume with a tap.`;
+
+test('path A: an App suspended on GitHub pauses with token_revoked in its own words, unsuspending does not resume, and Resume is a tap', async () => {
+  asApp();
+  await launch();
+  await signIn();
+  fake.suspendApp(7);
+  await sched.fire(REPOS_REFRESH_MS); await poll();
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'token_revoked').map((n) => n.text), [APP_WORDS('alex')]);
+  assert.ok(!t.state.notices.some((n) => n.kind === 'repo_access_lost' || n.kind === 'check_runs_stopped'), 'no repo is lost, and the pause says it all');
+  fake.unsuspendApp(7);
+  await sched.fire(REPOS_REFRESH_MS); await poll();
+  assert.equal((await today()).state.paused, true, 'unsuspending does not resume');
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  const after = await today();
+  assert.equal(after.state.paused, false);
+  assert.ok(!after.state.notices.some((n) => n.kind === 'token_revoked'), 'Resume clears it');
+});
+
+test('path A: an App uninstalled from an owner on purpose pauses once; Resume forgets it, its repos are lost with no new pause, and Otto runs', async () => {
+  fake.addRepo('larch-org/shop', { installation: 8 }); asApp();
+  await launch();
+  await signIn();
+  fake.uninstallApp(8);
+  await sched.fire(REPOS_REFRESH_MS);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'token_revoked').map((n) => n.text), [APP_WORDS('larch-org')]);
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  await sched.fire(REPOS_REFRESH_MS); await poll(); await sched.fire(REPOS_REFRESH_MS);
+  const after = await today();
+  assert.deepEqual([after.state.paused, after.state.notices.filter((n) => n.kind === 'repo_access_lost').map((n) => n.text.includes('larch-org/shop'))], [false, [true]]);
+  assert.equal(whats().filter((w) => w.startsWith('Paused')).length, 1, 'one pause, for the uninstall');
+});
+
+test('path A: an App uninstalled while the control plane was down pauses once at start, in the App\'s words', async () => {
+  fake.addRepo('larch-org/shop', { installation: 8 }); asApp();
+  await launch(); await cp!.stop(); cp = null;
+  fake.uninstallApp(8);
+  await launch();
+  await signIn();
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'token_revoked').map((n) => n.text), [APP_WORDS('larch-org')]);
+  assert.ok(!t.state.notices.some((n) => n.kind === 'repo_access_lost'), 'its repo is not lost, one by one');
+  await sched.fire(REPOS_REFRESH_MS);
+  assert.equal(whats().filter((w) => w.startsWith('Paused')).length, 1, 'once');
+});
+
+test('path A: a listed owner renamed on GitHub pauses once, in words that name github.owners', async () => {
+  fake.addRepo('larch-org/shop', { installation: 8 }); asApp();
+  await launch();
+  await signIn();
+  fake.state.installations[8]!.account = 'larch-new'; fake.renameRepo('larch-org/shop', 'larch-new/shop');
+  await sched.fire(REPOS_REFRESH_MS); await sched.fire(REPOS_REFRESH_MS);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'token_revoked').map((n) => n.text),
+    ['GitHub shows the owner larch-org under a new name, and github.owners in the config still names larch-org, so Otto is paused. Put the new name in github.owners on the machine, restart the control plane, then resume with a tap.']);
+  assert.equal(whats().filter((w) => w.startsWith('Paused')).length, 1);
+});
+
+test('path A: a state row for the known installations that is not a list reads as none, with one log line, and start goes on', async () => {
+  asApp();
+  peek((db) => setState(db, 'github_installations', { 7: 'alex' }));
+  await launch();
+  await signIn();
+  assert.equal((await today()).state.paused, false);
+  const lines = readFileSync(join(cfg.stateDir, 'control-plane.log'), 'utf8').split('\n').filter((l) => l.includes('github_installations'));
+  assert.equal(lines.length, 1);
+  assert.deepEqual(peek((db) => getState(db, 'github_installations')), [{ id: 7, login: 'alex', accountId: fake.state.installations[7]!.accountId }], 'written again as a list');
+});
+
+test('path A: a deleted App pauses in its own words', async () => {
+  asApp();
+  await launch();
+  await signIn();
+  fake.deleteApp();
+  await sched.fire(REPOS_REFRESH_MS);
+  const t = await today();
+  assert.deepEqual([t.state.paused, t.state.pauseReason], [true, 'token_revoked']);
+  assert.deepEqual(t.state.notices.filter((n) => n.kind === 'token_revoked').map((n) => n.text),
+    ['GitHub no longer accepts Otto\'s App: the App was deleted or its key no longer works, so Otto is paused. Check the App in your GitHub settings, then resume with a tap.']);
+});
+
+// ---- before Otto has a GitHub identity: path A, with no App made yet
+
+// A batch from Alex's Mac, with the service token: the second Access application's audience and the token's Client ID, and no email.
+const fromMac = () => {
+  const item: ReportedAction = { type: 'action', id: randomUUID(), at: new Date(clock.now()).toISOString(), session: randomUUID(), folder: 'larch-site',
+    repo: 'alex/larch-site', kind: 'push', command: 'git push origin fix-footer', target: null, subagent: null };
+  const batch: ReportedBatch = { v: 1, device: 'Alex\'s Mac', items: [item] };
+  return api('POST', REPORTED_PATH, batch, signer.sign({ type: 'app', iss: `https://${signer.teamDomain}`, aud: [REPORTED_AUD],
+    iat: Math.floor(clock.now() / 1000), exp: Math.floor(clock.now() / 1000) + 3600, common_name: CLIENT_ID, sub: '' }));
+};
+const NO_IDENTITY_WORDS = 'Otto has no GitHub identity yet. Set it up.';
+const address = (local: string, domain: string) => [local, domain].join('@'); // built from parts, so no address sits in the source
+const lastAuthor = async (branch: string) => (await git(['log', '-1', '--format=%an <%ae>', branch], { cwd: ledgerRemote.dir })).trim();
+const HOUR = 3_600_000;
+
+test('with no GitHub identity: Today, the ledger copy and reported batches work, a notice says so, and no call goes to GitHub', async () => {
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, reported: { aud: REPORTED_AUD, clientId: CLIENT_ID }, github: { apiUrl: fake.url } }));
+  clock.advance(6 * HOUR); // 20:00 UTC, and 15:00 in the Charter's zone (America/Toronto): both on 10 December
+  await launch();
+  await signIn();
+  const notices = (await today()).state.notices.filter((n) => n.kind === 'github_missing');
+  assert.deepEqual(notices.map((n) => [n.text, n.link]), [[NO_IDENTITY_WORDS, 'https://otto.example.com/setup/github-app']]);
+  const r = await fromMac();
+  assert.deepEqual([r.status, r.json], [200, { accepted: 1, dropped: 0 }]);
+  clock.advance(8 * HOUR); // 04:00 UTC on 11 December, and still 23:00 on 10 December in the Charter's zone
+  assert.ok((await api('GET', '/api/today')).json.doneToday.some((e: { what: string }) => e.what === 'Ran git push origin fix-footer'),
+    'the Charter loads with no identity, so today ends at midnight in its zone, not in UTC');
+
+  // The kill paths answer as usual, and every receipt is copied off the machine, committed by the agent's name at a reserved domain.
+  assert.equal((await api('POST', '/api/pause')).status, 200);
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  assert.equal((await api('POST', '/api/lockdown')).status, 200);
+  await signInAgain(); // Lock down ended the session
+  assert.equal((await today()).state.lockedDown, true);
+  const release = await api('POST', '/api/release');
+  assert.equal(release.status, 200);
+  assert.equal((await faceId(release.json.decisionId)).status, 200);
+  assert.deepEqual([(await today()).state.lockedDown, (await today()).state.paused], [false, true], 'release leaves Pause on');
+  assert.equal((await api('POST', '/api/resume')).status, 200);
+  await flushCopy();
+  assert.deepEqual(await remoteSeqs(), allSeqs(), 'the reported receipt and the kill paths\' receipts are in the copy off the machine');
+  assert.ok(allSeqs().length >= 6);
+  for (const branch of ['main', HEARTBEAT_BRANCH]) assert.equal(await lastAuthor(branch), `Otto <${address('otto', 'noreply.invalid')}>`, branch);
+
+  const task = await api('POST', '/api/tasks', { repo: R, text: 'Fix the footer', mode: 'start', requestId: 'r1' });
+  assert.deepEqual([task.status, task.json.message], [409, NO_IDENTITY_WORDS], 'a new task says why it cannot start, not that it is settling');
+  const undo = await api('POST', `/api/receipts/${allSeqs()[0]}/undo`);
+  assert.deepEqual([undo.status, undo.json.message], [409, NO_IDENTITY_WORDS]);
+  assert.deepEqual((await api('GET', '/api/repos')).json, []);
+  for (let round = 0; round < 2; round++) { // long enough for a read of GitHub that keeps failing to raise its notice
+    for (const ms of new Set([POLL_MS, REPOS_REFRESH_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, WATCH_POLL_MS, ACTIVE_TICK_MS, HEARTBEAT_MS])) await sched.fire(ms);
+    clock.advance(POLL_FAIL_NOTICE_MS);
+  }
+  assert.equal(fake.calls.length, 0, 'no call went to GitHub');
+  assert.deepEqual((await noticeKinds()).filter((k) => k !== 'terms_fetch_failed'), ['github_missing'], // the fixture's terms pages are not https
+    'one notice says why, and no work fails for want of an identity');
+  assert.doesNotMatch(readFileSync(join(cfg.stateDir, 'control-plane.log'), 'utf8'), /failed|NoIdentity/);
+  await cp!.stop(); cp = null;
+
+  asApp(); // the App is made: the next start works on GitHub, the notice goes, and the commits are the App's bot's
+  clock.advance(HEARTBEAT_MS);
+  await launch();
+  assert.ok(!(await noticeKinds()).includes('github_missing'));
+  assert.ok(fake.calls.length > 0);
+  const bot = `${fake.appSlug}[bot]`;
+  assert.equal(await lastAuthor(HEARTBEAT_BRANCH), `${bot} <${address(`${fake.state.otto.id}+${bot}`, 'users.noreply.github.com')}>`, "the bot user's ID, not the App's");
+});
+
+test('the App made on the site: the answer reaches the browser, then the process stops and exits 0, and the next start works as the App', async () => {
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, github: { apiUrl: fake.url } }));
+  await launch();
+  await signIn();
+  const form = await api('GET', '/api/setup/github-app');
+  assert.equal(form.status, 200);
+  const { code } = fake.manifestCode();
+  const made = await api('POST', '/api/setup/github-app', { code, state: form.json.state });
+  assert.deepEqual([made.status, made.json], [200, { slug: fake.appSlug, owner: 'alex', installUrl: `https://github.com/apps/${fake.appSlug}/installations/new` }]);
+  await until(() => exits.length > 0, 'the restart');
+  assert.ok(whats().includes(`GitHub App made: ${fake.appSlug}, owned by alex`), 'on the record');
+  assert.deepEqual(exits, [0], 'launchd starts it again');
+  await assert.rejects(api('GET', '/api/today'), 'the socket is closed');
+  cp = null;
+
+  fake.oneApp = true; fake.installApp(LEDGER, 7);
+  await launch();
+  await signInAgain();
+  assert.ok(!(await noticeKinds()).includes('github_missing'));
+  assert.deepEqual(fake.calls.filter((c) => c.credential === 'jwt').length > 0, true, 'the App signs with the key it was given');
+  assert.equal((await api('GET', '/api/setup/github-app')).status, 409, 'and the site cannot make another');
+});
+
 test('a repo Otto lost pauses with repo_lost, and its receipt names the repo, not a revoked token', async () => {
   await launch();
   await signIn();
@@ -916,6 +1157,42 @@ test('a site folder another user could write to is refused', async () => {
   mkdirSync(join(cfg.siteDist, 'assets'));
   chmodSync(join(cfg.siteDist, 'assets'), 0o777);
   await assert.rejects(launch(), /siteDist/);
+});
+
+// A folder of root's that meets every other rule of checkSiteDist, so only the owner is judged: no link in it, nothing in it that is not
+// root's or that others can write, and no folder above it that others can write. Found at run time: macOS has /var/empty, and a Linux
+// runner may leave /usr/share writable by its group.
+const rootOnly = (p: string): boolean => {
+  try {
+    const real = realpathSync(p);
+    const all = [real, ...readdirSync(real, { recursive: true, encoding: 'utf8' }).map((f) => join(real, f))];
+    return lstatSync(p).isDirectory() && all.every((f) => { const st = lstatSync(f); return st.uid === 0 && !st.isSymbolicLink() && (st.mode & 0o022) === 0; })
+      && writableAbove(dirname(resolve(p))) === null && writableAbove(dirname(real)) === null;
+  } catch { return false; }
+};
+test('a site folder that root owns is served, as the installer leaves it, and one that a third user owns is not', () => {
+  const rootFolder = ['/var/empty', '/usr/share/misc', '/etc/skel', '/etc/pam.d', '/etc/security', '/etc/ssh'].find(rootOnly);
+  assert.ok(rootFolder, 'this machine has none of the root-owned folders the test knows: add one');
+  assert.equal(checkSiteDist(rootFolder), realpathSync(rootFolder));
+  // A folder of the process user's own is refused when the process is another user: not root's, not that user's.
+  if (process.getuid?.() !== 0) assert.throws(() => checkSiteDist(cfg.siteDist, (process.getuid?.() ?? 0) + 1), /siteDist: .* must belong to the control plane's user or to root, and be writable by no one else/);
+});
+
+test('a link inside the site folder that leaves it, or leads nowhere, is refused; one that stays inside is served', async () => {
+  const secret = join(dir, 'deploy-key'); writeFileSync(secret, 'PRIVATE');
+  const leak = join(cfg.siteDist, 'key.txt');
+  symlinkSync(secret, leak); // an absolute link out of the folder: root's links passed the owner check since root's files were allowed
+  await assert.rejects(launch(), /siteDist: .*key\.txt is a link that leaves the site folder/);
+  rmSync(leak);
+  symlinkSync('../deploy-key', leak); // a relative one
+  await assert.rejects(launch(), /siteDist: .*key\.txt is a link that leaves the site folder/);
+  rmSync(leak);
+  symlinkSync(join(dir, 'gone'), leak); // one that points nowhere
+  await assert.rejects(launch(), /siteDist: .*key\.txt is a link that leads nowhere/);
+  rmSync(leak);
+  mkdirSync(join(cfg.siteDist, 'assets'));
+  symlinkSync('../index.html', join(cfg.siteDist, 'assets', 'home.html')); // inside: fine
+  assert.equal(checkSiteDist(cfg.siteDist), realpathSync(cfg.siteDist));
 });
 
 test('a site folder that is a symlink is refused, written with a trailing slash too', async () => {

@@ -47,6 +47,9 @@ const table: [string, unknown[], string, string, unknown?][] = [
   ['addPasskey', [{ name: 'Phone', setupToken: 't1', response: fixtures.regResponse }], 'POST', '/api/passkeys', { name: 'Phone', setupToken: 't1', response: fixtures.regResponse }],
   ['removePasskey', [1], 'DELETE', '/api/passkeys/1'],
   ['dismissNotice', [8], 'POST', '/api/notices/8/dismiss'],
+  ['appForm', [null], 'GET', '/api/setup/github-app'],
+  ['appForm', ['larch org&x=1'], 'GET', '/api/setup/github-app?org=larch%20org%26x%3D1'], // the name is escaped, so it cannot add a field
+  ['finishApp', [{ code: 'c0de', state: 's1' }], 'POST', '/api/setup/github-app', { code: 'c0de', state: 's1' }],
 ];
 it.each(table)('%s sends %s %s on the same origin, with redirects not followed', async (name, args, method, url, body) => {
   const { fetch, calls } = fakeFetch(() => json(200, {}));
@@ -71,6 +74,12 @@ it('a 409 that says refused is refused, so the site says nothing happened; a 409
   }
   const { fetch } = fakeFetch(() => new Response('not json', { status: 409 }));
   await expect(httpApi(fetch).resume()).rejects.toMatchObject({ kind: 'stale', status: 409 });
+});
+it("a 409 keeps the control plane's own words, for a page that shows them as they are", async () => {
+  const { fetch } = fakeFetch(() => json(409, { error: 'refused', message: 'The App is made.' }));
+  await expect(httpApi(fetch).appForm(null)).rejects.toMatchObject({ kind: 'refused', status: 409, text: 'The App is made.' });
+  const other = fakeFetch(() => json(409, { error: 'refused', message: 7 }));
+  await expect(httpApi(other.fetch).appForm(null)).rejects.toMatchObject({ kind: 'refused', status: 409, text: undefined });
 });
 it('a redirect to the Access login is access', async () => {
   const fetch = async () => ({ type: 'opaqueredirect', status: 0, ok: false }) as Response;
@@ -120,6 +129,8 @@ it.each([
   [{ repo: 'alex/larch-site', limit: 20 }, '/api/ledger?repo=alex%2Flarch-site&limit=20'],
   [{ agent: 'verifier', decidedBy: 'rule' }, '/api/ledger?agent=verifier&decidedBy=rule'],
   [{ agent: 'none' }, '/api/ledger?agent=none'],
+  [{ agent: 'none', source: 'reported' }, '/api/ledger?agent=none&source=reported'],
+  [{ source: 'agent' }, '/api/ledger?source=agent'],
   [{ repo: undefined, before: 5 }, '/api/ledger?before=5'],
   [{}, '/api/ledger'],
 ] as const)('ledger %j asks for %s', async (query, url) => {

@@ -162,6 +162,27 @@ test('the commit message holds no receipt text, and the author is the agent', as
   assert.equal((await git(['log', '-1', '--format=%an'], { cwd: e.remote.dir })).trim(), 'Otto');
 });
 
+// Who a commit is by follows the identity, never a GitHub login guessed from the agent's name, which could be a stranger's.
+test('commits are by the App\'s bot on path A, by the agent\'s name at a reserved domain before the App, and by the account on path B', async () => {
+  const at = (local: string, domain: string) => [local, domain].join('@'); // built from parts, so no address sits in the source
+  const app = { appId: 12345, privateKeyFile: fx.keyFile };
+  const cases: [string, Partial<Config['github']>, string][] = [
+    // GitHub's noreply address for a bot holds the bot user's ID, not the App's; without it, the login alone, which no person can hold
+    ['Otto', { identity: 'app', account: 'larch-otto[bot]', tokens: [], app: { ...app, botId: 98765 } }, `larch-otto[bot] <${at('98765+larch-otto[bot]', 'users.noreply.github.com')}>`],
+    ['Otto', { identity: 'app', account: 'larch-otto[bot]', tokens: [], app }, `larch-otto[bot] <${at('larch-otto[bot]', 'users.noreply.github.com')}>`],
+    ['Otto', { identity: 'app', account: '', tokens: [], app: null }, `Otto <${at('otto', 'noreply.invalid')}>`],
+    ['Zoë Bot', { identity: 'app', account: '', tokens: [], app: null }, `Zoë Bot <${at('zobot', 'noreply.invalid')}>`],
+    ['藤', { identity: 'app', account: '', tokens: [], app: null }, `藤 <${at('agent', 'noreply.invalid')}>`],
+    ['Otto', {}, `Otto <${at('otto-agent', 'users.noreply.github.com')}>`], // path B, as configFixture has it
+  ];
+  for (const [agentName, github, author] of cases) {
+    const remote = await newRemote();
+    const repo = makeRepo({ ...withUrl(remote.url), agentName, github: { ...baseConfig.github, ...github } }, makeGuard());
+    assert.equal(await repo.write(() => ({ 'ledger.jsonl': '{}\n' }), 'Add one entry'), true);
+    assert.equal((await git(['log', '-1', '--format=%an <%ae>|%cn <%ce>', 'refs/heads/main'], { cwd: remote.dir })).trim(), `${author}|${author}`, agentName);
+  }
+});
+
 test('pushing with nothing new makes no commit', async () => {
   const e = await setup();
   add(e.ledger, 2); await e.copy.push();

@@ -24,8 +24,13 @@ export interface PollerDeps {
   label: () => string | null; // the label that starts a task; null: none does
   ownerId: () => number; // the owner's GitHub account ID: only a label added by it counts
   ledgerRepo: string; // config.ledgerRepo.fullName: its issues are alerts, so a label there starts no task
+  identity: 'app' | 'account'; // config.github.identity: how a lost repo's notice says Otto reached it
 }
-export interface Poller { pollOnce(): Promise<void>; refreshRepos(): Promise<void> }
+export interface Poller {
+  pollOnce(): Promise<void>; refreshRepos(): Promise<void>;
+  // Path A, after Resume forgot an owner the App was uninstalled from: each of its repos is lost, with its notice, and nothing pauses.
+  drop(owner: string): void;
+}
 
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json => (typeof v === 'object' && v !== null ? v as Json : {});
@@ -43,6 +48,8 @@ const ISSUE_READ = `query($owner: String!, $name: String!, $number: Int!) {
   } }
 }`;
 const LOST = (n: string) => `The agent's GitHub account can no longer reach ${n}. The account was removed from it, or the repo was deleted, or it moved to an owner the agent has no token for. Work is paused. Give the account access again, then resume with a tap. This notice clears when the repo is listed again.`;
+const LOST_APP = (n: string) => `The App no longer reaches ${n}. It was taken out of the App's repos on GitHub, or the repo was deleted, or it moved to an owner the App is not installed on. Work is paused. Add the repo to the App's repos again, then resume with a tap. This notice clears when the repo is listed again.`;
+const DROPPED = (n: string) => `The App was uninstalled from the owner of ${n}, and you resumed, so ${n} is no longer worked on or polled. Nothing is paused. Install the App there again to work on it. This notice clears when the repo is listed again.`;
 const CONFLICT = (n: string) => `The repos on GitHub no longer match what the agent knew about ${n}. A repo was renamed or moved onto a name the agent already had, two repos traded names, or a new repo took an old name. Work is paused and ${n} is not polled, so no state moves to the wrong repo. Give one of the repos a new name on GitHub, then resume with a tap.`;
 const HELD = (n: string) => `GitHub listed the repo ID of ${n} under two names at once. ${n} is not polled until GitHub lists that ID under one name again, which usually happens at the next check. Nothing is paused.`;
 
@@ -111,6 +118,7 @@ export function createPoller(deps: PollerDeps): Poller {
     SET gh_id = COALESCE(repos.gh_id, excluded.gh_id), installation = COALESCE(excluded.installation, repos.installation), private = excluded.private,
     lost_at = NULL`);
   const markLost = db.prepare('UPDATE repos SET lost_at = ? WHERE full_name = ? AND gh_id IS ? AND lost_at IS NULL');
+  const lost = deps.identity === 'app' ? LOST_APP : LOST;
   let held = new Set<string>(); // the rows the last repo list held (match): in memory only, made again at each refresh
 
   // A Lock down that landed during an await acts on nothing more: asked again before each write and before the gate.
@@ -133,6 +141,8 @@ export function createPoller(deps: PollerDeps): Poller {
   const forget = (repo: string) => {
     for (const key of [repo, `${repo}#prs`]) { failingSince.delete(key); for (const kind of ['poll_failed', 'poll_events_cut', 'repo_access_lost']) notices.clear(kind, key); }
   };
+  // The row is lost: kept with its state, polled no more, and its notice says why. Run inside a transaction.
+  const lose = (r: Row, text: string) => { if (markLost.run(iso(), r.full_name, r.gh_id).changes === 1) { forget(r.full_name); notices.raise('repo_access_lost', r.full_name, text); } };
   // A Lock down stops the run and is no failure; a revoked token is the client's to report (its onRevoked). Anything else is a failure.
   const caught = (e: unknown, key: string, what: string): 'stop' | void => {
     if (e instanceof GuardRefused) return 'stop';
@@ -312,16 +322,15 @@ export function createPoller(deps: PollerDeps): Poller {
       const listed = (await gh.repos()).filter((r) => REPO_NAME.test(r.fullName) && posInt(r.id));
       const rows = allRows.all() as unknown as Row[];
       const m = match(listed, rows);
-      const lost = [...m.gone, ...m.conflicts].filter((r) => r.lost_at === null);
+      const gone = [...m.gone, ...m.conflicts].filter((r) => r.lost_at === null);
       const nowHeld = new Set(m.held.filter((r) => r.lost_at === null).map((r) => r.full_name)); // GitHub's list contradicts itself
       allowed();
-      for (const r of lost) await pause(r.full_name, m.conflicts.has(r) ? 'conflict' : 'lost');
+      for (const r of gone) await pause(r.full_name, m.conflicts.has(r) ? 'conflict' : 'lost');
       allowed();
-      const lose = (r: Row, text: string) => { if (markLost.run(iso(), r.full_name, r.gh_id).changes === 1) { forget(r.full_name); notices.raise('repo_access_lost', r.full_name, text); } };
       tx(db, () => {
         for (const [from, to] of m.renames) { for (const s of renames) s.run(to, from); forget(from); }
         for (const r of m.applied) { upsert.run(r.fullName, r.id, r.installation, r.private ? 1 : 0); notices.clear('repo_access_lost', r.fullName); }
-        for (const r of lost) lose(r, (m.conflicts.has(r) ? CONFLICT : LOST)(r.full_name));
+        for (const r of gone) lose(r, (m.conflicts.has(r) ? CONFLICT : lost)(r.full_name));
         for (const r of rows) if (nowHeld.has(r.full_name)) notices.raise('repo_held', r.full_name, HELD(r.full_name)); else notices.clear('repo_held', r.full_name);
       });
       held = nowHeld;
@@ -338,5 +347,8 @@ export function createPoller(deps: PollerDeps): Poller {
   return {
     pollOnce: () => (polling ??= poll().finally(() => { polling = null; })),
     refreshRepos: () => (refreshing ??= refresh().finally(() => { refreshing = null; })),
+    drop: (owner) => tx(db, () => {
+      for (const r of allRows.all() as unknown as Row[]) if (r.lost_at === null && r.full_name.split('/')[0]!.toLowerCase() === owner.toLowerCase()) lose(r, DROPPED(r.full_name));
+    }),
   };
 }

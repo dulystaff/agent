@@ -150,16 +150,21 @@ select{font:400 13px/1.3 var(--mono)}
 }
 .page.lock{padding-bottom:0} /* the locked screen's slip sits right above Today, which has its own top padding */
 
-/* ---------- new task ---------- */
-.composer{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;padding:10px;background:var(--sheet);border:1px solid var(--edge);border-radius:8px}
-.composer>.c-repo{grid-column:1/-1;display:flex;align-items:center;gap:10px}
-.composer>.c-repo .lbl{white-space:nowrap}
-.composer>.check,.composer>.fine,.composer>.c-wide{grid-column:1/-1}
+/* ---------- the console on Today: the prompt over its text area, then the repo, Plan first and Start ---------- */
+.console{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px;padding:14px;background:var(--sheet);border:1px solid var(--edge);border-radius:8px}
+/* the prompt is large, as a chat's is; 700, so the 800 headline above still leads */
+.console>.c-ask{display:grid;gap:10px;font:700 22px/1.2 var(--sans);font-stretch:88%;letter-spacing:-.01em}
+.console textarea{font:400 17px/1.45 var(--sans)}
+.console select{font-size:16px;min-width:0;text-overflow:ellipsis} /* 16 px: a phone zooms in on less. A long repo name is cut, not pushed wide */
+.console>.c-ask,.console>.c-repo,.console>.fine,.console>.note{grid-column:1/-1}
+.console>.c-repo{display:flex;align-items:center;gap:10px;min-width:0}
+.console>.c-repo .lbl{white-space:nowrap}
 @media (min-width:900px){
-  .composer{grid-template-columns:auto minmax(0,1fr) auto;padding:12px}
-  .composer>.c-repo{grid-column:auto}
-  .composer>.c-repo select{width:auto}
-  .composer.roomy>.c-repo{grid-column:1/-1;justify-self:start}
+  .console{grid-template-columns:auto minmax(0,1fr) auto;padding:18px}
+  .console>.c-ask{font-size:26px}
+  .console textarea{font-size:18px}
+  .console>.c-repo{grid-column:auto}
+  .console>.c-repo select{width:auto}
 }
 
 /* ---------- the slip: a counterfoil. The stub keeps the facts, the perforation is the logo's ---------- */
@@ -192,12 +197,11 @@ select{font:400 13px/1.3 var(--mono)}
   font:400 12px/1.5 var(--mono);font-variant-numeric:tabular-nums}
 .calm{display:block;padding:14px;border:1px dashed var(--edge);border-radius:8px;color:var(--ink-2)}
 .note{padding:8px 12px;border:1px solid var(--edge);border-radius:6px;font:400 12px/1.5 var(--mono)}
-.composer>.note{grid-column:1/-1}
 .r-meta>span{min-width:0;overflow-wrap:anywhere}
 @media (max-width:899px){ /* a thumb: the small buttons and the Plan first box reach 44 px, as the others do */
   .t-row .btn.sm,.rrow .btn.sm{min-height:44px}
   .ledger .btn.sm,.fresh .btn.sm{min-height:44px}
-  .composer>.check{min-height:44px}
+  .console>.check{min-height:44px}
 }
 
 /* ---------- the ruled sheet: work in progress. Dashed while it runs ---------- */
@@ -271,6 +275,7 @@ a.rrow:hover b{text-decoration:underline}
 .t-row.rev{margin-inline:-14px;padding-inline:14px}
 .rev b,.struck{text-decoration:line-through}
 .t-row .st{justify-self:start} /* a status that is not done: its own line, as wide as its words */
+.t-row .mark{justify-self:start;padding:1px 8px;border-radius:4px;background:var(--blue-wash);color:var(--blue);font:500 11px/1.6 var(--mono)} /* your Mac sent it: words, in your colour */
 .stamp{justify-self:start;padding:1px 8px;background:var(--pink);color:#5E1830;font:500 11px/1.6 var(--mono);text-decoration:none}
 a.stamp:hover{text-decoration:underline}
 .rcpt{padding:12px 14px 8px}
@@ -332,7 +337,8 @@ dialog.sheet .sheet-foot .pri{flex:1 1 220px;min-height:48px;font-size:15px}
 .prow b{font-weight:600}
 
 /* ---------- ledger: three lines a row on a phone, one line on a wide screen ---------- */
-.filters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 12px;align-items:end}
+.filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 12px;align-items:end}
+.filters .fine{grid-column:1/-1}
 .filters label{display:grid;gap:2px;font:500 10.5px/1.6 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3)}
 .filters select{letter-spacing:0;text-transform:none;color:var(--ink)}
 .ledger{background:var(--sheet);border:1px solid var(--rule);border-radius:8px;font:400 12px/1.5 var(--mono);font-variant-numeric:tabular-nums;overflow:hidden}
@@ -359,13 +365,16 @@ dialog.sheet .sheet-foot .pri{flex:1 1 220px;min-height:48px;font-size:15px}
 .detail .fine{display:flex;flex-wrap:wrap;gap:0 16px}
 .empty{padding:16px 14px;color:var(--ink-2);border-top:1px dotted var(--edge)}
 @media (min-width:900px){
-  .filters{grid-template-columns:repeat(3,200px) minmax(0,1fr)}
-  .filters .fine{justify-self:end}
-  .lhead,.lrow>summary{display:grid;grid-template-columns:44px 88px 140px 68px minmax(0,1fr) 236px 190px;gap:0 12px;padding:8px 14px}
+  .filters{grid-template-columns:repeat(4,minmax(0,200px))} /* the count keeps its own row until there is room beside the four menus */
+  .lhead,.lrow>summary{display:grid;grid-template-columns:44px 88px 140px 92px minmax(0,1fr) 236px 190px;gap:0 12px;padding:8px 14px} /* 92 holds "Your session" */
   .lhead{font:500 10.5px/1.6 var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--ink-3);border-bottom:1px solid var(--rule)}
   .lrow>summary>*{order:0;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
   .c-undo::before{content:none}
   .lrow .stamp{grid-column:5/-1}
   .detail{grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:12px 32px;padding:8px 14px 18px 114px}
   .detail>.acts,.detail>.fine{grid-column:1/-1}
+}
+@media (min-width:1040px){ /* 4 menus of 200 px, their gaps, a 32 px page edge each side and "1000 receipts" */
+  .filters{grid-template-columns:repeat(4,200px) minmax(0,1fr)}
+  .filters .fine{grid-column:auto;justify-self:end}
 }

@@ -1,7 +1,7 @@
 // One example world: Alex (they/them), their agent Otto, and two invented repos. Every value is typed with a contract
 // type, so a change to the contract fails the type check here first. Imports are type-only: Node runs this file too.
 import type {
-  AgentState, DecisionCard, LedgerPage, PasskeyView, PlanStepView, ReceiptView, RepoView, StepView, TaskDetail, TaskSummary, Today,
+  AgentState, AppMade, AppManifestForm, DecisionCard, LedgerPage, OwnSessionView, PasskeyView, PlanStepView, ReceiptView, RepoView, StepView, TaskDetail, TaskSummary, Today,
 } from '@dulystaff/contract';
 import type {
   AuthenticationResponseJSON, PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON, RegistrationResponseJSON,
@@ -113,7 +113,7 @@ const passkeyAddDecision = card({
 const receipt = (seq: number, time: string, r: Partial<ReceiptView> & Pick<ReceiptView, 'what'>, date = day): ReceiptView => ({
   seq, at: at(time, date), taskId: null, repo: 'alex/larch-shop', agent: null, status: 'done', settles: null,
   whoDecided: 'Rule: merge on evidence', decidedBy: 'rule', evidence: [], cost: null, undo: 'Not undone by a revert',
-  model: null, charter: null, base: null, head: null, undoable: false, reverted: false, revertedBy: null, ...r,
+  model: null, charter: null, base: null, head: null, undoable: false, reverted: false, revertedBy: null, reported: null, ...r,
 });
 const you = { whoDecided: 'Alex, on the site', decidedBy: 'owner' } as const;
 const SONNET = 'claude-sonnet-5-5';
@@ -135,8 +135,21 @@ const r2316 = receipt(2316, '07:37', {
   evidence: ['New test fails on base, passes on head.', 'CI and both verifier runs passed.'], cost: 'about 2% of plan week', base: sha('6a02e4b'), head: sha('c3f1a90'), charter: sha('c4e7a19'),
 });
 
+// What your Mac reported: an action, and the summary of a session that ended. Never undoable, and no agent's.
+const MAC = "Alex's Mac";
+const reportedBy = (session: string) => ({ ...you, whoDecided: `Your session ${session.slice(0, 8)} on ${MAC}`, reported: { device: MAC, session } });
+const reportedMerge = receipt(2326, '09:05', {
+  ...reportedBy('3f9a1c2e-5b7d-4e61-9a0c-8d2b6f4e1a37'), what: 'Ran gh pr merge 43 --squash', undo: 'Revert: open a revert of PR 43',
+  evidence: ['Reported by your Mac at 2026-12-10T09:05:00.000Z. Dulystaff did not see it happen.'],
+});
+const reportedSummary = receipt(2325, '08:50', {
+  ...reportedBy('71c04be9-2d6a-4f08-b3e5-0a9c7d1e5f42'), repo: 'alex/larch-site', what: 'Session ended', undo: 'Nothing to undo', cost: '41 min, 126 tool calls',
+  evidence: ['Reported by your Mac at 2026-12-10T08:50:00.000Z. Dulystaff did not see it happen.', 'Files: src/config/parser.py, tests/test_config.py', 'Commits: 9b2f4d1', '88 reads, 14 edits'],
+});
+
 const ledgerPage: LedgerPage = {
   receipts: [
+    reportedMerge, reportedSummary,
     r2321, r2320, r2319,
     receipt(2318, '07:58', { what: 'Merges in this repo ask you again', whoDecided: 'Rule: after a revert, ask', undo: '5 clean merges and your OK', evidence: ['Receipt No. 2319.'] }),
     receipt(2317, '07:57', { taskId: 10, what: 'Opened PR #10, a revert of PR #9', whoDecided: 'Rule: revert on a failing signal', undo: 'Close PR #10', evidence: ['The revert applies cleanly.'] }),
@@ -157,6 +170,17 @@ const ledgerPage: LedgerPage = {
   nextBefore: 2304,
 };
 
+// ---- your own sessions, running on your Mac ----
+const ownLarch: OwnSessionView = {
+  id: '3f9a1c2e-5b7d-4e61-9a0c-8d2b6f4e1a37', device: MAC, folder: 'larch-shop', repo: 'alex/larch-shop', startedAt: at('09:02'), lastAt: at('09:11'),
+  state: 'working', subagents: [{ id: 'agent-1', type: 'Explore' }],
+};
+// No repo: its folder shows instead. Quiet: it was working, and nothing has happened for 15 minutes.
+const ownQuiet: OwnSessionView = {
+  id: 'b81d5e07-6c3a-4a92-8f14-2e7d9c0a3b65', device: MAC, folder: 'notes', repo: null, startedAt: at('06:40'), lastAt: at('08:50'),
+  state: 'quiet', subagents: [],
+};
+
 // ---- Today ----
 const today: Today = {
   headline: 'Three things need you.',
@@ -166,7 +190,8 @@ const today: Today = {
     { stepId: 41, taskId: 15, step: 'coder', taskTitle: 'Fix crash on empty config', repo: 'alex/larch-site', branch: 'agent/15-empty-config', minutes: 12, planShare: 0.02 },
     { stepId: 34, taskId: 13, step: 'verifier_1', taskTitle: 'Low-stock badge on product cards', repo: 'alex/larch-shop', branch: 'agent/13-stock-badge', minutes: 6, planShare: 0.01 },
   ],
-  doneToday: [r2321, r2320, r2319, r2316],
+  ownSessions: [ownLarch],
+  doneToday: [reportedMerge, r2321, r2320, r2319, r2316],
 };
 
 // ---- tasks ----
@@ -287,7 +312,16 @@ const regResponse: RegistrationResponseJSON = {
   response: { clientDataJSON: 'Y2xpZW50LWRhdGE', attestationObject: 'YXR0ZXN0YXRpb24', transports: ['internal'] },
 };
 
+// ---- the GitHub App: the form the control plane writes, and its answer once GitHub sent the code back ----
+const appForm: AppManifestForm = {
+  action: 'https://github.com/settings/apps/new', state: 'c3RhdGUtb2YtdGhlLWFwcC1zZXR1cC1mb3ItdGVzdHM',
+  manifest: JSON.stringify({ name: 'Otto (Dulystaff)', url: 'https://otto.example.com', redirect_url: 'https://otto.example.com/setup/github-app',
+    description: 'Otto, an AI agent run by Alex with Dulystaff.', public: false,
+    default_permissions: { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }, default_events: [] }),
+};
+const appMade: AppMade = { slug: 'otto-dulystaff', owner: 'alex', installUrl: 'https://github.com/apps/otto-dulystaff/installations/new' };
+
 export const fixtures = {
-  today, statePaused, stateLocked, approval12, question14, planOk16, resumeMerges, task13, task15, revertTask, repos, ledgerPage, passkeys,
-  releaseDecision, passkeyDecision, passkeyAddDecision, requestOptions, creationOptions, authResponse, regResponse,
+  today, ownLarch, ownQuiet, reportedMerge, reportedSummary, statePaused, stateLocked, approval12, question14, planOk16, resumeMerges, task13, task15, revertTask, repos, ledgerPage, passkeys,
+  releaseDecision, passkeyDecision, passkeyAddDecision, requestOptions, creationOptions, authResponse, regResponse, appForm, appMade,
 };

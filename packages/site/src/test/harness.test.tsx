@@ -98,14 +98,25 @@ describe('the fixtures', () => {
     expect(fixtures.stateLocked).toMatchObject({ paused: true, lockedDown: true });
   });
   it('hold the receipts and the ledger', () => {
-    const [r2321, r2320, r2319, r2316] = today.doneToday;
+    const [, r2321, r2320, r2319, r2316] = today.doneToday; // after the one your Mac reported
     expect([r2321!.seq, r2321!.undoable]).toEqual([2321, true]);
     expect([r2320!.seq, r2320!.what, r2320!.decidedBy, r2320!.undoable]).toEqual([2320, 'Started task #13', 'owner', false]);
     expect([r2319!.seq, r2319!.settles]).toEqual([2319, 2316]);
     expect([r2316!.seq, r2316!.reverted]).toEqual([2316, true]);
-    expect(ledgerPage.receipts.map((r) => r.seq)).toEqual(Array.from({ length: 18 }, (_, i) => 2321 - i));
+    expect(ledgerPage.receipts.map((r) => r.seq)).toEqual([2326, 2325, ...Array.from({ length: 18 }, (_, i) => 2321 - i)]); // your Mac's two, then the run of Otto's
     expect(ledgerPage.nextBefore).toBe(2304);
     expect(ledgerPage.receipts.find((r) => r.seq === 2316)).toEqual(r2316);
+  });
+  it('hold your sessions and the receipts your Mac reported', () => {
+    const { ownLarch, ownQuiet, reportedMerge, reportedSummary } = fixtures;
+    expect(today.ownSessions).toEqual([ownLarch]); // ownQuiet is for the tests that need a second, quiet one with no repo
+    expect([ownLarch.state, ownLarch.repo, ownLarch.subagents.map((a) => a.type)]).toEqual(['working', 'alex/larch-shop', ['Explore']]);
+    expect([ownQuiet.state, ownQuiet.repo, ownQuiet.subagents]).toEqual(['quiet', null, []]);
+    expect(ownLarch.id).not.toBe(ownQuiet.id);
+    for (const r of [reportedMerge, reportedSummary]) expect([r.agent, r.taskId, r.status, r.undoable, r.reported!.device]).toEqual([null, null, 'done', false, "Alex's Mac"]);
+    expect(reportedMerge.reported!.session).toBe(ownLarch.id); // the same session that is running now
+    expect(ledgerPage.receipts.filter((r) => r.reported).map((r) => r.seq)).toEqual([2326, 2325]);
+    expect(today.doneToday.filter((r) => r.reported)).toEqual([reportedMerge]); // the tape holds one of them, as the real one does
   });
   it('give every commit as a full 40-character SHA', () => {
     const FULL = /^[0-9a-f]{40}$/;

@@ -1,36 +1,38 @@
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
-import { ROUTES, SITE_CSP, type LedgerPage, type Route, type Sha, type TaskDetail, type Today } from '@dulystaff/contract';
+import { REPORTED_PATH, ROUTES, SITE_CSP, type LedgerPage, type ReportedAction, type ReportedBatch, type ReportedItem, type ReportedSession, type Route, type Sha, type TaskDetail, type Today } from '@dulystaff/contract';
 import { createAccess } from '../src/access.ts';
+import { createAppSetup } from '../src/app-setup.ts';
 import { headline, routes, type SiteDeps } from '../src/api.ts';
 import { createBus, type Bus } from '../src/bus.ts';
 import { parseCharter, type Charter } from '../src/charter.ts';
 import { loadConfig, type Config } from '../src/config.ts';
-import { BODY_LIMIT, SITE_SESSION_MS, STEPS, STREAM_SESSION_CHECK_MS } from '../src/constants.ts';
+import { BODY_LIMIT, REPORTED_BATCHES_PER_MINUTE, SITE_SESSION_MS, STEPS, STREAM_SESSION_CHECK_MS } from '../src/constants.ts';
 import { createControl, type Control } from '../src/control.ts';
 import type { Db } from '../src/db.ts';
 import { createDecisions, type Decisions, type Shows } from '../src/decisions.ts';
 import { createEffects } from '../src/effects.ts';
 import { createGate } from '../src/gate.ts';
-import { createGitHub, type GitHub } from '../src/github.ts';
+import { createGitHub, NoIdentity, type GitHub } from '../src/github.ts';
 import { createLedger, type Ledger, type ReceiptBody } from '../src/ledger.ts';
 import { createLog } from '../src/log.ts';
 import { createNotices, type Notices } from '../src/notices.ts';
 import { createPasskeys, type Passkeys } from '../src/passkeys.ts';
 import { createQueue, type Queue } from '../src/queue.ts';
+import { createReported } from '../src/reported.ts';
 import { close, createSiteServer, listenOnSocket } from '../src/server.ts';
 import { createSessions, type Sessions } from '../src/sessions.ts';
 import { createStepUp } from '../src/stepup.ts';
 import { createWatch } from '../src/watch.ts';
-import { accessSigner, type AccessSigner } from './helpers/access.ts';
+import { accessSigner, tamper, type AccessSigner } from './helpers/access.ts';
 import { ORIGIN, RP_ID, softAuthenticator, tokenOf, type SoftAuthenticator } from './helpers/authenticator.ts';
 import { fakeClock, type FakeClock } from './helpers/clock.ts';
-import { ALEX_EMAIL, configFixture } from './helpers/config.ts';
+import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD, configFixture } from './helpers/config.ts';
 import { insertTask, question, tempDb } from './helpers/db.ts';
 import { email } from './helpers/example.ts';
 import { startFakeGitHub, type FakeFile, type FakeGitHub } from './helpers/fake-github.ts';
@@ -95,7 +97,7 @@ beforeEach(async () => {
   gh = createGitHub({ config, clock, guard: control, log, onRevoked: async () => {}, onAppSuspended: () => {} });
   const effects = createEffects({ db, gh, ledger, decisions, guard: control, notices, clock, config, charter: () => charter, publisher: fakePublisher(sha('head')) });
   const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => BUDGET };
-  queue = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, ownerName: 'Alex', charterCommit: () => null,
+  queue = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, agentName: 'Otto', ownerName: 'Alex', charterCommit: () => null,
     baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); } });
   const gate = createGate({ db, gh, effects, decisions, queue, notices, control, charter: () => charter, clock, appId: fake.appId, ledgerRepo: config.ledgerRepo.fullName,
     account: config.github.account });
@@ -105,7 +107,9 @@ beforeEach(async () => {
   const stepUp = createStepUp({ db, config, decisions, passkeys, clock, liveHead: async () => null });
   const access = createAccess({ config, ownerEmail: () => ALEX_EMAIL, fetch: signer.fetch, clock });
   db.prepare("INSERT INTO repos (full_name, gh_id, installation, private) VALUES (?, ?, 7, 0)").run(R, fake.state.repos[R]!.id);
-  deps = { config, db, bus, log, clock, access, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch,
+  const reported = createReported({ db, ledger, bus, clock, log, control });
+  const appSetup = createAppSetup({ db, config, clock, log, ledger, restart: () => { throw new Error('path B never restarts for an App'); } });
+  deps = { config, db, bus, log, clock, access, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch, reported, appSetup,
     charter: () => charter, budget: () => BUDGET, ready: () => true };
   server = createSiteServer(deps);
   await listenOnSocket(server, config.siteSocket);
@@ -245,7 +249,7 @@ test('a request without a valid Access token gets 403, even straight on the sock
   assert.equal((await call('POST', '/api/pause', { access: false, session: cookie })).status, 403);
   assert.equal(control.state().paused, false);
   // An Access check that throws is a 403, and says nothing of why.
-  deps.access = { check: async () => { throw new Error('the certs exploded'); } };
+  deps.access = { ...deps.access, check: async () => { throw new Error('the certs exploded'); } };
   const r = await call('GET', '/api/today', { session: cookie });
   assert.deepEqual(pick(r), { status: 403, error: 'access' });
   assert.ok(!r.text.includes('exploded'));
@@ -318,10 +322,10 @@ test('a body over 64 KB gets 413', async () => {
 });
 
 // A POST /api/tasks that sends `chunks` and never ends its body. Resolves with the answer, and when the connection closes.
-function unfinished(headers: Record<string, string>, chunks: string[]): Promise<{ status: number; error: unknown; connection: unknown; closed: Promise<void> }> {
+function unfinished(headers: Record<string, string>, chunks: string[], path = '/api/tasks'): Promise<{ status: number; error: unknown; connection: unknown; closed: Promise<void> }> {
   return new Promise((resolve, reject) => {
     let closed: Promise<void> = Promise.resolve();
-    const req = http.request({ socketPath: config.siteSocket, method: 'POST', path: '/api/tasks', agent: false,
+    const req = http.request({ socketPath: config.siteSocket, method: 'POST', path, agent: false,
       headers: { 'cf-access-jwt-assertion': accessToken, origin: ORIGIN, cookie, 'content-type': 'application/json', ...headers } }, (res) => {
       const parts: Buffer[] = [];
       res.on('data', (c: Buffer) => parts.push(c));
@@ -354,11 +358,12 @@ test('every contract route is served', () => assert.deepEqual(Object.keys(routes
 // ---- Today
 
 test('Today: the headline, cards oldest first, running sessions, and today in the owner\'s time zone', async () => {
-  assert.equal(headline(2, 3), 'Two things need you. Three agents are working.');
-  assert.equal(headline(1, 1), 'One thing needs you. One agent is working.');
-  assert.equal(headline(0, 0), 'Nothing needs you. No agents are working.');
-  assert.equal(headline(12, 0), '12 things need you. No agents are working.');
-  assert.equal(headline(9, 10), 'Nine things need you. 10 agents are working.');
+  assert.equal(headline(2, 3, 'Otto'), 'Two things need you. Three agents are working.');
+  assert.equal(headline(1, 1, 'Otto'), 'One thing needs you. One agent is working.');
+  // with nothing of its own running, it names the agent: "No agents" would read wrong beside your own sessions at work
+  assert.equal(headline(0, 0, 'Otto'), 'Nothing needs you. Otto is not working.');
+  assert.equal(headline(12, 0, 'Wren'), '12 things need you. Wren is not working.');
+  assert.equal(headline(9, 10, 'Otto'), 'Nine things need you. 10 agents are working.');
 
   const first = openQuestionCard(); const second = openMergeCard();
   const t = insertTask(db, { repo: R, issue: null, state: 'working' });
@@ -500,6 +505,24 @@ test('the ledger route passes its filters and cursor', async () => {
     assert.deepEqual(pick(await call('GET', `/api/ledger?${bad}`, { session: cookie })), { status: 400, error: 'bad_request' }, bad);
 });
 
+test('the ledger route passes source, and refuses any other value with 400', async () => {
+  const agent = entry('The agent merged', { agent: 'coder' });
+  const plain = entry('A system line');
+  const mac = ledger.append({ task: null, kind: 'reported', status: 'done', settles: null,
+    body: body('Merged PR #43', { decidedBy: 'owner', undo: 'Revert: open a revert of PR #43', reported: { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' } }) });
+  const page = async (qs: string) => (await call('GET', `/api/ledger?${qs}`, { session: cookie })).json as LedgerPage;
+  const reportedPage = await page('source=reported');
+  assert.deepEqual(reportedPage.receipts.map((r) => [r.seq, r.undoable, r.reported]), [[mac, false, { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' }]]);
+  const seqs = async (qs: string) => (await page(qs)).receipts.map((r) => r.seq); // the ledger may hold earlier entries: check who is in and who is out
+  const whole = await seqs('');
+  assert.deepEqual(await seqs('source=agent'), whole.filter((s) => s !== mac));
+  assert.ok((await seqs('source=agent')).includes(agent) && (await seqs('source=agent')).includes(plain));
+  assert.ok(whole.includes(mac) && !(await seqs('agent=none')).includes(mac), 'agent=none does not list the Mac');
+  assert.ok((await seqs('agent=none')).includes(plain) && !(await seqs('agent=none')).includes(agent));
+  for (const bad of ['source=mac', 'source=', 'source=Reported'])
+    assert.deepEqual(pick(await call('GET', `/api/ledger?${bad}`, { session: cookie })), { status: 400, error: 'bad_request' }, bad);
+});
+
 // ---- cards and Face ID
 
 test('an answer with a stale nonce gets 409', async () => {
@@ -554,6 +577,23 @@ test('Undo calls the watch, and its refusals keep their words and are never a 50
   assert.deepEqual([ok.status, ok.json.id, seen], [200, revert, [done]]);
 });
 
+test('a route that reaches GitHub with no identity is refused in plain words, never a 500', async () => {
+  const done = mergeReceipt(9);
+  deps.watch = { undo: async () => { throw new NoIdentity(); } };
+  const r = await call('POST', `/api/receipts/${done}/undo`, { session: cookie });
+  assert.deepEqual([r.status, r.json], [409, { error: 'refused', message: 'Otto has no GitHub identity yet. Set it up.' }]);
+});
+
+test('Undo on a reported entry is 400 and opens nothing, even when it names a merge and says Revert:', async () => {
+  const done = mergeReceipt(9);
+  const mac = ledger.append({ task: null, kind: 'reported', status: 'done', settles: ledger.get(done)!.settles, // as if it settled the merge's intended receipt
+    body: body('Merged PR #9', { decidedBy: 'owner', undo: 'Revert: PR #9', reported: { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' } }) });
+  const r = await call('POST', `/api/receipts/${mac}/undo`, { session: cookie });
+  assert.deepEqual([r.status, r.json], [400, { error: 'bad_request', message: 'Undo opens a revert only for a merge the agent made.' }]);
+  assert.equal(count("tasks WHERE type = 'revert'"), 0);
+  assert.equal(fake.calls.filter((c) => c.method !== 'GET').length, 0, 'nothing was written to GitHub');
+});
+
 test('Undo on an entry that does not exist is 404, and on a merge in a repo Otto lost it is refused, never a 500', async () => {
   assert.deepEqual(pick(await call('POST', '/api/receipts/987654/undo', { session: cookie })), { status: 404, error: 'not_found' });
   const done = mergeReceipt(9);
@@ -562,6 +602,35 @@ test('Undo on an entry that does not exist is 404, and on a merge in a repo Otto
   assert.deepEqual(pick(r), { status: 409, error: 'refused' });
   assert.match(r.json.message, /lost access/);
   assert.equal(count("tasks WHERE type = 'revert'"), 0);
+});
+
+// ---- making the GitHub App
+
+test('the setup routes need a session, and POST gets 423 while locked down', async () => {
+  // Path B has its identity: the real module refuses both, with 409 refused.
+  assert.deepEqual(pick(await call('GET', '/api/setup/github-app', { session: cookie })), { status: 409, error: 'refused' });
+  assert.deepEqual(pick(await call('POST', '/api/setup/github-app', { session: cookie, body: { code: 'c0de', state: 's' } })), { status: 409, error: 'refused' });
+  const asked: unknown[] = [];
+  deps.appSetup = {
+    form: (org) => { asked.push(org); return { action: 'https://github.com/settings/apps/new', manifest: '{}', state: 's' }; },
+    finish: async (r) => { asked.push(r); return { slug: 'x', owner: 'alex', installUrl: 'https://github.com/apps/x/installations/new' }; },
+  };
+  for (const [method, body] of [['GET', undefined], ['POST', { code: 'c0de', state: 's' }]] as const)
+    assert.deepEqual(pick(await call(method, '/api/setup/github-app', { body })), { status: 401, error: 'session' }, method);
+  assert.deepEqual(pick(await call('POST', '/api/setup/github-app', { session: cookie, origin: 'https://evil.example', body: { code: 'c0de', state: 's' } })),
+    { status: 400, error: 'origin' });
+  assert.deepEqual(asked, []);
+  assert.equal((await call('GET', '/api/setup/github-app?org=larch-org', { session: cookie })).status, 200);
+  assert.equal((await call('GET', '/api/setup/github-app', { session: cookie })).status, 200);
+  assert.deepEqual((await call('POST', '/api/setup/github-app', { session: cookie, body: { code: 'c0de', state: 's' } })).json,
+    { slug: 'x', owner: 'alex', installUrl: 'https://github.com/apps/x/installations/new' });
+  assert.deepEqual(asked, ['larch-org', null, { code: 'c0de', state: 's' }]);
+  await control.lockDown();
+  const s = await signIn();
+  assert.deepEqual(pick(await call('POST', '/api/setup/github-app', { session: s, body: { code: 'c0de', state: 's' } })), { status: 423, error: 'locked_down' });
+  // The form is a read and still loads; what it is for, the POST, waits for release.
+  assert.equal((await call('GET', '/api/setup/github-app', { session: s })).status, 200);
+  assert.deepEqual(asked.slice(3), [null]);
 });
 
 // ---- Pause, Lock down, Resume and Release
@@ -723,7 +792,7 @@ test('a client that hangs up while the Access check waits leaves no stream behin
   const counting: Bus = { ...bus, subscribe(fn) { subscribed++; const off = bus.subscribe(fn); return () => { subscribed--; off(); }; } };
   let pass!: () => void;
   const waiting = new Promise<void>((resolve) => { pass = resolve; });
-  const slow = createSiteServer({ ...deps, bus: counting, access: { check: async (token) => { await waiting; return deps.access.check(token); } } });
+  const slow = createSiteServer({ ...deps, bus: counting, access: { ...deps.access, check: async (token) => { await waiting; return deps.access.check(token); } } });
   t.after(() => { close(slow); slow.close(); });
   const socket = join(tempDir(), 'slow.sock');
   await listenOnSocket(slow, socket);
@@ -797,6 +866,121 @@ test('the socket is the control plane\'s own, and a stale one is replaced', asyn
 // @ts-expect-error: Opened is { decisionId }, not { decision }
 const wrongShape: (typeof routes)['POST /api/release'] = () => ({ decision: 1 });
 void wrongShape;
+
+// ---- POST /api/reported, from Alex's Mac
+
+// A service token's claims as Cloudflare signs them, here for both audiences, so only its missing email keeps it off the site's paths.
+const serviceToken = (o: object = {}) => signer.sign({ type: 'app', iss: `https://${signer.teamDomain}`, aud: [signer.aud, REPORTED_AUD],
+  iat: Math.floor(clock.now() / 1000), exp: Math.floor(clock.now() / 1000) + 3600, common_name: CLIENT_ID, sub: '', ...o });
+const reportedPush = (): ReportedAction => ({ type: 'action', id: randomUUID(), at: new Date(clock.now()).toISOString(), session: randomUUID(), folder: 'larch-site',
+  repo: 'alex/larch-site', kind: 'push', command: 'git push origin fix-footer', target: null, subagent: null });
+const reportedBatch = (...items: ReportedItem[]): ReportedBatch => ({ v: 1, device: "Alex's Mac", items });
+// As the Mac sends a batch: the service token by default, no Origin, no cookie.
+const reportedCall = (b: unknown, o: { token?: string | false; raw?: string } = {}) =>
+  call('POST', REPORTED_PATH, { access: o.token ?? serviceToken(), origin: null, body: b, raw: o.raw });
+const reportedCount = () => count("receipts WHERE kind = 'reported'");
+
+test('POST /api/reported takes the service token and nothing else', async () => {
+  const r = await reportedCall(reportedBatch(reportedPush()));
+  assert.deepEqual([r.status, r.json], [200, { accepted: 1, dropped: 0 }]);
+  for (const [why, token] of [["the owner's token", accessToken], ['no token', false], ['another client ID', serviceToken({ common_name: 'other.access' })],
+    ['a token with an email', serviceToken({ email: ALEX_EMAIL })], ['a changed token', tamper(serviceToken())]] as const)
+    assert.deepEqual(pick(await reportedCall(reportedBatch(reportedPush()), { token })), { status: 403, error: 'access' }, why);
+  assert.equal(reportedCount(), 1);
+  const service = serviceToken();
+  assert.deepEqual(pick(await call('GET', '/api/today', { access: service, session: cookie })), { status: 403, error: 'access' });
+  assert.deepEqual(pick(await call('POST', '/api/pause', { access: service, session: cookie })), { status: 403, error: 'access' });
+  assert.equal((await call('GET', '/', { access: service })).status, 403);
+  assert.equal(control.state().paused, false);
+  // A check that throws refuses too, and says nothing of why.
+  deps.access = { ...deps.access, checkReported: async () => { throw new Error('the certs exploded'); } };
+  const thrown = await reportedCall(reportedBatch(reportedPush()));
+  assert.deepEqual(pick(thrown), { status: 403, error: 'access' });
+  assert.ok(!thrown.text.includes('exploded'));
+  assert.equal(reportedCount(), 1);
+});
+
+test('POST /api/reported needs no Origin and no session, and works while locked down', async () => {
+  await control.lockDown();
+  const r = await reportedCall(reportedBatch(reportedPush()));
+  assert.deepEqual([r.status, r.json], [200, { accepted: 1, dropped: 0 }]);
+  const elsewhere = await call('POST', REPORTED_PATH, { access: serviceToken(), origin: 'https://evil.example', session: '__Host-dulystaff=' + 'x'.repeat(43), body: reportedBatch(reportedPush()) });
+  assert.equal(elsewhere.status, 200, 'an Origin or a cookie changes nothing');
+  assert.equal(reportedCount(), 2);
+  assert.equal(control.state().lockedDown, true);
+});
+
+const reportedSession = (o: Partial<ReportedSession> = {}): ReportedSession => ({ type: 'session', id: randomUUID(), at: new Date(clock.now()).toISOString(), session: randomUUID(),
+  folder: 'larch-site', repo: 'alex/larch-site', startedAt: new Date(clock.now() - 5 * 60_000).toISOString(), state: 'working', subagents: [{ id: 'agent-1', type: 'Explore' }], ...o });
+
+test('locked down, Today still lists your sessions', async () => {
+  const before = reportedSession({ at: new Date(clock.now() - 60_000).toISOString() });
+  assert.equal((await reportedCall(reportedBatch(before))).status, 200);
+  assert.deepEqual((await call('GET', '/api/today', { session: cookie })).json.ownSessions.map((s: { id: string }) => s.id), [before.session]);
+  await control.lockDown();
+  const during = reportedSession();
+  assert.equal((await reportedCall(reportedBatch(during))).status, 200, 'a report still comes in');
+  const today = await call('GET', '/api/today', { session: await signIn() });
+  assert.equal(today.status, 200);
+  assert.equal(today.json.headline, 'Nothing needs you. Otto is not working.', 'your sessions are not Otto\'s: the headline does not count them, and names Otto');
+  assert.deepEqual(today.json.ownSessions, [
+    { id: during.session, device: "Alex's Mac", folder: 'larch-site', repo: 'alex/larch-site', startedAt: during.startedAt, lastAt: during.at, state: 'working', subagents: during.subagents },
+    { id: before.session, device: "Alex's Mac", folder: 'larch-site', repo: 'alex/larch-site', startedAt: before.startedAt, lastAt: before.at, state: 'working', subagents: before.subagents },
+  ]);
+});
+
+test('on the reported path, a body over 64 KB gets 413, a bad batch 400, another method 404, and with no reported section the path is 404', async () => {
+  const over = await within(unfinished({ 'cf-access-jwt-assertion': serviceToken(), 'content-length': String(BODY_LIMIT + 1) }, [], REPORTED_PATH), 'the 413');
+  assert.deepEqual([over.status, over.error, over.connection], [413, 'too_large', 'close']);
+  const padded = (n: number) => { const head = `{"v":1,"device":"Alex's Mac","items":[],"pad":"`; return `${head}${'x'.repeat(n - head.length - 2)}"}`; };
+  assert.deepEqual((await reportedCall(null, { raw: padded(BODY_LIMIT) })).json, { accepted: 0, dropped: 0 }, 'exactly the limit is taken');
+  for (const raw of ['{"v":', '[1, 2]', '', '{"v":2,"device":"Alex\'s Mac","items":[]}'])
+    assert.deepEqual(pick(await reportedCall(null, { raw })), { status: 400, error: 'bad_request' }, raw);
+  for (const method of ['GET', 'PUT', 'DELETE'])
+    assert.deepEqual(pick(await call(method, REPORTED_PATH, { access: serviceToken(), origin: null })), { status: 404, error: 'not_found' }, method);
+  deps.config = { ...config, reported: null };
+  assert.deepEqual(pick(await reportedCall(reportedBatch(reportedPush()))), { status: 404, error: 'not_found' });
+  assert.equal(reportedCount(), 0);
+});
+
+test('on the reported path, an item with a deeply nested field it does not know is taken, never a 500', async () => {
+  const deep = `${'['.repeat(30_000)}${']'.repeat(30_000)}`;
+  const raw = `{"v":1,"device":"Alex's Mac","items":[${JSON.stringify(reportedPush()).slice(0, -1)},"extra":${deep}}]}`;
+  assert.ok(Buffer.byteLength(raw) <= BODY_LIMIT);
+  const r = await reportedCall(null, { raw });
+  assert.deepEqual([r.status, r.json], [200, { accepted: 1, dropped: 0 }]);
+  assert.equal(reportedCount(), 1);
+});
+
+test('on the reported path, too many batches get 429 with retry-after, and a broken record 409 refused, each an ApiError', async () => {
+  for (let i = 0; i < REPORTED_BATCHES_PER_MINUTE; i++) assert.equal((await reportedCall(reportedBatch())).status, 200);
+  const many = await reportedCall(reportedBatch(reportedPush()));
+  assert.deepEqual([many.status, many.headers['retry-after'], Object.keys(many.json), many.json.error], [429, '60', ['error', 'message'], 'refused']);
+  clock.advance(60_000);
+  await control.pause('ledger_broken', 1, 'chain');
+  const broken = await reportedCall(reportedBatch(reportedPush()));
+  assert.deepEqual([broken.status, broken.json], [409, { error: 'refused', message: "The record on the agent's machine does not verify. Your Mac keeps this batch." }]);
+  assert.equal(reportedCount(), 0);
+});
+
+test('no response, event or log line holds the service JWT', async () => {
+  const service = serviceToken();
+  responses.length = 0;
+  assert.deepEqual((await reportedCall(reportedBatch(reportedPush(), { ...reportedPush(), folder: 'a/b' }), { token: service })).json, { accepted: 1, dropped: 1 });
+  assert.equal((await reportedCall({ v: 2 }, { token: service })).status, 400);
+  assert.equal((await call('GET', '/api/today', { access: service, session: cookie })).status, 403);
+  assert.equal((await call('GET', REPORTED_PATH, { access: service })).status, 404);
+  deps.reported = { take: () => { throw new Error(`the batch broke near ${service}`); }, ownSessions: () => [] };
+  const failed = await reportedCall(reportedBatch(), { token: service });
+  assert.deepEqual([failed.status, failed.json.error], [500, 'server']);
+  assert.ok(!failed.text.includes('broke'));
+  const logged = readFileSync(logFile, 'utf8');
+  assert.match(logged, /reported: an item was dropped/);
+  assert.match(logged, /the batch broke near \[redacted\]/);
+  assert.ok(published.some((e) => e.includes('"receipt"')), 'the stream carried the receipt');
+  for (const [where, text] of [['a response', responses.join('\n')], ['an event', published.join('\n')], ['the log', logged]] as const)
+    for (const c of [service, service.split('.')[2]!]) assert.ok(!text.includes(c), `${where} holds the service token`);
+});
 
 // ---- errors and secrets
 
@@ -887,6 +1071,8 @@ async function exerciseEveryRoute(): Promise<string> {
   await go('POST /api/passkeys', '/api/passkeys', { session: cookie, body: { name: 'Spare key', response: spare.register(creation.json) } });
   await go('DELETE /api/passkeys/{id}', `/api/passkeys/${passkeys.list()[0]!.id}`);
   await go('POST /api/notices/{id}/dismiss', `/api/notices/${notices.raise('test', 'k', 'A notice for the test.')}/dismiss`);
+  await go('GET /api/setup/github-app', '/api/setup/github-app?org=larch-org'); // refused: path B has its identity
+  await go('POST /api/setup/github-app', '/api/setup/github-app', { session: cookie, body: { code: 'c0de', state: 'any' } });
   deps.queue = { ...queue, running: () => { throw new Error(`a broken read: ${fake.ottoToken('alex')} ${accessToken}`); } };
   assert.equal((await call('GET', '/api/today', { session: cookie })).status, 500);
   deps.queue = queue;

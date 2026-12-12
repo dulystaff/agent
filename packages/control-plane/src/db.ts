@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DB_BUSY_TIMEOUT_MS } from './constants.ts';
@@ -15,6 +15,15 @@ export function openDb(file: string): Db {
   // recursive_triggers: INSERT OR REPLACE deletes the old row, and without it that delete skips the receipts_no_delete trigger.
   db.exec(`PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON; PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
   db.exec(schema);
+  return db;
+}
+
+// For a command that only looks: the database opened read-only, with no schema and no pragma that writes. Null where the file is not there,
+// so a look never makes one. Reading it asks for the same user as the writer (a WAL database makes a small shared-memory file to be read).
+export function openDbReadOnly(file: string): Db | null {
+  if (!existsSync(file)) return null;
+  const db = new DatabaseSync(file, { readOnly: true });
+  db.exec(`PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
   return db;
 }
 
@@ -72,7 +81,7 @@ export function tx<T>(db: Db, fn: () => T): T {
 // The only keys any task writes. A new key is added here, by the task that needs it.
 export const STATE_KEYS = ['owner', 'signing_key', 'trusted_charter', 'paused', 'pause_reason', 'locked_down', 'active_ms', 'active_tick_at',
   'claude_signed_in', 'tunnel_connected', 'tunnel_down_since', 'heartbeat_at', 'plan_usage', 'setup_token', 'webauthn_user_id',
-  'tunnel_unknown_since'] as const;
+  'tunnel_unknown_since', 'github_installations', 'github_app_setup'] as const;
 export type StateKey = (typeof STATE_KEYS)[number] | `terms:${string}`; // terms:<url> holds { hash, lines }
 
 function checkKey(key: string): void {

@@ -1,5 +1,6 @@
 import type { Agent, AgentState, ChangeKind, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
   TaskSummary, TaskType } from '@dulystaff/contract';
+import { cut as cutTo } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, LOGIN_WARN_MS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX,
@@ -21,7 +22,7 @@ export interface NewTask { repo: string; source: TaskSource; mode: TaskMode; tex
   head?: Sha } // a revert's head: the one GitHub made it with, from the revert's receipt. The gate merges a revert only at that head.
 export interface QueueDeps {
   db: Db; bus: Bus; ledger: Ledger; decisions: Decisions; control: Control; notices: Notices; effects: Effects; runner: RunnerPort; publisher: BranchPublisher;
-  settings: () => QueueSettings; clock: Clock; ownerName: string;
+  settings: () => QueueSettings; clock: Clock; agentName: string; ownerName: string;
   charterCommit(): Sha | null; // the trusted Charter's commit, which each entry the queue writes records; null before one is trusted
   baseOf(repo: string): Promise<Sha>; // the head of the repo's main branch: the commit a task starts from
   repoFile(repo: string, base: Sha): Promise<RepoFile>; // .dulystaff/repo.yaml at the base commit (Task 8's readRepoFile), for the code checks
@@ -101,7 +102,7 @@ const LABEL: Record<StepName, string> = { plan: 'The plan', coder: 'The coder', 
   designer_review: 'The designer\'s review', designer_directions: 'The designer\'s directions' };
 const TOOL_NAME = new RegExp(`^[A-Za-z0-9_.:-]{1,${TOOL_NAME_MAX}}$`); // a tool name the hook denied: letters, digits and a few separators, nothing that reads as a sentence
 const isSha = (v: unknown): v is Sha => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
-const cut = (s: string, n = RUNNER_TEXT_MAX) => { const r = s.slice(0, n); return /[\uD800-\uDBFF]$/.test(r) ? r.slice(0, -1) : r; }; // never half a character
+const cut = (s: string, n = RUNNER_TEXT_MAX) => cutTo(s, n); // the runner's texts default to RUNNER_TEXT_MAX
 const STOP_INSTRUCTION = 'Stop the task. The branch is kept.';
 
 // Tasks and their steps: the fixed steps per type, the session cap, pacing, questions and their defaults, the attempt and CI caps, and
@@ -475,7 +476,7 @@ export function createQueue(deps: QueueDeps): Queue {
       return fail(t, e instanceof NoBase ? e.message : step.step === 'code_checks' ? 'Could not read .dulystaff/repo.yaml at the base commit.' : 'Could not reach GitHub to start the step.');
     }
     const from = step.from_commit ?? t.base;
-    const prompt = rf ? '' : buildPrompt({ step: step.step, task: { ...summaryOf(t), text: t.text }, plan: t.plan ? JSON.parse(t.plan) as PlanReport : null,
+    const prompt = rf ? '' : buildPrompt({ agentName: deps.agentName, step: step.step, task: { ...summaryOf(t), text: t.text }, plan: t.plan ? JSON.parse(t.plan) as PlanReport : null,
       answers: answersFor(t.id), lastCommit: from, findings: resultOf(step).findings });
     // The guard again, in the same synchronous block as the start (ruling 3): a Pause or a Stop that landed during the awaits above starts nothing.
     if (!control.allows('start_step') || stepRow(step.id)?.state !== 'queued' || FINAL.has(taskRow(t.id)!.state)) return;

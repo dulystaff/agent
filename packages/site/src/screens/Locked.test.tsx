@@ -109,7 +109,8 @@ it('a question waits while locked down, and says so', async () => {
 it('keeps the page up while Today has not loaded, with Release already there', () => {
   renderWithApp(<Locked />, { api: fakeApi({ today: () => new Promise(() => {}) }) });
   expect(screen.getByRole('heading', { level: 1, name: 'Locked down.' })).toBeTruthy();
-  expect(screen.getByRole('heading', { name: 'Otto runs nothing.' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'The agent runs nothing.' })).toBeTruthy(); // no name yet, and no example name
+  expect(screen.getByText('Every session stopped. The agent does not poll GitHub and uses no token except the key for the ledger copy.')).toBeTruthy();
   expect(releaseButton()).toBeTruthy();
 });
 

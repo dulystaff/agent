@@ -1,20 +1,26 @@
+import { paths } from '@dulystaff/contract';
 import { useMemo, useSyncExternalStore } from 'react';
 
 export type Route =
-  | { name: 'today' } | { name: 'new' } | { name: 'ledger'; seq?: number }
+  | { name: 'today' } | { name: 'ledger'; seq?: number }
   | { name: 'task'; id: number } | { name: 'decision'; id: number }
-  | { name: 'passkeys' } | { name: 'setup'; token: string } | { name: 'missing' };
+  | { name: 'passkeys' } | { name: 'setup'; token: string } | { name: 'github_app'; code?: string; state?: string } | { name: 'missing' };
 
 const MISSING: Route = { name: 'missing' };
 const num = (s: string | undefined) => (s !== undefined && /^\d+$/.test(s) && Number.isSafeInteger(Number(s)) ? Number(s) : undefined);
 
 // `path` is location.pathname. `hash` is location.hash and matters only on /setup, whose one-time token lives in the
 // fragment as the contract writes the link (/setup#token=<token>), so it never reaches the server, the tunnel or their logs.
-export function parseRoute(path: string, hash = ''): Route {
+// `search` is location.search and matters only on the GitHub App's page, where GitHub sends the owner back with ?code=...&state=...
+export function parseRoute(path: string, hash = '', search = ''): Route {
   const [a, b, ...rest] = path.split('/').filter(Boolean);
   if (rest.length) return MISSING;
+  if (`/${a}/${b}` === paths.githubApp) {
+    const q = new URLSearchParams(search);
+    return { name: 'github_app', code: q.get('code') ?? undefined, state: q.get('state') ?? undefined };
+  }
   if (a === undefined) return { name: 'today' };
-  if (a === 'new' && b === undefined) return { name: 'new' };
+  if (a === 'new' && b === undefined) return { name: 'today' }; // New task folded into Today; old links and home-screen icons land there
   if (a === 'passkeys' && b === undefined) return { name: 'passkeys' };
   if (a === 'ledger') return b === undefined ? { name: 'ledger' } : num(b) === undefined ? MISSING : { name: 'ledger', seq: num(b) };
   if (a === 'tasks') return num(b) === undefined ? MISSING : { name: 'task', id: num(b)! };
@@ -27,13 +33,13 @@ export function parseRoute(path: string, hash = ''): Route {
 }
 
 export const href = {
-  today: '/', new: '/new', passkeys: '/passkeys',
+  today: '/', passkeys: '/passkeys',
   ledger: (seq?: number) => (seq === undefined ? '/ledger' : `/ledger/${seq}`),
   task: (id: number) => `/tasks/${id}`,
   decision: (id: number) => `/decisions/${id}`,
 };
 
-const where = () => location.pathname + location.hash; // a string, so the snapshot is stable between changes
+const where = () => location.pathname + location.search + location.hash; // a string, so the snapshot is stable between changes
 
 function subscribe(cb: () => void) {
   window.addEventListener('popstate', cb);
@@ -54,7 +60,9 @@ export function navigate(to: string, opts: { replace?: boolean } = {}) {
 export function useRoute(): Route {
   const at = useSyncExternalStore(subscribe, where);
   return useMemo(() => {
-    const i = at.indexOf('#'); // a path never holds a literal '#': it is %23
-    return i < 0 ? parseRoute(at) : parseRoute(at.slice(0, i), at.slice(i));
+    const i = at.indexOf('#'); // a path never holds a literal '#' or '?': they are %23 and %3F
+    const [rest, hash] = i < 0 ? [at, ''] : [at.slice(0, i), at.slice(i)];
+    const q = rest.indexOf('?');
+    return q < 0 ? parseRoute(rest, hash) : parseRoute(rest.slice(0, q), hash, rest.slice(q));
   }, [at]);
 }

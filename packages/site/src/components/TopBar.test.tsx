@@ -15,28 +15,28 @@ const pausedApi = (overrides: Parameters<typeof fakeApi>[0] = {}) => fakeApi({ t
 const names = (api: { calls: { name: string }[] }) => api.calls.map((c) => c.name);
 
 // ---- the places ----
-it('has the three places, marks the current one, and counts what waits', async () => {
+it('has the two places, marks the current one, and counts what waits', async () => {
   renderWithApp(<TopBar />, { route: '/ledger' });
   const nav = (await screen.findAllByRole('navigation', { name: 'Main' }))[0]!;
   expect(within(nav).getByRole('link', { name: 'Ledger' }).getAttribute('aria-current')).toBe('page');
   expect(within(nav).getByRole('link', { name: /Today/ }).getAttribute('aria-current')).toBeNull();
   expect(within(nav).getByRole('link', { name: /Today/ }).textContent).toContain(String(fixtures.today.waiting.length));
-  expect(within(nav).getByRole('link', { name: 'New task' }).getAttribute('href')).toBe('/new');
 });
-it('the phone gets the same three places in a second nav', async () => {
-  renderWithApp(<TopBar />, { route: '/new' });
+it('the top bar has Today and Ledger only, and the phone gets the same two in a second nav', async () => {
+  renderWithApp(<TopBar />, { route: '/ledger' });
   const navs = await screen.findAllByRole('navigation', { name: 'Main' });
   expect(navs.map((n) => n.className)).toEqual(['nav', 'tabs']);
   for (const nav of navs) {
-    expect([...nav.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual(['/', '/new', '/ledger']);
-    expect(within(nav).getByRole('link', { name: 'New task' }).getAttribute('aria-current')).toBe('page');
+    expect([...nav.querySelectorAll('a')].map((a) => a.getAttribute('href'))).toEqual(['/', '/ledger']);
+    expect(within(nav).getByRole('link', { name: 'Ledger' }).getAttribute('aria-current')).toBe('page'); // in both navs
+    expect(within(nav).queryByRole('link', { name: 'New task' })).toBeNull();
   }
 });
 it('the count is part of the link name, so a screen reader hears what it counts', async () => {
   renderWithApp(<TopBar />);
   expect((await screen.findAllByRole('link', { name: 'Today 3 waiting' })).length).toBe(2); // the top bar and the phone's tabs
 });
-it.each(['/', '/tasks/15', '/decisions/14'])('%s is a place under Today, so Today is the current one', async (route) => {
+it.each(['/', '/new', '/tasks/15', '/decisions/14'])('%s is a place under Today, so Today is the current one', async (route) => {
   renderWithApp(<TopBar />, { route });
   const nav = (await screen.findAllByRole('navigation', { name: 'Main' }))[0]!;
   expect(within(nav).getByRole('link', { name: /Today/ }).getAttribute('aria-current')).toBe('page');
@@ -52,7 +52,7 @@ it('every link is a path, not a hash', async () => {
   const { container } = renderWithApp(<TopBar />);
   await screen.findByRole('link', { name: 'Passkeys' });
   const hrefs = [...container.querySelectorAll('a')].map((a) => a.getAttribute('href'));
-  expect(hrefs.length).toBe(8); // the plate, three places twice, Passkeys
+  expect(hrefs.length).toBe(6); // the plate, two places twice, Passkeys
   for (const h of hrefs) expect(h).toMatch(/^\//);
 });
 it('the plate is the agent name and goes to Today; Passkeys goes to the passkeys page', async () => {

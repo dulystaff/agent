@@ -2,16 +2,18 @@
 // Every request, in this order: the Access check (403); outside /api/, the built site; a change needs the site's Origin (400); the body
 // (413 over BODY_LIMIT); a session (401), except for sign-in and a passkey route with a setup token; while locked down, a change gets 423
 // except sign-in, sign-out, Release, the release card's Face ID and the setup link; then the route. Nothing here logs a request.
+// REPORTED_PATH, from the owner's Mac, comes before all of that and has its own: POST only and the path switched on (404), the service
+// token (403), the body (413, 400), then the batch. No Origin, no session and no lock-down check.
 import { chmodSync, lstatSync, rmSync, statSync, type Stats } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { connect } from 'node:net';
 import { extname, join, resolve, sep } from 'node:path';
-import { ROUTES, SITE_CSP, STATUS, type ApiError, type ErrorCode, type Route } from '@dulystaff/contract';
+import { REPORTED_PATH, ROUTES, SITE_CSP, STATUS, type ApiError, type ErrorCode, type Route } from '@dulystaff/contract';
 import { routes, STREAMED, type SiteDeps } from './api.ts';
 import { BODY_LIMIT, STREAM_SESSION_CHECK_MS } from './constants.ts';
 import { BadRequestError, HttpError, LockedError } from './errors.ts';
-import { GitHubError, GuardRefused } from './github.ts';
+import { GitHubError, GuardRefused, NO_IDENTITY, NoIdentity } from './github.ts';
 import { createEventStream } from './sse.ts';
 
 const SECURITY = { 'content-security-policy': `${SITE_CSP}; frame-ancestors 'none'`, 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' };
@@ -99,12 +101,31 @@ export function createSiteServer(d: SiteDeps): http.Server {
     res.end(body);
   }
 
+  // A batch from the owner's Mac, with the service token: its own Access check, and none of the site's.
+  async function fromMac(req: IncomingMessage, res: ServerResponse, token: string | undefined): Promise<void> {
+    if (req.method !== 'POST' || !d.config.reported) return refuse(res, STATUS.notFound, 'not_found', 'No such route.');
+    let allowed = false;
+    try { allowed = await d.access.checkReported(token); } catch { /* a check that throws refuses */ }
+    if (!allowed) return refuse(res, STATUS.access, 'access', 'Cloudflare Access did not let this request through. Check the service token on your Mac.');
+    try {
+      const r = d.reported.take(parseBody(await readBody(req, res)));
+      if (r.status === 200) return json(res, 200, r.answer);
+      if (r.retryAfterS !== undefined) res.setHeader('retry-after', String(r.retryAfterS));
+      refuse(res, r.status, r.error, r.message);
+    } catch (e) {
+      if (e instanceof HttpError) return refuse(res, e.status, e.code, e.message);
+      d.log.error('reported: a batch failed', { error: e }); // the log redacts
+      refuse(res, STATUS.server, 'server', FAILED);
+    }
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     for (const [k, v] of Object.entries(SECURITY)) res.setHeader(k, v);
     const url = req.url ?? '';
     const q = url.indexOf('?');
     const path = q < 0 ? url : url.slice(0, q);
     const token = req.headers['cf-access-jwt-assertion'];
+    if (path === REPORTED_PATH) return fromMac(req, res, typeof token === 'string' ? token : undefined);
     let allowed = false;
     try { allowed = await d.access.check(typeof token === 'string' ? token : undefined); } catch { /* a check that throws refuses */ }
     if (!allowed && !path.startsWith('/api/')) {
@@ -147,6 +168,7 @@ export function createSiteServer(d: SiteDeps): http.Server {
       if (res.headersSent) { res.destroy(); return; }
       if (e instanceof HttpError) return refuse(res, e.status, e.code, e.message);
       if (e instanceof GuardRefused && d.control.state().lockedDown) return refuse(res, STATUS.lockedDown, 'locked_down', LOCKED); // a read that needs GitHub
+      if (e instanceof NoIdentity) return refuse(res, STATUS.refused, 'refused', NO_IDENTITY(d.config.agentName)); // a stop or an approval that needs it
       d.log.error('site api: a request failed', { route: route ?? 'site', error: e }); // the log redacts
       // Always 500: the site reads 502, 503, 504 and 520 to 530 as Cloudflare saying the machine is down. Fixed words only.
       refuse(res, STATUS.server, 'server', e instanceof GitHubError ? GITHUB_FAILED : FAILED);

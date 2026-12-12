@@ -2,20 +2,21 @@
 // session, Lock down, the body's size) and maps errors; a handler here only does its route. Every module it calls checks its own input.
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
-  AddPasskeyRequest, Agent, AnswerRequest, Api, ApproveRequest, DecidedBy, EvidenceItem, LedgerPage, LedgerQuery, Link, Ok, Opened, PasskeyOptionsRequest,
+  AddPasskeyRequest, Agent, AnswerRequest, Api, AppSetupRequest, ApproveRequest, DecidedBy, EvidenceItem, LedgerPage, LedgerQuery, Link, Ok, Opened, PasskeyOptionsRequest,
   PlanView, RepoView, Route, Signal, SignInRequest, StepName, TaskDetail, TaskSummary, Today,
 } from '@dulystaff/contract';
 import type { Access } from './access.ts';
+import type { AppSetup } from './app-setup.ts';
 import type { Bus } from './bus.ts';
 import type { Charter } from './charter.ts';
-import type { Config } from './config.ts';
+import { hasIdentity, type Config } from './config.ts';
 import { DAY_MS, LEDGER_PAGE_MAX, STEPS } from './constants.ts';
 import type { Control } from './control.ts';
 import type { Db } from './db.ts';
 import type { Decisions } from './decisions.ts';
 import { BadRequestError, RefusedError } from './errors.ts';
 import type { Gate } from './gate.ts';
-import { GuardRefused } from './github.ts';
+import { GuardRefused, NO_IDENTITY } from './github.ts';
 import type { Ledger, ReceiptRow } from './ledger.ts';
 import type { Log } from './log.ts';
 import type { Notices } from './notices.ts';
@@ -23,15 +24,17 @@ import type { Passkeys } from './passkeys.ts';
 import { planView } from './policy.ts';
 import type { Clock } from './ports.ts';
 import type { Queue, QueueSettings } from './queue.ts';
+import type { Reported } from './reported.ts';
 import type { PlanReport } from './reports.ts';
 import { SIGNED_OUT_COOKIE, type Sessions } from './sessions.ts';
 import type { StepUp } from './stepup.ts';
 import type { Watch } from './watch.ts';
 
 export interface SiteDeps {
-  config: Pick<Config, 'origin' | 'siteDist' | 'ledgerRepo' | 'agentName'>; // the ledger repo is never offered for a task
-  db: Db; bus: Bus; log: Log; clock: Clock; access: Access;
-  sessions: Sessions; passkeys: Passkeys; stepUp: StepUp; decisions: Decisions; control: Control; ledger: Ledger; notices: Notices;
+  // the ledger repo is never offered for a task; reported null: that path is off; github: no identity yet refuses a new task
+  config: Pick<Config, 'origin' | 'siteDist' | 'ledgerRepo' | 'agentName' | 'reported' | 'github'>;
+  db: Db; bus: Bus; log: Log; clock: Clock; access: Access; reported: Reported; // reported: POST /api/reported, which server.ts serves on its own
+  sessions: Sessions; passkeys: Passkeys; stepUp: StepUp; decisions: Decisions; control: Control; ledger: Ledger; notices: Notices; appSetup: AppSetup;
   queue: Pick<Queue, 'create' | 'stop' | 'running' | 'detail' | 'summary'>;
   gate: Pick<Gate, 'evidence'>; watch: Pick<Watch, 'undo'>;
   charter: () => Charter | null; // the trusted Charter: its time zone says what today is, and the task page's plan view needs it
@@ -53,15 +56,19 @@ export type Handler<R extends Route = Route> = (c: Ctx) => Answer<R> | Promise<A
 
 const WORDS = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine'];
 const said = (n: number) => WORDS[n] ?? String(n);
-// Today's sentence: one to nine as words, larger numbers as digits.
-export function headline(waiting: number, running: number): string {
+// Today's sentence: one to nine as words, larger numbers as digits. It counts the agent's own steps only, and with none it names the agent,
+// as "No agents" would read wrong beside your own sessions at work.
+export function headline(waiting: number, running: number, agentName: string): string {
   const need = waiting === 0 ? 'Nothing needs you.' : `${said(waiting)} ${waiting === 1 ? 'thing needs' : 'things need'} you.`;
-  const work = running === 0 ? 'No agents are working.' : `${said(running)} ${running === 1 ? 'agent is' : 'agents are'} working.`;
+  const work = running === 0 ? `${agentName} is not working.` : `${said(running)} ${running === 1 ? 'agent is' : 'agents are'} working.`;
   return `${need} ${work}`;
 }
 
 const OK: Ok = { ok: true };
-const settled = (c: Ctx) => { if (!c.d.ready()) throw new RefusedError(`${c.d.config.agentName} is still settling after a restart. Try again in a minute.`); };
+const settled = (c: Ctx) => {
+  if (!hasIdentity(c.d.config)) throw new RefusedError(NO_IDENTITY(c.d.config.agentName)); // it never settles until the App is made
+  if (!c.d.ready()) throw new RefusedError(`${c.d.config.agentName} is still settling after a restart. Try again in a minute.`);
+};
 const sid = (c: Ctx) => c.session!.sessionId; // server.ts lets no other route through without a session
 const views = (d: SiteDeps, rows: unknown[]) => (rows as ReceiptRow[]).map((r) => d.ledger.toView(r));
 
@@ -72,7 +79,7 @@ function today(d: SiteDeps): Today {
   const now = d.clock.now(); const day = date.format(now);
   // A day in any time zone began less than two days ago: the query is bounded by that, and the zone's own date decides.
   const recent = d.db.prepare("SELECT * FROM receipts WHERE at >= ? AND status <> 'intended' ORDER BY seq DESC").all(new Date(now - 2 * DAY_MS).toISOString());
-  return { headline: headline(waiting.length, running.length), state: d.control.state(), waiting, running,
+  return { headline: headline(waiting.length, running.length, d.config.agentName), state: d.control.state(), waiting, running, ownSessions: d.reported.ownSessions(),
     doneToday: views(d, recent.filter((r) => date.format(Date.parse(String(r['at']))) === day)) };
 }
 
@@ -84,7 +91,7 @@ function startTask(c: Ctx): TaskSummary {
   const made = c.d.db.prepare('SELECT id FROM tasks WHERE request_id = ?').get(requestId);
   if (made) return c.d.queue.summary(Number(made['id'])); // a retry gets the task it made, even if the repo was lost since
   const row = c.d.db.prepare('SELECT lost_at FROM repos WHERE full_name = ? AND lower(full_name) <> lower(?)').get(repo, c.d.config.ledgerRepo.fullName);
-  if (!row || row['lost_at'] !== null) throw new BadRequestError('Otto cannot write to that repo. Pick one from the list.'); // fixed words: nothing from the request
+  if (!row || row['lost_at'] !== null) throw new BadRequestError(`${c.d.config.agentName} cannot write to that repo. Pick one from the list.`); // fixed words and the config's name: nothing from the request
   return c.d.queue.create({ repo, source: 'site', mode, text, requestId })!; // null is only for a task on an issue
 }
 
@@ -126,6 +133,7 @@ async function taskDetail(d: SiteDeps, id: number): Promise<TaskDetail> {
 
 const AGENTS = ['coder', 'verifier', 'designer', 'code_checks', 'none'] as const satisfies readonly (Agent | 'none')[];
 const DECIDED_BY = ['owner', 'rule'] as const satisfies readonly DecidedBy[];
+const SOURCES = ['agent', 'reported'] as const satisfies readonly NonNullable<LedgerQuery['source']>[];
 function ledgerPage(d: SiteDeps, q: URLSearchParams): LedgerPage {
   const whole = (k: string, max: number) => {
     const v = q.get(k);
@@ -138,7 +146,7 @@ function ledgerPage(d: SiteDeps, q: URLSearchParams): LedgerPage {
     return (v ?? undefined) as T | undefined;
   };
   const query: LedgerQuery = { before: whole('before', Number.MAX_SAFE_INTEGER), limit: whole('limit', LEDGER_PAGE_MAX), repo: q.get('repo') ?? undefined,
-    agent: oneOf('agent', AGENTS), decidedBy: oneOf('decidedBy', DECIDED_BY) };
+    agent: oneOf('agent', AGENTS), decidedBy: oneOf('decidedBy', DECIDED_BY), source: oneOf('source', SOURCES) };
   const rows = d.ledger.page(query);
   const last = rows.at(-1);
   const more = last !== undefined && d.ledger.page({ ...query, before: last.seq, limit: 1 }).length > 0;
@@ -182,4 +190,6 @@ export const routes: { [R in Route]: Handler<R> } = {
   'POST /api/passkeys': (c) => c.d.passkeys.register(c.body as unknown as AddPasskeyRequest, c.session?.sessionId ?? null),
   'DELETE /api/passkeys/{id}': (c) => c.d.passkeys.openRemoval(c.id),
   'POST /api/notices/{id}/dismiss': (c) => { c.d.notices.dismiss(c.id); return OK; },
+  'GET /api/setup/github-app': (c) => c.d.appSetup.form(c.query.get('org')),
+  'POST /api/setup/github-app': (c) => c.d.appSetup.finish(c.body as unknown as AppSetupRequest),
 };

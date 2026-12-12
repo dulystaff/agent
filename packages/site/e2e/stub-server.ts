@@ -1,6 +1,7 @@
-// A stand-in for the control plane, for the end-to-end flows and `npm run dev`. Test code, not product code.
+// A stand-in for the control plane, for the end-to-end flows and `npm run test:ui`. Test code, not product code: it serves example data, so it
+// starts only with DULYSTAFF_TEST=1 in its environment (Playwright's webServer and the `test:stub` script set it), and otherwise exits 1.
 // `node e2e/stub-server.ts <port>` serves dist/ (build first) under the contract's SITE_CSP, and the contract's routes under /api/ from one
-// in-memory world cloned from the fixtures. It never redirects. Set STUB_DEV=1 (the `stub` script does) to also accept WebAuthn from
+// in-memory world cloned from the fixtures. It never redirects. Set STUB_DEV=1 (the `test:stub` script does) to also accept WebAuthn from
 // Vite's dev server on port 5173; the flows' stub accepts only its own origin.
 // WebAuthn: it checks the challenge it issued (once), the ceremony type, the origin, the rp ID hash and the user-verified flag in the
 // authenticator data, and, for sign-in and approvals, a passkey it knows. It does NOT check signatures, attestation, the sign count or a
@@ -18,6 +19,11 @@ import {
   type WebAuthnJSON,
 } from '@dulystaff/contract';
 import { fixtures } from '../src/test/fixtures.ts';
+
+if (process.env['DULYSTAFF_TEST'] !== '1') {
+  console.error('The stub server is test code. It serves example data and is never part of an install.');
+  process.exit(1);
+}
 
 const port = Number(process.argv[2]);
 const origin = `http://localhost:${port}`;
@@ -177,7 +183,7 @@ function startTask({ repo, text, mode, requestId }: Body): TaskSummary {
 }
 
 // ---- the contract's routes: one handler each, or tsc fails ----
-interface Ctx { id: number; body: Body; session?: string; req: IncomingMessage; res: ServerResponse; entry: Entry }
+interface Ctx { id: number; body: Body; query: URLSearchParams; session?: string; req: IncomingMessage; res: ServerResponse; entry: Entry }
 const STREAM = Symbol('stream'); // the handler answered itself, and keeps the response open
 type Handlers = { [R in Route]: (c: Ctx) => Api[R]['res'] | typeof STREAM };
 
@@ -212,7 +218,12 @@ const handlers: Handlers = {
     task.state = 'stopped';
     return task;
   },
-  'GET /api/ledger': () => fixtures.ledgerPage,
+  // Only the source is filtered, and an unknown one is refused, as the control plane does. The other filters and the paging are not.
+  'GET /api/ledger': ({ query }) => {
+    const source = query.get('source');
+    if (source !== null && source !== 'agent' && source !== 'reported') refuse('badRequest', 'source is agent or reported');
+    return { ...fixtures.ledgerPage, receipts: fixtures.ledgerPage.receipts.filter((r) => source === null || (source === 'reported') === (r.reported !== null)) };
+  },
   'POST /api/decisions/{id}/answer': ({ id, body }) => {
     const d = waitingCard(id);
     if (d.proof !== 'tap') refuse('proof', 'this card needs Face ID');
@@ -298,6 +309,13 @@ const handlers: Handlers = {
     return open(card, () => { world.keys = world.keys.filter((k) => k !== key); });
   },
   'POST /api/notices/{id}/dismiss': ({ id }) => { setState({ notices: world.today.state.notices.filter((n) => n.id !== id) }); return ok; },
+  // The GitHub App's routes: the form, and its answer for any code and state. The control plane's own tests check the state and the code.
+  'GET /api/setup/github-app': ({ query }) => {
+    const org = query.get('org');
+    return org === null ? fixtures.appForm : { ...fixtures.appForm, action: `https://github.com/organizations/${encodeURIComponent(org)}/settings/apps/new` };
+  },
+  'POST /api/setup/github-app': ({ body }) => (typeof body['code'] === 'string' && typeof body['state'] === 'string' ? fixtures.appMade
+    : refuse('badRequest', 'GitHub sends back a code and the state')),
 };
 
 const MATCH = ROUTES.map((route) => {
@@ -326,7 +344,7 @@ function api(req: IncomingMessage, res: ServerResponse, path: string, body: Body
   // Locked down, only sign-in, sign-out, release and its two Face ID routes change anything. A setup link works too: it is made on the
   // machine, so it proves the owner, and it is the way back in for an owner who lost every passkey while locked down.
   if (world.today.state.lockedDown && method !== 'GET' && !WHILE_LOCKED.has(route) && !setupLink && !release) refuse('lockedDown', 'the site is locked down');
-  return handlers[route]({ id, body, session, req, res, entry });
+  return handlers[route]({ id, body, query: new URL(req.url ?? '/', origin).searchParams, session, req, res, entry });
 }
 
 const HOOKS: Record<string, (body: Body) => unknown> = {

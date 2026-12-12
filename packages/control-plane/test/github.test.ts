@@ -1,18 +1,20 @@
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { loadConfig, type Config } from '../src/config.ts';
 import {
   APP_JWT_BACKDATE_S, APP_JWT_LIFETIME_S, GITHUB_ETAG_CACHE_MAX, GITHUB_MAX_PAGES, GITHUB_RATE_LIMIT_WAIT_MS, RATE_LIMIT_FLOOR, TOKEN_RENEW_BEFORE_MS,
 } from '../src/constants.ts';
 import {
-  AppNotInstalled, createGitHub, GitHubError, GuardRefused, NoToken, TokenRevoked, WrongCredential, type GitHub,
+  AppNotInstalled, createGitHub, GitHubError, GuardRefused, idleGitHub, NoIdentity, NoToken, TokenRevoked, WrongCredential, type CutCause, type GitHub,
+  type KnownInstallation,
 } from '../src/github.ts';
 import { createLog, type Log } from '../src/log.ts';
 import type { GuardAction } from '../src/ports.ts';
 import { fakeClock, type FakeClock } from './helpers/clock.ts';
-import { configFixture } from './helpers/config.ts';
+import { appConfig, configFixture } from './helpers/config.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
 
 const HEAD = 'a'.repeat(40);
@@ -21,6 +23,7 @@ const MIN = 60_000;
 let fake: FakeGitHub, clock: FakeClock, gh: GitHub, config: Config;
 let guard: { locked: boolean; paused: boolean; lockAfterCalls: number | null; allows(a: GuardAction): boolean };
 let logged: string[], logFile: string, revokedOwners: string[], appSuspendedCalls: number, tokenFiles: Record<string, string>;
+let causes: CutCause[]; // why each onRevoked was called
 
 // The same kill-path table as the real Guard, for the three levels this client sees: running, paused (reads only), locked down (nothing).
 // lockAfterCalls: the agent is locked down once the fake has seen that many calls, so a test can lock it between two requests of one operation.
@@ -55,14 +58,18 @@ function setup(extra?: (raw: { github: Record<string, unknown> }) => void) {
   for (const [owner, file] of Object.entries(tokenFiles)) writeFileSync(file, `${fake.ottoToken(owner)}\n`);
   config = loadConfig(f.write(raw));
   logFile = join(f.dir, 'agent.log');
+  connect();
+}
+// The client for `config`. `known`: path A's installations kept across restarts, as main keeps them in the state table.
+function connect(known?: { load(): KnownInstallation[]; save(list: KnownInstallation[]): void }) {
   gh = createGitHub({
-    config, clock, guard, log: makeLog(logFile, () => gh.secrets()),
-    onRevoked: async (owner) => { revokedOwners.push(owner); }, onAppSuspended: () => { appSuspendedCalls += 1; },
+    config, clock, guard, log: makeLog(logFile, () => gh.secrets()), known,
+    onRevoked: async (owner, cause) => { revokedOwners.push(owner); causes.push(cause); }, onAppSuspended: () => { appSuspendedCalls += 1; },
   });
 }
 
 beforeEach(async () => {
-  clock = fakeClock(); guard = makeGuard(); logged = []; revokedOwners = []; appSuspendedCalls = 0;
+  clock = fakeClock(); guard = makeGuard(); logged = []; revokedOwners = []; appSuspendedCalls = 0; causes = [];
   fake = await startFakeGitHub({ clock });
   fake.addRepo('alex/site', { installation: 7 });
   fake.addRepo('alex/no-app', { private: true });
@@ -72,6 +79,13 @@ beforeEach(async () => {
 afterEach(async () => { await fake.close(); });
 
 const read = () => gh.request('GET', '/repos/alex/site', { repo: 'alex/site' });
+// Path A: Otto is the App (alex owns it), from its two files in the state folder; larch-org is listed as an owner too, unless told otherwise.
+function setupApp(github: Record<string, unknown> = { owners: ['larch-org'] }, known?: Parameters<typeof connect>[0]) {
+  config = appConfig(fake, github); logFile = join(dirname(config.stateDir), 'agent.log');
+  connect(known);
+}
+// A place to keep path A's installations, as the state table keeps them across a restart.
+const memory = () => { let list: KnownInstallation[] = []; return { load: () => list, save: (l: KnownInstallation[]) => { list = structuredClone(l); }, get list() { return list; } }; };
 const checkRunOn = (repo: string) => gh.request('POST', `/repos/${repo}/check-runs`, {
   repo, as: 'app', write: true, body: { name: 'dulystaff', head_sha: HEAD, status: 'completed', conclusion: 'success' },
 });
@@ -152,7 +166,7 @@ test('the App JWT is RS256, names the App, and lives at most 10 minutes', async 
 });
 
 test('a JWT for another App is refused by the fake, so a wrong iss fails a test', async () => {
-  const other = structuredClone(config); other.github.app.appId = fake.appId + 1;
+  const other = structuredClone(config); other.github.app!.appId = fake.appId + 1;
   const wrong = createGitHub({ config: other, clock, guard, log: makeLog(logFile, () => []), onRevoked: async () => {}, onAppSuspended: () => {} });
   await assert.rejects(wrong.installations(), (e: unknown) => e instanceof GitHubError && e.status === 401);
 });
@@ -848,3 +862,252 @@ test('R10: a redirect is never followed: a renamed or moved repo is an error tha
   assert.equal(fake.calls.length, 3); assert.ok(!fake.calls.some((c) => c.path.startsWith('/repositories')));
   assert.equal((await read()).status, 200); // nothing else changed
 });
+
+// ---- path A: Otto is the App, which also makes the check runs
+
+test('path A: a write to alex/site uses the token of the App on alex, and never a personal token', async () => {
+  setupApp();
+  await gh.request('POST', '/repos/alex/site/issues', { repo: 'alex/site', body: { title: 't' } });
+  const used = fake.calls.at(-1)!.auth.replace('Bearer ', '');
+  await gh.request('GET', '/repos/larch-org/shop', { repo: 'larch-org/shop' });
+  assert.deepEqual(fake.calls.filter((c) => c.path.startsWith('/repos/')).map((c) => [c.method, c.credential, c.installation]),
+    [['POST', 'installation', 7], ['GET', 'installation', 8]]);
+  assert.ok(!fake.calls.some((c) => c.credential === 'otto'));
+  assert.equal(fake.state.repos['alex/site']!.issues[1]!.title, 't');
+  assert.ok(gh.secrets().includes(used), 'the log redacts it');
+  await assert.rejects(gh.request('GET', '/repos/larch-org/shop', { repo: 'alex/site' }), WrongCredential); // alex's token never goes to another owner's path
+});
+
+test('path A: repos() lists the repos of every active installation, with GitHub\'s IDs, and reads no personal list', async () => {
+  setupApp(); fake.addRepo('alex/web', { installation: 7, private: true });
+  const list = await gh.repos();
+  const want = (n: string) => [n, fake.state.repos[n]!.id, fake.state.repos[n]!.private, fake.state.repos[n]!.installation];
+  assert.deepEqual(list.map((r) => [r.fullName, r.id, r.private, r.installation]), ['alex/site', 'alex/web', 'larch-org/shop'].map(want));
+  assert.ok(!fake.calls.some((c) => c.path.startsWith('/user')));
+});
+
+for (const how of ['uninstalled', 'suspended'] as const) {
+  test(`path A: an App ${how} on an owner pauses with token_revoked once, the repo list says so, and a new install does not resume`, async () => {
+    setupApp(); await read();
+    if (how === 'uninstalled') fake.uninstallApp(7); else fake.suspendApp(7);
+    await assert.rejects(read(), (e: unknown) => e instanceof TokenRevoked && e.owner === 'alex'); // the token in hand fails: the installation is read again
+    const n = fake.calls.length;
+    await assert.rejects(read(), TokenRevoked); assert.equal(fake.calls.length, n, 'no request while the App is cut off there');
+    await assert.rejects(gh.repos(), TokenRevoked); // rather than a list without alex's repos, which would lose each of them
+    assert.deepEqual(revokedOwners, ['alex']); assert.equal(appSuspendedCalls, 0, 'on path A the pause says it all');
+    await gh.request('GET', '/repos/larch-org/shop', { repo: 'larch-org/shop' }); // the App on another owner still works
+    if (how === 'suspended') { // Resume before it is unsuspended pauses again at the next call; an uninstall is forgotten instead (tests below)
+      assert.deepEqual(gh.rearm(), []); await assert.rejects(read(), TokenRevoked);
+    }
+    const pauses = how === 'suspended' ? ['alex', 'alex'] : ['alex'];
+    assert.deepEqual(revokedOwners, pauses);
+    const id = how === 'uninstalled' ? 9 : 7;
+    if (how === 'uninstalled') fake.installApp('alex/site', id); else fake.unsuspendApp(7);
+    assert.ok((await gh.repos()).some((r) => r.fullName === 'alex/site' && r.installation === id));
+    await read(); assert.equal(fake.calls.at(-1)!.installation, id);
+    assert.deepEqual(revokedOwners, pauses, 'the new install calls nothing: the pause stays until Resume');
+  });
+}
+
+test('path A: a repo the App is not on gets NoToken, and no request goes out', async () => {
+  setupApp(); await gh.installations();
+  const n = fake.calls.length;
+  await assert.rejects(gh.request('GET', '/repos/stranger/app', { repo: 'stranger/app' }), (e: unknown) => e instanceof NoToken && e.owner === 'stranger');
+  await assert.rejects(gh.request('GET', '/user/repos'), (e: unknown) => e instanceof NoToken && e.owner === null);
+  assert.equal(fake.calls.length, n);
+});
+
+test('path A: no token end is reported', async () => {
+  setupApp(); await read();
+  assert.deepEqual(gh.tokenEnds(), []);
+});
+
+test('path A: a 401 reads the installation again once; still installed, the call goes again with a new token, and nothing pauses', async () => {
+  setupApp(); await read();
+  fake.failNext('GET', '/repos/alex/site', 401, { message: 'Bad credentials' });
+  await read();
+  assert.deepEqual(fake.calls.slice(-4).map((c) => [c.method, c.path.split('?')[0], c.credential]), [
+    ['GET', '/repos/alex/site', 'installation'], ['GET', '/app/installations/7', 'jwt'], ['POST', '/app/installations/7/access_tokens', 'jwt'],
+    ['GET', '/repos/alex/site', 'installation']]);
+  assert.deepEqual(revokedOwners, []);
+  fake.failNext('GET', '/repos/alex/site', 403, { message: 'Resource not accessible by integration' }); // a permission, not a cut
+  const n = fake.calls.length;
+  await assert.rejects(read(), (e: unknown) => e instanceof GitHubError && e.status === 403);
+  assert.deepEqual(revokedOwners, []);
+  assert.equal(fake.calls.length, n + 1, 'a permission 403 reads no installation');
+});
+
+test('path A: the guard is asked before the installation is read again: locked down after a 403, nothing more goes out', async () => {
+  setupApp(); await read();
+  fake.failNext('GET', '/repos/alex/site', 403, { message: 'This installation has been suspended' });
+  guard.lockAfterCalls = fake.calls.length + 1;
+  await assert.rejects(read(), GuardRefused);
+  assert.equal(fake.calls.length, guard.lockAfterCalls); assert.deepEqual(revokedOwners, []);
+});
+
+test('path A: check runs go with the same App, through the installation of the repo', async () => {
+  setupApp(); await checkRun();
+  assert.deepEqual(fake.state.repos['alex/site']!.checkRuns.map((c) => c.appId), [fake.appId]);
+  assert.deepEqual(fake.calls.filter((c) => c.path.endsWith('/check-runs')).map((c) => c.installation), [7]);
+});
+
+test('path A: an owner renamed on GitHub keeps its installation: nothing is cut, and its calls go under the new name', async () => {
+  setupApp(); await gh.repos(); await read();
+  fake.state.installations[7]!.account = 'alex2'; fake.renameRepo('alex/site', 'alex2/site'); // the same installation, under a new login
+  assert.ok((await gh.repos()).some((r) => r.fullName === 'alex2/site' && r.installation === 7));
+  await gh.repos(); gh.rearm(); await gh.repos();
+  await gh.request('GET', '/repos/alex2/site', { repo: 'alex2/site' }); assert.equal(fake.calls.at(-1)!.installation, 7);
+  assert.deepEqual(revokedOwners, []);
+});
+
+test('path A: the installations Otto knows are kept: one missing at a restart cuts its owner once, and Resume forgets it', async () => {
+  const kept = memory();
+  setupApp(undefined, kept); await gh.repos();
+  const pinned = (id: number, login: string) => ({ id, login, accountId: fake.state.installations[id]?.accountId }); // each owner's account ID is kept too
+  assert.deepEqual(kept.list, [pinned(7, 'alex'), pinned(8, 'larch-org')]);
+  fake.uninstallApp(8); // while the control plane was down
+  connect(kept);
+  await assert.rejects(gh.repos(), (e: unknown) => e instanceof TokenRevoked && e.owner === 'larch-org');
+  await assert.rejects(gh.request('GET', '/repos/larch-org/shop', { repo: 'larch-org/shop' }), TokenRevoked);
+  assert.deepEqual([revokedOwners, causes], [['larch-org'], ['app']]);
+  assert.deepEqual(gh.rearm(), ['larch-org'], 'Resume forgets an installation that is gone');
+  assert.deepEqual((await gh.repos()).map((r) => r.fullName), ['alex/site'], 'its repos go the way of any lost repo');
+  await assert.rejects(gh.request('GET', '/repos/larch-org/shop', { repo: 'larch-org/shop' }), NoToken);
+  assert.deepEqual([revokedOwners, kept.list], [['larch-org'], [pinned(7, 'alex')]]);
+});
+
+test('path A: a suspended installation stays known and keeps cutting until it is unsuspended, Resume or not', async () => {
+  const kept = memory();
+  setupApp(undefined, kept); await gh.repos(); fake.suspendApp(8);
+  await assert.rejects(gh.repos(), TokenRevoked);
+  assert.deepEqual(gh.rearm(), []); await assert.rejects(gh.repos(), TokenRevoked);
+  assert.deepEqual([revokedOwners, kept.list.map((k) => k.id)], [['larch-org', 'larch-org'], [7, 8]]);
+  fake.unsuspendApp(8); assert.equal((await gh.repos()).length, 2);
+});
+
+test('path A: only the App\'s own owner and the owners listed count; another installation is ignored, and its removal cuts nothing', async () => {
+  setupApp({}); fake.addRepo('stranger/x', { installation: 99 });
+  assert.deepEqual((await gh.repos()).map((r) => r.fullName), ['alex/site'], 'larch-org is not listed, and stranger never is');
+  setupApp({ owners: ['Larch-Org'] });
+  assert.deepEqual((await gh.repos()).map((r) => r.fullName), ['alex/site', 'larch-org/shop'], 'a listed owner counts, whatever its case');
+  await assert.rejects(gh.request('GET', '/repos/stranger/x', { repo: 'stranger/x' }), NoToken);
+  logged.length = 0; await gh.repos(); fake.suspendApp(99); await gh.repos(); fake.uninstallApp(99); await gh.repos();
+  assert.deepEqual(revokedOwners, []);
+  assert.equal(logged.filter((l) => l.includes('github App installation ignored')).length, 0, 'logged once, when first seen');
+  setupApp({}); await gh.repos(); logged.length = 0; fake.addRepo('stranger/y', { installation: 98 }); await gh.repos(); await gh.repos();
+  assert.equal(logged.filter((l) => l.includes('github App installation ignored')).length, 1, 'logged once');
+  fake.state.app.owner = 'larch-org'; setupApp({}); // the App's owner is found by GitHub's account ID
+  assert.deepEqual((await gh.repos()).map((r) => r.fullName), ['larch-org/shop']);
+});
+
+test('path A: a quick reinstall between two lists does not pause: the call goes through the new installation', async () => {
+  setupApp(); await read();
+  fake.uninstallApp(7); fake.installApp('alex/site', 9);
+  await read(); assert.equal(fake.calls.at(-1)!.installation, 9);
+  assert.deepEqual(revokedOwners, []);
+});
+
+test('path A: a deleted App pauses once, in its own words, after one re-check of the App', async () => {
+  setupApp(); await gh.repos();
+  fake.deleteApp(); fake.calls.length = 0;
+  await assert.rejects(gh.repos(), TokenRevoked);
+  assert.deepEqual(fake.calls.map((c) => [c.method, c.path.split('?')[0]]), [['GET', '/app/installations'], ['GET', '/app']]);
+  await assert.rejects(read(), TokenRevoked); await assert.rejects(gh.repos(), TokenRevoked);
+  assert.deepEqual([revokedOwners, causes], [[config.github.account], ['app_gone']]);
+  fake.state.app.deleted = false; assert.equal((await gh.repos()).length, 2, 'a key that works again lists again'); await read();
+});
+
+test('path A: a token dropped after a 401, or replaced when it is renewed, stays redacted until it ends', async () => {
+  setupApp(); await read(); const first = fake.calls.at(-1)!.auth.replace('Bearer ', '');
+  fake.failNext('GET', '/repos/alex/site', 401, { message: 'Bad credentials' }); await read();
+  const second = fake.calls.at(-1)!.auth.replace('Bearer ', '');
+  assert.notEqual(first, second); assert.ok(gh.secrets().includes(first), 'the dropped token');
+  clock.advance(51 * MIN); await read(); // renewed: the second is replaced
+  assert.ok(gh.secrets().includes(second), 'the replaced token');
+  clock.advance(10 * MIN); assert.ok(!gh.secrets().includes(first) && !gh.secrets().includes(second), 'each leaves once it has ended');
+});
+
+test('the App key is checked again before each JWT: loosened, or a link, nothing goes out', async () => {
+  setupApp(); const key = config.github.app!.privateKeyFile;
+  chmodSync(key, 0o644);
+  await assert.rejects(gh.installations(), /must be mode 0600/); assert.equal(fake.calls.length, 0);
+  chmodSync(key, 0o600); rmSync(key); symlinkSync(fake.appKeyFile, key);
+  await assert.rejects(gh.installations(), /ELOOP|link/); assert.equal(fake.calls.length, 0);
+});
+
+test('the App key swapped for a named pipe is refused at once, and nothing blocks', () => {
+  setupApp(); const key = config.github.app!.privateKeyFile;
+  rmSync(key); execFileSync('mkfifo', [key]);
+  // In a child process: an open that blocked would stop this process's own event loop, and a test timeout could never fire.
+  const script = `const { createGitHub } = await import(${JSON.stringify(new URL('../src/github.ts', import.meta.url).href)});
+    const gh = createGitHub({ config: ${JSON.stringify(config)}, clock: { now: Date.now }, guard: { allows: () => true }, log: { info() {}, warn() {}, error() {} },
+      onRevoked: async () => {}, onAppSuspended: () => {} });
+    await gh.installations().then(() => console.log('read it'), (e) => console.log(e.message));`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { timeout: 5_000, encoding: 'utf8' });
+  assert.equal(r.signal, null, 'it did not block'); assert.match(r.stdout, /is not a file/);
+});
+
+test('path A: a known list that is not a list reads as none, with one line that names it, and the client still works', async () => {
+  setupApp(undefined, { load: () => ({ 7: 'alex' }) as unknown as KnownInstallation[], save: () => {} });
+  assert.equal((await gh.repos()).length, 2);
+  assert.equal(logged.filter((l) => l.includes('github_installations')).length, 1);
+  setupApp(undefined, { load: () => [null, { id: 'x', login: 1 }, { id: 0, login: 'alex' }, { id: 7 }] as unknown as KnownInstallation[], save: () => {} });
+  assert.equal((await gh.repos()).length, 2, 'entries that are not installations are left out');
+});
+
+test('path A: a listed owner renamed on GitHub pauses once, and stays known: it is not forgotten without a word', async () => {
+  const kept = memory(); setupApp(undefined, kept); await gh.repos();
+  fake.state.installations[8]!.account = 'larch-new'; fake.renameRepo('larch-org/shop', 'larch-new/shop'); // github.owners still names larch-org
+  await assert.rejects(gh.repos(), (e: unknown) => e instanceof TokenRevoked && e.owner === 'larch-org');
+  await assert.rejects(gh.repos(), TokenRevoked);
+  assert.deepEqual([revokedOwners, causes], [['larch-org'], ['owner_renamed']]);
+  assert.deepEqual(gh.rearm(), [], 'Resume forgets nothing'); await assert.rejects(gh.repos(), TokenRevoked);
+  assert.deepEqual(kept.list.map((k) => [k.id, k.login]), [[7, 'alex'], [8, 'larch-org']]);
+  setupApp({ owners: ['larch-new'] }, kept); // the new name in github.owners, and a restart
+  assert.deepEqual((await gh.repos()).map((r) => r.fullName), ['alex/site', 'larch-new/shop']);
+});
+
+test('path A: a listed owner\'s login taken by another account is refused and logged, and its installation gets no token', async () => {
+  const kept = memory(); setupApp(undefined, kept); await gh.repos();
+  assert.deepEqual(kept.list.map((k) => k.accountId), [fake.state.installations[7]!.accountId, fake.state.installations[8]!.accountId], 'each account ID is kept');
+  fake.state.installations[8]!.account = 'larch-new'; fake.renameRepo('larch-org/shop', 'larch-new/shop');
+  fake.addRepo('larch-org/evil', { installation: 50 }); fake.state.installations[50]!.accountId = 999_999; // another account, under the old login
+  await assert.rejects(gh.repos(), TokenRevoked);
+  await assert.rejects(gh.request('GET', '/repos/larch-org/evil', { repo: 'larch-org/evil' }), TokenRevoked);
+  assert.ok(!fake.calls.some((c) => c.installation === 50 || c.path.startsWith('/app/installations/50')), 'no token for it');
+  assert.equal(logged.filter((l) => l.includes('github App installation ignored') && l.includes('another account')).length, 1);
+});
+
+test('path A: Resume forgets only an uninstall it was told of: one a list saw quietly pauses first', async () => {
+  setupApp(); await gh.repos();
+  fake.uninstallApp(8);
+  await gh.installations(); // a list that tells no one
+  assert.deepEqual([gh.rearm(), revokedOwners], [[], []], 'not forgotten: no one was told');
+  await assert.rejects(gh.repos(), TokenRevoked); assert.deepEqual(revokedOwners, ['larch-org']);
+  assert.deepEqual(gh.rearm(), ['larch-org'], 'now it was told, and Resume takes it as meant');
+});
+
+test('path A: an installation the call reads as gone twice pauses, but Resume does not forget it: the next list decides', async () => {
+  const kept = memory(); setupApp(undefined, kept); await read();
+  for (let i = 0; i < 2; i++) { fake.failNext('GET', '/repos/alex/site', 401, { message: 'Bad credentials' }); fake.failNext('GET', '/app/installations/7', 404, { message: 'Not Found' }); }
+  await assert.rejects(read(), TokenRevoked); assert.deepEqual(revokedOwners, ['alex']);
+  assert.deepEqual(gh.rearm(), []);
+  assert.deepEqual((await gh.repos()).map((r) => r.fullName), ['alex/site', 'larch-org/shop'], 'listed: it was never gone');
+  assert.deepEqual(kept.list.map((k) => k.id), [7, 8]);
+});
+
+test('idleGitHub never sends a request, and never holds a secret', async () => {
+  const sent: string[] = []; const real = globalThis.fetch;
+  globalThis.fetch = ((u: string | URL | Request, init?: RequestInit) => { sent.push(String(u)); return real(u, init); }) as typeof fetch;
+  try {
+    const idle = idleGitHub();
+    await assert.rejects(idle.request('GET', '/repos/alex/site', { repo: 'alex/site' }), NoIdentity);
+    await assert.rejects(idle.request('POST', '/repos/alex/site/check-runs', { repo: 'alex/site', as: 'app', body: {} }), NoIdentity);
+    await assert.rejects(idle.graphql('query { viewer { login } }', {}, 'alex/site'), NoIdentity);
+    await assert.rejects(idle.repos(), NoIdentity);
+    await assert.rejects(idle.installations(), NoIdentity);
+    assert.deepEqual([idle.pollAllowed(), idle.tokenEnds(), idle.secrets(), idle.rearm(), idle.appSuspended()], [false, [], [], [], false]);
+  } finally { globalThis.fetch = real; }
+  assert.deepEqual(sent, []);
+});
+

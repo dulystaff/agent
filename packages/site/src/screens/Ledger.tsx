@@ -2,13 +2,13 @@
 import type { Agent, DecidedBy, LedgerQuery, ReceiptView, RepoView } from '@dulystaff/contract';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from '../components/Link';
-import { StatusMark, UndoButton } from '../components/ReceiptRow';
-import { clock } from '../format';
+import { canUndo, StatusMark, UndoButton } from '../components/ReceiptRow';
+import { agentName, clock } from '../format';
 import { href, navigate } from '../routes';
 import { useApp } from '../store';
 
-interface Filters { repo: string; agent: '' | NonNullable<LedgerQuery['agent']>; decidedBy: '' | DecidedBy }
-const NO_FILTERS: Filters = { repo: '', agent: '', decidedBy: '' };
+interface Filters { repo: string; agent: '' | NonNullable<LedgerQuery['agent']>; decidedBy: '' | DecidedBy; source: '' | NonNullable<LedgerQuery['source']> }
+const NO_FILTERS: Filters = { repo: '', agent: '', decidedBy: '', source: '' };
 const AGENTS: Agent[] = ['coder', 'verifier', 'designer', 'code_checks'];
 const agentLabel = (a: Agent) => a.replace('_', ' ');
 const short = (sha: string) => sha.slice(0, 7); // display only: the data and the title keep all 40
@@ -18,6 +18,7 @@ function query(f: Filters): LedgerQuery {
   if (f.repo) q.repo = f.repo;
   if (f.agent) q.agent = f.agent;
   if (f.decidedBy) q.decidedBy = f.decidedBy;
+  if (f.source) q.source = f.source;
   return q;
 }
 
@@ -25,8 +26,8 @@ const Pair = ({ k, cls, children }: { k: string; cls?: string; children: ReactNo
   <div><dt>{k}</dt><dd className={cls}>{children}</dd></div>
 );
 
-function Row({ r, agentName, sel }: { r: ReceiptView; agentName: string; sel: boolean }) {
-  const agent = r.agent ? agentLabel(r.agent) : agentName;
+function Row({ r, name, sel }: { r: ReceiptView; name: string; sel: boolean }) {
+  const agent = r.reported ? 'Your session' : r.agent ? agentLabel(r.agent) : name; // a null agent is the agent's own act, unless your Mac reported it
   const you = r.decidedBy === 'owner';
   const facts: { text: string; title?: string }[] = [];
   if (r.charter) facts.push({ text: `Charter ${short(r.charter)}`, title: r.charter });
@@ -38,8 +39,8 @@ function Row({ r, agentName, sel }: { r: ReceiptView; agentName: string; sel: bo
     <details className={`lrow${r.reverted ? ' rev' : ''}${sel ? ' sel' : ''}`} id={`r${r.seq}`} open={sel} aria-current={sel ? 'location' : undefined}>
       <summary>
         <span className="c-no">{r.seq}</span><span className="c-time">{clock(r.at)}</span>
-        <span className="c-repo">{r.repo ?? 'all repos'}</span><span className="c-agent">{agent}</span>
-        <span className="c-what">{r.what} <StatusMark status={r.status} /></span><span className={`c-who${you ? ' you' : ''}`}>{r.whoDecided}</span><span className="c-undo">{r.undo}</span>
+        <span className="c-repo">{r.repo ?? (r.reported ? 'repo unknown' : 'all repos')}</span><span className="c-agent">{agent}</span>
+        <span className="c-what">{r.what} <StatusMark status={r.status} /></span><span className={`c-who${you ? ' you' : ''}`} title={r.whoDecided}>{r.whoDecided}</span><span className="c-undo">{r.undo}</span>
         {r.reverted && (r.revertedBy === null
           ? <span className="stamp">Reversed</span>
           : <Link to={href.ledger(r.revertedBy)} className="stamp">{`Reversed by No. ${r.revertedBy}`}</Link>)}
@@ -56,7 +57,7 @@ function Row({ r, agentName, sel }: { r: ReceiptView; agentName: string; sel: bo
           <Pair k="Agent">{agent}</Pair>
         </dl>
         {facts.length > 0 && <p className="fine">{facts.map((f) => <span key={f.text} title={f.title}>{f.text}</span>)}</p>}
-        {r.undoable && !r.reverted && (
+        {canUndo(r) && (
           <div className="acts"><UndoButton receipt={r} /></div>
         )}
       </div>
@@ -111,7 +112,7 @@ export function Ledger({ seq }: { seq?: number }) {
 
   const showAll = Object.values(filters).some(Boolean);
   const set = (k: keyof Filters) => (e: { target: { value: string } }) => setFilters((f) => ({ ...f, [k]: e.target.value }));
-  const agentName = today?.state.agentName ?? 'agent';
+  const name = agentName(today, 'start'); // each place it shows is a label of its own: a filter option and the agent cell
 
   return (
     <main className="page">
@@ -128,13 +129,18 @@ export function Ledger({ seq }: { seq?: number }) {
         </select></label>
         <label>Agent <select name="agent" value={filters.agent} onChange={set('agent')}>
           <option value="">All agents</option>
-          <option value="none">{agentName}</option>
+          <option value="none">{name}</option>
           {AGENTS.map((a) => <option key={a} value={a}>{agentLabel(a)}</option>)}
         </select></label>
         <label>Who decided <select name="decidedBy" value={filters.decidedBy} onChange={set('decidedBy')}>
           <option value="">Anyone</option>
           <option value="rule">A rule</option>
           <option value="owner">You</option>
+        </select></label>
+        <label>Source <select name="source" value={filters.source} onChange={set('source')}>
+          <option value="">All</option>
+          <option value="agent">{name}</option>
+          <option value="reported">Your sessions</option>
         </select></label>
         <p className="fine" aria-live="polite">{list ? `${list.rows.length} receipt${list.rows.length === 1 ? '' : 's'}` : ''}</p>
       </form>
@@ -146,7 +152,7 @@ export function Ledger({ seq }: { seq?: number }) {
 
       <div className="ledger">
         <div className="lhead"><span>No.</span><span>Time</span><span>Repo</span><span>Agent</span><span>What</span><span>Who decided</span><span>Undo</span></div>
-        {list?.rows.map((r) => <Row key={r.seq} r={r} agentName={agentName} sel={r.seq === seq} />)}
+        {list?.rows.map((r) => <Row key={r.seq} r={r} name={name} sel={r.seq === seq} />)}
         {!list && !failed && <p className="empty">Loading receipts.</p>}
         {list?.rows.length === 0 && (showAll
           ? <p className="empty">No receipts match these filters. <button type="button" className="btn sm" onClick={() => setFilters(NO_FILTERS)}>Show all</button></p>

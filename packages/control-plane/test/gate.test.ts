@@ -2,11 +2,11 @@ import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
 import { createBus } from '../src/bus.ts';
 import { parseCharter, type Charter } from '../src/charter.ts';
-import { loadConfig } from '../src/config.ts';
+import { loadConfig, type Config } from '../src/config.ts';
 import { DESIGNER_PENDING_NOTICE_MS, SETTLE_SINCE_SLACK_MS, UPDATE_BRANCH_WAIT_MS } from '../src/constants.ts';
 import { createControl, type Control } from '../src/control.ts';
 import type { Db } from '../src/db.ts';
@@ -20,7 +20,7 @@ import { createNotices, type Notices } from '../src/notices.ts';
 import { createPoller } from '../src/poller.ts';
 import { createQueue, type Queue } from '../src/queue.ts';
 import { fakeClock, runActive, type FakeClock } from './helpers/clock.ts';
-import { configFixture } from './helpers/config.ts';
+import { appConfig, configFixture } from './helpers/config.ts';
 import { approveFaceId, insertTask, tempDb } from './helpers/db.ts';
 import { ACTIONS_APP_ID, startFakeGitHub, type FakeFile, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakePublisher, fakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
@@ -79,15 +79,19 @@ beforeEach(async () => {
   decisions = createDecisions(db, ledger, bus, clock, 'Alex', () => control.activeNow());
   runner = fakeRunner();
   control = createControl({ db, decisions, ledger, notices, bus, clock, agentName: 'Otto', ownerName: 'Alex', runner, pace: () => null, sessionsRunning: () => 0 });
-  gh = createGitHub({ config, clock, guard: control, log: createLog(join(f.dir, 'agent.log'), () => gh.secrets()), onRevoked: async () => {}, onAppSuspended: () => {} });
+  wire(config, bus);
+  addRepoRow(R);
+});
+// The GitHub client and what uses it, for this config: path B here, path A in the tests that say so.
+function wire(config: Config, bus = createBus()): void {
+  gh = createGitHub({ config, clock, guard: control, log: createLog(join(dirname(config.stateDir), 'agent.log'), () => gh.secrets()), onRevoked: async () => {}, onAppSuspended: () => {} });
   effects = createEffects({ db, gh, ledger, decisions, guard: control, notices, clock, config, charter: () => charter, publisher: fakePublisher(H1) });
   const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => ({ maxPlanShare: 0.05, maxMinutes: 20 }) };
-  q = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, ownerName: 'Alex', charterCommit: () => null,
+  q = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, agentName: 'Otto', ownerName: 'Alex', charterCommit: () => null,
     baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); } });
   gate = createGate({ db, gh, effects, decisions, queue: q, notices, control, charter: () => charter, clock, appId: fake.appId, ledgerRepo: config.ledgerRepo.fullName,
     account: config.github.account });
-  addRepoRow(R);
-});
+}
 afterEach(async () => { await fake.close(); });
 
 // ---- the world
@@ -146,7 +150,7 @@ function mergeThenLose(then: (p: { mergedBy?: number; head: string }) => void = 
   });
 }
 // One poll, as main runs it: the poller with this gate. The owner's account is set, so labels are read and start nothing.
-const pollOnce = () => createPoller({ db, gh, queue: q, decisions, guard: control, notices, clock, onLost: async () => {}, gate, label: () => null,
+const pollOnce = () => createPoller({ db, gh, queue: q, decisions, guard: control, notices, clock, onLost: async () => {}, gate, label: () => null, identity: 'account',
   ownerId: () => 1001, ledgerRepo: 'alex/otto-ledger' }).pollOnce();
 // The merge done through effects, as the gate would have asked for it, and then the control plane stopped before the gate wrote it down.
 async function mergedThenCrashed(t: number) {
@@ -586,6 +590,17 @@ test('a merge that settles unknown is read back later, and written down when Ott
   await gate.tick(R);
   assert.deepEqual(mergesRows().map((m) => [m['pr'], m['head'], m['merge_commit']]), [[9, H1, sha('merge of 9')]]);
   assert.equal(taskRow(t)['state'], 'done'); assert.equal(mergeCalls(), 1);
+});
+
+test('path A: a merge whose answer was lost counts as Otto\'s when GitHub shows the App\'s bot merged it at that head', async () => {
+  wire(appConfig(fake));
+  const t = readyToMerge(9);
+  mergeThenLose(() => fake.failNext('GET', '/repos/alex/site/pulls/9', 404)); // and the read back fails: unknown
+  await gate.tick(R); await gate.tick(R);
+  assert.equal(fake.state.repos[R]!.pulls[9]!.mergedBy, undefined, 'merged by Otto, which GitHub shows as the bot');
+  assert.deepEqual(mergesRows().map((m) => [m['pr'], m['head'], m['merge_commit']]), [[9, H1, sha('merge of 9')]]);
+  assert.deepEqual([taskRow(t)['state'], noticeKinds()], ['done', []]);
+  assert.ok(fake.calls.every((c) => c.credential !== 'otto'));
 });
 
 test('a merge that settles unknown and was not Otto\'s at that head fails its task with a notice, and nothing else merges that tick', async () => {

@@ -7,7 +7,7 @@ import { fakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
 import { expectBusyKeepsFocus, grabApp, renderWithApp } from '../test/render';
 import { resetPrompting } from './ApprovalSheet';
-import { DecisionCard, foldedLine } from './DecisionCard';
+import { DeadlineLines, DecisionCard, foldedLine } from './DecisionCard';
 import { ReceiptRow } from './ReceiptRow';
 
 vi.mock('../passkey', () => ({ approveWithPasskey: vi.fn() }));
@@ -233,10 +233,16 @@ it('read-only: no button, no link, no flag, but the card and its deadline line',
     expect(screen.queryByText('Sign here')).toBeNull();
     expect(container.textContent).toContain(d.title);
     expect(container.querySelector('.slip.wait')).toBeTruthy(); // the same card
-    expect(container.textContent).toContain(d.kind === 'question' ? 'If you do not answer, Otto uses A at 18:00.' : 'No deadline.');
+    // The agent's name comes with Today, so the question's line waits for it.
+    await waitFor(() => expect(container.textContent).toContain(d.kind === 'question' ? `If you do not answer, ${fixtures.today.state.agentName} uses A at 18:00.` : 'No deadline.'));
     if (d.kind === 'question') expect(container.querySelector('dl.opts')!.textContent).toContain(d.options[1]!.label);
     unmount();
   }
+});
+it('the deadline line says "the agent" in mid-sentence before Today has loaded, and no example name', () => {
+  renderWithApp(<DeadlineLines decision={fixtures.question14} />, { api: fakeApi({ today: () => new Promise(() => {}) }) });
+  expect(screen.getByText('If you do not answer, the agent uses A at 18:00.')).toBeTruthy();
+  expect(screen.queryByText(/Otto/)).toBeNull();
 });
 it('read-only, a paused question still says the deadline waits', async () => {
   renderWithApp(<DecisionCard decision={fixtures.question14} readOnly />, { api: fakeApi({ today: async () => ({ ...fixtures.today, state: fixtures.stateLocked }) }) });
@@ -290,7 +296,7 @@ it('a receipt has Undo only when a revert can undo it', async () => {
 });
 it('Undo is told apart by the receipt it belongs to', () => {
   renderWithApp(<ReceiptRow receipt={receipt(2321)} />);
-  expect(describedBy(screen.getByRole('button', { name: 'Undo' }))).toBe('Merged PR #11 into main alex/larch-site');
+  expect(describedBy(screen.getByRole('button', { name: 'Undo' }))).toBe('Merged PR #11 into main · alex/larch-site');
 });
 it('Undo is off while it sends, sends once, then says a revert is open and reloads Today', async () => {
   let finish!: () => void;
@@ -386,7 +392,7 @@ it('a receipt shows its number and time, what it did, who decided, and its undo 
   const merged = renderWithApp(<ReceiptRow receipt={receipt(2321)} />);
   const row = merged.container.querySelector('.t-row')!;
   expect(row.querySelector('.t-no')!.textContent).toBe('No. 2321 08:41');
-  expect(row.querySelector('b')!.textContent).toBe('Merged PR #11 into main alex/larch-site');
+  expect(row.querySelector('b')!.textContent).toBe('Merged PR #11 into main · alex/larch-site');
   expect(row.textContent).toContain('Rule: merge on evidence');
   expect(row.textContent).toContain('about 1% of plan week'); // it has an Undo button, so the cost
   merged.unmount();
@@ -394,6 +400,41 @@ it('a receipt shows its number and time, what it did, who decided, and its undo 
   expect(started.container.textContent).toContain('Alex, on the site');
   expect(started.container.textContent).toContain('Stop the task'); // no Undo button, so the undo line
   expect(started.container.textContent).not.toContain('about 4% of plan week');
+});
+// ---- a receipt your Mac reported: it says so, it names your session, and Dulystaff does not undo it ----
+it('a reported receipt is marked, names your session and has no Undo', () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={fixtures.reportedMerge} />);
+  expect(container.querySelector('.t-row .mark')!.textContent).toBe('Reported by your Mac');
+  expect(container.textContent).toContain(`Your session ${fixtures.reportedMerge.reported!.session.slice(0, 8)} on Alex's Mac`);
+  expect(container.textContent).toContain('Revert: open a revert of PR 43'); // the line you act on yourself
+  expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+  for (const seq of [2321, 2320, 2319, 2316]) expect(renderWithApp(<ReceiptRow receipt={receipt(seq)} />).container.querySelector('.mark')).toBeNull(); // only your Mac's carry it
+});
+it('a reported receipt has no Undo even if the server marks it undoable, and shows its undo line, not a cost', () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={{ ...fixtures.reportedMerge, undoable: true, cost: 'about 1% of plan week' }} />);
+  expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+  expect(container.textContent).toContain(fixtures.reportedMerge.undo);
+  expect(container.textContent).not.toContain('about 1% of plan week');
+});
+it('a reported receipt that failed keeps its status mark beside the Reported mark', () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={{ ...fixtures.reportedMerge, status: 'failed' }} />);
+  expect([...container.querySelectorAll('.t-row .st, .t-row .mark')].map((e) => e.textContent)).toEqual(['Failed', 'Reported by your Mac']);
+});
+it('a reported summary keeps its repo apart from its words, and shows its minutes and tool calls, not "Nothing to undo"', () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={{ ...fixtures.reportedSummary, what: 'Session ended, no end was reported' }} />);
+  expect(container.querySelector('.t-row b')!.textContent).toBe('Session ended, no end was reported · alex/larch-site');
+  expect(container.textContent).toContain('41 min, 126 tool calls');
+  expect(container.textContent).not.toContain('Nothing to undo');
+});
+it('a file written outside the repo keeps the repo apart from its path', () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={{ ...fixtures.reportedMerge, what: 'Wrote ~/notes/plan.md', repo: 'alex/larch-site', undo: 'Restore the file yourself.' }} />);
+  expect(container.querySelector('.t-row b')!.textContent).toBe('Wrote ~/notes/plan.md · alex/larch-site');
+  expect(container.textContent).toContain('Restore the file yourself.'); // an action has no cost: its undo line
+});
+it('read-only, a reported receipt keeps its mark and has nothing to press', () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={fixtures.reportedSummary} readOnly />);
+  expect(container.querySelector('.mark')!.textContent).toBe('Reported by your Mac');
+  expect(container.querySelector('button, a')).toBeNull();
 });
 it('a receipt whose text looks like HTML is text', () => {
   const html = '<img src=x onerror=alert(1)>';

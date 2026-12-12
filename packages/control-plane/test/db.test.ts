@@ -17,7 +17,7 @@ function stderrOf(fn: () => void): string {
 
 test('the schema has every table', () => {
   const names = tempDb().prepare("select name from sqlite_master where type='table'").all().map((r) => r['name']);
-  for (const t of ['tasks', 'steps', 'decisions', 'approvals', 'passkeys', 'receipts', 'sessions', 'repos', 'state', 'merges', 'notices', 'alerts'])
+  for (const t of ['tasks', 'steps', 'decisions', 'approvals', 'passkeys', 'receipts', 'sessions', 'repos', 'state', 'merges', 'notices', 'alerts', 'own_sessions', 'reported_ids'])
     assert.ok(names.includes(t), t);
 });
 

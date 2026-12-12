@@ -789,7 +789,7 @@ it('lists the receipts of this task, newest first, links the ledger at the newes
   const { api } = show(13, withTask(task));
   await heading();
   expect([...document.querySelectorAll('.tape .t-no')].map((e) => e.textContent)).toEqual(['No. 2324 08:53', 'No. 2322 08:52', 'No. 2320 08:20']);
-  expect(screen.getByText('Code checks on PR #13: pass alex/larch-shop')).toBeTruthy();
+  expect(screen.getByText('Code checks on PR #13: pass · alex/larch-shop')).toBeTruthy();
   expect(document.querySelectorAll('.tape .t-row.you')).toHaveLength(1); // the one you decided
   expect(screen.getByRole('link', { name: 'In the ledger' }).getAttribute('href')).toBe('/ledger/2324');
   fireEvent.click(screen.getByRole('button', { name: 'Undo' }));

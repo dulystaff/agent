@@ -329,8 +329,103 @@ test('a view carries the receipt fields of the contract, and not the body data',
     seq: 2, at: '2026-12-10T14:00:00.000Z', taskId: 7, repo: 'alex/site', agent: 'coder', status: 'done', settles: 1,
     what: 'Merged PR #42 into main', whoDecided: 'Alex, with Face ID', decidedBy: 'owner', evidence: ['CI passes', 'Both verifier runs pass'],
     cost: 'about 2% of plan week', undo: 'Revert: PR #43', model: 'claude-example', charter: 'c'.repeat(40), base: 'b'.repeat(40), head: 'h'.repeat(40),
-    undoable: true, reverted: false, revertedBy: null,
+    undoable: true, reverted: false, revertedBy: null, reported: null,
   });
+});
+
+// ---- reported entries: what the owner's Mac reports
+
+const reported = (o: Over = {}) => entry({ kind: 'reported', status: 'done', undo: 'Revert: open a revert of PR #43', agent: null, decidedBy: 'owner',
+  reported: { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' }, ...o });
+
+test('a reported entry is never undoable, even when its undo line starts with Revert:', () => {
+  const { ledger } = setup();
+  assert.equal(ledger.toView(ledger.get(ledger.append(reported()))!).undoable, false);
+});
+
+test('a reported entry carries its device and session to the view; every other entry has null', () => {
+  const { ledger } = setup();
+  assert.deepEqual(ledger.toView(ledger.get(ledger.append(reported()))!).reported, { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' });
+  assert.equal(ledger.toView(ledger.get(ledger.append(entry()))!).reported, null);
+});
+
+test('the kind and the field go together: append refuses a reported field on any other kind, and a reported entry without one, and writes nothing', () => {
+  const { ledger } = setup();
+  const stray = { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' };
+  assert.throws(() => ledger.append(entry({ reported: stray })), /reported/);
+  assert.throws(() => ledger.append(entry({ kind: 'system', reported: stray })), /reported/);
+  const bare = reported(); delete bare.body.reported; // canonical JSON refuses undefined, so the field is removed, not set to it
+  assert.throws(() => ledger.append(bare), /reported/);
+  assert.throws(() => ledger.append(reported({ reported: null as never })), /reported/); // null reads as no field
+  assert.deepEqual(ledger.page({}), []); // a reported entry without its field would read as the agent's own act
+});
+
+test('a stored row whose kind and field disagree still shows null: only the kind decides', () => {
+  const { db, ledger } = setup();
+  const body = canonical(entry({ reported: { device: "Alex's Mac", session: 's' } as never }).body); // past append, as only a tampered database could
+  db.prepare("INSERT INTO receipts (seq, at, task, kind, status, settles, body, prev_hash, hash) VALUES (1, 'x', NULL, 'effect', 'done', NULL, ?, ?, ?)").run(body, ZEROS, ZEROS);
+  assert.equal(ledger.toView(ledger.get(1)!).reported, null);
+});
+
+test('the view copies only the device and the session, so no other key of the body reaches the site', () => {
+  const { ledger } = setup();
+  const wide = { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000', note: 'not for the site' };
+  const v = ledger.toView(ledger.get(ledger.append(reported({ reported: wide })))!);
+  assert.deepEqual(v.reported, { device: "Alex's Mac", session: '4f2a9c1e-0000-4000-8000-000000000000' });
+  assert.ok(!JSON.stringify(v).includes('not for the site'));
+});
+
+test('source=reported lists only reported entries; source=agent and agent=none leave them out', () => {
+  const { ledger } = setup();
+  const a = ledger.append(entry({ agent: null })); const r = ledger.append(reported());
+  assert.deepEqual(ledger.page({ source: 'reported' }).map((x) => x.seq), [r]);
+  assert.deepEqual(ledger.page({ source: 'agent' }).map((x) => x.seq), [a]);
+  assert.deepEqual(ledger.page({ agent: 'none' }).map((x) => x.seq), [a]);
+});
+
+test('the source filter combines with the other filters and the cursor', () => {
+  const { ledger } = setup();
+  const r1 = ledger.append(reported({ repo: 'alex/site' })); const a = ledger.append(entry({ repo: 'alex/site', agent: 'coder' }));
+  const r2 = ledger.append(reported({ repo: 'alex/shop' })); const r3 = ledger.append(reported({ repo: 'alex/site' }));
+  assert.deepEqual(ledger.page({ source: 'reported', repo: 'alex/site' }).map((x) => x.seq), [r3, r1]);
+  assert.deepEqual(ledger.page({ source: 'reported', before: r3 }).map((x) => x.seq), [r2, r1]);
+  assert.deepEqual(ledger.page({ source: 'agent', agent: 'coder' }).map((x) => x.seq), [a]);
+  assert.deepEqual(ledger.page({ source: 'reported', agent: 'coder' }).map((x) => x.seq), []); // a reported entry has no agent
+});
+
+test('source=reported with agent=none lists nothing: a reported entry is not the agent\'s act', () => {
+  const { ledger } = setup();
+  ledger.append(reported()); ledger.append(entry({ agent: null }));
+  assert.deepEqual(ledger.page({ source: 'reported', agent: 'none' }), []);
+});
+
+test('an unknown source fails closed: it leaves reported entries out, and only reported lists them', () => {
+  const { ledger } = setup();
+  const a = ledger.append(entry({ agent: null })); const r = ledger.append(reported());
+  assert.deepEqual(ledger.page({ source: 'mac' as never }).map((x) => x.seq), [a]);
+  assert.deepEqual(ledger.page({ source: '' as never }).map((x) => x.seq), [a]);
+  assert.deepEqual(ledger.page({ source: 'reported' }).map((x) => x.seq), [r]);
+});
+
+test('reported entries chain like any other, and the whole chain verifies', () => {
+  const { db, ledger } = setup();
+  ledger.append(entry()); const r = ledger.append(reported()); ledger.append(entry());
+  assert.deepEqual(ledger.verify(), { ok: true });
+  allowEdits(db); // the device and session are inside the hash: a swapped device breaks the chain at that entry
+  db.prepare('UPDATE receipts SET body = ? WHERE seq = ?').run(ledger.get(r)!.body.replace("Alex's Mac", "Sam's Mac"), r);
+  assert.deepEqual(ledger.verify(), { ok: false, seq: r });
+});
+
+test('the schema has the own_sessions and reported_ids tables, and a reported id points at its receipt', () => {
+  const { db, ledger } = setup();
+  const cols = (t: string) => db.prepare(`pragma table_info(${t})`).all().map((c) => [c['name'], c['type'], c['notnull'], c['pk']]);
+  assert.deepEqual(cols('own_sessions'), [['id', 'TEXT', 1, 1], ['device', 'TEXT', 1, 0], ['folder', 'TEXT', 1, 0], ['repo', 'TEXT', 0, 0],
+    ['started_at', 'TEXT', 1, 0], ['last_at', 'TEXT', 1, 0], ['state', 'TEXT', 1, 0], ['subagents', 'TEXT', 1, 0]]);
+  assert.deepEqual(cols('reported_ids'), [['id', 'TEXT', 1, 1], ['seq', 'INTEGER', 1, 0]]);
+  ledger.append(entry()); // a NULL id gets past a TEXT PRIMARY KEY unless it is also NOT NULL, and then the write-once check never sees it
+  assert.throws(() => db.prepare('INSERT INTO reported_ids (id, seq) VALUES (NULL, 1)').run(), /NOT NULL/);
+  assert.throws(() => db.prepare("INSERT INTO own_sessions (id, device, folder, started_at, last_at, state, subagents) VALUES (NULL, 'd', 'f', 't', 't', 's', '[]')").run(), /NOT NULL/);
+  assert.deepEqual(db.prepare('pragma foreign_key_list(reported_ids)').all().map((f) => [f['table'], f['from']]), [['receipts', 'seq']]);
 });
 
 // ---- the stream

@@ -4,11 +4,13 @@ import { createAccess, type Access } from '../src/access.ts';
 import { ACCESS_CERTS_REFETCH_MS, ACCESS_CLOCK_SKEW_S, ACCESS_KEYS_MAX_AGE_MS } from '../src/constants.ts';
 import { accessSigner, tamper, type AccessSigner } from './helpers/access.ts';
 import { fakeClock, type FakeClock } from './helpers/clock.ts';
-import { ALEX_EMAIL } from './helpers/config.ts';
+import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD } from './helpers/config.ts';
 import { email } from './helpers/example.ts';
 
 let signer: AccessSigner, clock: FakeClock, access: Access;
-const config = () => ({ access: { teamDomain: signer.teamDomain, aud: signer.aud } });
+const config = () => ({ access: { teamDomain: signer.teamDomain, aud: signer.aud }, reported: { aud: REPORTED_AUD, clientId: CLIENT_ID } });
+// A service token's claims as Cloudflare signs them: type app, an empty sub, the Client ID as common_name, and no email.
+const service = (now: number, o: object = {}) => ({ type: 'app', iss: `https://${signer.teamDomain}`, aud: [REPORTED_AUD], iat: now / 1000, exp: now / 1000 + 3600, common_name: CLIENT_ID, sub: '', ...o });
 
 before(async () => { signer = await accessSigner(); });
 after(async () => { await signer.close(); });
@@ -100,4 +102,51 @@ test('a certs fetch that fails refuses the token and never throws, and the fetch
   assert.equal(await failing(async () => new Response('{"keys":[{"kty":"RSA","kid":"k1","n":"x","e":"AQAB"}]}')).check(token), false, 'a broken key');
   assert.equal(signals.length, 4);
   for (const s of signals) assert.ok(s instanceof AbortSignal && !s.aborted, 'every fetch carries a timeout signal');
+});
+
+test('the service token passes only with the reported audience and its client ID', async () => {
+  const now = Math.floor(clock.now() / 1000);
+  assert.equal(await access.checkReported(signer.sign(service(clock.now()))), true);
+  assert.equal(await access.checkReported(signer.sign(service(clock.now(), { aud: REPORTED_AUD }))), true, 'aud may be one string');
+  // A config whose two audiences are the same, which the config refuses: only common_name, sub and email are left to tell the tokens apart.
+  const sameAud = createAccess({ config: { ...config(), reported: { aud: signer.aud, clientId: CLIENT_ID } }, ownerEmail: () => ALEX_EMAIL, fetch: signer.fetch, clock });
+  const bad: [string, string | undefined, Access?][] = [
+    ["the owner's token for both audiences, with the client ID", signer.sign({ ...signer.claims(clock.now(), ALEX_EMAIL), aud: [signer.aud, REPORTED_AUD], common_name: CLIENT_ID })],
+    ['a service token with a sub', signer.sign(service(clock.now(), { sub: 'alex-id' }))],
+    ['a service token with an email', signer.sign(service(clock.now(), { email: ALEX_EMAIL }))],
+    ['a service token with no sub', signer.sign(service(clock.now(), { sub: undefined }))], // exact checks, not falsy ones
+    ['a service token with an empty email', signer.sign(service(clock.now(), { email: '' }))],
+    ["one audience for both, the owner's token with the client ID", signer.sign({ ...signer.claims(clock.now(), ALEX_EMAIL), common_name: CLIENT_ID }), sameAud],
+    ['another client ID', signer.sign(service(clock.now(), { common_name: 'other.access' }))],
+    ['the site audience', signer.sign(service(clock.now(), { aud: [signer.aud] }))],
+    ['no client ID', signer.sign(service(clock.now(), { common_name: undefined }))],
+    ["the owner's token", signer.sign(signer.claims(clock.now(), ALEX_EMAIL))],
+    ["the owner's token for the reported audience", signer.sign({ ...signer.claims(clock.now(), ALEX_EMAIL), aud: [signer.aud, REPORTED_AUD] })],
+    ['no token', undefined],
+    ['the client ID in other case', signer.sign(service(clock.now(), { common_name: CLIENT_ID.toUpperCase() }))],
+    ['the client ID in a list', signer.sign(service(clock.now(), { common_name: [CLIENT_ID] }))],
+    ['expired', signer.sign(service(clock.now(), { exp: now - ACCESS_CLOCK_SKEW_S }))],
+    ['another issuer', signer.sign(service(clock.now(), { iss: 'https://evil.cloudflareaccess.com' }))],
+    ['tampered', tamper(signer.sign(service(clock.now())))],
+    ['alg none', signer.sign(service(clock.now()), { alg: 'none' })],
+    ['a key the certs do not hold', signer.sign(service(clock.now()), { kid: 'unknown' })],
+  ];
+  for (const [why, token, by = access] of bad) assert.equal(await by.checkReported(token), false, why);
+  assert.equal(await sameAud.checkReported(signer.sign(service(clock.now(), { aud: [signer.aud] }))), true, 'the control: there the service token passes');
+});
+
+test("the service token is refused where the owner's token is checked", async () => {
+  // Both audiences, so only the missing email refuses it.
+  assert.equal(await access.check(signer.sign(service(clock.now(), { aud: [signer.aud, REPORTED_AUD] }))), false);
+  assert.equal(await access.check(signer.sign(service(clock.now(), { aud: [signer.aud, REPORTED_AUD], email: ALEX_EMAIL }))), true, 'the control: with the email it passes');
+});
+
+test('with no reported section, checkReported refuses everything', async () => {
+  const off = createAccess({ config: { ...config(), reported: null }, ownerEmail: () => ALEX_EMAIL, fetch: signer.fetch, clock });
+  assert.equal(await off.checkReported(signer.sign(service(clock.now()))), false);
+  assert.equal(await off.checkReported(signer.sign(service(clock.now(), { aud: [signer.aud, REPORTED_AUD] }))), false);
+  assert.equal(await off.check(signer.sign(signer.claims(clock.now(), ALEX_EMAIL))), true, "the owner's token still passes");
+  // A config built without the key at all (not through loadConfig) refuses too, and does not throw.
+  const missing = createAccess({ config: { access: config().access } as unknown as ReturnType<typeof config>, ownerEmail: () => ALEX_EMAIL, fetch: signer.fetch, clock });
+  assert.equal(await missing.checkReported(signer.sign(service(clock.now()))), false);
 });

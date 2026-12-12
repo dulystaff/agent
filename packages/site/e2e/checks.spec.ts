@@ -7,7 +7,9 @@ import { fixtures } from '../src/test/fixtures.ts';
 import { lockDown, lockDownAndSignIn, ready } from './authenticator.ts';
 
 // The site's routes are paths; the brief's list used hash routes, which this site does not have.
-const ROUTES = ['/', '/new', '/ledger', `/tasks/${fixtures.task13.task.id}`, `/tasks/${fixtures.task15.task.id}`, `/decisions/${fixtures.question14.id}`, '/passkeys'];
+// The GitHub App's page twice: before the owner goes to GitHub, and as GitHub sends them back.
+const ROUTES = ['/', '/ledger', `/tasks/${fixtures.task13.task.id}`, `/tasks/${fixtures.task15.task.id}`, `/decisions/${fixtures.question14.id}`, '/passkeys',
+  '/setup/github-app', '/setup/github-app?code=c0de&state=s'];
 // The phone top bar's height at most, upright: 96 CSS px, about 11.4% of a 390 x 844 phone. The brief gives no number; 96 is the
 // controller's. Sideways the limit is a share of the screen height, so it is argued, not tuned to what the bar measures.
 const BAR_MAX = 96;
@@ -324,6 +326,23 @@ test('nothing scrolls sideways on a phone: Setup, sign-in, every route, every sh
   await check('locked down');
   await openSheet(page, page.getByRole('button', { name: /^Release with/ }));
   await check('the Release sheet');
+});
+
+test('a long repo name stays inside the console on a 320 px phone', async ({ page }, info) => {
+  phoneOnly(info.project.name);
+  const long = 'a-long-organisation-name/an-even-longer-repository-name-for-the-shop';
+  await page.route('**/api/repos', (r) => r.fulfill({ json: [{ ...fixtures.repos[0]!, fullName: long }, ...fixtures.repos] }));
+  await page.setViewportSize({ width: 320, height: 640 });
+  await ready(page);
+  const form = page.locator('form.console');
+  await expect(form.getByLabel('Repo')).toHaveValue(long);
+  expect(await sideways(page)).toEqual([]);
+  const [f, s] = [(await form.boundingBox())!, (await form.getByLabel('Repo').boundingBox())!];
+  expect(s.x + s.width).toBeLessThanOrEqual(f.x + f.width);
+  expect(f.x + f.width).toBeLessThanOrEqual(320);
+  // Cut with an ellipsis, and free to shrink: WebKit sizes a menu by its longest option.
+  const style = await form.getByLabel('Repo').evaluate((e) => [getComputedStyle(e).textOverflow, getComputedStyle(e).minWidth, getComputedStyle(e.parentElement!).minWidth]);
+  expect(style).toEqual(['ellipsis', '0px', '0px']);
 });
 
 // ---- the phone top bar ----

@@ -10,9 +10,9 @@
 <p align="center">An open-source agent workspace for anyone who builds with AI agents.<br>The agents will work in parallel on a machine of their own, and you will start, follow and approve their work from your phone.<br>The rules and the record will be built in, and code will enforce them, not instructions to a model.</p>
 
 > [!IMPORTANT]
-> **Status: nothing to install yet. Feedback wanted.**
+> **Status: the runner is not built yet. Feedback wanted.**
 >
-> The control plane and the site it serves are built, and on `main` since [PR #9](https://github.com/dulystaff/agent/pull/9). The runner, which runs the agents' sessions, waits on the sandbox spikes, [S2](spikes/S2.md) and [S3](spikes/S3.md). The installer comes after it. Until both are built there is nothing to install, and feedback on the design is the most useful thing you can give. Sentences about the runner, the installer or the agents at work describe the plan.
+> The control plane and the site it serves are built, and on `main` since [PR #9](https://github.com/dulystaff/agent/pull/9). Also built: the reports from your own Claude Code sessions (a hook on your Mac, and the sessions running now on Today) and an installer for the agent's machine, without the runner. Both installers are in [Setup](docs/setup.md): [the agent's machine](docs/setup.md#the-installer-for-the-agents-machine) and [your Mac's reports](docs/setup.md#your-macs-reports). The runner, which runs the agents' sessions, waits on the sandbox spikes, [S2](spikes/S2.md) and [S3](spikes/S3.md) ([where they stand](docs/security.md#what-the-sandbox-spikes-found)). The full installer comes after the runner. Until the runner is built, no agent does work for you, and feedback on the design is the most useful thing you can give. Sentences about the runner, the full installer or the agents at work describe the plan.
 
 ## Vision and mission
 
@@ -32,7 +32,7 @@ Five things are planned to set it apart. They will be built in, and enforced by 
 
 ## Who it is for
 
-- Developers who run coding agents: hand tasks to a staff that works in parallel, with one record of what each did, who decided and how to undo it. Your own Claude Code sessions will report to the same record (planned)
+- Developers who run coding agents: hand tasks to a staff that works in parallel, with one record of what each did, who decided and how to undo it. Your own Claude Code sessions report to the same record
 - Open-source maintainers: issues in, reviewed pull requests out
 - One-person companies
 - Freelancers and contractors: one workspace per client (planned)
@@ -54,7 +54,7 @@ v0.1 keeps GitHub as the code record, so its first users will build in GitHub.
 
 It will work at its own desk: a macOS VM or a spare Mac, never your daily Mac, and its own identity on GitHub. Your personal accounts are not given to it. Only you give it work, on its site or with a label in GitHub. Code, not the model, will run the checks and the merge. Every approval it needs asks for your Face ID. It cannot change its own rules; you change them by hand, with signed commits.
 
-Also planned: receipts from your own Claude Code sessions, sent by a hook on your Mac. Each carries its undo line where one is known, and you act on it yourself ([design](docs/design.md#your-own-sessions-on-the-record)). This part needs no runner, so it can come before the sandbox spikes pass.
+Also built: receipts from your own Claude Code sessions, sent by a hook on your Mac, and the sessions running now on Today. Each receipt carries its undo line where one is known, and you act on it yourself ([design](docs/design.md#your-own-sessions-on-the-record), [setup](docs/setup.md#your-macs-reports)). This part needs no runner, so it does not wait for the sandbox spikes.
 
 Next, in v0.2: Telegram, a web chat and the 15-minute hold. Later: client workspaces, its own mailbox and browser, Slack, a researcher and agents of your own, a learning loop, and work that runs for weeks. The order, and the experiments that come first, are in [ROADMAP.md](ROADMAP.md).
 
@@ -63,7 +63,7 @@ Next, in v0.2: Telegram, a web chat and the 15-minute hold. Later: client worksp
 - [Design](docs/design.md): how it works, approvals, operations, and your Claude plan.
 - [Decisions](docs/decisions.md): every default, its alternative, and why.
 - [Security](docs/security.md): the boundaries, what it never does, and the risks you accept.
-- [Setup](docs/setup.md): what you would need, cost ranges and time.
+- [Setup](docs/setup.md): what you need, the two installers, cost ranges and time.
 - [Example Charter](examples/charter/README.md): the files that shape an agent.
 - [Brand](brand/BRAND.md).
 
