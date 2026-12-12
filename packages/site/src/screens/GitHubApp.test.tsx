@@ -1,9 +1,10 @@
 import { browserSupportsWebAuthn, startAuthentication } from '@simplewebauthn/browser';
 import { configure, fireEvent, screen, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
-import { GITHUB_APP_SETUP_MS } from '@dulystaff/contract';
+import { APP_OTHER_ACCOUNT, GITHUB_APP_SETUP_MS } from '@dulystaff/contract';
 import { ApiError } from '../api';
 import { App } from '../App';
+import { clock } from '../format';
 import { fakeApi, type FakeApi } from '../test/fakeApi';
 import { fixtures } from '../test/fixtures';
 import { renderWithApp } from '../test/render';
@@ -79,17 +80,25 @@ it("says so in the control plane's own words when there is nothing to make, or t
 const approve = async () => fireEvent.click(await screen.findByRole('button', { name: /^Approve with/ }));
 const sentNames = (api: FakeApi) => api.calls.filter((c) => c.name !== 'today').map((c) => c.name);
 
-it('back from GitHub, the page says what is about to happen and asks for Face ID before anything is sent', async () => {
+it('back from GitHub, the page says what is about to happen and what the setup is for, and asks for Face ID before anything is signed or saved', async () => {
   const { api } = renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s' });
-  // The configured name, from Today, and the App's name from the manifest
-  expect(await screen.findByRole('heading', { level: 2, name: "Make Otto (Dulystaff) Otto's GitHub identity" })).toBeTruthy();
+  // The configured name, from Today. The App's own name is not known until GitHub hands it over, so the page claims none.
+  expect(await screen.findByRole('heading', { level: 2, name: "Make the App you just made on GitHub Otto's GitHub identity" })).toBeTruthy();
+  expect(screen.getByText(`This setup is for your own GitHub account, started at ${clock(fixtures.appChallenge.startedAt)}.`)).toBeTruthy();
   expect(screen.getByText('Approve only if you started this setup and just made the App on GitHub. Otto then acts on GitHub as this App.')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Approve with your passkey' })).toBeTruthy(); // jsdom is no iPhone or Mac: the plain label
   expect(screen.getByRole('button', { name: 'Not now' })).toBeTruthy();
   expect(screen.getByText('Sign here')).toBeTruthy();
-  expect(sentNames(api)).toEqual([]);
+  expect(api.calls.filter((c) => c.name !== 'today').map((c) => [c.name, c.args])).toEqual([['appChallenge', ['s']]]); // it opens no prompt
+  expect(vi.mocked(startAuthentication)).not.toHaveBeenCalled();
   expect(location.search).toBe('?code=c0de&state=s');
-  expect(document.body.textContent).not.toMatch(/Delete/);
+  expect(document.body.textContent).not.toMatch(/Delete|Dulystaff\)/);
+});
+
+it('back from GitHub, a setup for an organization names it', async () => {
+  const api = fakeApi({ appChallenge: async () => ({ ...fixtures.appChallenge, org: 'larch-org' }) });
+  renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s', api });
+  expect(await screen.findByText(`This setup is for the organization larch-org, started at ${clock(fixtures.appChallenge.startedAt)}.`)).toBeTruthy();
 });
 
 it('back from GitHub: Face ID for this state first, then the post with the signed response, and the App, its owner and the install link', async () => {
@@ -100,15 +109,15 @@ it('back from GitHub: Face ID for this state first, then the post with the signe
   vi.mocked(startAuthentication).mockImplementation(async () => { before = sentNames(api); return fixtures.authResponse; });
   await approve();
   const link = await screen.findByRole('link', { name: 'Install it on the repos Otto may work on' });
-  expect(before).toEqual(['appChallenge']); // Face ID came before the post
+  expect(before).toEqual(['appChallenge', 'appChallenge']); // on load, then a fresh one for Face ID, which came before the post
   expect(vi.mocked(startAuthentication)).toHaveBeenCalledExactlyOnceWith({ optionsJSON: fixtures.requestOptions });
   expect(link.getAttribute('href')).toBe(fixtures.appMade.installUrl);
   expect(screen.getByText('Made otto-dulystaff, owned by alex.')).toBeTruthy();
   expect(screen.getByText('Otto restarts to use the App.')).toBeTruthy();
   expect(screen.queryByRole('button', { name: /^Approve with/ })).toBeNull();
-  // once, even under StrictMode, and no new form
+  // once each, even under StrictMode, and no new form
   expect(api.calls.filter((c) => c.name !== 'today').map((c) => [c.name, c.args])).toEqual([
-    ['appChallenge', ['s']], ['finishApp', [{ code: 'c0de', state: 's', response: fixtures.authResponse }]],
+    ['appChallenge', ['s']], ['appChallenge', ['s']], ['finishApp', [{ code: 'c0de', state: 's', response: fixtures.authResponse }]],
   ]);
 });
 
@@ -119,7 +128,7 @@ it('back from GitHub, Not now sends nothing and leaves the code unspent: the pag
   history.back(); // Back in the browser: the same step, with the same code
   await waitFor(() => expect(location.search).toBe('?code=c0de&state=s'));
   await screen.findByRole('button', { name: /^Approve with/ });
-  expect(api.calls.filter((c) => ['appChallenge', 'finishApp', 'appForm'].includes(c.name))).toEqual([]);
+  expect(api.calls.filter((c) => ['finishApp', 'appForm'].includes(c.name))).toEqual([]); // the challenge on load opens no prompt
   expect(vi.mocked(startAuthentication)).not.toHaveBeenCalled();
 });
 
@@ -128,7 +137,7 @@ it('back from GitHub, a Face ID that is cancelled, refused or meets Lock down sa
   const cases: [() => void, FakeApi, string][] = [
     [() => vi.mocked(startAuthentication).mockRejectedValueOnce(cancelled), fakeApi(), 'Your passkey was cancelled. Nothing was saved.'],
     [() => {}, fakeApi({ finishApp: () => Promise.reject(new ApiError('refused', 422)) }), 'Your passkey was not accepted. Nothing was saved.'],
-    [() => {}, fakeApi({ appChallenge: () => Promise.reject(new ApiError('refused', 423)) }), 'The site is locked down. Nothing was saved.'],
+    [() => {}, fakeApi({ finishApp: () => Promise.reject(new ApiError('refused', 423)) }), 'The site is locked down. Nothing was saved.'],
   ];
   for (const [arrange, api, said] of cases) {
     arrange();
@@ -141,6 +150,42 @@ it('back from GitHub, a Face ID that is cancelled, refused or meets Lock down sa
     expect(screen.getByRole('button', { name: /^Approve with/ }).getAttribute('aria-disabled')).toBeNull(); // another try
     unmount();
   }
+});
+
+it('back from GitHub, a browser with no passkeys says so, and nothing is signed or sent', async () => {
+  const { api } = renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s' });
+  await screen.findByRole('button', { name: /^Approve with/ });
+  vi.mocked(browserSupportsWebAuthn).mockReturnValue(false);
+  await approve();
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toBe('This browser cannot use passkeys. Open the site in Safari or Chrome on your phone.'));
+  expect(sentNames(api)).toEqual(['appChallenge']); // the one on load
+  expect(vi.mocked(startAuthentication)).not.toHaveBeenCalled();
+  expect(location.search).toBe('?code=c0de&state=s');
+});
+
+it('back from GitHub, the page says the App is being saved only once the post is sent, not while Face ID is asked', async () => {
+  let signed!: (r: typeof fixtures.authResponse) => void, answer!: (m: typeof fixtures.appMade) => void;
+  vi.mocked(startAuthentication).mockReturnValue(new Promise((r) => { signed = r; }));
+  renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s', api: fakeApi({ finishApp: () => new Promise((r) => { answer = r; }) }) });
+  await approve();
+  await waitFor(() => expect(signed).toBeTypeOf('function'));
+  expect(screen.queryByText('Saving the App on the machine.')).toBeNull(); // the prompt is up
+  signed(fixtures.authResponse);
+  await screen.findByText('Saving the App on the machine.');
+  answer(fixtures.appMade);
+  await screen.findByText('Made otto-dulystaff, owned by alex.');
+  expect(screen.queryByText('Saving the App on the machine.')).toBeNull();
+});
+
+it("back from GitHub, an App GitHub made for another account is refused in the control plane's words, which say where to delete it", async () => {
+  const api = fakeApi({ finishApp: () => Promise.reject(new ApiError('refused', 409, APP_OTHER_ACCOUNT)) });
+  renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s', api });
+  await approve();
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(APP_OTHER_ACCOUNT));
+  expect(document.body.textContent).not.toMatch(/your GitHub settings|minutes after you started/);
+  expect(sentNames(api)).toEqual(['appChallenge', 'appChallenge', 'finishApp', 'appForm']); // the form still says nothing was saved first
+  fireEvent.click(screen.getByRole('button', { name: 'Start again' }));
+  await formOf();
 });
 
 it('back from GitHub, the code and state leave the address once the post has answered, and the page keeps what it shows', async () => {
@@ -166,7 +211,7 @@ it('a 409 after the App was made never says to delete it: a reload of the page t
   await approve();
   await waitFor(() => expect(screen.getByRole('status').textContent).toBe(MADE));
   expect(document.body.textContent).not.toMatch(/Delete/);
-  expect(sentNames(api)).toEqual(['appChallenge', 'finishApp', 'appForm']);
+  expect(sentNames(api)).toEqual(['appChallenge', 'appChallenge', 'finishApp', 'appForm']);
 });
 
 it('back from GitHub, a failure where nothing was saved says to delete the App on GitHub, and starts again', async () => {
@@ -187,16 +232,21 @@ it('back from GitHub, a failure where nothing was saved says to delete the App o
   expect(GITHUB_APP_SETUP_MS / 60_000).toBe(15);
 });
 
-it('back from GitHub, a challenge refused because the App is made or being saved shows those words, and never Delete', async () => {
+it('back from GitHub, the page asks on load, so a reload after the machine did not answer shows what happened: made, being saved, or too late', async () => {
   for (const said of [MADE, SAVING]) {
     const api = fakeApi({ appChallenge: () => Promise.reject(new ApiError('refused', 409, said)), appForm: () => Promise.reject(new ApiError('refused', 409, said)) });
     const { unmount } = renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s', api });
-    await approve();
     await waitFor(() => expect(screen.getByRole('status').textContent).toBe(said));
     expect(document.body.textContent).not.toMatch(/Delete/);
+    expect(screen.queryByRole('button', { name: /^Approve with/ })).toBeNull();
     expect(api.calls.filter((c) => c.name === 'finishApp')).toEqual([]);
     unmount();
   }
+  // A state that is too old or was replaced: the existing words, with the advice to delete, once a form says nothing was saved.
+  const { api } = renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s', api: fakeApi({ appChallenge: () => Promise.reject(new ApiError('refused', 409, 'too old')) }) });
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(`GitHub sent you back more than ${GITHUB_APP_SETUP_MS / 60_000} minutes after you started, or this page was opened twice. GitHub made the App, but Otto cannot use it. Delete it in your GitHub settings, then start again.`));
+  expect(sentNames(api)).toEqual(['appChallenge', 'appForm']);
+  expect(vi.mocked(startAuthentication)).not.toHaveBeenCalled();
 });
 
 it('back from GitHub, a machine that does not answer may have saved it: the page says to reload, and nothing about deleting', async () => {

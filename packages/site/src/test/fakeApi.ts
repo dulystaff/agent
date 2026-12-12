@@ -30,7 +30,7 @@ const answers: Answers = {
   removePasskey: () => ({ decisionId: fixtures.passkeyDecision.id }),
   dismissNotice: () => undefined,
   appForm: (org) => (org === null ? fixtures.appForm : { ...fixtures.appForm, action: `https://github.com/organizations/${org}/settings/apps/new` }),
-  appChallenge: () => fixtures.requestOptions,
+  appChallenge: () => fixtures.appChallenge,
   finishApp: () => fixtures.appMade,
 };
 

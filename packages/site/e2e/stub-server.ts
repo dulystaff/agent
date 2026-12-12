@@ -315,8 +315,9 @@ const handlers: Handlers = {
     const org = query.get('org');
     return org === null ? fixtures.appForm : { ...fixtures.appForm, action: `https://github.com/organizations/${encodeURIComponent(org)}/settings/apps/new` };
   },
-  'POST /api/setup/github-app/challenge': ({ body, entry }) => (typeof body['state'] === 'string' && body['state'] ? issue(`app ${body['state']}`, entry)
-    : refuse('badRequest', 'GitHub sends back a code and the state')),
+  // For any state, as the stub keeps no form: your own account, started now. The control plane refuses a state that is not the newest.
+  'POST /api/setup/github-app/challenge': ({ body, entry }) => (typeof body['state'] === 'string' && body['state']
+    ? { options: issue(`app ${body['state']}`, entry), org: null, startedAt: now() } : refuse('badRequest', 'GitHub sends back a code and the state')),
   'POST /api/setup/github-app': ({ body }) => {
     if (typeof body['code'] !== 'string' || typeof body['state'] !== 'string') refuse('badRequest', 'GitHub sends back a code and the state');
     used(proved(body['response'], 'webauthn.get', take(`app ${body['state']}`)?.challenge));

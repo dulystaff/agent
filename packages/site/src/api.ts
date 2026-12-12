@@ -1,7 +1,7 @@
 // The site's view of the control plane's API: what each call takes and gives, and how it fails.
 // Every shape comes from @dulystaff/contract; nothing here redefines one.
 import type {
-  AddPasskeyRequest, AnswerRequest, AppMade, AppManifestForm, AppSetupRequest, ApproveRequest, EventName, Events, LedgerPage, LedgerQuery, Opened, PasskeyOptionsRequest,
+  AddPasskeyRequest, AnswerRequest, AppMade, AppManifestForm, AppSetupChallenge, AppSetupRequest, ApproveRequest, EventName, Events, LedgerPage, LedgerQuery, Opened, PasskeyOptionsRequest,
   PasskeyView, RepoView, SignInRequest, StartTaskRequest, StopTaskRequest, TaskDetail, TaskSummary, Today,
 } from '@dulystaff/contract';
 import type {
@@ -54,7 +54,8 @@ export interface Api {
   removePasskey(id: number): Promise<Opened>;
   dismissNotice(id: number): Promise<void>; // hides the notice for good
   appForm(org: string | null): Promise<AppManifestForm>; // the GitHub App's manifest form, for the owner's account (null) or an organization
-  appChallenge(state: string): Promise<PublicKeyCredentialRequestOptionsJSON>; // Face ID's options for finishing the setup this state names
+  // Face ID's options for finishing the setup this state names, and what that setup is for. It opens no prompt.
+  appChallenge(state: string): Promise<Omit<AppSetupChallenge, 'options'> & { options: PublicKeyCredentialRequestOptionsJSON }>;
   finishApp(body: AppSetupRequest): Promise<AppMade>; // GitHub's code and state, from the address GitHub sent the owner back to, and the signed response
 }
 

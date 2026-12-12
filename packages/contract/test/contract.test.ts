@@ -10,7 +10,7 @@ import {
   SITE_CSP, STATUS, CONTROL_CHARS, LOOPBACK_HOSTS, REPORTED_CLIENT_ID_PATTERN, cut, isReportedCount, isReportedTime, paths, redact, redactAndCut,
 } from '@dulystaff/contract';
 import type {
-  Agent, AgentState, Api, AppSetupRequest, DecisionCard, ErrorCode, Iso, LedgerQuery, OwnSessionView, ReceiptView, ReportedBatch, ReportedItem, ReportedKind,
+  Agent, AgentState, Api, AppSetupChallenge, AppSetupRequest, DecisionCard, ErrorCode, Iso, LedgerQuery, OwnSessionView, ReceiptView, ReportedBatch, ReportedItem, ReportedKind,
   RunningRow, Signal, TaskDetail, Today, WebAuthnJSON,
 } from '@dulystaff/contract';
 
@@ -131,14 +131,15 @@ const pinned: Record<string, true> = {
   'LedgerQuery.source': true satisfies Same<LedgerQuery['source'], 'agent' | 'reported' | undefined>,
   // Finishing the GitHub App's setup needs Face ID: the signed response over the challenge its state was given.
   'AppSetupRequest.response': true satisfies Same<AppSetupRequest['response'], WebAuthnJSON>,
-  'Api.appChallenge': true satisfies Same<Api['POST /api/setup/github-app/challenge'], { req: { state: string }; res: WebAuthnJSON }>,
+  'Api.appChallenge': true satisfies Same<Api['POST /api/setup/github-app/challenge'], { req: { state: string }; res: AppSetupChallenge }>,
+  'AppSetupChallenge': true satisfies Same<AppSetupChallenge, { options: WebAuthnJSON; org: string | null; startedAt: Iso }>,
 };
 test('the fields the screens needed are in the contract, with their types', () => {
   assert.deepEqual(Object.keys(pinned), [
     'DecisionCard.repo', 'DecisionCard.pr', 'DecisionCard.passkeyChange', 'RunningRow.repo', 'ReceiptView.revertedBy', 'ReceiptView.reverted',
     'LedgerQuery.agent', 'AgentState.sessionCap', 'TaskDetail.text', 'TaskDetail.startedAt', 'TaskDetail.ci', 'TaskDetail.watchUntil',
     'AgentState.pauseReason', 'AgentState.ledgerBroken', 'ErrorCode', 'ReceiptView.reported', 'Today.ownSessions', 'LedgerQuery.source',
-    'AppSetupRequest.response', 'Api.appChallenge',
+    'AppSetupRequest.response', 'Api.appChallenge', 'AppSetupChallenge',
   ]);
 });
 test('statuses and paths the site acts on', () => {

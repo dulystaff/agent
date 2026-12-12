@@ -1,17 +1,19 @@
 import { afterEach, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import fs, { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { GITHUB_APP_SETUP_MS, type AppSetupRequest, type WebAuthnJSON } from '@dulystaff/contract';
 import { createAppSetup, type AppSetup } from '../src/app-setup.ts';
+import { canonical } from '../src/canonical.ts';
 import { appFiles, loadConfig, type Config } from '../src/config.ts';
 import { CHALLENGE_MS } from '../src/constants.ts';
 import type { Db } from '../src/db.ts';
 import { BadRequestError, HttpError, ProofError, RefusedError } from '../src/errors.ts';
 import { createGitHub, GitHubError } from '../src/github.ts';
 import { createLog } from '../src/log.ts';
+import { bound } from '../src/stepup.ts';
 import { passkeyWorld, type Tamper } from './helpers/authenticator.ts';
 import type { FakeClock } from './helpers/clock.ts';
 import { appConfig, configFixture } from './helpers/config.ts';
@@ -21,13 +23,20 @@ import { startFakeGitHub, type FakeGitHub, type FakeResponse } from './helpers/f
 let fake: FakeGitHub, clock: FakeClock, config: Config, cfgFile: string, logFile: string, db: Db, setup: AppSetup, restarts: number;
 let w: Awaited<ReturnType<typeof passkeyWorld>>; // Alex's phone, and a session signed in with it
 
-const make = (c: Config, o: { fetch?: typeof fetch } = {}) =>
-  createAppSetup({ db, config: c, clock, log: createLog(logFile, () => []), ledger: w.ledger, passkeys: w.passkeys, restart: () => { restarts++; }, ...o });
+const ALEX_ID = 1001; // Alex's GitHub account ID, as dulystaff-admin init stored it
+const make = (c: Config, o: { fetch?: typeof fetch } = {}) => createAppSetup({ db, config: c, clock, log: createLog(logFile, () => []), ledger: w.ledger,
+  passkeys: w.passkeys, ownerGithubId: ALEX_ID, restart: () => { restarts++; }, ...o });
 // The owner's Face ID for finishing the setup this state names, as the page gets it: a challenge for this session, signed by the phone.
-const faceId = async (s: AppSetup, state: string, o: Tamper = {}) => w.auth.sign(await s.challenge(state, w.sid), o);
+const faceId = async (s: AppSetup, state: string, o: Tamper = {}) => w.auth.sign((await s.challenge(state, w.sid)).options, o);
 const finish = async (s: AppSetup, req: { code: string; state: string }) => s.finish({ ...req, response: await faceId(s, req.state) }, w.sid);
 const refusedProof = (e: unknown) => e instanceof ProofError && e.status === 422; // the status every Face ID refusal has
+const pickInfo = ({ org, startedAt }: { org: string | null; startedAt: string }) => ({ org, startedAt }); // what the page shows besides the options
 const appEntries = () => db.prepare("SELECT kind, status, body FROM receipts WHERE body LIKE '%GitHub App made%'").all(); // the phone's own entry comes first
+const setupEntries = () => db.prepare("SELECT seq, kind, status, body FROM receipts WHERE body LIKE '%GitHub App%' ORDER BY seq").all()
+  .map((r) => ({ seq: Number(r['seq']), kind: r['kind'], status: r['status'],
+    ...(JSON.parse(String(r['body'])) as { what: string; whoDecided: string; decidedBy: string; undo: string; data: Record<string, unknown> }) }));
+const EXPIRED = 'This answer from GitHub is too old, was used already, or is not for the newest setup page. Start again.';
+const OTHER_ACCOUNT = "GitHub made this App for another account. Delete it in that account's settings, then start again.";
 const conversions = () => fake.calls.filter((c) => c.path.startsWith('/app-manifests/'));
 const logged = () => (existsSync(logFile) ? readFileSync(logFile, 'utf8') : '');
 const there = (p: string) => { try { lstatSync(p); return true; } catch { return false; } };
@@ -36,12 +45,13 @@ const PERMISSIONS = { contents: 'write', pull_requests: 'write', issues: 'write'
 const MADE = 'The App is made. Install it on the repos Otto may work on.';
 const SAVING = 'The App is being saved on the machine. Reload this page in a minute.';
 // The fake's App as GitHub's conversion answers it, with one field changed or taken out.
-const whole = (o: Record<string, unknown> = {}) => ({ id: 5, slug: 'otto', pem: readFileSync(fake.appKeyFile, 'utf8'), owner: { login: 'alex' }, permissions: PERMISSIONS, events: [], ...o });
+const whole = (o: Record<string, unknown> = {}) => ({ id: 5, slug: 'otto', pem: readFileSync(fake.appKeyFile, 'utf8'), owner: { login: 'alex', id: ALEX_ID }, permissions: PERMISSIONS, events: [], ...o });
 
 beforeEach(async () => {
   w = await passkeyWorld();
   db = w.db; clock = w.clock; restarts = 0;
   fake = await startFakeGitHub({ clock });
+  fake.state.app.ownerId = ALEX_ID; // the App GitHub makes from the form is Alex's own
   const f = configFixture();
   cfgFile = f.write({ ...f.valid, github: { apiUrl: fake.url } }); // path A, the default, with no App made yet
   config = loadConfig(cfgFile);
@@ -108,21 +118,23 @@ test('the App made is on the record: an owner entry that names the App, its owne
   const body = JSON.parse(String(rows[0]!['body'])) as Record<string, unknown>;
   assert.deepEqual([rows[0]!['kind'], rows[0]!['status'], body['what'], body['whoDecided'], body['decidedBy'], body['agent'], body['undo'], body['data']],
     ['owner', 'done', `GitHub App made: ${fake.appSlug}, owned by alex`, 'Alex, with Face ID', 'owner', null, 'Delete the App in its GitHub settings',
-      { appId: fake.appId, slug: fake.appSlug, owner: 'alex', passkey: w.phone.id }]);
+      { appId: fake.appId, slug: fake.appSlug, owner: 'alex', approvedWith: setupEntries()[0]!.seq }]);
 });
 
-test('a wrong, expired or reused state is refused, and GitHub is not called', async () => {
+test('a wrong, expired, replaced or reused state is refused, and GitHub is not called', async () => {
   const { code } = fake.manifestCode();
-  setup.form(null);
-  await assert.rejects(finish(setup, { code, state: 'not-the-state' }), RefusedError, 'wrong');
+  // At the challenge: a state that is not the newest one in time gets no Face ID at all (below). At the finish, one try spends it, right
+  // or wrong: here the newest form replaced the state after its Face ID, and then it expired after its Face ID.
+  const replaced = setup.form(null);
+  const forReplaced = await faceId(setup, replaced.state);
+  const newest = setup.form(null);
+  await assert.rejects(setup.finish({ code, state: replaced.state, response: forReplaced }, w.sid), (e: unknown) => e instanceof RefusedError && e.message === EXPIRED, 'replaced');
+  await assert.rejects(finish(setup, { code, state: newest.state }), RefusedError, 'the try spent the newest state too');
   const late = setup.form(null);
-  clock.advance(GITHUB_APP_SETUP_MS + 1);
-  await assert.rejects(finish(setup, { code, state: late.state }), RefusedError, 'expired');
-  const guessed = setup.form(null);
-  await assert.rejects(finish(setup, { code, state: 'a-guess' }), RefusedError);
-  await assert.rejects(finish(setup, { code, state: guessed.state }), RefusedError, 'a wrong try spends the state, so a guess gets one go');
-  const old = setup.form(null); setup.form(null);
-  await assert.rejects(finish(setup, { code, state: old.state }), RefusedError, 'a newer form replaced it');
+  clock.advance(GITHUB_APP_SETUP_MS - 1000);
+  const forLate = await faceId(setup, late.state);
+  clock.advance(2000);
+  await assert.rejects(setup.finish({ code, state: late.state, response: forLate }, w.sid), (e: unknown) => e instanceof RefusedError && e.message === EXPIRED, 'expired');
   const good = setup.form(null);
   for (const bad of ['', '../x', 'a/b', 'a'.repeat(101), 7, null]) await assert.rejects(setup.finish({ code: bad as string, state: good.state, response: {} }, w.sid), BadRequestError, String(bad));
   await assert.rejects(setup.finish({ code, state: 7 as unknown as string, response: {} }, w.sid), BadRequestError);
@@ -134,6 +146,29 @@ test('a wrong, expired or reused state is refused, and GitHub is not called', as
   assert.deepEqual(conversions().map((c) => c.path), ['/app-manifests/unknown/conversions']);
   assert.equal(restarts, 0);
   assert.equal(there(appFiles(config.stateDir).pem), false);
+});
+
+test('a challenge for a state that is not the newest one in time is refused with 409 before any Face ID, and spends nothing', async () => {
+  const { code } = fake.manifestCode();
+  const expired = (e: unknown) => e instanceof RefusedError && e.status === 409 && e.message === EXPIRED;
+  await assert.rejects(setup.challenge('never-made', w.sid), expired, 'no form yet');
+  const old = setup.form(null);
+  const late = setup.form(null);
+  for (const state of ['never-made', old.state]) await assert.rejects(setup.challenge(state, w.sid), expired, state);
+  clock.advance(GITHUB_APP_SETUP_MS + 1);
+  await assert.rejects(setup.challenge(late.state, w.sid), expired, 'expired');
+  const f = setup.form(null);
+  await assert.rejects(setup.challenge(old.state, w.sid), expired, 'replaced');
+  await assert.rejects(setup.finish({ code, state: f.state, response: {} }, w.sid), refusedProof, 'a refused challenge opened none');
+  await notSpent(f.state, code);
+});
+
+test('the challenge names the setup it is for: your own account, or the organization chosen, and when it started', async () => {
+  const mine = setup.form(null);
+  assert.deepEqual(pickInfo(await setup.challenge(mine.state, w.sid)), { org: null, startedAt: new Date(clock.now()).toISOString() });
+  clock.advance(60_000);
+  const theirs = setup.form('larch-org');
+  assert.deepEqual(pickInfo(await setup.challenge(theirs.state, w.sid)), { org: 'larch-org', startedAt: new Date(clock.now()).toISOString() });
 });
 
 test('an empty or missing state is refused with 400 before the state is spent, so the real one still works', async () => {
@@ -189,20 +224,19 @@ test('an assertion made for another action is refused: a card\'s Face ID, or a s
   await notSpent(f.state, code);
 });
 
-test('an assertion bound to another state is refused: an older form\'s, or one made up', async () => {
+test('an assertion bound to another state is refused: one made for an older form', async () => {
   const old = setup.form(null);
   const forOld = await faceId(setup, old.state);
   const f = setup.form(null);
   const { code } = fake.manifestCode();
   await assert.rejects(setup.finish({ code, state: f.state, response: forOld }, w.sid), refusedProof, "the older form's");
-  await assert.rejects(setup.finish({ code, state: f.state, response: await faceId(setup, 'made-up') }, w.sid), refusedProof, 'made up');
   await notSpent(f.state, code);
 });
 
 test('a challenge works once and in time, and only for the session that asked for it', async () => {
   const f = setup.form(null);
   const { code } = fake.manifestCode();
-  const options = await setup.challenge(f.state, w.sid);
+  const { options } = await setup.challenge(f.state, w.sid);
   const good = w.auth.sign(options);
   await assert.rejects(setup.finish({ code, state: f.state, response: w.auth.sign(options, { uv: false }) }, w.sid), refusedProof, 'no user verification');
   await assert.rejects(setup.finish({ code, state: f.state, response: good }, w.sid), refusedProof, 'a refused try used the challenge');
@@ -210,7 +244,7 @@ test('a challenge works once and in time, and only for the session that asked fo
   clock.advance(CHALLENGE_MS + 1);
   await assert.rejects(setup.finish({ code, state: f.state, response: late }, w.sid), refusedProof, 'too late');
   const other = await w.signIn(w.auth); // the owner's second tab, or a stolen session: its challenge is its own
-  const theirs = w.auth.sign(await setup.challenge(f.state, other.sessionId));
+  const theirs = w.auth.sign((await setup.challenge(f.state, other.sessionId)).options);
   await assert.rejects(setup.finish({ code, state: f.state, response: theirs }, w.sid), refusedProof, "another session's challenge");
   await notSpent(f.state, code);
   // An assertion that was accepted cannot be sent again: here its finish failed at GitHub, so the state was spent, and the replay is a 422.
@@ -229,8 +263,57 @@ test('a good Face ID saves the App and counts as a use of that passkey', async (
   assert.deepEqual([key['counter'], key['last_used_at']], [2, new Date(clock.now()).toISOString()], 'the counter of its second signature (sign-in was the first)');
 });
 
+test("on your own account's path, an App GitHub made for another account is refused before anything is written", async () => {
+  // Another account, even one that took Alex's name, or no ID at all: a stolen session's form, made into an App on the thief's account.
+  for (const owner of [{ login: 'mallory', id: 666 }, { login: 'alex', id: 666 }, { login: 'alex' }, { login: 'alex', id: String(ALEX_ID) }]) {
+    fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body: whole({ owner }) }));
+    await assert.rejects(finish(setup, { code: 'c0de', state: setup.form(null).state }),
+      (e: unknown) => e instanceof RefusedError && e.status === 409 && e.message === OTHER_ACCOUNT, JSON.stringify(owner));
+  }
+  assert.deepEqual([stateFiles(), restarts, appEntries().length], [[], 0, 0]);
+  assert.ok(!logged().includes('github app made'));
+  // Alex's account under a new name is still Alex's: the ID is what counts.
+  fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body: whole({ owner: { login: 'alex-renamed', id: ALEX_ID } }) }));
+  assert.equal((await finish(setup, { code: 'c0de', state: setup.form(null).state })).owner, 'alex-renamed');
+});
+
+test('the approval is on the record in the transaction that spends the state: its passkey, session, nonce and a hash of the signed response', async () => {
+  const f = setup.form(null);
+  const { options } = await setup.challenge(f.state, w.sid);
+  const response = w.auth.sign(options);
+  await setup.finish({ code: fake.manifestCode().code, state: f.state, response }, w.sid);
+  const [approved, made, ...more] = setupEntries();
+  assert.deepEqual(more, []);
+  assert.deepEqual([approved!.kind, approved!.status, approved!.what, approved!.whoDecided, approved!.decidedBy, approved!.undo],
+    ['owner', 'done', "Approved with Face ID: finish the GitHub App's setup", 'Alex, with Face ID', 'owner', 'Delete the App in its GitHub settings, if GitHub made one']);
+  const data = approved!.data as { passkey: number; session: number; nonce: string; response: string };
+  assert.deepEqual([data.passkey, data.session, data.response], [w.phone.id, w.sid, createHash('sha256').update(JSON.stringify(response)).digest('hex')]);
+  const action = createHash('sha256').update(canonical({ finish: 'github_app_setup', state: createHash('sha256').update(f.state).digest('hex') })).digest('hex');
+  assert.equal(bound(data.nonce, action).toString('base64url'), options['challenge'], 'the nonce kept is the one the passkey signed for');
+  assert.equal((made!.data as Record<string, unknown>)['approvedWith'], approved!.seq, "the App's entry points to the approval");
+});
+
+test('when the setup does not finish after a good Face ID, the record says it was approved and not finished', async () => {
+  const unlike = (body: unknown) => () => fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body }));
+  const cases: [() => void, (e: unknown) => boolean][] = [
+    [() => fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 422, body: { message: 'Validation failed' } })), (e) => e instanceof GitHubError],
+    [unlike(whole({ owner: { login: 'mallory', id: 666 } })), (e) => e instanceof RefusedError],
+    [unlike(whole({ events: ['push'] })), (e) => e instanceof GitHubError],
+  ];
+  for (const [arrange, error] of cases) {
+    arrange();
+    const before = setupEntries().length;
+    await assert.rejects(finish(setup, { code: 'c0de', state: setup.form(null).state }), error);
+    const [approved, notFinished] = setupEntries().slice(before);
+    assert.equal(approved!.what, "Approved with Face ID: finish the GitHub App's setup");
+    assert.deepEqual([notFinished!.kind, notFinished!.status, notFinished!.what, notFinished!.data],
+      ['owner', 'failed', "The GitHub App's setup was approved with Face ID, and GitHub did not finish it: nothing was saved", { approval: approved!.seq }]);
+  }
+  assert.deepEqual([stateFiles(), restarts, appEntries().length], [[], 0, 0]);
+});
+
 test('the challenge asks for user verification from the active passkeys, on the site\'s own rp ID', async () => {
-  const options = await setup.challenge(setup.form(null).state, w.sid);
+  const { options } = await setup.challenge(setup.form(null).state, w.sid);
   const credential = String(db.prepare('SELECT credential_id FROM passkeys WHERE id = ?').get(w.phone.id)!['credential_id']);
   assert.deepEqual([options['rpId'], options['userVerification'], (options['allowCredentials'] as { id: string }[]).map((c) => c.id)], ['otto.example.com', 'required', [credential]]);
   for (const bad of ['', undefined, 7]) await assert.rejects(setup.challenge(bad as string, w.sid), BadRequestError, String(bad));
@@ -244,7 +327,7 @@ test('a session that ended while Face ID was checked spends nothing', async () =
   await assert.rejects(setup.finish({ code, state: f.state, response }, w.sid), (e: unknown) => e instanceof HttpError && e.status === 401);
   assert.deepEqual([conversions(), restarts], [[], 0]);
   const again = await w.signIn(w.auth);
-  const r = w.auth.sign(await setup.challenge(f.state, again.sessionId));
+  const r = w.auth.sign((await setup.challenge(f.state, again.sessionId)).options);
   assert.equal((await setup.finish({ code, state: f.state, response: r }, again.sessionId)).slug, fake.appSlug, 'the state was kept');
 });
 
@@ -389,7 +472,7 @@ test('temp files left by a setup that stopped are removed when a form or a finis
   setup.form(null);
   assert.deepEqual(stateFiles(), kept.sort());
   temps();
-  await assert.rejects(finish(setup, { code: 'c0de', state: 'any' }), RefusedError); // refused, and still swept first
+  await assert.rejects(setup.finish({ code: 'c0de', state: 'any', response: {} }, w.sid), refusedProof); // refused, and still swept first
   assert.deepEqual(stateFiles(), kept.sort());
   // A link under a temp name goes, and its target stays. A folder under one stays, and the routes still answer.
   const outside = join(config.stateDir, '..', 'outside.txt');

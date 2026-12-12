@@ -98,7 +98,8 @@ export interface FakeState {
   repos: Record<string, FakeRepo>; // by full name, as given to addRepo
   // made by addRepo. accountId: the account's ID, which stays the same when the account is renamed (made from the first name when left out)
   installations: Record<number, { id: number; account: string; accountId?: number; suspended: boolean }>;
-  app: { owner: string; deleted: boolean }; // the App's owner account (GET /app), and whether the App was deleted
+  // The App's owner account (GET /app, and the manifest conversion), its ID when set (else made from the name), and whether the App was deleted
+  app: { owner: string; ownerId?: number; deleted: boolean };
   otto: { id: number; login: string }; // the account behind Otto's tokens
   rate: { remaining: number; limit: number; reset: number }; // reset: epoch seconds
 }
@@ -319,7 +320,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     if (!m || m.used) return fail(404, 'Not Found');
     m.used = true;
     const [webhookSecret, clientSecret] = m.secrets;
-    return { status: 201, body: { id: appId, slug: appSlug, node_id: `A_${appId}`, name: appSlug, owner: { login: state.app.owner, id: accountId(state.app.owner), type: 'User' },
+    return { status: 201, body: { id: appId, slug: appSlug, node_id: `A_${appId}`, name: appSlug, owner: { login: state.app.owner, id: state.app.ownerId ?? accountId(state.app.owner), type: 'User' },
       html_url: `https://github.com/apps/${appSlug}`, client_id: `Iv1.${appId}`, client_secret: clientSecret, webhook_secret: webhookSecret, pem: appKey().privatePem,
       permissions: { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }, events: [] } }; // the manifest's, as asked
   });

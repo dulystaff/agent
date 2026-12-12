@@ -72,7 +72,10 @@ it('other errors are thrown to the caller: an API error, and a browser error tha
 it('finishing the GitHub App: a challenge for its state, Face ID, then the code, the state and the signed response, and the App comes back', async () => {
   vi.mocked(startAuthentication).mockResolvedValue(fixtures.authResponse);
   const api = fakeApi();
-  expect(await finishAppWithPasskey(api, { code: 'c0de', state: 's' })).toEqual(fixtures.appMade);
+  let atSending: string[] | undefined; // what had happened when the helper said the post is going out
+  expect(await finishAppWithPasskey(api, { code: 'c0de', state: 's' }, () => { atSending = [...names(api), `signed ${vi.mocked(startAuthentication).mock.calls.length}`]; }))
+    .toEqual(fixtures.appMade);
+  expect(atSending).toEqual(['appChallenge', 'signed 1']); // after Face ID, before the post
   expect(vi.mocked(startAuthentication)).toHaveBeenCalledWith({ optionsJSON: fixtures.requestOptions });
   expect(api.calls).toEqual([{ name: 'appChallenge', args: ['s'] }, { name: 'finishApp', args: [{ code: 'c0de', state: 's', response: fixtures.authResponse }] }]);
 });

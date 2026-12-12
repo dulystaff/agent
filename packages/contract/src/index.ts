@@ -110,7 +110,10 @@ export interface Opened { decisionId: number }
 // The control plane trades the code for the App's key, which never reaches the browser, then restarts, and starts with the App.
 export interface AppManifestForm { action: string; manifest: string; state: string }
 export interface AppSetupRequest { code: string; state: string; response: WebAuthnJSON }
-export const appName = (agentName: string) => `${agentName} (Dulystaff)`; // the App's name in the manifest; the owner may change it on GitHub
+// The challenge's answer: the options to sign, and what the setup is for, so the page can say it. org: null for your own account.
+export interface AppSetupChallenge { options: WebAuthnJSON; org: string | null; startedAt: Iso }
+// The refusal of an App GitHub made for an account other than yours, on your own account's path. The page shows it as it is.
+export const APP_OTHER_ACCOUNT = "GitHub made this App for another account. Delete it in that account's settings, then start again.";
 // owner: the login of the account or organization that owns the App. installUrl: where the owner installs it on the repos it may work on.
 export interface AppMade { slug: string; owner: string; installUrl: string }
 export const GITHUB_APP_SETUP_MS = 15 * 60_000; // how long a form's state waits for GitHub to send the owner back; the page says so
@@ -144,7 +147,8 @@ export interface Api {
   'DELETE /api/passkeys/{id}': { req: null; res: Opened };
   'POST /api/notices/{id}/dismiss': { req: null; res: Ok }; // not in the design's table: open point 6, decided allowed. A dismissed notice is hidden for good
   'GET /api/setup/github-app': { req: { org?: string }; res: AppManifestForm }; // req travels as the query string; each call replaces the state before it
-  'POST /api/setup/github-app/challenge': { req: Pick<AppSetupRequest, 'state'>; res: WebAuthnJSON }; // options bound to finishing the setup this state names
+  // Options bound to finishing the setup this state names; 409 refused for a state that is not the newest one in time
+  'POST /api/setup/github-app/challenge': { req: Pick<AppSetupRequest, 'state'>; res: AppSetupChallenge };
   'POST /api/setup/github-app': { req: AppSetupRequest; res: AppMade }; // 422 without Face ID; 409 refused once the agent has a GitHub identity; 423 while locked down
 }
 export type Route = keyof Api;

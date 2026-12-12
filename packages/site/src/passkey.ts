@@ -34,11 +34,12 @@ export const approveWithPasskey = (api: Api, decisionId: number) =>
   });
 
 // Finishing the GitHub App's setup is an approval too: a challenge bound to the setup's state, Face ID, then the post that saves the App.
-// The answer is the App made; a refusal is thrown, as for an approval.
-export async function finishAppWithPasskey(api: Api, back: Omit<AppSetupRequest, 'response'>): Promise<Exclude<PasskeyOutcome, 'done'> | AppMade> {
+// `sending` is told once Face ID is given and the post goes out. The answer is the App made; a refusal is thrown, as for an approval.
+export async function finishAppWithPasskey(api: Api, back: Omit<AppSetupRequest, 'response'>, sending?: () => void): Promise<Exclude<PasskeyOutcome, 'done'> | AppMade> {
   let made!: AppMade;
   const outcome = await attempt(async () => {
-    const response = await startAuthentication({ optionsJSON: await api.appChallenge(back.state) });
+    const response = await startAuthentication({ optionsJSON: (await api.appChallenge(back.state)).options });
+    sending?.();
     made = await api.finishApp({ ...back, response: { ...response } });
     return 'done';
   });

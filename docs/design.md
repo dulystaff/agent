@@ -339,8 +339,8 @@ JSON over HTTP, on the site's socket. Every request that changes something must 
 | `GET /api/passkeys` | Session | Lists your passkeys: names, when added, last use |
 | `POST /api/passkeys/options`, `POST /api/passkeys`, `DELETE /api/passkeys/{id}` | Face ID, or a one-time setup link to add one | Adds or removes a passkey |
 | `GET /api/setup/github-app` | Session | Path A: the App's manifest form for GitHub, for your account or an `org`, and a one-time state. Refused once Otto has a GitHub identity |
-| `POST /api/setup/github-app/challenge` | Session | Path A: WebAuthn options with a challenge bound to finishing the setup that `state` names |
-| `POST /api/setup/github-app` | Face ID | Takes the `code` and `state` GitHub sends back, with the signed response to that state's challenge, trades the code for the App's key on the machine, and answers with the App, its owner and the install link. The App may do no more than the form asked. An owner entry in the ledger records it. Then the control plane restarts with the App |
+| `POST /api/setup/github-app/challenge` | Session | Path A: for the newest `state` still in time, WebAuthn options with a challenge bound to finishing that setup, and what it is for: your account or the `org`, and when it started. Refused for any other state |
+| `POST /api/setup/github-app` | Face ID | Takes the `code` and `state` GitHub sends back, with the signed response to that state's challenge, trades the code for the App's key on the machine, and answers with the App, its owner and the install link. The App may do no more than the form asked, and with no `org` its owner must be your own GitHub account, by its ID. An owner entry in the ledger records it. Then the control plane restarts with the App |
 | `POST /api/reported` | The service token from your Mac, for this path only | Adds a batch from your Mac: reported receipts and the state of your sessions ([how](#your-own-sessions-on-the-record)) |
 
 A notice on Today can be closed with `POST /api/notices/{id}/dismiss` (Session).

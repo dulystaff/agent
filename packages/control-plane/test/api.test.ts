@@ -108,7 +108,7 @@ beforeEach(async () => {
   const access = createAccess({ config, ownerEmail: () => ALEX_EMAIL, fetch: signer.fetch, clock });
   db.prepare("INSERT INTO repos (full_name, gh_id, installation, private) VALUES (?, ?, 7, 0)").run(R, fake.state.repos[R]!.id);
   const reported = createReported({ db, ledger, bus, clock, log, control });
-  const appSetup = createAppSetup({ db, config, clock, log, ledger, passkeys, restart: () => { throw new Error('path B never restarts for an App'); } });
+  const appSetup = createAppSetup({ db, config, clock, log, ledger, passkeys, ownerGithubId: 1001, restart: () => { throw new Error('path B never restarts for an App'); } });
   deps = { config, db, bus, log, clock, access, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch, reported, appSetup,
     charter: () => charter, budget: () => BUDGET, ready: () => true };
   server = createSiteServer(deps);
@@ -614,7 +614,7 @@ test('the setup routes need a session, the changes get 423 while locked down, an
   const asked: unknown[] = [];
   deps.appSetup = {
     form: (org) => { asked.push(org); return { action: 'https://github.com/settings/apps/new', manifest: '{}', state: 's' }; },
-    challenge: async (state, session) => { asked.push([state, session]); return { challenge: 'c' }; },
+    challenge: async (state, session) => { asked.push([state, session]); return { options: { challenge: 'c' }, org: null, startedAt: '2026-12-10T14:00:00.000Z' }; },
     finish: async (r, session) => { asked.push([r, session]); return { slug: 'x', owner: 'alex', installUrl: 'https://github.com/apps/x/installations/new' }; },
   };
   const finishBody = { code: 'c0de', state: 's', response: { id: 'r' } };
@@ -626,7 +626,8 @@ test('the setup routes need a session, the changes get 423 while locked down, an
   assert.deepEqual(asked, []);
   assert.equal((await call('GET', '/api/setup/github-app?org=larch-org', { session: cookie })).status, 200);
   assert.equal((await call('GET', '/api/setup/github-app', { session: cookie })).status, 200);
-  assert.deepEqual((await call('POST', '/api/setup/github-app/challenge', { session: cookie, body: { state: 's' } })).json, { challenge: 'c' });
+  assert.deepEqual((await call('POST', '/api/setup/github-app/challenge', { session: cookie, body: { state: 's' } })).json,
+    { options: { challenge: 'c' }, org: null, startedAt: '2026-12-10T14:00:00.000Z' });
   assert.deepEqual((await call('POST', '/api/setup/github-app', { session: cookie, body: finishBody })).json,
     { slug: 'x', owner: 'alex', installUrl: 'https://github.com/apps/x/installations/new' });
   const sid = sessions.check(cookie)!.sessionId;

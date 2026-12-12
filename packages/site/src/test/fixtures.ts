@@ -1,7 +1,7 @@
 // One example world: Alex (they/them), their agent Otto, and two invented repos. Every value is typed with a contract
 // type, so a change to the contract fails the type check here first. Imports are type-only: Node runs this file too.
 import type {
-  AgentState, AppMade, AppManifestForm, DecisionCard, LedgerPage, OwnSessionView, PasskeyView, PlanStepView, ReceiptView, RepoView, StepView, TaskDetail, TaskSummary, Today,
+  AgentState, AppMade, AppManifestForm, AppSetupChallenge, DecisionCard, LedgerPage, OwnSessionView, PasskeyView, PlanStepView, ReceiptView, RepoView, StepView, TaskDetail, TaskSummary, Today,
 } from '@dulystaff/contract';
 import type {
   AuthenticationResponseJSON, PublicKeyCredentialCreationOptionsJSON, PublicKeyCredentialRequestOptionsJSON, RegistrationResponseJSON,
@@ -320,8 +320,10 @@ const appForm: AppManifestForm = {
     default_permissions: { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }, default_events: [] }),
 };
 const appMade: AppMade = { slug: 'otto-dulystaff', owner: 'alex', installUrl: 'https://github.com/apps/otto-dulystaff/installations/new' };
+// The challenge for finishing it: the options, and what the setup is for. The site's Api types the options as SimpleWebAuthn's.
+const appChallenge: Omit<AppSetupChallenge, 'options'> & { options: PublicKeyCredentialRequestOptionsJSON } = { options: requestOptions, org: null, startedAt: at('09:20') };
 
 export const fixtures = {
   today, ownLarch, ownQuiet, reportedMerge, reportedSummary, statePaused, stateLocked, approval12, question14, planOk16, resumeMerges, task13, task15, revertTask, repos, ledgerPage, passkeys,
-  releaseDecision, passkeyDecision, passkeyAddDecision, requestOptions, creationOptions, authResponse, regResponse, appForm, appMade,
+  releaseDecision, passkeyDecision, passkeyAddDecision, requestOptions, creationOptions, authResponse, regResponse, appForm, appMade, appChallenge,
 };

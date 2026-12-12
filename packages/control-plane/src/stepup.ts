@@ -16,7 +16,7 @@ export interface StepUp {
 
 // What a Face ID approval signs: SHA-256 over a challenge's nonce and the card's action hash, so it is good for that card's one action.
 // Finishing the GitHub App's setup signs the same, over its own action (app-setup.ts).
-export const bound =(nonce: string, actionHash: string) => createHash('sha256').update(Buffer.from(nonce, 'base64url')).update(Buffer.from(actionHash, 'hex')).digest();
+export const bound = (nonce: string, actionHash: string) => createHash('sha256').update(Buffer.from(nonce, 'base64url')).update(Buffer.from(actionHash, 'hex')).digest();
 
 // The Face ID check behind every irreversible approval (docs/design.md, "The front door", steps 1 to 5). The signature, origin,
 // rp ID, user verification and revocation are checked here, and the challenge is checked first, so a used or late response costs no

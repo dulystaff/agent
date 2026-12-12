@@ -179,19 +179,22 @@ test('approve with Face ID after the evidence', async ({ page, request }) => {
 test('back from GitHub, the App is saved only after Face ID over the challenge for its state; Not now sends nothing', async ({ page, request }) => {
   const phone = await ready(page);
   const signed = await signCount(phone);
+  const setupCalls = async () => changes(await log(request)).filter((c) => c.includes('/api/setup/'));
   await page.goto('/setup/github-app?code=c0de&state=s');
-  await expect(page.getByRole('heading', { level: 2, name: "Make Otto (Dulystaff) Otto's GitHub identity" })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 2, name: "Make the App you just made on GitHub Otto's GitHub identity" })).toBeVisible();
+  await expect(page.getByText(/^This setup is for your own GitHub account, started at .*\d\d:\d\d\.$/)).toBeVisible(); // the stub's clock is not the page's
   await page.getByRole('button', { name: 'Not now' }).click();
   await expect(page.getByRole('heading', { level: 1, name: fixtures.today.headline })).toBeVisible();
-  expect(changes(await log(request)).filter((c) => c.includes('/api/setup/'))).toEqual([]);
+  expect(await setupCalls()).toEqual(['POST /api/setup/github-app/challenge']); // the one on load, which opens no prompt
   expect(await signCount(phone)).toBe(signed);
   await page.goBack();
   await page.getByRole('button', { name: /^Approve with/ }).click();
   await expect(page.getByText('Made otto-dulystaff, owned by alex.')).toBeVisible();
   expect(new URL(page.url()).search).toBe('');
+  expect(await signCount(phone)).toBe(signed + 1);
+  expect((await setupCalls()).slice(1)).toEqual(['POST /api/setup/github-app/challenge', 'POST /api/setup/github-app/challenge', 'POST /api/setup/github-app']);
   const entries = await log(request);
-  expect(changes(entries).filter((c) => c.includes('/api/setup/'))).toEqual(['POST /api/setup/github-app/challenge', 'POST /api/setup/github-app']);
-  const issued = entries.find((c) => c.path === '/api/setup/github-app/challenge')!;
+  const issued = entries.filter((c) => c.path === '/api/setup/github-app/challenge').at(-1)!;
   const sent = entries.find((c) => c.path === '/api/setup/github-app' && c.method === 'POST')!;
   expect(issued.body).toEqual({ state: 's' });
   const body = sent.body as { code: string; state: string; response: { response: { clientDataJSON: string } } };
