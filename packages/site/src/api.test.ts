@@ -49,7 +49,8 @@ const table: [string, unknown[], string, string, unknown?][] = [
   ['dismissNotice', [8], 'POST', '/api/notices/8/dismiss'],
   ['appForm', [null], 'GET', '/api/setup/github-app'],
   ['appForm', ['larch org&x=1'], 'GET', '/api/setup/github-app?org=larch%20org%26x%3D1'], // the name is escaped, so it cannot add a field
-  ['finishApp', [{ code: 'c0de', state: 's1' }], 'POST', '/api/setup/github-app', { code: 'c0de', state: 's1' }],
+  ['appChallenge', ['s1'], 'POST', '/api/setup/github-app/challenge', { state: 's1' }],
+  ['finishApp', [{ code: 'c0de', state: 's1', response: fixtures.authResponse }], 'POST', '/api/setup/github-app', { code: 'c0de', state: 's1', response: fixtures.authResponse }],
 ];
 it.each(table)('%s sends %s %s on the same origin, with redirects not followed', async (name, args, method, url, body) => {
   const { fetch, calls } = fakeFetch(() => json(200, {}));

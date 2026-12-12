@@ -132,7 +132,7 @@ There is no New task page: `/new` opens Today, so old links and home-screen icon
 | Release Lock down | Face ID |
 | Add or remove a passkey; confirm a new trusted Charter commit; change the Charter signing key | Face ID. A key change also needs a commit signed by the old key ([how](security.md#approvals-in-v01)) |
 | Accept the ledger copy as it is now, after it shows an edit | Face ID, recorded in the ledger as a receipt ([how](#data)) |
-| Finish the GitHub App's setup (path A) | A signed-in session. Whether it should need Face ID is open |
+| Finish the GitHub App's setup (path A) | Face ID |
 | Change the Charter | Not on the site. You edit it by hand, with commits you sign ([Knowledge](#knowledge)) |
 
 **Questions.** A session never waits inside itself for you. When it needs a decision, it ends its step with a report that holds its questions, each with options, the instruction Otto will follow for each option, and the evidence. Each question also states a default that can be undone, and a deadline. Code refuses a question without both, and the session is asked again. The task parks in Waiting on you, one card per task, so you answer once. Your answer is one tap, or an edited instruction, and goes into the ledger. A new session then continues from the last commit, with your answer in its prompt. If you have not answered by the deadline, the default applies: the ledger records it as the default and not as your answer, and a new session continues with the default's instruction. A default is an instruction, never an approval: a step it leads to that the policy asks about still waits for your approval. The deadline never passes while the agent is paused, locked down or down ([timers](#the-front-door)). An approval has no deadline.
@@ -315,7 +315,7 @@ One SQLite file in the control plane's state folder, written only by the control
 
 ### The site's API
 
-JSON over HTTP, on the site's socket. Every request that changes something must come from the site's origin. In the Proof column: **Access** means a valid Access token; **Session** adds a site session, which is all a tap such as Start or Pause needs; **Card** adds the card's current nonce, and its head where it has one; **Face ID** adds a passkey signature for that decision.
+JSON over HTTP, on the site's socket. Every request that changes something must come from the site's origin. In the Proof column: **Access** means a valid Access token; **Session** adds a site session, which is all a tap such as Start or Pause needs; **Card** adds the card's current nonce, and its head where it has one; **Face ID** adds a passkey signature for that one decision or action.
 
 | Route | Proof | Does |
 |---|---|---|
@@ -339,7 +339,8 @@ JSON over HTTP, on the site's socket. Every request that changes something must 
 | `GET /api/passkeys` | Session | Lists your passkeys: names, when added, last use |
 | `POST /api/passkeys/options`, `POST /api/passkeys`, `DELETE /api/passkeys/{id}` | Face ID, or a one-time setup link to add one | Adds or removes a passkey |
 | `GET /api/setup/github-app` | Session | Path A: the App's manifest form for GitHub, for your account or an `org`, and a one-time state. Refused once Otto has a GitHub identity |
-| `POST /api/setup/github-app` | Session | Takes the `code` and `state` GitHub sends back, trades the code for the App's key on the machine, and answers with the App, its owner and the install link. The App may do no more than the form asked. An owner entry in the ledger records it. Then the control plane restarts with the App |
+| `POST /api/setup/github-app/challenge` | Session | Path A: WebAuthn options with a challenge bound to finishing the setup that `state` names |
+| `POST /api/setup/github-app` | Face ID | Takes the `code` and `state` GitHub sends back, with the signed response to that state's challenge, trades the code for the App's key on the machine, and answers with the App, its owner and the install link. The App may do no more than the form asked. An owner entry in the ledger records it. Then the control plane restarts with the App |
 | `POST /api/reported` | The service token from your Mac, for this path only | Adds a batch from your Mac: reported receipts and the state of your sessions ([how](#your-own-sessions-on-the-record)) |
 
 A notice on Today can be closed with `POST /api/notices/{id}/dismiss` (Session).

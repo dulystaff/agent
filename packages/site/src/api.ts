@@ -54,7 +54,8 @@ export interface Api {
   removePasskey(id: number): Promise<Opened>;
   dismissNotice(id: number): Promise<void>; // hides the notice for good
   appForm(org: string | null): Promise<AppManifestForm>; // the GitHub App's manifest form, for the owner's account (null) or an organization
-  finishApp(body: AppSetupRequest): Promise<AppMade>; // GitHub's code and state, from the address GitHub sent the owner back to
+  appChallenge(state: string): Promise<PublicKeyCredentialRequestOptionsJSON>; // Face ID's options for finishing the setup this state names
+  finishApp(body: AppSetupRequest): Promise<AppMade>; // GitHub's code and state, from the address GitHub sent the owner back to, and the signed response
 }
 
 // 502, 503, 504 and Cloudflare's own 520 to 530: the tunnel, or the machine behind it, does not answer.
@@ -128,6 +129,7 @@ export function httpApi(fetchImpl: typeof fetch = fetch): Api {
     removePasskey: (id) => call('DELETE', `/api/passkeys/${enc(id)}`),
     dismissNotice: (id) => done('POST', `/api/notices/${enc(id)}/dismiss`),
     appForm: (org) => call('GET', org === null ? '/api/setup/github-app' : `/api/setup/github-app?org=${enc(org)}`),
+    appChallenge: (state) => call('POST', '/api/setup/github-app/challenge', { state }),
     finishApp: (body) => call('POST', '/api/setup/github-app', body),
   };
 }

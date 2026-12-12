@@ -176,6 +176,29 @@ test('approve with Face ID after the evidence', async ({ page, request }) => {
   expect(client).toMatchObject({ type: 'webauthn.get', challenge: issued.issuedChallenge, origin: 'http://localhost:4173' });
 });
 
+test('back from GitHub, the App is saved only after Face ID over the challenge for its state; Not now sends nothing', async ({ page, request }) => {
+  const phone = await ready(page);
+  const signed = await signCount(phone);
+  await page.goto('/setup/github-app?code=c0de&state=s');
+  await expect(page.getByRole('heading', { level: 2, name: "Make Otto (Dulystaff) Otto's GitHub identity" })).toBeVisible();
+  await page.getByRole('button', { name: 'Not now' }).click();
+  await expect(page.getByRole('heading', { level: 1, name: fixtures.today.headline })).toBeVisible();
+  expect(changes(await log(request)).filter((c) => c.includes('/api/setup/'))).toEqual([]);
+  expect(await signCount(phone)).toBe(signed);
+  await page.goBack();
+  await page.getByRole('button', { name: /^Approve with/ }).click();
+  await expect(page.getByText('Made otto-dulystaff, owned by alex.')).toBeVisible();
+  expect(new URL(page.url()).search).toBe('');
+  const entries = await log(request);
+  expect(changes(entries).filter((c) => c.includes('/api/setup/'))).toEqual(['POST /api/setup/github-app/challenge', 'POST /api/setup/github-app']);
+  const issued = entries.find((c) => c.path === '/api/setup/github-app/challenge')!;
+  const sent = entries.find((c) => c.path === '/api/setup/github-app' && c.method === 'POST')!;
+  expect(issued.body).toEqual({ state: 's' });
+  const body = sent.body as { code: string; state: string; response: { response: { clientDataJSON: string } } };
+  expect([body.code, body.state]).toEqual(['c0de', 's']);
+  expect(b64json(body.response.response.clientDataJSON)).toMatchObject({ type: 'webauthn.get', challenge: issued.issuedChallenge, origin: 'http://localhost:4173' });
+});
+
 test('a moved head brings the card back with the new head, and the new head can be approved', async ({ page, request }) => {
   await ready(page);
   const id = fixtures.approval12.id;

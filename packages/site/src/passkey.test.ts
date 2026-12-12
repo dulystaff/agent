@@ -1,8 +1,9 @@
 import { browserSupportsWebAuthn, startAuthentication, startRegistration } from '@simplewebauthn/browser';
 import { createHash } from 'node:crypto';
+import type { AppMade } from '@dulystaff/contract';
 import { beforeEach, expect, expectTypeOf, it, vi } from 'vitest';
 import { ApiError } from './api';
-import { approveWithPasskey, keyCode, registerPasskey, signInWithPasskey, type PasskeyOutcome, type WaitingPasskey } from './passkey';
+import { approveWithPasskey, finishAppWithPasskey, keyCode, registerPasskey, signInWithPasskey, type PasskeyOutcome, type WaitingPasskey } from './passkey';
 import { fakeApi } from './test/fakeApi';
 import { fixtures } from './test/fixtures';
 
@@ -25,6 +26,7 @@ it('the helpers promise the outcome names, not a plain string', () => {
   expectTypeOf(approveWithPasskey).returns.resolves.toEqualTypeOf<PasskeyOutcome>();
   expectTypeOf(signInWithPasskey).returns.resolves.toEqualTypeOf<PasskeyOutcome>();
   expectTypeOf(registerPasskey).returns.resolves.toEqualTypeOf<Exclude<PasskeyOutcome, 'stale'> | WaitingPasskey>();
+  expectTypeOf(finishAppWithPasskey).returns.resolves.toEqualTypeOf<Exclude<PasskeyOutcome, 'done'> | AppMade>();
 });
 
 it('approve: asks for the challenge, signs it, sends the response', async () => {
@@ -65,6 +67,28 @@ it('other errors are thrown to the caller: an API error, and a browser error tha
   const broken = browserError('InvalidStateError');
   vi.mocked(startAuthentication).mockRejectedValue(broken);
   await expect(approveWithPasskey(fakeApi(), 12)).rejects.toBe(broken);
+});
+
+it('finishing the GitHub App: a challenge for its state, Face ID, then the code, the state and the signed response, and the App comes back', async () => {
+  vi.mocked(startAuthentication).mockResolvedValue(fixtures.authResponse);
+  const api = fakeApi();
+  expect(await finishAppWithPasskey(api, { code: 'c0de', state: 's' })).toEqual(fixtures.appMade);
+  expect(vi.mocked(startAuthentication)).toHaveBeenCalledWith({ optionsJSON: fixtures.requestOptions });
+  expect(api.calls).toEqual([{ name: 'appChallenge', args: ['s'] }, { name: 'finishApp', args: [{ code: 'c0de', state: 's', response: fixtures.authResponse }] }]);
+});
+it('finishing the GitHub App: cancelled posts nothing, an unsupported browser asks for nothing, and an API error is thrown', async () => {
+  vi.mocked(startAuthentication).mockRejectedValue(cancelled);
+  const api = fakeApi();
+  expect(await finishAppWithPasskey(api, { code: 'c0de', state: 's' })).toBe('cancelled');
+  expect(names(api)).toEqual(['appChallenge']);
+  vi.mocked(browserSupportsWebAuthn).mockReturnValue(false);
+  const other = fakeApi();
+  expect(await finishAppWithPasskey(other, { code: 'c0de', state: 's' })).toBe('unsupported');
+  expect(other.calls).toEqual([]);
+  vi.mocked(browserSupportsWebAuthn).mockReturnValue(true);
+  vi.mocked(startAuthentication).mockResolvedValue(fixtures.authResponse);
+  const refused = new ApiError('refused', 422);
+  await expect(finishAppWithPasskey(fakeApi({ finishApp: () => Promise.reject(refused) }), { code: 'c0de', state: 's' })).rejects.toBe(refused);
 });
 
 it('sign-in: options, then the signed response', async () => {

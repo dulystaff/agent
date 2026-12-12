@@ -949,7 +949,10 @@ test('the App made on the site: the answer reaches the browser, then the process
   const form = await api('GET', '/api/setup/github-app');
   assert.equal(form.status, 200);
   const { code } = fake.manifestCode();
-  const made = await api('POST', '/api/setup/github-app', { code, state: form.json.state });
+  assert.equal((await api('POST', '/api/setup/github-app', { code, state: form.json.state })).status, 422, 'not without Face ID');
+  const options = await api('POST', '/api/setup/github-app/challenge', { state: form.json.state });
+  assert.equal(options.status, 200);
+  const made = await api('POST', '/api/setup/github-app', { code, state: form.json.state, response: auth.sign(options.json) });
   assert.deepEqual([made.status, made.json], [200, { slug: fake.appSlug, owner: 'alex', installUrl: `https://github.com/apps/${fake.appSlug}/installations/new` }]);
   await until(() => exits.length > 0, 'the restart');
   assert.ok(whats().includes(`GitHub App made: ${fake.appSlug}, owned by alex`), 'on the record');

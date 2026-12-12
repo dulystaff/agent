@@ -1,12 +1,15 @@
 // The GitHub App's page: where the owner makes the agent's GitHub App (path A), with GitHub's manifest flow. The control plane writes
 // the manifest; the page posts it to GitHub in a real form, as GitHub's docs show it, with the state in the action's query. GitHub makes
-// the App and sends the owner back here with ?code=...&state=..., which the page sends once to the control plane and takes out of the
-// address. The App's key is traded on the machine and never reaches the browser. Then the agent restarts with the App, and the owner
-// installs it on GitHub.
-import { GITHUB_APP_SETUP_MS, paths, type AppMade, type AppManifestForm } from '@dulystaff/contract';
+// the App and sends the owner back here with ?code=...&state=..., which the page sends once to the control plane, after the owner
+// approves it with Face ID, and takes out of the address. The App's key is traded on the machine and never reaches the browser. Then the
+// agent restarts with the App, and the owner installs it on GitHub.
+import { appName, GITHUB_APP_SETUP_MS, paths, type AppMade, type AppManifestForm } from '@dulystaff/contract';
 import { useEffect, useId, useRef, useState } from 'react';
 import { ApiError } from '../api';
-import { agentName, httpsOnly } from '../format';
+import { Icon } from '../components/Icons';
+import { failed as failLine } from '../components/Sheet';
+import { agentName, httpsOnly, passkeyLabel } from '../format';
+import { finishAppWithPasskey } from '../passkey';
 import { navigate, useRoute } from '../routes';
 import { useApp } from '../store';
 
@@ -90,11 +93,14 @@ function Make() {
   );
 }
 
-// Back from GitHub: the code and state go to the control plane once, and the answer is the App and its install link. Anyone can make
-// a return address, and a reload of this page after the App was made gets a refusal, so before any advice to delete the App the page
-// asks for a form: refused, it shows the control plane's words; a form means nothing was saved. The code and state leave the address
-// once the control plane has answered, but not when the sign-in or Access ended (the shell takes over) or nothing answered: a reload
-// then sends them again.
+// Back from GitHub: the page says what is about to happen, and nothing is sent until the owner approves it with Face ID, which signs a
+// challenge bound to this setup's state. Then the code goes to the control plane once, and the answer is the App and its install link.
+// Not now sends nothing: the code and state stay good until the state expires. Face ID that is cancelled or refused saves nothing and
+// keeps the code for another try. Anyone can make a return address, and a reload of this page after the App was made gets a refusal,
+// so before any advice to delete the App the page asks for a form: refused, it shows the control plane's words; a form means nothing
+// was saved. A form replaces the state, so it is asked only once the code cannot be used. The code and state leave the address once
+// the control plane has answered, but not when the sign-in or Access ended (the shell takes over) or nothing answered: a reload
+// then brings the same step back.
 type Failure = 'no_state' | 'expired' | 'bad' | 'server' | 'down' | 'sign_in'; // down: the machine did not answer, so the App may be saved
 const CAUSE: Record<Exclude<Failure, 'down' | 'sign_in'>, string> = {
   no_state: 'The address GitHub sent you back to has no state, so it was not sent.',
@@ -106,41 +112,80 @@ const CAUSE: Record<Exclude<Failure, 'down' | 'sign_in'>, string> = {
 function Back({ code, state, again }: { code: string; state?: string; again(): void }) {
   const { api, today, reloadToday } = useApp();
   const name = agentName(today);
+  const first = agentName(today, 'start'); // where the name starts a sentence
+  const label = passkeyLabel(navigator.userAgent, navigator.maxTouchPoints);
+  const askId = useId();
   const [made, setMade] = useState<AppMade>();
   const [saved, setSaved] = useState<string>(); // the control plane's words: the App is made, or a file is in the way
   const [failed, setFailed] = useState<Failure>();
-  const sent = useRef(false); // the code works once: a second post would only be refused
+  const [busy, setBusy] = useState(false); // Face ID or the post is on its way: the code works once
+  const [said, setSaid] = useState<string>(); // why nothing was saved, while the code still works
+  const asked = useRef(false); // with no state, the form is asked for once, even when an effect runs twice
 
+  const answered = () => navigate(paths.githubApp, { replace: true }); // the code and state leave the address and the history
+  const ended = (e: unknown) => e instanceof ApiError && (e.kind === 'signed-out' || e.kind === 'access');
+  // A sign-in or Access that ended: Today loaded again sets the store's error, which brings sign-in or a reload for Access. If Today
+  // loads after all, the page stays, and says what to do.
+  const signIn = async () => { if (!(await reloadToday())) setFailed('sign_in'); };
+  const unless = async (failure: Failure) => {
+    answered();
+    try { await api.appForm(null); setFailed(failure); } catch (f) {
+      if (ended(f)) void signIn();
+      else if (f instanceof ApiError && f.status === 409 && f.text) setSaved(f.text); else setFailed('down');
+    }
+  };
   useEffect(() => {
-    if (sent.current) return;
-    sent.current = true;
-    const answered = () => navigate(paths.githubApp, { replace: true }); // the code and state leave the address and the history
-    const ended = (e: unknown) => e instanceof ApiError && (e.kind === 'signed-out' || e.kind === 'access');
-    // A sign-in or Access that ended: Today loaded again sets the store's error, which brings sign-in or a reload for Access. If Today
-    // loads after all, the page stays, and says what to do.
-    const signIn = async () => { if (!(await reloadToday())) setFailed('sign_in'); };
-    const unless = async (failure: Failure) => {
-      answered();
-      try { await api.appForm(null); setFailed(failure); } catch (f) {
-        if (ended(f)) void signIn();
-        else if (f instanceof ApiError && f.status === 409 && f.text) setSaved(f.text); else setFailed('down');
-      }
-    };
-    if (!state) return void unless('no_state');
-    api.finishApp({ code, state }).then((m) => { answered(); setMade(m); }, (e: unknown) => {
+    if (state || asked.current) return;
+    asked.current = true;
+    void unless('no_state');
+  }, []); // once, for the address the page was opened with
+
+  async function approve() {
+    if (busy || !state) return;
+    setBusy(true);
+    setSaid(undefined);
+    let outcome: Awaited<ReturnType<typeof finishAppWithPasskey>>;
+    try {
+      outcome = await finishAppWithPasskey(api, { code, state });
+    } catch (e) {
       const error = e instanceof ApiError ? e : new ApiError('server', 0);
-      if (ended(error)) return void signIn(); // the address keeps the code, so a reload sends it again
+      setBusy(false);
+      if (ended(error)) return void signIn(); // the address keeps the code, so a reload brings this step back
       if (error.kind === 'down') return setFailed('down');
-      void unless(error.status === 409 ? 'expired' : error.status >= 400 && error.status < 500 ? 'bad' : 'server');
-    });
-  }, [api, code, state, reloadToday]);
+      // Face ID refused, or Lock down: nothing was spent, so the code still works, and no form may replace its state.
+      if (error.status === 422 || error.status === 423) {
+        if (error.status === 423) void reloadToday(); // the shell shows the locked screen
+        return setSaid(failLine(error, 'Nothing was saved.'));
+      }
+      return void unless(error.status === 409 ? 'expired' : error.status >= 400 && error.status < 500 ? 'bad' : 'server');
+    }
+    setBusy(false);
+    if (typeof outcome === 'object') { answered(); setMade(outcome); return; }
+    if (outcome === 'stale') return void unless('expired'); // a 409 whose words could not be read
+    setSaid(outcome === 'cancelled' ? `${label[0]!.toUpperCase()}${label.slice(1)} was cancelled. Nothing was saved.`
+      : 'This browser cannot use passkeys. Open the site in Safari or Chrome on your phone.');
+  }
 
   const install = httpsOnly(made?.installUrl);
   const line = `Install it on the repos ${name} may work on`;
   return (
     <main className="page narrow">
-      <header className="hello"><h1>{`${agentName(today, 'start')}'s GitHub App`}</h1></header>
-      {!made && !saved && !failed && <p className="fine" role="status">Saving the App on the machine.</p>}
+      <header className="hello"><h1>{`${first}'s GitHub App`}</h1></header>
+      {state && !made && !saved && !failed && (
+        <section className="sec" aria-labelledby={askId}>
+          <h2 id={askId}>{`Make ${appName(name)} ${name}'s GitHub identity`}</h2>
+          <p>{`Approve only if you started this setup and just made the App on GitHub. ${first} then acts on GitHub as this App.`}</p>
+          {said && <p className="note" role="alert">{said}</p>}
+          {busy && <p className="fine" role="status">Saving the App on the machine.</p>}
+          <div className="acts">
+            <span className="flag">Sign here</span>
+            {/* aria-disabled, not disabled: a disabled button drops keyboard focus */}
+            <button type="button" className="btn pri" aria-disabled={busy || undefined} onClick={() => void approve()}><Icon name="face" />Approve with {label}</button>
+            <button type="button" className="btn quiet" onClick={() => navigate(paths.today)}>Not now</button>
+          </div>
+          <p className="fine">{`If you do nothing, nothing is saved. This works for ${GITHUB_APP_SETUP_MS / 60_000} minutes from when you started.`}</p>
+        </section>
+      )}
       {made && (
         <section className="sec">
           <p role="status">{`Made ${made.slug}, owned by ${made.owner}.`}</p>

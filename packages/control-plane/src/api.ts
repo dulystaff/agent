@@ -191,5 +191,6 @@ export const routes: { [R in Route]: Handler<R> } = {
   'DELETE /api/passkeys/{id}': (c) => c.d.passkeys.openRemoval(c.id),
   'POST /api/notices/{id}/dismiss': (c) => { c.d.notices.dismiss(c.id); return OK; },
   'GET /api/setup/github-app': (c) => c.d.appSetup.form(c.query.get('org')),
-  'POST /api/setup/github-app': (c) => c.d.appSetup.finish(c.body as unknown as AppSetupRequest),
+  'POST /api/setup/github-app/challenge': (c) => c.d.appSetup.challenge(c.body['state'] as string, sid(c)), // the module checks it is text
+  'POST /api/setup/github-app': (c) => c.d.appSetup.finish(c.body as unknown as AppSetupRequest, sid(c)),
 };
