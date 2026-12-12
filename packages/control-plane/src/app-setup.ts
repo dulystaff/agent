@@ -17,7 +17,7 @@ import { createPrivateKey, randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, linkSync, lstatSync, openSync, readdirSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  APP_OTHER_ACCOUNT, GITHUB_APP_SETUP_MS, paths, type AppMade, type AppManifestForm, type AppSetupChallenge, type AppSetupRequest,
+  APP_OTHER_ACCOUNT, APP_SETUP_EXPIRED, GITHUB_APP_SETUP_MS, paths, type AppMade, type AppManifestForm, type AppSetupChallenge, type AppSetupRequest,
 } from '@dulystaff/contract';
 import { generateAuthenticationOptions } from '@simplewebauthn/server';
 import { canonical, sha256hex } from './canonical.ts';
@@ -51,7 +51,6 @@ const asked = (permissions: unknown, events: unknown) => typeof permissions === 
     || (Object.hasOwn(PERMISSIONS, k) && typeof v === 'string' && Object.hasOwn(LEVEL, v) && LEVEL[v]! <= LEVEL[PERMISSIONS[k]!]!))
   && (events === undefined || (Array.isArray(events) && events.length === 0));
 const NO_STATE = 'GitHub sends back a code and the state.';
-const EXPIRED = 'This answer from GitHub is too old, was used already, or is not for the newest setup page. Start again.';
 type Kept = { hash: string; org: string | null; expiresAt: number }; // a form's state, as stored
 // What the owner's Face ID signs: step-up's binding of a nonce to this one action, which names the setup by its state's hash, as stored.
 const signed = (nonce: string, state: string) => bound(nonce, sha256hex(canonical({ finish: 'github_app_setup', state: sha256hex(state) })));
@@ -69,6 +68,8 @@ export function createAppSetup(deps: {
   ownerGithubId: number; // the owner's own GitHub account, as dulystaff-admin init stored it: the App's owner when no organization is chosen
 }): AppSetup {
   const { db, config, clock, log, ledger, passkeys } = deps;
+  // Never a check that two missing IDs could pass: no module without the owner's ID.
+  if (!Number.isSafeInteger(deps.ownerGithubId) || deps.ownerGithubId <= 0) throw new Error("createAppSetup: the owner's GitHub ID must be a positive whole number");
   const live = (state: string, k: Kept | null): k is Kept => k !== null && k.hash === sha256hex(state) && clock.now() <= k.expiresAt;
   // The owner's entry for this setup, in the caller's transaction where there is one.
   const record = (status: 'done' | 'failed', what: string, data: Record<string, unknown>) => ledger.append({ task: null, kind: 'owner', status, settles: null,
@@ -76,6 +77,7 @@ export function createAppSetup(deps: {
       undo: 'Delete the App in its GitHub settings, if GitHub made one', model: null, charter: null, base: null, head: null, data } });
   const files = appFiles(config.stateDir);
   let saving = false; // a finish has spent its state and has not ended yet
+  let recorded = false; // this finish's App is on the record: whatever fails after that, the App was saved
   const open = new Map<number, { nonce: string; at: number }>(); // each session's challenge: a stolen session's never voids the owner's
   const liveSession = db.prepare(`SELECT 1 FROM sessions s JOIN passkeys p ON p.id = s.passkey WHERE s.id = ? AND ${LIVE_SESSION}`);
   const notMade = () => {
@@ -117,7 +119,7 @@ export function createAppSetup(deps: {
       notMade();
       if (typeof state !== 'string' || state === '') throw new BadRequestError(NO_STATE);
       const k = getState<Kept>(db, 'github_app_setup');
-      if (!live(state, k)) throw new RefusedError(EXPIRED); // no Face ID for a setup that cannot finish, and nothing is spent
+      if (!live(state, k)) throw new RefusedError(APP_SETUP_EXPIRED); // no Face ID for a setup that cannot finish, and nothing is spent
       for (const [k, c] of open) if (clock.now() - c.at > CHALLENGE_MS) open.delete(k);
       const nonce = randomBytes(32).toString('base64url');
       open.set(sessionId, { nonce, at: clock.now() });
@@ -144,12 +146,13 @@ export function createAppSetup(deps: {
           { passkey: passkeyId, session: sessionId, nonce: c.nonce, response: sha256hex(JSON.stringify(response)) });
         return { org: k.org, approval };
       });
-      if (!kept) throw new RefusedError(EXPIRED);
+      if (!kept) throw new RefusedError(APP_SETUP_EXPIRED);
       saving = true; // until this finish ends: a reload of the page or a second tab is told to wait, and spends nothing
+      recorded = false;
       try {
         return await save(code, kept.org, kept.approval);
       } catch (e) {
-        try { record('failed', "The GitHub App's setup was approved with Face ID, and GitHub did not finish it: nothing was saved", { approval: kept.approval }); } catch (err) {
+        if (!recorded) try { record('failed', "The GitHub App's setup was approved with Face ID, and GitHub did not finish it: nothing was saved", { approval: kept.approval }); } catch (err) {
           log.error('github app setup: the end of a setup that did not finish was not recorded', { error: err }); // the setup's own error goes on up
         }
         throw e;
@@ -176,7 +179,8 @@ export function createAppSetup(deps: {
       throw new GitHubError('POST', CONVERSION, res.status, null, `answered ${res.status} without the App's ID, slug, owner and RSA key`); // GitHub's words stay out of the log
     if (!asked(app.permissions, app.events) || (org !== null && owner.toLowerCase() !== org.toLowerCase()))
       throw new GitHubError('POST', CONVERSION, res.status, null, 'answered with an App unlike the form: other permissions, events, or owner');
-    if (org === null && app.owner?.id !== deps.ownerGithubId) throw new RefusedError(APP_OTHER_ACCOUNT); // by ID: a login can be taken after a rename
+    // By ID, a whole number: a login can be taken after a rename.
+    if (org === null && (!Number.isSafeInteger(app.owner?.id) || app.owner?.id !== deps.ownerGithubId)) throw new RefusedError(APP_OTHER_ACCOUNT);
 
     const botId = await botIdOf(slug);
     const made: string[] = []; // what this call made, removed again if a step fails
@@ -192,6 +196,7 @@ export function createAppSetup(deps: {
           undo: 'Delete the App in its GitHub settings', model: null, charter: null, base: null, head: null, data: { appId: id, slug, owner, approvedWith: approval } } });
         linkSync(jsonTmp, files.json); made.push(files.json);
       });
+      recorded = true;
     } catch (e) {
       for (const p of made) rmSync(p, { force: true });
       throw e;

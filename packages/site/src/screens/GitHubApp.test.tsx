@@ -1,7 +1,7 @@
 import { browserSupportsWebAuthn, startAuthentication } from '@simplewebauthn/browser';
 import { configure, fireEvent, screen, waitFor } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
-import { APP_OTHER_ACCOUNT, GITHUB_APP_SETUP_MS } from '@dulystaff/contract';
+import { APP_OTHER_ACCOUNT, APP_SETUP_EXPIRED, GITHUB_APP_SETUP_MS } from '@dulystaff/contract';
 import { ApiError } from '../api';
 import { App } from '../App';
 import { clock } from '../format';
@@ -232,7 +232,7 @@ it('back from GitHub, a failure where nothing was saved says to delete the App o
   expect(GITHUB_APP_SETUP_MS / 60_000).toBe(15);
 });
 
-it('back from GitHub, the page asks on load, so a reload after the machine did not answer shows what happened: made, being saved, or too late', async () => {
+it('back from GitHub, the page asks on load, so a reload after the machine did not answer shows what happened: made, or being saved', async () => {
   for (const said of [MADE, SAVING]) {
     const api = fakeApi({ appChallenge: () => Promise.reject(new ApiError('refused', 409, said)), appForm: () => Promise.reject(new ApiError('refused', 409, said)) });
     const { unmount } = renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s', api });
@@ -242,11 +242,17 @@ it('back from GitHub, the page asks on load, so a reload after the machine did n
     expect(api.calls.filter((c) => c.name === 'finishApp')).toEqual([]);
     unmount();
   }
-  // A state that is too old or was replaced: the existing words, with the advice to delete, once a form says nothing was saved.
-  const { api } = renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=s', api: fakeApi({ appChallenge: () => Promise.reject(new ApiError('refused', 409, 'too old')) }) });
+});
+
+it('back from GitHub, an old return link while a newer setup is live: the expiry words, and no form, which would replace that setup, until Start again', async () => {
+  const { api } = renderWithApp(<GitHubApp />, { route: '/setup/github-app?code=c0de&state=old', api: fakeApi({ appChallenge: () => Promise.reject(new ApiError('refused', 409, APP_SETUP_EXPIRED)) }) });
   await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(`GitHub sent you back more than ${GITHUB_APP_SETUP_MS / 60_000} minutes after you started, or this page was opened twice. GitHub made the App, but Otto cannot use it. Delete it in your GitHub settings, then start again.`));
-  expect(sentNames(api)).toEqual(['appChallenge', 'appForm']);
+  expect(sentNames(api)).toEqual(['appChallenge']); // the live setup's state is untouched
   expect(vi.mocked(startAuthentication)).not.toHaveBeenCalled();
+  expect(location.search).toBe(''); // the dead code leaves the address
+  fireEvent.click(screen.getByRole('button', { name: 'Start again' }));
+  await formOf();
+  expect(sentNames(api)).toEqual(['appChallenge', 'appForm']); // only now, as the owner asked
 });
 
 it('back from GitHub, a machine that does not answer may have saved it: the page says to reload, and nothing about deleting', async () => {

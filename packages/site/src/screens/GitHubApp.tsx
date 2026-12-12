@@ -3,7 +3,7 @@
 // the App and sends the owner back here with ?code=...&state=..., which the page sends once to the control plane, after the owner
 // approves it with Face ID, and takes out of the address. The App's key is traded on the machine and never reaches the browser. Then the
 // agent restarts with the App, and the owner installs it on GitHub.
-import { APP_OTHER_ACCOUNT, GITHUB_APP_SETUP_MS, paths, type AppMade, type AppManifestForm } from '@dulystaff/contract';
+import { APP_OTHER_ACCOUNT, APP_SETUP_EXPIRED, GITHUB_APP_SETUP_MS, paths, type AppMade, type AppManifestForm } from '@dulystaff/contract';
 import { useEffect, useId, useRef, useState } from 'react';
 import { ApiError } from '../api';
 import { Icon } from '../components/Icons';
@@ -149,11 +149,18 @@ function Back({ code, state, again }: { code: string; state?: string; again(): v
     }
     void unless(error.text === APP_OTHER_ACCOUNT ? 'other_account' : error.status === 409 ? 'expired' : error.status >= 400 && error.status < 500 ? 'bad' : 'server');
   };
+  // On load, a refusal in the control plane's words needs no form: its expiry words mean nothing was saved (an App made or being saved
+  // is refused first, in its own words), and a form would replace the state of a setup that is live elsewhere. Start again makes one.
+  const loadRefused = (e: unknown) => {
+    if (!(e instanceof ApiError && e.status === 409 && e.text)) return refused(e);
+    answered();
+    if (e.text === APP_SETUP_EXPIRED) setFailed('expired'); else setSaved(e.text);
+  };
   useEffect(() => {
     if (asked.current) return;
     asked.current = true;
     if (!state) return void unless('no_state');
-    api.appChallenge(state).then(({ org, startedAt }) => setSetup({ org, startedAt }), refused);
+    api.appChallenge(state).then(({ org, startedAt }) => setSetup({ org, startedAt }), loadRefused);
   }, []); // once, for the address the page was opened with
 
   async function approve() {

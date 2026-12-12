@@ -112,6 +112,9 @@ export interface AppManifestForm { action: string; manifest: string; state: stri
 export interface AppSetupRequest { code: string; state: string; response: WebAuthnJSON }
 // The challenge's answer: the options to sign, and what the setup is for, so the page can say it. org: null for your own account.
 export interface AppSetupChallenge { options: WebAuthnJSON; org: string | null; startedAt: Iso }
+// The refusal of a state that is not the newest one in time: the page knows it, so a dead link never asks for a form, which would
+// replace a live setup's state.
+export const APP_SETUP_EXPIRED = 'This answer from GitHub is too old, was used already, or is not for the newest setup page. Start again.';
 // The refusal of an App GitHub made for an account other than yours, on your own account's path. The page shows it as it is.
 export const APP_OTHER_ACCOUNT = "GitHub made this App for another account. Delete it in that account's settings, then start again.";
 // owner: the login of the account or organization that owns the App. installUrl: where the owner installs it on the repos it may work on.

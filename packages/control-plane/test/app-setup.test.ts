@@ -24,8 +24,8 @@ let fake: FakeGitHub, clock: FakeClock, config: Config, cfgFile: string, logFile
 let w: Awaited<ReturnType<typeof passkeyWorld>>; // Alex's phone, and a session signed in with it
 
 const ALEX_ID = 1001; // Alex's GitHub account ID, as dulystaff-admin init stored it
-const make = (c: Config, o: { fetch?: typeof fetch } = {}) => createAppSetup({ db, config: c, clock, log: createLog(logFile, () => []), ledger: w.ledger,
-  passkeys: w.passkeys, ownerGithubId: ALEX_ID, restart: () => { restarts++; }, ...o });
+const make = (c: Config, o: { fetch?: typeof fetch; restart?: () => void; ownerGithubId?: number } = {}) => createAppSetup({ db, config: c, clock,
+  log: createLog(logFile, () => []), ledger: w.ledger, passkeys: w.passkeys, ownerGithubId: ALEX_ID, restart: () => { restarts++; }, ...o });
 // The owner's Face ID for finishing the setup this state names, as the page gets it: a challenge for this session, signed by the phone.
 const faceId = async (s: AppSetup, state: string, o: Tamper = {}) => w.auth.sign((await s.challenge(state, w.sid)).options, o);
 const finish = async (s: AppSetup, req: { code: string; state: string }) => s.finish({ ...req, response: await faceId(s, req.state) }, w.sid);
@@ -275,6 +275,27 @@ test("on your own account's path, an App GitHub made for another account is refu
   // Alex's account under a new name is still Alex's: the ID is what counts.
   fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body: whole({ owner: { login: 'alex-renamed', id: ALEX_ID } }) }));
   assert.equal((await finish(setup, { code: 'c0de', state: setup.form(null).state })).owner, 'alex-renamed');
+});
+
+test("the module is not made without the owner's GitHub ID as a positive whole number, so the owner check cannot pass on two missing IDs", () => {
+  for (const bad of [undefined, null, 0, -1, 1.5, Number.NaN, Infinity, 2 ** 53, '1001'])
+    assert.throws(() => make(config, { ownerGithubId: bad as number }), /the owner's GitHub ID/, String(bad));
+});
+
+test('an App whose owner ID is not a whole number is refused on your own account\'s path', async () => {
+  for (const id of [undefined, null, '1001', 1001.5, Number.NaN, [ALEX_ID]]) {
+    fake.route('POST', '/app-manifests/:code/conversions', () => ({ status: 201, body: whole({ owner: { login: 'alex', id } }) }));
+    await assert.rejects(finish(setup, { code: 'c0de', state: setup.form(null).state }), (e: unknown) => e instanceof RefusedError && e.message === OTHER_ACCOUNT, String(id));
+  }
+  assert.deepEqual([stateFiles(), appEntries().length], [[], 0]);
+});
+
+test('once the App is on the record, a step after it that fails never adds an entry saying nothing was saved', async () => {
+  const s = make(config, { restart: () => { throw new Error('the restart failed'); } });
+  await assert.rejects(finish(s, { code: fake.manifestCode().code, state: s.form(null).state }), /the restart failed/);
+  assert.deepEqual(setupEntries().map((e) => [e.status, e.what]),
+    [['done', "Approved with Face ID: finish the GitHub App's setup"], ['done', `GitHub App made: ${fake.appSlug}, owned by alex`]]);
+  assert.deepEqual(stateFiles(), ['github-app.json', 'github-app.pem'], 'the App is saved');
 });
 
 test('the approval is on the record in the transaction that spends the state: its passkey, session, nonce and a hash of the signed response', async () => {
