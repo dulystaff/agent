@@ -1,7 +1,7 @@
 // The site's view of the control plane's API: what each call takes and gives, and how it fails.
 // Every shape comes from @dulystaff/contract; nothing here redefines one.
 import type {
-  AddPasskeyRequest, AnswerRequest, AppMade, AppManifestForm, AppSetupRequest, ApproveRequest, EventName, Events, LedgerPage, LedgerQuery, Opened, PasskeyOptionsRequest,
+  AddPasskeyRequest, AnswerRequest, AppMade, AppManifestForm, AppSetupChallenge, AppSetupRequest, ApproveRequest, EventName, Events, LedgerPage, LedgerQuery, Opened, PasskeyOptionsRequest,
   PasskeyView, RepoView, SignInRequest, StartTaskRequest, StopTaskRequest, TaskDetail, TaskSummary, Today,
 } from '@dulystaff/contract';
 import type {
@@ -54,7 +54,9 @@ export interface Api {
   removePasskey(id: number): Promise<Opened>;
   dismissNotice(id: number): Promise<void>; // hides the notice for good
   appForm(org: string | null): Promise<AppManifestForm>; // the GitHub App's manifest form, for the owner's account (null) or an organization
-  finishApp(body: AppSetupRequest): Promise<AppMade>; // GitHub's code and state, from the address GitHub sent the owner back to
+  // Face ID's options for finishing the setup this state names, and what that setup is for. It opens no prompt.
+  appChallenge(state: string): Promise<Omit<AppSetupChallenge, 'options'> & { options: PublicKeyCredentialRequestOptionsJSON }>;
+  finishApp(body: AppSetupRequest): Promise<AppMade>; // GitHub's code and state, from the address GitHub sent the owner back to, and the signed response
 }
 
 // 502, 503, 504 and Cloudflare's own 520 to 530: the tunnel, or the machine behind it, does not answer.
@@ -128,6 +130,7 @@ export function httpApi(fetchImpl: typeof fetch = fetch): Api {
     removePasskey: (id) => call('DELETE', `/api/passkeys/${enc(id)}`),
     dismissNotice: (id) => done('POST', `/api/notices/${enc(id)}/dismiss`),
     appForm: (org) => call('GET', org === null ? '/api/setup/github-app' : `/api/setup/github-app?org=${enc(org)}`),
+    appChallenge: (state) => call('POST', '/api/setup/github-app/challenge', { state }),
     finishApp: (body) => call('POST', '/api/setup/github-app', body),
   };
 }

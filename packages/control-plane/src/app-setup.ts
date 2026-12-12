@@ -1,8 +1,13 @@
 // Path A's setup: the owner makes the agent's GitHub App from the site, with GitHub's manifest flow (docs/design.md, "Its identity on
 // GitHub"). form() gives the manifest to post to GitHub and a one-time state, kept as its hash with the organization asked for, for
-// GITHUB_APP_SETUP_MS; a newer form replaces it. GitHub makes the App and sends the owner back with a code and that state. finish()
-// spends the state, right or wrong, then trades the code for the App, with no credential. The App may do no more than the form asked:
-// no permission or level beyond the manifest's, no events, the organization chosen as its owner, and an RSA key. The key goes into a
+// GITHUB_APP_SETUP_MS; a newer form replaces it. GitHub makes the App and sends the owner back with a code and that state. Finishing
+// decides who the agent acts as, so it needs Face ID, checked as step-up checks an approval: challenge() gives one only for the newest
+// state in time, says what that setup is for, and binds the challenge to finishing it, by the state's hash, one per session, good once
+// within CHALLENGE_MS. finish() checks the signed response first, so a missing or refused one spends neither the state nor a call to
+// GitHub. Then it spends the state, right or wrong, records the approval in the same transaction, and trades the code for the App, with
+// no credential. A setup that then does not finish is recorded too. The App may do no more than the form asked: no permission or level
+// beyond the manifest's, no events, and an RSA key. Its owner is the organization chosen, or, with none, the owner's own GitHub account,
+// by its ID: a stolen session's form, made into an App on another account, is refused before anything is written. The key goes into a
 // new file, mode 0600, as config.ts and the GitHub client check it. It is never returned or logged, and the App's other secrets are dropped. Both files are written
 // under names of their own first and linked into place, the App's file last, with its owner entry in the ledger: a failure on the way
 // removes what this call made. Then the control plane restarts, as nothing switches to the App while it runs. Once the agent has a GitHub
@@ -11,18 +16,27 @@
 import { createPrivateKey, randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, linkSync, lstatSync, openSync, readdirSync, rmSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
-import { GITHUB_APP_SETUP_MS, paths, type AppMade, type AppManifestForm, type AppSetupRequest } from '@dulystaff/contract';
-import { sha256hex } from './canonical.ts';
+import {
+  APP_OTHER_ACCOUNT, APP_SETUP_EXPIRED, GITHUB_APP_SETUP_MS, paths, type AppMade, type AppManifestForm, type AppSetupChallenge, type AppSetupRequest,
+} from '@dulystaff/contract';
+import { generateAuthenticationOptions } from '@simplewebauthn/server';
+import { canonical, sha256hex } from './canonical.ts';
 import { APP_SLUG, appFiles, hasIdentity, LOGIN, type Config } from './config.ts';
-import { GITHUB_FETCH_TIMEOUT_MS } from './constants.ts';
+import { CHALLENGE_MS, GITHUB_FETCH_TIMEOUT_MS } from './constants.ts';
 import { getState, setState, tx, type Db } from './db.ts';
-import { BadRequestError, RefusedError } from './errors.ts';
+import { BadRequestError, ProofError, RefusedError } from './errors.ts';
 import { API_VERSION, GitHubError } from './github.ts';
 import type { Ledger } from './ledger.ts';
 import type { Log } from './log.ts';
+import { LIVE_SESSION, sessionEnded, type Passkeys } from './passkeys.ts';
 import type { Clock } from './ports.ts';
+import { bound } from './stepup.ts';
 
-export interface AppSetup { form(org: string | null): AppManifestForm; finish(req: AppSetupRequest): Promise<AppMade> }
+export interface AppSetup {
+  form(org: string | null): AppManifestForm;
+  challenge(state: string, sessionId: number): Promise<AppSetupChallenge>;
+  finish(req: AppSetupRequest, sessionId: number): Promise<AppMade>;
+}
 
 const GITHUB = 'https://github.com'; // shortcut: github.com only; build these from the API's own URLs when GitHub Enterprise is supported
 const CODE = /^[A-Za-z0-9_-]{1,100}$/; // GitHub's code is hex: nothing that could change the path it goes into
@@ -36,6 +50,10 @@ const asked = (permissions: unknown, events: unknown) => typeof permissions === 
   && Object.entries(permissions).every(([k, v]) => (k === 'metadata' && v === 'read')
     || (Object.hasOwn(PERMISSIONS, k) && typeof v === 'string' && Object.hasOwn(LEVEL, v) && LEVEL[v]! <= LEVEL[PERMISSIONS[k]!]!))
   && (events === undefined || (Array.isArray(events) && events.length === 0));
+const NO_STATE = 'GitHub sends back a code and the state.';
+type Kept = { hash: string; org: string | null; expiresAt: number }; // a form's state, as stored
+// What the owner's Face ID signs: step-up's binding of a nonce to this one action, which names the setup by its state's hash, as stored.
+const signed = (nonce: string, state: string) => bound(nonce, sha256hex(canonical({ finish: 'github_app_setup', state: sha256hex(state) })));
 const TEMP = /^github-app\.(?:pem|json)\.[0-9a-f]{12}\.new$/; // the names finish() writes under before it links the files into place
 const there = (p: string) => { try { lstatSync(p); return true; } catch { return false; } }; // a link counts, even one to nowhere
 const rsa = (pem: string) => { try { return createPrivateKey(pem).asymmetricKeyType === 'rsa'; } catch { return false; } };
@@ -45,10 +63,23 @@ function writeNew(path: string, text: string): void {
   try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-export function createAppSetup(deps: { db: Db; config: Config; clock: Clock; log: Log; ledger: Ledger; fetch?: typeof fetch; restart(): void }): AppSetup {
-  const { db, config, clock, log, ledger } = deps;
+export function createAppSetup(deps: {
+  db: Db; config: Config; clock: Clock; log: Log; ledger: Ledger; passkeys: Passkeys; fetch?: typeof fetch; restart(): void;
+  ownerGithubId: number; // the owner's own GitHub account, as dulystaff-admin init stored it: the App's owner when no organization is chosen
+}): AppSetup {
+  const { db, config, clock, log, ledger, passkeys } = deps;
+  // Never a check that two missing IDs could pass: no module without the owner's ID.
+  if (!Number.isSafeInteger(deps.ownerGithubId) || deps.ownerGithubId <= 0) throw new Error("createAppSetup: the owner's GitHub ID must be a positive whole number");
+  const live = (state: string, k: Kept | null): k is Kept => k !== null && k.hash === sha256hex(state) && clock.now() <= k.expiresAt;
+  // The owner's entry for this setup, in the caller's transaction where there is one.
+  const record = (status: 'done' | 'failed', what: string, data: Record<string, unknown>) => ledger.append({ task: null, kind: 'owner', status, settles: null,
+    body: { what, whoDecided: `${config.ownerName}, with Face ID`, decidedBy: 'owner', repo: null, agent: null, evidence: [], cost: null,
+      undo: 'Delete the App in its GitHub settings, if GitHub made one', model: null, charter: null, base: null, head: null, data } });
   const files = appFiles(config.stateDir);
   let saving = false; // a finish has spent its state and has not ended yet
+  let recorded = false; // this finish's App is on the record: whatever fails after that, the App was saved
+  const open = new Map<number, { nonce: string; at: number }>(); // each session's challenge: a stolen session's never voids the owner's
+  const liveSession = db.prepare(`SELECT 1 FROM sessions s JOIN passkeys p ON p.id = s.passkey WHERE s.id = ? AND ${LIVE_SESSION}`);
   const notMade = () => {
     if (config.github.identity === 'account') throw new RefusedError(`${config.agentName} already has a GitHub identity: its own account. The site cannot change it.`);
     if (saving) throw new RefusedError('The App is being saved on the machine. Reload this page in a minute.');
@@ -84,23 +115,53 @@ export function createAppSetup(deps: { db: Db; config: Config; clock: Clock; log
       return { action: org === null ? `${GITHUB}/settings/apps/new` : `${GITHUB}/organizations/${org}/settings/apps/new`, manifest: JSON.stringify(manifest), state };
     },
 
-    async finish({ code, state }) {
+    async challenge(state, sessionId) {
+      notMade();
+      if (typeof state !== 'string' || state === '') throw new BadRequestError(NO_STATE);
+      const k = getState<Kept>(db, 'github_app_setup');
+      if (!live(state, k)) throw new RefusedError(APP_SETUP_EXPIRED); // no Face ID for a setup that cannot finish, and nothing is spent
+      for (const [k, c] of open) if (clock.now() - c.at > CHALLENGE_MS) open.delete(k);
+      const nonce = randomBytes(32).toString('base64url');
+      open.set(sessionId, { nonce, at: clock.now() });
+      const options = await generateAuthenticationOptions({ rpID: config.rpId, challenge: signed(nonce, state), allowCredentials: passkeys.allowed(), userVerification: 'required' });
+      return { options: { ...options }, org: k.org, startedAt: new Date(k.expiresAt - GITHUB_APP_SETUP_MS).toISOString() };
+    },
+
+    async finish({ code, state, response }, sessionId) {
       sweep();
       notMade();
-      if (typeof code !== 'string' || !CODE.test(code) || typeof state !== 'string' || state === '') throw new BadRequestError('GitHub sends back a code and the state.');
+      if (typeof code !== 'string' || !CODE.test(code) || typeof state !== 'string' || state === '') throw new BadRequestError(NO_STATE);
+      const c = open.get(sessionId);
+      open.delete(sessionId); // one try, as at sign-in: a refused one asks for a new challenge
+      if (!c || clock.now() - c.at > CHALLENGE_MS) throw new ProofError('Face ID was not asked for this setup, or too long ago: try again');
+      const { passkeyId, counter } = await passkeys.verify(response, signed(c.nonce, state).toString('base64url'));
       const kept = tx(db, () => {
-        const k = getState<{ hash: string; org: string | null; expiresAt: number }>(db, 'github_app_setup');
+        if (!liveSession.get(sessionId, new Date(clock.now()).toISOString())) throw sessionEnded(); // Lock down, say, while it was checked
+        passkeys.recordUse(passkeyId, counter);
+        const k = getState<Kept>(db, 'github_app_setup');
         setState(db, 'github_app_setup', null); // one try, right or wrong
-        return k !== null && k.hash === sha256hex(state) && clock.now() <= k.expiresAt ? k : null;
+        if (!live(state, k)) return null;
+        // The approval, as the others are kept: who, with which session, the nonce signed, and the signed response by its hash.
+        const approval = record('done', "Approved with Face ID: finish the GitHub App's setup",
+          { passkey: passkeyId, session: sessionId, nonce: c.nonce, response: sha256hex(JSON.stringify(response)) });
+        return { org: k.org, approval };
       });
-      if (!kept) throw new RefusedError('This answer from GitHub is too old, was used already, or is not for the newest setup page. Start again.');
+      if (!kept) throw new RefusedError(APP_SETUP_EXPIRED);
       saving = true; // until this finish ends: a reload of the page or a second tab is told to wait, and spends nothing
-      try { return await save(code, kept.org); } finally { saving = false; }
+      recorded = false;
+      try {
+        return await save(code, kept.org, kept.approval);
+      } catch (e) {
+        if (!recorded) try { record('failed', "The GitHub App's setup was approved with Face ID, and GitHub did not finish it: nothing was saved", { approval: kept.approval }); } catch (err) {
+          log.error('github app setup: the end of a setup that did not finish was not recorded', { error: err }); // the setup's own error goes on up
+        }
+        throw e;
+      } finally { saving = false; }
     },
   };
 
   // The conversion, its checks and the writes, for a finish whose state was good.
-  async function save(code: string, org: string | null): Promise<AppMade> {
+  async function save(code: string, org: string | null, approval: number): Promise<AppMade> {
     let res: Response;
     try {
       res = await (deps.fetch ?? fetch)(`${config.github.apiUrl.replace(/\/+$/, '')}/app-manifests/${code}/conversions`, {
@@ -110,7 +171,7 @@ export function createAppSetup(deps: { db: Db; config: Config; clock: Clock; log
     } catch {
       throw new GitHubError('POST', CONVERSION, 0, null, 'got no answer: no connection, too slow, or a redirect, which is never followed');
     }
-    const app = (await res.json().catch(() => null) ?? {}) as { id?: unknown; slug?: unknown; pem?: unknown; owner?: { login?: unknown }; permissions?: unknown; events?: unknown };
+    const app = (await res.json().catch(() => null) ?? {}) as { id?: unknown; slug?: unknown; pem?: unknown; owner?: { login?: unknown; id?: unknown }; permissions?: unknown; events?: unknown };
     const { id, slug, pem } = app;
     const owner = app.owner?.login;
     if (!Number.isSafeInteger(id) || (id as number) <= 0 || typeof slug !== 'string' || !APP_SLUG.test(slug) || typeof pem !== 'string' || !rsa(pem)
@@ -118,6 +179,8 @@ export function createAppSetup(deps: { db: Db; config: Config; clock: Clock; log
       throw new GitHubError('POST', CONVERSION, res.status, null, `answered ${res.status} without the App's ID, slug, owner and RSA key`); // GitHub's words stay out of the log
     if (!asked(app.permissions, app.events) || (org !== null && owner.toLowerCase() !== org.toLowerCase()))
       throw new GitHubError('POST', CONVERSION, res.status, null, 'answered with an App unlike the form: other permissions, events, or owner');
+    // By ID, a whole number: a login can be taken after a rename.
+    if (org === null && (!Number.isSafeInteger(app.owner?.id) || app.owner?.id !== deps.ownerGithubId)) throw new RefusedError(APP_OTHER_ACCOUNT);
 
     const botId = await botIdOf(slug);
     const made: string[] = []; // what this call made, removed again if a step fails
@@ -129,10 +192,11 @@ export function createAppSetup(deps: { db: Db; config: Config; clock: Clock; log
       linkSync(pemTmp, files.pem); made.push(files.pem);
       tx(db, () => { // the App's file last, and its entry with it: the App is made when both are there
         ledger.append({ task: null, kind: 'owner', status: 'done', settles: null, body: { what: `GitHub App made: ${slug}, owned by ${owner}`,
-          whoDecided: `${config.ownerName}, signed in on the site`, decidedBy: 'owner', repo: null, agent: null, evidence: [], cost: null,
-          undo: 'Delete the App in its GitHub settings', model: null, charter: null, base: null, head: null, data: { appId: id, slug, owner } } });
+          whoDecided: `${config.ownerName}, with Face ID`, decidedBy: 'owner', repo: null, agent: null, evidence: [], cost: null,
+          undo: 'Delete the App in its GitHub settings', model: null, charter: null, base: null, head: null, data: { appId: id, slug, owner, approvedWith: approval } } });
         linkSync(jsonTmp, files.json); made.push(files.json);
       });
+      recorded = true;
     } catch (e) {
       for (const p of made) rmSync(p, { force: true });
       throw e;

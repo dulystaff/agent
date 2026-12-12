@@ -1,6 +1,6 @@
 // The browser half of every passkey step: Face ID on an approval, sign-in, and making a passkey. Each helper asks the
 // API for options, has the browser sign or make, and sends the result back. Nothing here keeps state.
-import type { AddPasskeyRequest, Opened } from '@dulystaff/contract';
+import type { AddPasskeyRequest, AppMade, AppSetupRequest, Opened } from '@dulystaff/contract';
 import { browserSupportsWebAuthn, startAuthentication, startRegistration } from '@simplewebauthn/browser';
 import { ApiError, type Api } from './api';
 
@@ -32,6 +32,19 @@ export const approveWithPasskey = (api: Api, decisionId: number) =>
     await api.approve(decisionId, response);
     return 'done';
   });
+
+// Finishing the GitHub App's setup is an approval too: a challenge bound to the setup's state, Face ID, then the post that saves the App.
+// `sending` is told once Face ID is given and the post goes out. The answer is the App made; a refusal is thrown, as for an approval.
+export async function finishAppWithPasskey(api: Api, back: Omit<AppSetupRequest, 'response'>, sending?: () => void): Promise<Exclude<PasskeyOutcome, 'done'> | AppMade> {
+  let made!: AppMade;
+  const outcome = await attempt(async () => {
+    const response = await startAuthentication({ optionsJSON: (await api.appChallenge(back.state)).options });
+    sending?.();
+    made = await api.finishApp({ ...back, response: { ...response } });
+    return 'done';
+  });
+  return outcome === 'done' ? made : outcome;
+}
 
 export const signInWithPasskey = (api: Api) =>
   attempt(async () => {

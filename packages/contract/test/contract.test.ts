@@ -10,8 +10,8 @@ import {
   SITE_CSP, STATUS, CONTROL_CHARS, LOOPBACK_HOSTS, REPORTED_CLIENT_ID_PATTERN, cut, isReportedCount, isReportedTime, paths, redact, redactAndCut,
 } from '@dulystaff/contract';
 import type {
-  Agent, AgentState, DecisionCard, ErrorCode, Iso, LedgerQuery, OwnSessionView, ReceiptView, ReportedBatch, ReportedItem, ReportedKind, RunningRow, Signal,
-  TaskDetail, Today,
+  Agent, AgentState, Api, AppSetupChallenge, AppSetupRequest, DecisionCard, ErrorCode, Iso, LedgerQuery, OwnSessionView, ReceiptView, ReportedBatch, ReportedItem, ReportedKind,
+  RunningRow, Signal, TaskDetail, Today, WebAuthnJSON,
 } from '@dulystaff/contract';
 
 // The binding spec: the route table and the event list in docs/design.md, "The site's API".
@@ -30,7 +30,8 @@ test('every route in the design table is listed once, plus notice dismissal', ()
     'GET /api/ledger', 'POST /api/decisions/{id}/answer', 'POST /api/decisions/{id}/challenge',
     'POST /api/decisions/{id}/approve', 'POST /api/receipts/{seq}/undo', 'POST /api/pause', 'POST /api/lockdown',
     'POST /api/resume', 'POST /api/release', 'GET /api/passkeys', 'POST /api/passkeys/options', 'POST /api/passkeys',
-    'DELETE /api/passkeys/{id}', 'POST /api/notices/{id}/dismiss', 'GET /api/setup/github-app', 'POST /api/setup/github-app'];
+    'DELETE /api/passkeys/{id}', 'POST /api/notices/{id}/dismiss', 'GET /api/setup/github-app', 'POST /api/setup/github-app/challenge',
+    'POST /api/setup/github-app'];
   assert.deepEqual([...ROUTES].sort(), design.sort());
 });
 // The Mac's hook path: served before the site's own checks and never called by the site, so it is not a site route
@@ -128,12 +129,17 @@ const pinned: Record<string, true> = {
   'ReceiptView.reported': true satisfies Same<ReceiptView['reported'], { device: string; session: string } | null>,
   'Today.ownSessions': true satisfies Same<Today['ownSessions'], OwnSessionView[]>,
   'LedgerQuery.source': true satisfies Same<LedgerQuery['source'], 'agent' | 'reported' | undefined>,
+  // Finishing the GitHub App's setup needs Face ID: the signed response over the challenge its state was given.
+  'AppSetupRequest.response': true satisfies Same<AppSetupRequest['response'], WebAuthnJSON>,
+  'Api.appChallenge': true satisfies Same<Api['POST /api/setup/github-app/challenge'], { req: { state: string }; res: AppSetupChallenge }>,
+  'AppSetupChallenge': true satisfies Same<AppSetupChallenge, { options: WebAuthnJSON; org: string | null; startedAt: Iso }>,
 };
 test('the fields the screens needed are in the contract, with their types', () => {
   assert.deepEqual(Object.keys(pinned), [
     'DecisionCard.repo', 'DecisionCard.pr', 'DecisionCard.passkeyChange', 'RunningRow.repo', 'ReceiptView.revertedBy', 'ReceiptView.reverted',
     'LedgerQuery.agent', 'AgentState.sessionCap', 'TaskDetail.text', 'TaskDetail.startedAt', 'TaskDetail.ci', 'TaskDetail.watchUntil',
     'AgentState.pauseReason', 'AgentState.ledgerBroken', 'ErrorCode', 'ReceiptView.reported', 'Today.ownSessions', 'LedgerQuery.source',
+    'AppSetupRequest.response', 'Api.appChallenge', 'AppSetupChallenge',
   ]);
 });
 test('statuses and paths the site acts on', () => {

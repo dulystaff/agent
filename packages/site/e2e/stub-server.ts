@@ -4,7 +4,7 @@
 // in-memory world cloned from the fixtures. It never redirects. Set STUB_DEV=1 (the `test:stub` script does) to also accept WebAuthn from
 // Vite's dev server on port 5173; the flows' stub accepts only its own origin.
 // WebAuthn: it checks the challenge it issued (once), the ceremony type, the origin, the rp ID hash and the user-verified flag in the
-// authenticator data, and, for sign-in and approvals, a passkey it knows. It does NOT check signatures, attestation, the sign count or a
+// authenticator data, and, for sign-in, approvals and finishing the GitHub App, a passkey it knows. It does NOT check signatures, attestation, the sign count or a
 // challenge's age: the control plane's tests own those.
 // Test hooks: POST /__test/reset; POST /__test/emit (a SiteEvent, sent to every open stream); POST /__test/move-head ({ decisionId }: the
 // next approve or answer of that card finds a new head and nonce, so 409); POST /__test/setup-link (a new link, as the admin command
@@ -309,13 +309,20 @@ const handlers: Handlers = {
     return open(card, () => { world.keys = world.keys.filter((k) => k !== key); });
   },
   'POST /api/notices/{id}/dismiss': ({ id }) => { setState({ notices: world.today.state.notices.filter((n) => n.id !== id) }); return ok; },
-  // The GitHub App's routes: the form, and its answer for any code and state. The control plane's own tests check the state and the code.
+  // The GitHub App's routes: the form, Face ID for a state, and the answer for any code with that state and its Face ID. The control
+  // plane's own tests check the state, the code and what the challenge is bound to.
   'GET /api/setup/github-app': ({ query }) => {
     const org = query.get('org');
     return org === null ? fixtures.appForm : { ...fixtures.appForm, action: `https://github.com/organizations/${encodeURIComponent(org)}/settings/apps/new` };
   },
-  'POST /api/setup/github-app': ({ body }) => (typeof body['code'] === 'string' && typeof body['state'] === 'string' ? fixtures.appMade
-    : refuse('badRequest', 'GitHub sends back a code and the state')),
+  // For any state, as the stub keeps no form: your own account, started now. The control plane refuses a state that is not the newest.
+  'POST /api/setup/github-app/challenge': ({ body, entry }) => (typeof body['state'] === 'string' && body['state']
+    ? { options: issue(`app ${body['state']}`, entry), org: null, startedAt: now() } : refuse('badRequest', 'GitHub sends back a code and the state')),
+  'POST /api/setup/github-app': ({ body }) => {
+    if (typeof body['code'] !== 'string' || typeof body['state'] !== 'string') refuse('badRequest', 'GitHub sends back a code and the state');
+    used(proved(body['response'], 'webauthn.get', take(`app ${body['state']}`)?.challenge));
+    return fixtures.appMade;
+  },
 };
 
 const MATCH = ROUTES.map((route) => {

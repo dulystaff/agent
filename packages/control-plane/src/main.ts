@@ -308,7 +308,7 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     const reported = createReported({ db, ledger, bus, clock, log, control });
     // Making the App ends in a restart, as nothing switches to it while the process runs. The stop waits for the next turn of the loop, by
     // when the server has written the setup's answer; launchd then starts the process again.
-    const appSetup = createAppSetup({ db, config, clock, log, ledger, restart: () => { setImmediate(onAbort); } });
+    const appSetup = createAppSetup({ db, config, clock, log, ledger, passkeys, ownerGithubId: owner()!.githubId, restart: () => { setImmediate(onAbort); } });
     server = createSiteServer({ config: { ...config, siteDist }, db, bus, log, clock, access, reported, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch,
       appSetup, charter: () => charter.current(), budget: (step) => settings().budget(step), ready: () => ready });
     mkdirSync(socketDir, { recursive: true, mode: 0o700 });

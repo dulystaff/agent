@@ -105,10 +105,18 @@ export interface Ok { ok: true }
 export interface Opened { decisionId: number }
 // Making the agent's GitHub App (path A) with GitHub's manifest flow. The site posts `manifest` to `action`, with `state` in the action's
 // query as GitHub's docs show it. action: https://github.com/settings/apps/new, or https://github.com/organizations/<org>/settings/apps/new.
-// GitHub sends the owner back to paths.githubApp with ?code=<code>&state=<state>; the site posts both, and the control plane trades the
-// code for the App's key, which never reaches the browser. The control plane then restarts, and starts with the App.
+// GitHub sends the owner back to paths.githubApp with ?code=<code>&state=<state>. Finishing needs Face ID: the site asks
+// POST /api/setup/github-app/challenge with the state, the owner signs it, and the site posts the code, the state and the signed response.
+// The control plane trades the code for the App's key, which never reaches the browser, then restarts, and starts with the App.
 export interface AppManifestForm { action: string; manifest: string; state: string }
-export interface AppSetupRequest { code: string; state: string }
+export interface AppSetupRequest { code: string; state: string; response: WebAuthnJSON }
+// The challenge's answer: the options to sign, and what the setup is for, so the page can say it. org: null for your own account.
+export interface AppSetupChallenge { options: WebAuthnJSON; org: string | null; startedAt: Iso }
+// The refusal of a state that is not the newest one in time: the page knows it, so a dead link never asks for a form, which would
+// replace a live setup's state.
+export const APP_SETUP_EXPIRED = 'This answer from GitHub is too old, was used already, or is not for the newest setup page. Start again.';
+// The refusal of an App GitHub made for an account other than yours, on your own account's path. The page shows it as it is.
+export const APP_OTHER_ACCOUNT = "GitHub made this App for another account. Delete it in that account's settings, then start again.";
 // owner: the login of the account or organization that owns the App. installUrl: where the owner installs it on the repos it may work on.
 export interface AppMade { slug: string; owner: string; installUrl: string }
 export const GITHUB_APP_SETUP_MS = 15 * 60_000; // how long a form's state waits for GitHub to send the owner back; the page says so
@@ -142,7 +150,9 @@ export interface Api {
   'DELETE /api/passkeys/{id}': { req: null; res: Opened };
   'POST /api/notices/{id}/dismiss': { req: null; res: Ok }; // not in the design's table: open point 6, decided allowed. A dismissed notice is hidden for good
   'GET /api/setup/github-app': { req: { org?: string }; res: AppManifestForm }; // req travels as the query string; each call replaces the state before it
-  'POST /api/setup/github-app': { req: AppSetupRequest; res: AppMade }; // 409 refused once the agent has a GitHub identity; 423 while locked down
+  // Options bound to finishing the setup this state names; 409 refused for a state that is not the newest one in time
+  'POST /api/setup/github-app/challenge': { req: Pick<AppSetupRequest, 'state'>; res: AppSetupChallenge };
+  'POST /api/setup/github-app': { req: AppSetupRequest; res: AppMade }; // 422 without Face ID; 409 refused once the agent has a GitHub identity; 423 while locked down
 }
 export type Route = keyof Api;
 export const ROUTES = [
@@ -151,7 +161,7 @@ export const ROUTES = [
   'POST /api/decisions/{id}/answer', 'POST /api/decisions/{id}/challenge', 'POST /api/decisions/{id}/approve',
   'POST /api/receipts/{seq}/undo', 'POST /api/pause', 'POST /api/lockdown', 'POST /api/resume', 'POST /api/release',
   'GET /api/passkeys', 'POST /api/passkeys/options', 'POST /api/passkeys', 'DELETE /api/passkeys/{id}',
-  'POST /api/notices/{id}/dismiss', 'GET /api/setup/github-app', 'POST /api/setup/github-app',
+  'POST /api/notices/{id}/dismiss', 'GET /api/setup/github-app', 'POST /api/setup/github-app/challenge', 'POST /api/setup/github-app',
 ] as const satisfies readonly Route[];
 const routesComplete: Exclude<Route, (typeof ROUTES)[number]> extends never ? true : never = true; // a route missing from ROUTES fails tsc
 void routesComplete;

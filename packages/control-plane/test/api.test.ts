@@ -108,7 +108,7 @@ beforeEach(async () => {
   const access = createAccess({ config, ownerEmail: () => ALEX_EMAIL, fetch: signer.fetch, clock });
   db.prepare("INSERT INTO repos (full_name, gh_id, installation, private) VALUES (?, ?, 7, 0)").run(R, fake.state.repos[R]!.id);
   const reported = createReported({ db, ledger, bus, clock, log, control });
-  const appSetup = createAppSetup({ db, config, clock, log, ledger, restart: () => { throw new Error('path B never restarts for an App'); } });
+  const appSetup = createAppSetup({ db, config, clock, log, ledger, passkeys, ownerGithubId: 1001, restart: () => { throw new Error('path B never restarts for an App'); } });
   deps = { config, db, bus, log, clock, access, sessions, passkeys, stepUp, decisions, control, ledger, notices, queue, gate, watch, reported, appSetup,
     charter: () => charter, budget: () => BUDGET, ready: () => true };
   server = createSiteServer(deps);
@@ -606,31 +606,38 @@ test('Undo on an entry that does not exist is 404, and on a merge in a repo Otto
 
 // ---- making the GitHub App
 
-test('the setup routes need a session, and POST gets 423 while locked down', async () => {
-  // Path B has its identity: the real module refuses both, with 409 refused.
+test('the setup routes need a session, the changes get 423 while locked down, and the session reaches the module', async () => {
+  // Path B has its identity: the real module refuses all three, with 409 refused, before any Face ID.
   assert.deepEqual(pick(await call('GET', '/api/setup/github-app', { session: cookie })), { status: 409, error: 'refused' });
-  assert.deepEqual(pick(await call('POST', '/api/setup/github-app', { session: cookie, body: { code: 'c0de', state: 's' } })), { status: 409, error: 'refused' });
+  assert.deepEqual(pick(await call('POST', '/api/setup/github-app/challenge', { session: cookie, body: { state: 's' } })), { status: 409, error: 'refused' });
+  assert.deepEqual(pick(await call('POST', '/api/setup/github-app', { session: cookie, body: { code: 'c0de', state: 's', response: {} } })), { status: 409, error: 'refused' });
   const asked: unknown[] = [];
   deps.appSetup = {
     form: (org) => { asked.push(org); return { action: 'https://github.com/settings/apps/new', manifest: '{}', state: 's' }; },
-    finish: async (r) => { asked.push(r); return { slug: 'x', owner: 'alex', installUrl: 'https://github.com/apps/x/installations/new' }; },
+    challenge: async (state, session) => { asked.push([state, session]); return { options: { challenge: 'c' }, org: null, startedAt: '2026-12-10T14:00:00.000Z' }; },
+    finish: async (r, session) => { asked.push([r, session]); return { slug: 'x', owner: 'alex', installUrl: 'https://github.com/apps/x/installations/new' }; },
   };
-  for (const [method, body] of [['GET', undefined], ['POST', { code: 'c0de', state: 's' }]] as const)
-    assert.deepEqual(pick(await call(method, '/api/setup/github-app', { body })), { status: 401, error: 'session' }, method);
-  assert.deepEqual(pick(await call('POST', '/api/setup/github-app', { session: cookie, origin: 'https://evil.example', body: { code: 'c0de', state: 's' } })),
-    { status: 400, error: 'origin' });
+  const finishBody = { code: 'c0de', state: 's', response: { id: 'r' } };
+  const changes = [['/api/setup/github-app/challenge', { state: 's' }], ['/api/setup/github-app', finishBody]] as const;
+  assert.deepEqual(pick(await call('GET', '/api/setup/github-app')), { status: 401, error: 'session' });
+  for (const [path, body] of changes) assert.deepEqual(pick(await call('POST', path, { body })), { status: 401, error: 'session' }, path);
+  for (const [path, body] of changes)
+    assert.deepEqual(pick(await call('POST', path, { session: cookie, origin: 'https://evil.example', body })), { status: 400, error: 'origin' }, path);
   assert.deepEqual(asked, []);
   assert.equal((await call('GET', '/api/setup/github-app?org=larch-org', { session: cookie })).status, 200);
   assert.equal((await call('GET', '/api/setup/github-app', { session: cookie })).status, 200);
-  assert.deepEqual((await call('POST', '/api/setup/github-app', { session: cookie, body: { code: 'c0de', state: 's' } })).json,
+  assert.deepEqual((await call('POST', '/api/setup/github-app/challenge', { session: cookie, body: { state: 's' } })).json,
+    { options: { challenge: 'c' }, org: null, startedAt: '2026-12-10T14:00:00.000Z' });
+  assert.deepEqual((await call('POST', '/api/setup/github-app', { session: cookie, body: finishBody })).json,
     { slug: 'x', owner: 'alex', installUrl: 'https://github.com/apps/x/installations/new' });
-  assert.deepEqual(asked, ['larch-org', null, { code: 'c0de', state: 's' }]);
+  const sid = sessions.check(cookie)!.sessionId;
+  assert.deepEqual(asked, ['larch-org', null, ['s', sid], [finishBody, sid]]);
   await control.lockDown();
   const s = await signIn();
-  assert.deepEqual(pick(await call('POST', '/api/setup/github-app', { session: s, body: { code: 'c0de', state: 's' } })), { status: 423, error: 'locked_down' });
-  // The form is a read and still loads; what it is for, the POST, waits for release.
+  for (const [path, body] of changes) assert.deepEqual(pick(await call('POST', path, { session: s, body })), { status: 423, error: 'locked_down' }, path);
+  // The form is a read and still loads; what it is for, Face ID and the POST, waits for release.
   assert.equal((await call('GET', '/api/setup/github-app', { session: s })).status, 200);
-  assert.deepEqual(asked.slice(3), [null]);
+  assert.deepEqual(asked.slice(4), [null]);
 });
 
 // ---- Pause, Lock down, Resume and Release
@@ -1072,7 +1079,8 @@ async function exerciseEveryRoute(): Promise<string> {
   await go('DELETE /api/passkeys/{id}', `/api/passkeys/${passkeys.list()[0]!.id}`);
   await go('POST /api/notices/{id}/dismiss', `/api/notices/${notices.raise('test', 'k', 'A notice for the test.')}/dismiss`);
   await go('GET /api/setup/github-app', '/api/setup/github-app?org=larch-org'); // refused: path B has its identity
-  await go('POST /api/setup/github-app', '/api/setup/github-app', { session: cookie, body: { code: 'c0de', state: 'any' } });
+  await go('POST /api/setup/github-app/challenge', '/api/setup/github-app/challenge', { session: cookie, body: { state: 'any' } }); // refused, as path B has its identity
+  await go('POST /api/setup/github-app', '/api/setup/github-app', { session: cookie, body: { code: 'c0de', state: 'any', response: {} } });
   deps.queue = { ...queue, running: () => { throw new Error(`a broken read: ${fake.ottoToken('alex')} ${accessToken}`); } };
   assert.equal((await call('GET', '/api/today', { session: cookie })).status, 500);
   deps.queue = queue;

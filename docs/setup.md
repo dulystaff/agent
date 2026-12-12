@@ -29,7 +29,7 @@ Setup offers path A, a GitHub App, by default. Path B, a machine user account, s
 
 **Path A, a GitHub App (the default).** About 2 clicks, and no machine account used. Until it is done, the agent has no GitHub identity: Today shows a notice with a link to the site's GitHub page, and a new task is refused.
 
-- **Confirm the App.** Do this after the site is running and you have a passkey. On the site's GitHub page, choose where the App will live: your own account or an organization. The page sends the App's manifest to GitHub. GitHub shows the App with its name and permissions filled in, and you confirm it. GitHub sends you back to the site, the control plane takes the App's key on the machine, and it restarts with the App. The key never reaches your browser.
+- **Confirm the App.** Do this after the site is running and you have a passkey. On the site's GitHub page, choose where the App will live: your own account or an organization. The page sends the App's manifest to GitHub. GitHub shows the App with its name and permissions filled in, and you confirm it. GitHub sends you back to the site, where you approve the App with Face ID. The control plane then takes the App's key on the machine, and restarts with the App. The key never reaches your browser.
 - **Install it** on the repos you choose, your ledger repo included. The site's return page gives the link. The control plane keeps the App's private key. There is no token to renew.
 - **One owner, by default.** The App stays private, so only the account that owns it can install it. For more owners, make the App public in its GitHub settings and list each owner in the config, under `github.owners`. Only the listed owners count.
 
