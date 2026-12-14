@@ -159,6 +159,14 @@ test('two hooks at once lose no journal line', async () => {
   assert.deepEqual(text.map((l) => (JSON.parse(l) as JournalLine).ev), ['start', ...Array<string>(20).fill('tool')]);
 });
 
+test('the hook replaces bidi controls and zero-width characters in the folder and keeps the real path', () => {
+  const root = join(repo, 'larch\u202esite\u200bdocs');
+  run(postTool('Bash', { command: 'git push' }), { git: (_cwd, args) => args[0] === 'rev-parse' ? root : null });
+  assert.equal(lines()[0]!.root, root);
+  assert.equal(lines()[0]!.folder, 'larch site docs');
+  assert.equal(items()[0]!.folder, 'larch site docs');
+});
+
 test('every field is cut or capped before it is spooled', () => {
   const longRoot = join(fakeHome, 'code', `${'n'.repeat(150)}\u0007x`);
   const longType = 't'.repeat(REPORTED_TEXT_MAX + 100);

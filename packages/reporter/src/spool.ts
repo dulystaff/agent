@@ -3,11 +3,15 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { LOOPBACK_HOSTS, REPORTED_CLIENT_ID_PATTERN, REPORTED_DEVICE_PATTERN, REPORTED_SESSION_PATTERN, redact, type Iso, type OwnSubagent, type ReportedItem } from '@dulystaff/contract';
+import {
+  CONTROL_CHARS, LOOPBACK_HOSTS, REPORTED_CLIENT_ID_PATTERN, REPORTED_DEVICE_PATTERN, REPORTED_SESSION_PATTERN, redact, type Iso, type OwnSubagent, type ReportedItem,
+} from '@dulystaff/contract';
 import { LOCK_STALE_MS } from './constants.ts';
 
 export const supportDir = (home: string): string => join(home, 'Library', 'Application Support', 'dulystaff', 'reporter');
 export const UNNAMED = 'a folder with no name'; // the folder of a session at the top folder, or of a journal with no start line
+const CONTROL = new RegExp(`[${CONTROL_CHARS}]`, 'g');
+export const cleanFolder = (name: string): string => name.replace(CONTROL, ' ');
 
 // reporter.json, written by the installer. The Client ID is not a secret; the secret is in the Keychain. The URL is https, or plain http to
 // this machine only, as the secret goes out in a header.

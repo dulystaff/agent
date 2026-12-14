@@ -303,3 +303,20 @@ test('each rule both sides share is defined once: no package keeps its own copy'
   assert.deepEqual(holding(/\\x21-\\x7e/), [], 'the Client ID pattern');
   assert.deepEqual(holding(/20241/), ['control-plane/src/constants.ts'], "cloudflared's metrics port, in the control plane's constants");
 });
+
+test('reported device and folder names reject bidi controls and zero-width characters', () => {
+  const format = [
+    '\u202a', '\u202b', '\u202c', '\u202d', '\u202e',
+    '\u2066', '\u2067', '\u2068', '\u2069',
+    '\u200b', '\u200c', '\u200d', '\u200e', '\u200f', '\u2060', '\ufeff',
+  ];
+  const control = new RegExp(`[${CONTROL_CHARS}]`);
+  for (const c of format) {
+    const code = `U+${c.codePointAt(0)!.toString(16).toUpperCase()}`;
+    assert.equal(REPORTED_DEVICE_PATTERN.test(`Work ${c}laptop`), false, `device with ${code}`);
+    assert.equal(REPORTED_FOLDER_PATTERN.test(`site${c}gol`), false, `folder with ${code}`);
+    assert.equal(control.test(c), true, `${code} is in CONTROL_CHARS`);
+  }
+  assert.equal(REPORTED_DEVICE_PATTERN.test('Work\u202flaptop'), true);
+  assert.equal(REPORTED_FOLDER_PATTERN.test('larch\u2010site'), true);
+});

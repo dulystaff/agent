@@ -275,7 +275,7 @@ test('the hook command, run by a shell as Claude Code runs it, starts a journal 
 });
 
 test('a device name the control plane would refuse stops the install before anything changes', async () => {
-  for (const device of ['', 'x'.repeat(REPORTED_DEVICE_MAX + 1), 'Alex\nMac', 'Alex\u0085Mac']) {
+  for (const device of ['', 'x'.repeat(REPORTED_DEVICE_MAX + 1), 'Alex\nMac', 'Alex\u0085Mac', 'Alex\u202eMac']) {
     await refusedBeforeAnything(install({ ...o, device }), /device name/);
   }
   await install({ ...o, device: 'x'.repeat(REPORTED_DEVICE_MAX) }); // the longest it takes

@@ -8,18 +8,17 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  CONTROL_CHARS, REPORTED_COMMIT_PATTERN, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_TEXT_MAX, redact, redactAndCut as text, type OwnSubagent,
+  REPORTED_COMMIT_PATTERN, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_TEXT_MAX, redact, redactAndCut as text, type OwnSubagent,
 } from '@dulystaff/contract';
 import { classifyBash, classifyMcp, classifyWrite, countOf, repoFromRemote, segments, type Outward } from './classify.ts';
 import { CLAUDE_DIR, COMMAND_MAX, GIT_TIMEOUT_MS, START_LINE_MAX } from './constants.ts';
-import { appendLine, journalFile, lockHolder, sessionKey, supportDir, UNNAMED, writeItem, type JournalLine } from './spool.ts';
+import { appendLine, cleanFolder, journalFile, lockHolder, sessionKey, supportDir, UNNAMED, writeItem, type JournalLine } from './spool.ts';
 
 export interface HookEnv { dir: string; home: string; now(): number; git(cwd: string, args: string[]): string | null; startSender(): void }
 
 const EVENTS = new Map<unknown, JournalLine['ev']>([['SessionStart', 'start'], ['UserPromptSubmit', 'prompt'], ['PostToolUse', 'tool'], ['Stop', 'stop'],
   ['SubagentStart', 'sub_start'], ['SubagentStop', 'sub_stop'], ['SessionEnd', 'end']]);
 const GIT_VALUE_OPTIONS = new Set(['-c', '--git-dir', '--work-tree', '--namespace']); // git's options that take the next word, besides -C
-const CONTROL = new RegExp(`[${CONTROL_CHARS}]`, 'g');
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -108,7 +107,7 @@ function place(cwd: string, git: HookEnv['git']): { root: string; folder: string
   const root = real(git(cwd, ['rev-parse', '--show-toplevel']) ?? cwd);
   const remote = git(root, ['config', '--get', 'remote.origin.url']);
   const repo = remote === null ? null : repoFromRemote(remote);
-  return { root, folder: text(basename(root).replace(CONTROL, ' '), REPORTED_FOLDER_MAX) || UNNAMED, repo: repo !== null && redact(repo) === repo ? repo : null };
+  return { root, folder: text(cleanFolder(basename(root)), REPORTED_FOLDER_MAX) || UNNAMED, repo: repo !== null && redact(repo) === repo ? repo : null };
 }
 
 // The journal's first line when it is a start line, read without reading the rest.
