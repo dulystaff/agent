@@ -43,6 +43,18 @@ const withoutEvidence = withoutItem;
 
 // ---- parsing
 
+test('runner.restart_sessions is true when unset, read as true or false, and nothing else', () => {
+  assert.equal(parseCharter(readTree(EXAMPLE), SHA).rules.runner.restartSessions, true);
+  assert.equal(parseCharter(edited('rules.yaml', 'restart_sessions: true', 'restart_sessions: false'), SHA).rules.runner.restartSessions, false);
+  const without = readTree(EXAMPLE);
+  const text = without.get('rules.yaml')!;
+  without.set('rules.yaml', text.replace(/\nrunner:\n {2}restart_sessions:[^\n]*\n/, '\n'));
+  assert.notEqual(without.get('rules.yaml'), text, 'the example has a runner block to take out');
+  assert.equal(parseCharter(without, SHA).rules.runner.restartSessions, true);
+  assert.throws(() => parseCharter(edited('rules.yaml', 'restart_sessions: true', 'restart_sessions: maybe'), SHA), /runner\.restart_sessions must be true or false/);
+  assert.throws(() => parseCharter(edited('rules.yaml', 'restart_sessions: true', 'restart_sessions: true\n  restarts: 2'), SHA), /unknown key runner\.restarts/);
+});
+
 test('the example Charter parses', () => {
   const c = parseCharter(readTree(EXAMPLE), SHA);
   assert.equal(c.commit, SHA);
