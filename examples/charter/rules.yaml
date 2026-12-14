@@ -50,7 +50,9 @@ task_caps:                              # per task; at a cap Otto stops and asks
   ci_reruns: 3
 
 runner:
-  restart_sessions: true                # an interrupted session may be restarted once per task, marked "restarted"; a PR with its commits reruns its checks from scratch, needs both verifier runs and your Face ID. false: always a fresh session from the last pushed commit
+  restart_sessions: false               # the default: an interrupted task goes on in a fresh session from its last pushed commit, with the task's handoff note.
+                                        # true: an interrupted session may be restarted once per task, marked "restarted"; a PR with its commits reruns its
+                                        # checks from scratch, needs both verifier runs and your Face ID
 
 claude_plan:                            # only the official claude CLI touches it; you sign in yourself
   max_parallel_sessions: 5

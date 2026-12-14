@@ -20,7 +20,7 @@ Throwaway experiments on a real Mac. The control plane and the site it serves ar
 
 **Specs written before the site.** S5, S6 and S8 use GitHub reviews or comments as your approval or OK. Each gets a version 2, with approvals on the site, before it runs. S5, S6 and S7 also name a GitHub App as Otto's identity; their version 2 tests both identity paths, a GitHub App and a machine account ([why](docs/decisions.md)), with an App posting check runs on either. The second versions run against the real site and control plane, with no stand-in site.
 
-**Open question.** How often the verifier catches a planted bug, and whether the second run adds catches, is not measured yet. It will be measured and published before merge on evidence ships as the default.
+**Open question.** How often the verifier catches a planted bug, how often it blocks a good PR, what a run costs, and whether the second run adds catches over one plain read are not measured yet. They will be measured on an eval set of planted bugs, taken from real changes and from every merge the watch reverts, with several trials per case and a single plain read as the control ([how](docs/design.md#tests-first)). The results will be published before merge on evidence ships as the default.
 
 ## v0.1
 

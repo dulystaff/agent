@@ -5,5 +5,6 @@
 # which holds commands and paths only, never policy.
 
 repo: larch-studio/larch-site           # owner/name on GitHub
-merge: do                               # on passing evidence; set to "ask" to approve every merge yourself, with Face ID.
+merge: ask                              # every merge waits for your Face ID. Every repo starts on ask until the verifier's catch rate
+                                        # is measured; after that, "do" merges on passing evidence.
                                         # The merge mode is set here and nowhere else.

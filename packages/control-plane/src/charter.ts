@@ -103,7 +103,7 @@ export function parseCharter(files: Map<string, string>, commit: Sha): Charter {
     noMergeAfter[day as Weekday] = typeof at === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(at) ? at : r.bad(`merge.no_merge_after.${day} must be a time such as "12:00"`, '');
   const caps = r.map(top['task_caps'], 'task_caps', ['attempts', 'ci_reruns']);
   const plan = r.map(top['claude_plan'], 'claude_plan', ['max_parallel_sessions', 'weekly_share']);
-  // The section is optional: a Charter written before it keeps the owner's default, a restart allowed.
+  // The section is optional: unset, no restart, and an interrupted task goes on in a fresh session (docs/design.md, "The runner protocol").
   const runner = top['runner'] === undefined ? {} : r.map(top['runner'], 'runner', ['restart_sessions']);
   const rules: Rules = {
     version: 1, timezone, issueLabel: r.text(top['issue_label'], 'issue_label'), approval: r.oneOf(top['approval'], 'approval', ['passkey']), autonomy, irreversibleSet,
@@ -113,7 +113,7 @@ export function parseCharter(files: Map<string, string>, commit: Sha): Charter {
     },
     taskCaps: { attempts: r.count(caps['attempts'], 'task_caps.attempts'), ciReruns: r.count(caps['ci_reruns'], 'task_caps.ci_reruns') },
     claudePlan: { maxParallelSessions: r.count(plan['max_parallel_sessions'], 'claude_plan.max_parallel_sessions'), weeklyShare: r.share(plan['weekly_share'], 'claude_plan.weekly_share') },
-    runner: { restartSessions: runner['restart_sessions'] === undefined ? true : r.flag(runner['restart_sessions'], 'runner.restart_sessions') },
+    runner: { restartSessions: runner['restart_sessions'] === undefined ? false : r.flag(runner['restart_sessions'], 'runner.restart_sessions') },
   };
 
   const repos = new Map<string, { merge: 'do' | 'ask' }>();

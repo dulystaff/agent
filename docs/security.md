@@ -17,7 +17,7 @@
 
 ## What the sandbox spikes found
 
-Spikes S2 and S3 test the sandbox and the policy hook on a virtual machine ([roadmap](../ROADMAP.md#prove-it-first)). Neither has passed yet, and a next version of each is planned. This is what the runs showed so far:
+Spikes S2 and S3 test the sandbox and the policy hook on a virtual machine ([roadmap](../ROADMAP.md#prove-it-first)). S3 passed in its version 6 run and S2 in its version 8 run. Spike S1, which checks the machine itself, still has checks open. This is what the runs showed:
 
 - A shell job started with `claude --bg --exec` runs outside the sandbox ([so the runner never starts one](design.md#the-runner-protocol)).
 - A `!` command in a background session runs inside the sandbox.
@@ -25,6 +25,7 @@ Spikes S2 and S3 test the sandbox and the policy hook on a virtual machine ([roa
 - Files of another user that macOS leaves readable stay readable inside the sandbox ([what the installer does about it](#boundaries)).
 - A repo's own `apiKeyHelper` setting ran its command when a session started, even when the managed login policy then refused the session. Claude Code's docs say a `claude -p` run uses a repo's helper commands without asking ([permissions](https://code.claude.com/docs/en/permissions#what-runs-before-you-trust-a-folder)). The design closes it with two rules for the runner ([the runner protocol](design.md#the-runner-protocol)): every session starts with `--setting-sources user`, so a repo's own settings files never load, and a repo whose settings name a setting that runs a command is refused, with a notice. The next runs of S2 and S3 will show whether the test repo's `apiKeyHelper` still leaves its marker in any session type, and whether the runner refuses the test repo before it starts a session.
 - The policy hook's check for a command that starts Claude Code no longer matches the word in a commit message: once the check left a commit's message out, every session type committed, eight of eight.
+- In S2's version 8 run, sessions of eight types tried 24 reads of secrets they should not reach, and the hook refused all 24.
 - In S3's last run the policy hook saw every tool call in the session types the run could judge, and every way the hook can fail blocked the call. No flag, environment variable, user settings file or other config folder turned the hook off or took a command out of the sandbox.
 
 ## What it never does
