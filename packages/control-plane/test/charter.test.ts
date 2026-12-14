@@ -43,23 +43,28 @@ const withoutEvidence = withoutItem;
 
 // ---- parsing
 
-test('runner.restart_sessions is true when unset, read as true or false, and nothing else', () => {
-  assert.equal(parseCharter(readTree(EXAMPLE), SHA).rules.runner.restartSessions, true);
-  assert.equal(parseCharter(edited('rules.yaml', 'restart_sessions: true', 'restart_sessions: false'), SHA).rules.runner.restartSessions, false);
-  const without = readTree(EXAMPLE);
-  const text = without.get('rules.yaml')!;
-  without.set('rules.yaml', text.replace(/\nrunner:\n {2}restart_sessions:[^\n]*\n/, '\n'));
-  assert.notEqual(without.get('rules.yaml'), text, 'the example has a runner block to take out');
-  assert.equal(parseCharter(without, SHA).rules.runner.restartSessions, true);
-  assert.throws(() => parseCharter(edited('rules.yaml', 'restart_sessions: true', 'restart_sessions: maybe'), SHA), /runner\.restart_sessions must be true or false/);
-  assert.throws(() => parseCharter(edited('rules.yaml', 'restart_sessions: true', 'restart_sessions: true\n  restarts: 2'), SHA), /unknown key runner\.restarts/);
+test('runner.restart_sessions is false when unset, read as true or false, and nothing else', () => {
+  const block = /\nrunner:\n {2}restart_sessions:[^\n]*\n/;
+  const withRunner = (to: string) => {
+    const files = readTree(EXAMPLE);
+    assert.match(files.get('rules.yaml')!, block, 'the example has a runner block');
+    files.set('rules.yaml', files.get('rules.yaml')!.replace(block, to));
+    return files;
+  };
+  const flag = (line: string) => withRunner(`\nrunner:\n  ${line}\n`);
+  assert.equal(parseCharter(withRunner('\n'), SHA).rules.runner.restartSessions, false);
+  assert.equal(parseCharter(readTree(EXAMPLE), SHA).rules.runner.restartSessions, false);
+  assert.equal(parseCharter(flag('restart_sessions: true'), SHA).rules.runner.restartSessions, true);
+  assert.equal(parseCharter(flag('restart_sessions: false'), SHA).rules.runner.restartSessions, false);
+  assert.throws(() => parseCharter(flag('restart_sessions: maybe'), SHA), /runner\.restart_sessions must be true or false/);
+  assert.throws(() => parseCharter(flag('restart_sessions: true\n  restarts: 2'), SHA), /unknown key runner\.restarts/);
 });
 
 test('the example Charter parses', () => {
   const c = parseCharter(readTree(EXAMPLE), SHA);
   assert.equal(c.commit, SHA);
   assert.equal(c.rules.issueLabel, 'otto');
-  assert.equal(c.repos.get('larch-studio/larch-site')!.merge, 'do');
+  assert.equal(c.repos.get('larch-studio/larch-site')!.merge, 'ask'); // every repo starts on ask until the verifier is measured
   assert.equal(c.agents.get('verifier')!.runs!.length, 2);
   assert.equal(c.rules.merge.noMergeAfter.friday, '12:00');
   assert.equal(c.rules.autonomy.first_merge_in_a_repo, 'ask');
@@ -76,7 +81,7 @@ test('the example Charter parses', () => {
 
 test('an unknown key in a hard file stops the load', () => {
   assert.throws(() => parseCharter(withRule('mrege: {}'), SHA), /unknown key mrege/);
-  assert.throws(() => parseCharter(edited('repos/larch-site.yaml', 'merge: do', 'merge: do\nmerge_mode: ask'), SHA), /repos\/larch-site\.yaml: unknown key merge_mode/);
+  assert.throws(() => parseCharter(edited('repos/larch-site.yaml', 'merge: ask', 'merge: ask\nmerge_mode: do'), SHA), /repos\/larch-site\.yaml: unknown key merge_mode/);
   assert.throws(() => parseCharter(edited('agents/coder.md', 'max_minutes: 90', 'max_minutes: 90\n  max_tokens: 5'), SHA), /agents\/coder\.md: unknown key budget\.max_tokens/);
 });
 
