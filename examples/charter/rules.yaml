@@ -49,6 +49,9 @@ task_caps:                              # per task; at a cap Otto stops and asks
   attempts: 3
   ci_reruns: 3
 
+runner:
+  restart_sessions: true                # an interrupted session may be restarted once per task, marked "restarted"; a PR with its commits reruns its checks from scratch, needs both verifier runs and your Face ID. false: always a fresh session from the last pushed commit
+
 claude_plan:                            # only the official claude CLI touches it; you sign in yourself
   max_parallel_sessions: 5
   weekly_share: 0.97                    # paced across the week; your own Claude Code use counts in the same total

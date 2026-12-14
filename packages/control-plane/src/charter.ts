@@ -23,6 +23,7 @@ export interface Rules {
   version: 1; timezone: string; issueLabel: string; approval: 'passkey'; autonomy: Record<AutonomyKey, Level>; irreversibleSet: string[];
   merge: { evidenceRequired: string[]; watchMinutes: number; afterRevert: 'ask'; cleanMergesToResume: number; noMergeAfter: Partial<Record<Weekday, string>> };
   taskCaps: { attempts: number; ciReruns: number }; claudePlan: { maxParallelSessions: number; weeklyShare: number };
+  runner: { restartSessions: boolean };
 }
 export interface AgentHeader {
   name: string; description: string; model: string; planningModel: string | null; tools: string[]; budget: { maxPlanShare: number; maxMinutes: number };
@@ -65,6 +66,7 @@ function reader(file: string, problems: string[]) {
     share: (v: unknown, path: string): number => (typeof v === 'number' && v > 0 && v <= 1 ? v : bad(`${path} must be a number above 0 and at most 1`, 1)),
     oneOf: <T extends string>(v: unknown, path: string, allowed: readonly T[]): T => (allowed.includes(v as T) ? (v as T) : bad(`${path} must be ${allowed.join(' or ')}`, allowed[0]!)),
     names: (v: unknown, path: string): string[] => (Array.isArray(v) && v.every((x) => typeof x === 'string') ? v : bad(`${path} must be a list of names`, [])),
+    flag: (v: unknown, path: string): boolean => (typeof v === 'boolean' ? v : bad(`${path} must be true or false`, false)),
   };
 }
 
@@ -83,7 +85,7 @@ export function parseCharter(files: Map<string, string>, commit: Sha): Charter {
   };
 
   const { raw, r } = hard('rules.yaml', files.get('rules.yaml'));
-  const top = r.map(raw, '', ['version', 'timezone', 'issue_label', 'approval', 'autonomy', 'irreversible_set', 'merge', 'task_caps', 'claude_plan']);
+  const top = r.map(raw, '', ['version', 'timezone', 'issue_label', 'approval', 'autonomy', 'irreversible_set', 'merge', 'task_caps', 'claude_plan', 'runner']);
   if (top['version'] !== 1) r.bad('version must be 1', null);
   const timezone = r.text(top['timezone'], 'timezone');
   if (timezone) try { new Intl.DateTimeFormat('en', { timeZone: timezone }); } catch { r.bad(`timezone ${timezone} is not a time zone`, null); }
@@ -101,6 +103,8 @@ export function parseCharter(files: Map<string, string>, commit: Sha): Charter {
     noMergeAfter[day as Weekday] = typeof at === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(at) ? at : r.bad(`merge.no_merge_after.${day} must be a time such as "12:00"`, '');
   const caps = r.map(top['task_caps'], 'task_caps', ['attempts', 'ci_reruns']);
   const plan = r.map(top['claude_plan'], 'claude_plan', ['max_parallel_sessions', 'weekly_share']);
+  // The section is optional: a Charter written before it keeps the owner's default, a restart allowed.
+  const runner = top['runner'] === undefined ? {} : r.map(top['runner'], 'runner', ['restart_sessions']);
   const rules: Rules = {
     version: 1, timezone, issueLabel: r.text(top['issue_label'], 'issue_label'), approval: r.oneOf(top['approval'], 'approval', ['passkey']), autonomy, irreversibleSet,
     merge: {
@@ -109,6 +113,7 @@ export function parseCharter(files: Map<string, string>, commit: Sha): Charter {
     },
     taskCaps: { attempts: r.count(caps['attempts'], 'task_caps.attempts'), ciReruns: r.count(caps['ci_reruns'], 'task_caps.ci_reruns') },
     claudePlan: { maxParallelSessions: r.count(plan['max_parallel_sessions'], 'claude_plan.max_parallel_sessions'), weeklyShare: r.share(plan['weekly_share'], 'claude_plan.weekly_share') },
+    runner: { restartSessions: runner['restart_sessions'] === undefined ? true : r.flag(runner['restart_sessions'], 'runner.restart_sessions') },
   };
 
   const repos = new Map<string, { merge: 'do' | 'ask' }>();
