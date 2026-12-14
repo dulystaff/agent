@@ -14,7 +14,7 @@ import {
   BACKOFF_FIRST_MS, BACKOFF_MAX_MS, END_SETTLE_MS, KEEP_MS, SEND_TIMEOUT_MS, SENDER_LINGER_MS, SENDER_POLL_MS, SNAPSHOT_MIN_MS,
 } from './constants.ts';
 import { readSecret } from './keychain.ts';
-import { readConfig, releaseLock, supportDir, takeLock, touchLock, UNNAMED, writeItem, type JournalLine, type ReporterConfig } from './spool.ts';
+import { cleanFolder, readConfig, releaseLock, supportDir, takeLock, touchLock, UNNAMED, writeItem, type JournalLine, type ReporterConfig } from './spool.ts';
 
 export interface SendOptions { dir: string; config: ReporterConfig; secret(): Promise<string>; fetch: typeof fetch; now(): number }
 
@@ -120,6 +120,12 @@ function lastError(o: Pick<SendOptions, 'dir' | 'now'>, status: number | null, m
   }
 }
 
+// Older hooks allowed format characters in both queued items and journal snapshots. Clean the name before counting bytes.
+function itemJson(item: unknown): string {
+  if (!isObj(item) || typeof item['folder'] !== 'string') return JSON.stringify(item);
+  return JSON.stringify({ ...item, folder: cleanFolder(item['folder']) });
+}
+
 // A batch: the outgoing items oldest first, then the snapshots due, while both the count and the body's bytes fit. An item that could
 // never fit is set aside.
 function pack(o: SendOptions, max: number, due: Due[]): Batch {
@@ -137,7 +143,7 @@ function pack(o: SendOptions, max: number, due: Due[]): Batch {
   const files: string[] = [];
   for (const name of list(out, '.json')) {
     const item = readJson(join(out, name));
-    const json = JSON.stringify(item);
+    const json = itemJson(item);
     if (!isObj(item) || Buffer.byteLength(head) + 2 + Buffer.byteLength(json) > REPORTED_BODY_MAX) {
       setAside(o, name, isObj(item) ? SAID.tooLarge : SAID.unreadable);
       continue;
@@ -147,7 +153,7 @@ function pack(o: SendOptions, max: number, due: Due[]): Batch {
   }
   const sent: Due[] = [];
   for (const d of due) {
-    if (!add(JSON.stringify(d.item))) break;
+    if (!add(itemJson(d.item))) break;
     sent.push(d);
   }
   return { body: `${head}${parts.join(',')}]}`, count: parts.length, files, due: sent };

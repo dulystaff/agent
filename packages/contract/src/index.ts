@@ -226,7 +226,8 @@ export const REPORTED_SESSION_PATTERN = /^[a-z0-9][a-z0-9_-]{0,99}$/;
 export const REPORTED_TIME_PATTERN = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
 export const REPORTED_REPO_PATTERN = /^(?!\.\.?\/)[\w.-]{1,100}\/(?!\.\.?$)[\w.-]{1,100}$/; // a repo's owner/name; neither is . or ..
 export const REPORTED_COMMIT_PATTERN = /^(?:[0-9a-f]{7,40}|[0-9a-f]{64})$/; // a CommitSha
-export const CONTROL_CHARS = String.raw`\u0000-\u001f\u007f-\u009f`; // the control characters, C0, DEL and C1, for a [...] class
+// C0, DEL, C1 and the bidi and zero-width characters excluded from reported names, for a [...] class.
+export const CONTROL_CHARS = String.raw`\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff`;
 export const REPORTED_DEVICE_PATTERN = new RegExp(`^[^${CONTROL_CHARS}]{1,${REPORTED_DEVICE_MAX}}$`); // a batch's device name
 export const REPORTED_FOLDER_PATTERN = new RegExp(`^[^/${CONTROL_CHARS}]{1,${REPORTED_FOLDER_MAX}}$`); // a folder's own name, never a path
 // The service token's Client ID, as the installer on each machine takes it. It goes in a header and names the Keychain item.

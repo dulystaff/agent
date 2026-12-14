@@ -70,6 +70,21 @@ test('a push reaches the server as one action, with the client ID and the secret
   assert.equal(server.seen.length, 1);
 });
 
+test('the sender cleans folder names from older journals and queued items', async () => {
+  const folder = 'larch\u2066site\ufeffdocs';
+  const push = action({ folder });
+  writeItem(dir, push);
+  log(0, { ...START, folder });
+  assert.equal(await sendOnce(o), 'sent');
+  assert.deepEqual(sent()[0], { ...push, folder: 'larch site docs' });
+  log(MINUTE, { ev: 'end' });
+  clock = T0 + MINUTE + END_SETTLE_MS;
+  assert.equal(await sendOnce(o), 'sent');
+  assert.deepEqual(sent().slice(1).map((item) => [item.type, item.folder]), [
+    ['session', 'larch site docs'], ['summary', 'larch site docs'], ['session', 'larch site docs'],
+  ]);
+});
+
 test('the answer is lost: the same IDs are sent again', async () => {
   const push = action();
   writeItem(dir, push);
@@ -359,7 +374,7 @@ test('the config names the URL, the client ID and the device; a URL that would s
   assert.deepEqual(readConfig(dir), good);
   write({ ...good, url: `http://${LOOPBACK}:8080` });
   assert.equal(readConfig(dir).url, `http://${LOOPBACK}:8080`, 'plain http only to this machine');
-  for (const bad of [{ url: 'http://otto.example.com' }, { url: 'otto.example.com' }, { device: 'a\nb' }, { device: '' }, { clientId: 7 }]) {
+  for (const bad of [{ url: 'http://otto.example.com' }, { url: 'otto.example.com' }, { device: 'a\nb' }, { device: 'a\u200bb' }, { device: '' }, { clientId: 7 }]) {
     write({ ...good, ...bad });
     assert.throws(() => readConfig(dir), Error, JSON.stringify(bad));
   }
