@@ -19,7 +19,7 @@ import { parse, stringify } from 'yaml';
 import { REPORTED_CLIENT_ID_PATTERN, paths } from '@dulystaff/contract';
 import { COMMIT_ID, OWNER_EMAIL, OWNER_ID, PUBLIC_KEY, runCommand } from './admin.ts';
 import { BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_MS, INSTALL_FAIL_CHARS, INSTALL_FETCH_TIMEOUT_MS, INSTALL_READ_MAX, LAUNCHD_LABELS, LOG_DIR, METRICS_ADDRESS, MIN_CLOUDFLARED,
-  SYSTEM_ID_END, SYSTEM_ID_FIRST, TUNNEL_TOKEN_PATTERN } from './constants.ts';
+  SYSTEM_ID_END, SYSTEM_ID_FIRST, TUNNEL_TOKEN_PATTERN, UNKNOWN_UID } from './constants.ts';
 import { dbFile } from './db.ts';
 import { writableAbove } from './folders.ts';
 import { redact } from './log.ts';
@@ -500,13 +500,22 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
 
   let adminHome: Have['adminHome'] = null;
   if (d.sudoUser !== null && d.sudoUser !== 'root' && SUDO_USER.test(d.sudoUser)) {
-    const home = attr((await d.run([T.dscl, '.', '-read', `/Users/${d.sudoUser}`, 'NFSHomeDirectory'])).out, 'NFSHomeDirectory');
+    const read = (await d.run([T.dscl, '.', '-read', `/Users/${d.sudoUser}`, 'NFSHomeDirectory', 'UniqueID'])).out;
+    const home = attr(read, 'NFSHomeDirectory');
     if (home !== null && /^\/Users\/[^/]+$/.test(home) && IN_A_HOME.test(`${home}/`)) {
       // a home named .. is the folder above the homes, and one that is a link leads elsewhere: root would close the wrong folder
       const real = d.fs.realpath(home);
       if (/^\/Users\/\.{1,2}$/.test(home) || (real !== null && real !== home)) throw new Error(`The home folder of ${d.sudoUser} is given as ${home}, which is not a folder of its own under /Users. Nothing was changed.`);
       const st = real === null ? null : d.fs.stat(home);
-      if (st?.kind === 'dir') adminHome = { path: home, mode: st.mode };
+      if (st?.kind === 'dir') {
+        // closing a home that another user owns, or that _unknown (uid 99) owns, keeps nobody out: macOS lets an owner and _unknown's "owner" in whatever the mode says
+        const id = num(attr(read, 'UniqueID'));
+        if (st.uid === UNKNOWN_UID || (id !== null && st.uid !== id)) {
+          const owner = st.uid === UNKNOWN_UID ? `_unknown (uid ${UNKNOWN_UID}), which macOS treats as owned by whoever asks` : `uid ${st.uid}, not by ${d.sudoUser}`;
+          throw new Error(`The home folder ${home} is owned by ${owner}, so closing it would not keep other users out of it. Nothing was changed. Give it back to its user, then run this again: sudo chown ${d.sudoUser} ${home}`);
+        }
+        adminHome = { path: home, mode: st.mode };
+      }
     }
   }
   const have: Have = { checkout: d.checkout, commit, node, cloudflared, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, adminHome, appDrift };
