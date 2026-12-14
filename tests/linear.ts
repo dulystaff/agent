@@ -7,7 +7,8 @@ export const RATIO_MAX = 7;
 export const CAP_MS = 1_000;
 export const RUNS = 5;
 // Under this at the larger size, a ratio is mostly timer and garbage collector noise: a shape that fast is judged by the cap alone.
-export const NOISE_MS = 5;
+// A shared CI runner gave 0.8 ms then 6.1 ms (7.5 times) on a linear shape, so 5 ms was too low; a quadratic shape at 1 MB takes seconds.
+export const NOISE_MS = 20;
 
 const fastest = (run: () => void): number => Math.min(...Array.from({ length: RUNS }, () => { const t = performance.now(); run(); return performance.now() - t; }));
 
