@@ -3,12 +3,12 @@
 // root they refuse: a database or a file root made is one the control plane could not open. check, owner and setup-link make no database.
 import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { paths } from '@dulystaff/contract';
 import { hasIdentity, loadConfig, type Config } from './config.ts';
 import { dbFile, getState, openDb, openDbReadOnly, setState, tx, type Db } from './db.ts';
-import { CHECK_FETCH_TIMEOUT_MS, COMMAND_OUTPUT_MAX, LAUNCHD_LABELS, LOG_DIR, SETUP_LINK_MS } from './constants.ts';
+import { CHECK_FETCH_TIMEOUT_MS, COMMAND_OUTPUT_MAX, LAUNCHD_LABELS, LOG_DIR, SETUP_LINK_MS, UNKNOWN_UID } from './constants.ts';
 import { newSetupLink } from './passkeys.ts';
 
 const USAGE = `usage: dulystaff-admin init --config <file> --owner-github-id <id> --owner-access-email <email> --owner-name <name> --signing-key <public key file> --trusted-charter <commit>
@@ -32,12 +32,12 @@ export function runCommand(args: string[]): Promise<{ code: number; out: string 
   });
 }
 
-// The home folders of /Users, as the installer and the check see them: each folder but Shared, with its mode (a lstat: the folder is not entered).
-export function listHomes(root = '/Users'): { path: string; mode: number }[] {
+// The home folders of /Users, as the installer and the check see them: each folder but Shared, with its mode and owner (a lstat: the folder is not entered).
+export function listHomes(root = '/Users'): { path: string; mode: number; uid: number }[] {
   let names: string[];
   try { names = readdirSync(root); } catch { return []; }
   return names.filter((n) => n !== 'Shared' && !n.startsWith('.')).flatMap((n) => {
-    try { const st = lstatSync(join(root, n)); return st.isDirectory() ? [{ path: join(root, n), mode: st.mode }] : []; } catch { return []; }
+    try { const st = lstatSync(join(root, n)); return st.isDirectory() ? [{ path: join(root, n), mode: st.mode, uid: st.uid }] : []; } catch { return []; }
   });
 }
 
@@ -46,7 +46,7 @@ export interface CheckDeps {
   run(args: string[]): Promise<{ code: number; out: string }>;
   fetch: typeof fetch;
   isSocket(path: string): boolean;
-  homes(): { path: string; mode: number }[];
+  homes(): { path: string; mode: number; uid: number }[];
 }
 export type CheckLine = { ok: boolean; line: string };
 // The command as it can be typed on the agent's machine: this file by its own path, as the user it must run as.
@@ -90,11 +90,33 @@ export async function check(deps: CheckDeps): Promise<CheckLine[]> {
   else if (seen !== null && seen.passkeys === 1) add(false, 'Only one passkey. Add a second one, on another device or a security key.');
   else if (seen !== null) add(true, `${seen.passkeys} passkeys.`);
   // The agent's users are other users of this machine: a home folder they can read is open to them, the keychain in it too.
-  const open = deps.homes().filter((h) => (h.mode & 0o077) !== 0).map((h) => h.path);
-  if (open.length === 0) add(true, 'No home folder under /Users is open to other users.');
+  const homes = deps.homes();
+  const open = homes.filter((h) => (h.mode & 0o077) !== 0).map((h) => h.path);
+  const wrong = await wrongOwners(homes, deps);
+  if (open.length === 0 && wrong.length === 0) add(true, 'No home folder under /Users is open to other users.');
   else if (open.length === 1) add(false, `The home folder ${open[0]} is open to other users of this machine, so the agent's users could read it. Close it, as an administrator: chmod go-rwx ${open[0]}`);
-  else add(false, `The home folders ${open.slice(0, -1).join(', ')} and ${open.at(-1)} are open to other users of this machine, so the agent's users could read them. Close each one, as an administrator: chmod go-rwx <folder>`);
+  else if (open.length > 1) add(false, `The home folders ${open.slice(0, -1).join(', ')} and ${open.at(-1)} are open to other users of this machine, so the agent's users could read them. Close each one, as an administrator: chmod go-rwx <folder>`);
+  for (const line of wrong) add(false, line);
   return lines;
+}
+
+// A home that its own user does not own is open whatever its mode says: macOS treats a folder of _unknown (uid 99) as owned by whoever asks, and
+// another user who owns it can read it. A home belongs to the account whose NFSHomeDirectory it is. One that no account has is judged only by uid 99.
+// shortcut: a dscl that fails leaves the owner unjudged (uid 99 still counts), where a failed read could say so.
+async function wrongOwners(homes: { path: string; uid: number }[], deps: CheckDeps): Promise<string[]> {
+  const list = async (key: string) => { // dscl prints a name, then padding, then the value
+    const r = await deps.run(['/usr/bin/dscl', '.', '-list', '/Users', key]);
+    return r.code !== 0 ? [] : r.out.split('\n').flatMap((l) => { const m = /^(\S+)\s+(.*\S)$/.exec(l); return m ? [{ name: m[1]!, value: m[2]! }] : []; });
+  };
+  const [homeOf, idOf] = [await list('NFSHomeDirectory'), await list('UniqueID')];
+  return homes.flatMap((h) => {
+    const own = homeOf.filter((a) => a.value === h.path).map((a) => a.name);
+    const user = own[0] ?? basename(h.path); const fix = `Give it back to its user, as an administrator: sudo chown ${user} ${h.path}`;
+    if (h.uid === UNKNOWN_UID) return [`The home folder ${h.path} is owned by _unknown (uid ${UNKNOWN_UID}), which macOS treats as owned by whoever asks, so the agent's users could read it whatever its mode says. ${fix}`];
+    if (own.length === 0 || idOf.some((a) => own.includes(a.name) && a.value === String(h.uid))) return [];
+    const found = idOf.find((a) => a.value === String(h.uid))?.name;
+    return [`The home folder ${h.path} is owned by ${found === undefined ? `uid ${h.uid}` : `${found} (uid ${h.uid})`}, not by ${user}, so its owner could read it whatever its mode says. ${fix}`];
+  });
 }
 
 // One request from this machine to the site's own name, with no login and no token of any kind: Access should answer it with a

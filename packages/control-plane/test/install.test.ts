@@ -563,6 +563,24 @@ test('the installer closes the home folder of the administrator who ran it, and 
   }
 });
 
+test("the install stops before any change when the administrator's home is owned by _unknown (uid 99) or by another user, closed or not", async () => {
+  for (const [owner, mode] of [[99, 0o40755], [99, 0o40700], [502, 0o40755], [502, 0o40700]] as const) {
+    const m = machine({ sudoUser: 'alex', adminHomeOwner: owner, adminHomeMode: mode });
+    await assert.rejects(install(O, m.deps), (e: Error) => {
+      assert.ok(e.message.includes(`${USERS}/alex is owned by ${owner === 99 ? '_unknown (uid 99)' : 'uid 502'}`), e.message);
+      assert.ok(e.message.includes('Nothing was changed'), e.message);
+      assert.ok(e.message.includes(`sudo chown alex ${USERS}/alex`), e.message);
+      return true;
+    }, `${owner} ${mode.toString(8)}`);
+    assert.deepEqual(m.changes, [], `${owner}: nothing was changed`);
+    assert.deepEqual(m.writes, [], `${owner}: nothing was written`);
+  }
+  // owned by its own user, whatever that user's ID is: the install goes on, and a closed home is left as it is
+  const own = machine({ sudoUser: 'alex', adminUid: 502, adminHomeOwner: 502, adminHomeMode: 0o40700 });
+  await install(O, own.deps);
+  assert.ok(!own.calls.some((c) => c[0] === '/bin/chmod' && c[1] === 'go-rwx'));
+});
+
 test('the team domain is lowercased, and the Charter branch is only set when it is given', () => {
   const given = parseOptions(ARGV.map((a) => (a === O.teamDomain ? 'Larch.CloudflareAccess.com' : a)));
   assert.equal(given.teamDomain, 'larch.cloudflareaccess.com');
