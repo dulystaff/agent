@@ -30,6 +30,8 @@ interface Options {
   privateKeysWithoutPub?: boolean; // the deploy keys are there with no .pub
   emptyPubs?: boolean; // ... or with a .pub that holds nothing, as a failed ssh-keygen -y left it
   homeText?: string; // what dscl says the administrator's home is, when it is not /Users/<name>
+  adminUid?: number; // the administrator's own user ID, as dscl has it (default 501)
+  adminHomeOwner?: number; // the user ID that owns the administrator's home folder (default 501); 99 is macOS's _unknown
   failNth?: number; // the Nth command that changes something fails, as one does when the machine stops there
 }
 const READ_ONLY = [/^dscl \. -(read|list) /, /^which /, / --version$/, /rev-parse HEAD$/, /status --porcelain$/, /^launchctl print /, /^id -[ug] /, /^find .* -type l -print0$/, /admin\.ts owner --state-dir=/];
@@ -57,7 +59,7 @@ export function machine(o: Options = {}) {
   const cloudflared = o.cloudflared === undefined ? '2025.4.0' : o.cloudflared;
   const fetched: string[] = [];
   const state = { head: COMMIT, bootstrapFailures: o.bootstrapFailures ?? 0, failNth: o.failNth, changed: 0 };
-  if (sudoUser !== null) { dirs.add(`${USERS}/${sudoUser}`); meta.set(`${USERS}/${sudoUser}`, { mode: o.adminHomeMode ?? 0o40755, uid: 501, gid: 20 }); }
+  if (sudoUser !== null) { dirs.add(`${USERS}/${sudoUser}`); meta.set(`${USERS}/${sudoUser}`, { mode: o.adminHomeMode ?? 0o40755, uid: o.adminHomeOwner ?? 501, gid: 20 }); }
   files.set('/etc/hosts', 'a hosts file'); // somewhere outside any copy that does exist
   if (o.privateKeysWithoutPub || o.emptyPubs) for (const k of ['ledger', 'charter']) files.set(`${STATE_DIR}/${k}-deploy-key`, PRIVATE_BODY);
   if (o.emptyPubs) for (const k of ['ledger', 'charter']) files.set(`${STATE_DIR}/${k}-deploy-key.pub`, '');
@@ -113,7 +115,8 @@ export function machine(o: Options = {}) {
     const user = `${USERS}/_dulystaff`;
     if (line === `/usr/bin/dscl . -read ${user}`) return users.exists ? { code: 0, out: `${accountText()}\n` } : { code: 56, out: '<dscl_cmd> DS Error: -14136 (eDSRecordNotFound)' };
     if (line === '/usr/bin/dscl . -read /Groups/_dulystaff') return group.exists ? { code: 0, out: group.gid === null ? 'RecordName: _dulystaff\n' : `PrimaryGroupID: ${group.gid}\n` } : { code: 56, out: '' };
-    if (sudoUser !== null && line === `/usr/bin/dscl . -read ${USERS}/${sudoUser} NFSHomeDirectory`) return { code: 0, out: `NFSHomeDirectory: ${o.homeText ?? `${USERS}/${sudoUser}`}\n` };
+    const adminRead = sudoUser === null ? null : new RegExp(`^/usr/bin/dscl \\. -read ${USERS}/${sudoUser}((?: (?:NFSHomeDirectory|UniqueID))+)$`).exec(line);
+    if (adminRead) return { code: 0, out: adminRead[1]!.trim().split(' ').map((k) => (k === 'UniqueID' ? `UniqueID: ${o.adminUid ?? 501}` : `NFSHomeDirectory: ${o.homeText ?? `${USERS}/${sudoUser}`}`)).join('\n') + '\n' };
     if (line === '/usr/bin/dscl . -list /Users UniqueID') return { code: 0, out: ['root 0', '_www 70', ...(o.usedIds ?? []).map((n) => `_x${n} ${n}`)].join('\n') + '\n' };
     if (line === '/usr/bin/dscl . -list /Groups PrimaryGroupID') return { code: 0, out: 'wheel 0\nstaff 20\n' };
     if (line === `/usr/bin/dscl . -create ${user}`) users.exists = true;

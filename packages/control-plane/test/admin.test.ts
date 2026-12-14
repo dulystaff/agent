@@ -112,6 +112,11 @@ const CP_JOB = 'system/com.dulystaff.control-plane'; const CF_JOB = 'system/com.
 const login = () => new Response(null, { status: 302, headers: { location: `https://${TEAM}/cdn-cgi/access/login/otto.example.com?kid=1` } });
 type Line = { ok: boolean; line: string };
 const notReady = (lines: Line[]) => lines.filter((l) => !l.ok).map((l) => l.line);
+// The accounts dscl lists under /Users, by name: each has the home /Users/<name>, and this user ID. 99 is macOS's _unknown.
+const ACCOUNTS: Record<string, number> = { alex: 501, kit: 502, ali: 503, _unknown: 99 };
+const dsclList = (key: string) => Object.entries(ACCOUNTS).map(([n, uid]) => `${n.padEnd(12)} ${key === 'UniqueID' ? uid : `${USERS}/${n}`}`).join('\n') + '\n'; // dscl pads the name into a column
+// One home folder of /Users, as listHomes sees it.
+const homeOf = (name: string, mode: number, uid = ACCOUNTS[name]!) => ({ path: `${USERS}/${name}`, mode, uid });
 // An owner, two passkeys and a tunnel that is up: the machine as the check wants it. Returns the fixtures, and deps that find all well.
 async function ready() {
   const s = setup();
@@ -123,10 +128,10 @@ async function ready() {
   const requests: { url: string; init?: RequestInit }[] = [];
   const deps: CheckDeps = {
     config: s.cfg,
-    run: async (args) => ({ code: 0, out: `${args.join(' ')}\n\tstate = running\n` }),
+    run: async (args) => (args.slice(0, 4).join(' ') === '/usr/bin/dscl . -list /Users' ? { code: 0, out: dsclList(args[4]!) } : { code: 0, out: `${args.join(' ')}\n\tstate = running\n` }),
     fetch: (async (url: string, init?: RequestInit) => { requests.push({ url, init }); return login(); }) as typeof fetch,
     isSocket: () => true,
-    homes: () => [{ path: `${USERS}/sam`, mode: 0o40700 }],
+    homes: () => [homeOf('alex', 0o40700)],
   };
   return { ...s, deps, requests };
 }
@@ -285,13 +290,54 @@ test('check opens the database read-only: a missing one says not set up and is n
 
 test('check flags a home folder under /Users that others can read, and says how to close it', async () => {
   const { deps } = await ready();
-  const [sam, kit, ali] = ['sam', 'kit', 'ali'].map((n) => `${USERS}/${n}`) as [string, string, string];
-  deps.homes = () => [{ path: sam, mode: 0o40755 }, { path: kit, mode: 0o40700 }, { path: ali, mode: 0o40750 }];
-  assert.deepEqual(notReady(await check(deps)), [`The home folders ${sam} and ${ali} are open to other users of this machine, so the agent's users could read them. Close each one, as an administrator: chmod go-rwx <folder>`]);
-  deps.homes = () => [{ path: sam, mode: 0o40705 }];
-  assert.deepEqual(notReady(await check(deps)), [`The home folder ${sam} is open to other users of this machine, so the agent's users could read it. Close it, as an administrator: chmod go-rwx ${sam}`]);
-  deps.homes = () => [{ path: kit, mode: 0o40700 }];
+  const [alex, kit, ali] = ['alex', 'kit', 'ali'].map((n) => `${USERS}/${n}`) as [string, string, string];
+  deps.homes = () => [homeOf('alex', 0o40755), homeOf('kit', 0o40700), homeOf('ali', 0o40750)];
+  assert.deepEqual(notReady(await check(deps)), [`The home folders ${alex} and ${ali} are open to other users of this machine, so the agent's users could read them. Close each one, as an administrator: chmod go-rwx <folder>`]);
+  deps.homes = () => [homeOf('alex', 0o40705)];
+  assert.deepEqual(notReady(await check(deps)), [`The home folder ${alex} is open to other users of this machine, so the agent's users could read it. Close it, as an administrator: chmod go-rwx ${alex}`]);
+  deps.homes = () => [homeOf('kit', 0o40700)];
   assert.ok((await check(deps)).some((l) => l.ok && l.line === 'No home folder under /Users is open to other users.'));
+});
+
+test('check flags a home folder owned by _unknown (uid 99) or by another user, closed or not, and says how to give it back', async () => {
+  const { deps } = await ready();
+  const alex = `${USERS}/alex`;
+  const fix = `Give it back to its user, as an administrator: sudo chown alex ${alex}`;
+  const only = async () => notReady(await check(deps));
+  // uid 99: macOS treats it as owned by whoever asks, so mode 0700 keeps nobody out
+  deps.homes = () => [homeOf('alex', 0o40700, 99)];
+  assert.deepEqual(await only(), [`The home folder ${alex} is owned by _unknown (uid 99), which macOS treats as owned by whoever asks, so the agent's users could read it whatever its mode says. ${fix}`]);
+  // another user, named when an account has that ID
+  deps.homes = () => [homeOf('alex', 0o40700, 502)];
+  assert.deepEqual(await only(), [`The home folder ${alex} is owned by kit (uid 502), not by alex, so its owner could read it whatever its mode says. ${fix}`]);
+  // an ID no account has is named by the ID
+  deps.homes = () => [homeOf('alex', 0o40700, 777)];
+  assert.deepEqual(await only(), [`The home folder ${alex} is owned by uid 777, not by alex, so its owner could read it whatever its mode says. ${fix}`]);
+  // its own user, and closed: not flagged, and the check says all is well
+  deps.homes = () => [homeOf('alex', 0o40700, 501)];
+  const lines = await check(deps);
+  assert.deepEqual(notReady(lines), []);
+  assert.ok(lines.some((l) => l.ok && l.line === 'No home folder under /Users is open to other users.'));
+  // an open mode and a wrong owner are two faults, each with its own line
+  deps.homes = () => [homeOf('alex', 0o40755, 99), homeOf('kit', 0o40700), homeOf('ali', 0o40700, 502)];
+  const both = await only();
+  assert.equal(both.length, 3);
+  assert.match(both[0]!, new RegExp(`^The home folder ${alex} is open to other users`));
+  assert.match(both[1]!, new RegExp(`^The home folder ${alex} is owned by _unknown \\(uid 99\\)`));
+  assert.match(both[2]!, new RegExp(`^The home folder ${USERS}/ali is owned by kit \\(uid 502\\), not by ali.* sudo chown ali ${USERS}/ali$`));
+});
+
+test('a home that no account claims is flagged only when uid 99 owns it, and a dscl that fails flags no owner', async () => {
+  const { deps } = await ready();
+  const gone = `${USERS}/gone`; // a folder left behind by a user that was deleted
+  deps.homes = () => [{ path: gone, mode: 0o40700, uid: 501 }];
+  assert.deepEqual(notReady(await check(deps)), []);
+  deps.homes = () => [{ path: gone, mode: 0o40700, uid: 99 }];
+  assert.match(notReady(await check(deps))[0]!, new RegExp(`^The home folder ${gone} is owned by _unknown \\(uid 99\\).* sudo chown gone ${gone}$`));
+  deps.homes = () => [homeOf('alex', 0o40700, 502)];
+  const others = deps.run;
+  deps.run = async (args) => (args[0] === '/usr/bin/dscl' ? { code: 1, out: 'dscl: not found' } : others(args));
+  assert.deepEqual(notReady(await check(deps)), []);
 });
 
 test('the homes are the folders of /Users but Shared, as their modes say, and a link or a file is no home', () => {
@@ -299,6 +345,7 @@ test('the homes are the folders of /Users but Shared, as their modes say, and a 
   for (const [name, mode] of [['alex', 0o755], ['kit', 0o700], ['Shared', 0o1777], ['.hidden', 0o755]] as const) { mkdirSync(join(root, name)); chmodSync(join(root, name), mode); }
   writeFileSync(join(root, '.localized'), ''); symlinkSync(join(root, 'kit'), join(root, 'link'));
   assert.deepEqual(listHomes(root).map((h) => [h.path, h.mode & 0o777]).sort(), [[join(root, 'alex'), 0o755], [join(root, 'kit'), 0o700]]);
+  assert.ok(listHomes(root).length === 2 && listHomes(root).every((h) => h.uid === statSync(h.path).uid), 'each home has its owner');
   assert.deepEqual(listHomes(join(root, 'nowhere')), []);
 });
 

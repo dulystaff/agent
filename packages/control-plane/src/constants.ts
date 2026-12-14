@@ -179,6 +179,7 @@ export const BOOTSTRAP_TRIES = 5; // a job just booted out may not be gone yet, 
 export const BOOTSTRAP_WAIT_MS = 1_000; // between two tries
 export const COMMAND_OUTPUT_MAX = 16 * 1024 * 1024; // the most bytes of output one command of the installer or the check may give; more fails that command
 export const CHECK_FETCH_TIMEOUT_MS = 15_000; // the check's one request to the site's public name
+export const UNKNOWN_UID = 99; // macOS's _unknown: a folder it owns counts as owned by whoever asks, so no mode on it keeps another user out
 // The launchd labels the installer writes and the check reads.
 export const LAUNCHD_LABELS = { controlPlane: 'com.dulystaff.control-plane', cloudflared: 'com.dulystaff.cloudflared' } as const;
 // Where the two jobs' errors go: a folder of root's, so the control plane's user can write the two files in it and cannot swap one for a link.
