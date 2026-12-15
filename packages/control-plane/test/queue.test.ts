@@ -13,6 +13,7 @@ import { createNotices, type Notices } from '../src/notices.ts';
 import type { Log } from '../src/log.ts';
 import { policyTable } from '../src/policy.ts';
 import type { CheckResult, Effect, EffectContext, RepoFile } from '../src/ports.ts';
+import { DiffError } from '../src/repo-file.ts';
 import { canStart, createQueue, NoBase, paceNow, type NewTask, type Queue, type QueueDeps, type QueueSettings } from '../src/queue.ts';
 import type { Question } from '../src/reports.ts';
 import { fakeClock, runActive, type FakeClock } from './helpers/clock.ts';
@@ -1451,18 +1452,37 @@ test('an approved unknown action is in the task\'s next start_step once, and not
   assert.deepEqual(startOf('coder').policy, policyTable(CODER_TOOLS, []));
 });
 
-test('an approved unknown action of another task, or one not approved, is not in the table, and a start that fails keeps the approval', async () => {
+test('an approved unknown action of another task is not in the table', async () => {
   const a = q.create(siteTask(0))!, b = q.create(siteTask(1))!; await q.tick();
   const [planA, planB] = runner.started.map((s) => s.stepId) as [number, number];
-  q.events.unknownAction(planA, UNKNOWN_TOOL); approveFaceId(decisions, card(a.id).id);
+  q.events.unknownAction(planA, UNKNOWN_TOOL); const ask = card(a.id).id; approveFaceId(decisions, ask);
   runner.end(planB, 'done', planReport()); await q.tick();
   assert.deepEqual(startOf('coder').policy.allowOnce, [], `task ${b.id}'s coder is not given task ${a.id}'s approval`);
-  runner.end(planA, 'done', planReport());
-  const start = runner.startStep; runner.startStep = async () => { throw new Error('the runner is not connected'); };
+  assert.equal(decisions.get(ask)!.state, 'approved', 'and it stays unused');
+});
+
+test('an allowance is used up before the start is sent, so a failed start or a crash after the ack cannot give it a second use', async () => {
+  const t = q.create(siteTask())!; await q.tick(); const plan = lastStarted().stepId;
+  q.events.unknownAction(plan, UNKNOWN_TOOL); const ask = card(t.id).id; approveFaceId(decisions, ask);
+  runner.end(plan, 'done', planReport());
+  // A start that fails: the allowance was used up before it went out, so the retry carries none.
+  const start = runner.startStep; let seen: unknown = null;
+  runner.startStep = async (m) => { seen = [m.policy.allowOnce, decisions.get(ask)!.state, decisions.unusedApproval(ask)]; throw new Error('the runner is not connected'); };
   await q.tick();
-  assert.equal(live(a.id)[0]!.state, 'queued');
+  assert.deepEqual(seen, [[UNKNOWN_TOOL], 'answered', null], 'the table held it, and its approval was used before the message went out');
+  assert.equal(live(t.id)[0]!.state, 'queued');
   runner.startStep = start; await q.tick();
-  assert.deepEqual(runner.started.filter((s) => s.taskId === a.id && s.step === 'coder').map((s) => s.policy.allowOnce), [[UNKNOWN_TOOL]]);
+  assert.deepEqual(runner.started.filter((s) => s.step === 'coder').map((s) => s.policy.allowOnce), [[]]);
+});
+
+test('an allowance sent in a start the runner acked is not sent again after a restart that interrupts the step', async () => {
+  const t = q.create(siteTask())!; await q.tick(); const plan = lastStarted().stepId;
+  q.events.unknownAction(plan, UNKNOWN_TOOL); approveFaceId(decisions, card(t.id).id);
+  runner.end(plan, 'done', planReport()); await q.tick();
+  assert.deepEqual(startOf('coder').policy.allowOnce, [UNKNOWN_TOOL]);
+  runner.statusReply = { running: [], signedIn: true }; // the control plane or the runner restarted: the session is gone
+  await q.recover(); await q.tick();
+  assert.deepEqual(runner.started.filter((s) => s.step === 'coder').map((s) => s.policy.allowOnce), [[UNKNOWN_TOOL], []]);
 });
 
 test('the coder\'s plan-share budget is what the task has left, and never less than nothing', async () => {
@@ -1500,7 +1520,7 @@ test('an inbound fetch that fails keeps the step queued, and the next tick start
   assert.equal(q.summary(u.id).state, 'failed'); assert.equal(logged.length, 1);
 });
 
-test('a bundle that cannot be written for the code checks, or a diff that cannot be read, keeps them queued too', async () => {
+test('a bundle that cannot be written for the code checks, or a diff GitHub did not answer for, keeps them queued: those can pass', async () => {
   const t = q.create(siteTask())!; await startCoder();
   let boom = 2;
   changeOf = async (...a) => { if (boom-- > 0) throw new Error('GitHub did not answer'); return oneTestChanged(...a); };
@@ -1509,6 +1529,19 @@ test('a bundle that cannot be written for the code checks, or a diff that cannot
   await q.tick(); assert.equal(runner.checks.length, 0);
   await q.tick(); assert.equal(runner.checks.length, 1);
   assert.equal(logged.length, 2);
+});
+
+test('a diff that cannot be read in full fails the task once, with its reason in fixed words, and the code checks never start', async () => {
+  const t = q.create(siteTask())!; await startCoder();
+  changeOf = async (...a) => { changes.push(a); throw new DiffError('the diff of alex/site lists 3000 files, MARKER'); };
+  await finishCoder(t);
+  const task = taskRow(t.id);
+  assert.deepEqual([task['state'], task['stop_reason']], ['failed', 'Could not read the whole diff from GitHub, so the code checks cannot tell what changed.']);
+  assert.ok(whats(t.id).some((w) => /^Failed: .*Could not read the whole diff/.test(w)), 'the record says why');
+  assert.equal(logged.length, 1); assert.match(logged[0]!, /diff cannot be read in full.*MARKER/);
+  await q.tick(); await q.tick();
+  assert.deepEqual([changes.length, runner.checks.length, logged.length, live(t.id).length], [1, 0, 1, 0], 'nothing is tried again');
+  assert.equal(JSON.stringify(taskRow(t.id)).includes('MARKER'), false, 'what GitHub named is not copied into the task');
 });
 
 test('run_checks carries the kind, the changed test files and the repo file\'s commands', async () => {

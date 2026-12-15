@@ -18,7 +18,7 @@ import type { Notices } from './notices.ts';
 import { policyTable } from './policy.ts';
 import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, EffectResult, Effects, RepoFile, RunnerEvents, RunnerPort, StartStep, StepOutcome } from './ports.ts';
 import { buildPrompt, quote, type Answer } from './prompt.ts';
-import { matches, pathOk, pathTooLong } from './repo-file.ts';
+import { DiffError, matches, pathOk, pathTooLong } from './repo-file.ts';
 import { counted, criterionLine, cutBytes, parseReport, REPORT_KIND, TAG_LABEL, type ChangeReport, type DirectionsReport, type Handoff, type PlanReport, type Question, type Report } from './reports.ts';
 
 export interface QueueSettings { maxSessions: number; attempts: number; ciReruns: number; weeklyShare: number; budget(step: StepName): { maxPlanShare: number; maxMinutes: number };
@@ -116,6 +116,7 @@ const TOOL_NAME = new RegExp(`^[A-Za-z0-9_.:-]{1,${TOOL_NAME_MAX}}$`); // a tool
 const isSha = (v: unknown): v is Sha => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
 const cut = (s: string, n = RUNNER_TEXT_MAX) => cutTo(s, n); // the runner's texts default to RUNNER_TEXT_MAX
 const STOP_INSTRUCTION = 'Stop the task. The branch is kept.';
+const DIFF_UNREADABLE = 'Could not read the whole diff from GitHub, so the code checks cannot tell what changed.';
 const PLAN_TOOLS = ['Read', 'Grep', 'Glob'];
 // The model, effort and tools of a session, from its agent's header. The plan and the designer's directions run on the planning model, the
 // plan with read tools only; each verifier run takes its own run's model and effort (runModel keeps a Codex run on Claude until S10 passes).
@@ -519,22 +520,32 @@ export function createQueue(deps: QueueDeps): Queue {
     const from = step.from_commit ?? t.base!;
     const header = rf ? null : s.agent(AGENT[step.step]);
     if (!rf && header === null) return; // the Charter has no such agent now: the step waits
-    // The bundle the runner starts from and, for the code checks, the kind and test files of the change. GitHub or git failing here is temporary:
-    // the step stays queued, and the next tick tries again. (NoBase and an unreadable repo file fail the task, above.)
+    // The bundle the runner starts from and, for the code checks, the kind and test files of the change. GitHub or git failing here can pass:
+    // the step stays queued, and the next tick tries again. A diff that cannot be read in full never will (DiffError): it fails the task,
+    // once, in fixed words (GitHub's own are not copied into the task). NoBase and an unreadable repo file fail the task above.
     const refactor = t.plan ? (JSON.parse(t.plan) as PlanReport).refactor : false;
     let inbound: Inbound; let change: Awaited<ReturnType<QueueDeps['changeOf']>> | null = null;
     try {
       inbound = await deps.inbound(t.id, t.repo, t.base!, `agent/task-${t.id}`);
       if (rf) change = await deps.changeOf(t.repo, t.base!, step.head!, rf, refactor);
-    } catch (e) { deps.log?.warn('queue: a step could not be prepared, so it stays queued', { step: step.id, task: t.id, error: e }); return; }
+    } catch (e) {
+      if (e instanceof DiffError) { deps.log?.warn('queue: the diff cannot be read in full, so the task fails', { step: step.id, task: t.id, error: e }); return fail(t, DIFF_UNREADABLE); }
+      deps.log?.warn('queue: a step could not be prepared, so it stays queued', { step: step.id, task: t.id, error: e }); return;
+    }
     const prompt = rf ? '' : buildPrompt({ agentName: deps.agentName, step: step.step, task: { ...summaryOf(t), text: t.text }, plan: t.plan ? JSON.parse(t.plan) as PlanReport : null,
       answers: answersFor(t.id), lastCommit: from, findings: resultOf(step).findings, brief: s.brief(step.step), handoff: step.step === 'coder' ? lastHandoff(t.id) : null,
       checks: REPORT_KIND[step.step] === 'verdict' && step.head ? checksOf(t.id, step.head) : [] });
     // The guard again, in the same synchronous block as the start (ruling 3): a Pause or a Stop that landed during the awaits above starts nothing.
     if (!control.allows('start_step') || stepRow(step.id)?.state !== 'queued' || FINAL.has(taskRow(t.id)!.state)) return;
     const once = rf ? [] : (allowedOnce.all(t.id) as { id: number; action: string }[]).flatMap((r) => { const a = decisions.unusedApproval(r.id); return a ? [{ approval: a.id, tool: String((JSON.parse(r.action) as { tool: unknown }).tool) }] : []; });
-    tx(db, () => setStep(step.id, { state: 'running', started_at: iso(), from_commit: from,
-      ...(rf ? { result: JSON.stringify({ ...resultOf(step), uiPaths: rf.paths.ui, docsPaths: rf.paths.docs }) } : {}) }));
+    // Each allowance is used up in the transaction that marks the step running, before the start is sent: it can never be used twice, whatever
+    // follows (a start that fails, a crash after the runner's ack). A start that fails costs the allowance, and the owner can approve it again. One that
+    // went stale meanwhile (a Stop) is no matter.
+    tx(db, () => {
+      setStep(step.id, { state: 'running', started_at: iso(), from_commit: from,
+        ...(rf ? { result: JSON.stringify({ ...resultOf(step), uiPaths: rf.paths.ui, docsPaths: rf.paths.docs }) } : {}) });
+      for (const o of once) { try { decisions.markUsed(o.approval); } catch (e) { if (!(e instanceof StaleError)) throw e; } }
+    });
     if (!rf) pausesAtStart.set(step.id, pauses);
     try {
       if (rf) await runner.runChecks({ stepId: step.id, taskId: t.id, base: t.base!, head: step.head!, kind: change!.kind, tests: change!.tests, inbound,
@@ -546,10 +557,7 @@ export function createQueue(deps: QueueDeps): Queue {
       }
     } catch {
       tx(db, () => { if (stepRow(step.id)?.state === 'running') setStep(step.id, { state: 'queued', started_at: null }); }); // a second start starts nothing
-      return;
     }
-    // The runner has the table: each allowance is used up, so the next start of the task has none. One that went stale meanwhile (a Stop) is no matter.
-    for (const o of once) { try { decisions.markUsed(o.approval); } catch (e) { if (!(e instanceof StaleError)) throw e; } }
   }
 
   // A step's budget, as its agent file sets it. The coder's plan share is per task: a coder step gets what the task has left.
