@@ -8,8 +8,9 @@ model: claude-opus-5-5
 runs:                                    # two runs per PR head; neither sees the other's verdict
   - effort: high                         # run 1: on the model above
   - effort: xhigh                        # run 2, independent of run 1: on another model family when one is set up
-                                         # (Codex, through its own CLI login, is the planned option); otherwise it
-                                         # writes a test meant to break the change, in a throwaway copy, never committed
+    # model: codex/<name>                # once spike S10 passes: Codex, through its own CLI login
+                                         # until then, or with no model set, it writes a test meant to break the change,
+                                         # in a throwaway copy, never committed
 tools: Read, Grep, Glob, Bash            # Bash to run the tests; no Edit or Write. Run 2 writes its test with Bash, in its throwaway copy. Passed as --tools
 budget:
   max_plan_share: 0.02                   # per run

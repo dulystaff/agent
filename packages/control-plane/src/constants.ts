@@ -184,3 +184,7 @@ export const UNKNOWN_UID = 99; // macOS's _unknown: a folder it owns counts as o
 export const LAUNCHD_LABELS = { controlPlane: 'com.dulystaff.control-plane', cloudflared: 'com.dulystaff.cloudflared' } as const;
 // Where the two jobs' errors go: a folder of root's, so the control plane's user can write the two files in it and cannot swap one for a link.
 export const LOG_DIR = '/Library/Logs/Dulystaff';
+
+// Task 4: the verifier's runs
+// Codex runs only once spike S10 has passed (docs/decisions.md). Until then a codex/ run runs on the agent's own model (open point 12).
+export const CODEX_READY = false;
