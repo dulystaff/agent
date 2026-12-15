@@ -2,6 +2,8 @@
 // facts passed in are the whole input. Every ask is an approval, and every approval is Face ID (PROOF in decisions.ts). An action the
 // policy does not know asks; a malformed one, or an error, denies. The Charter can only make a row stricter, never looser.
 import type { PlanStepName, PlanView, Sha, TaskType } from '@dulystaff/contract';
+import type { PolicyTable } from '@dulystaff/contract/runner';
+import { canonical, sha256hex } from './canonical.ts';
 import type { AgentHeader, Charter, Level, Rules } from './charter.ts';
 import { BASE_BRANCH, STEPS } from './constants.ts';
 import type { Effect, MergeFacts } from './ports.ts';
@@ -117,6 +119,9 @@ export function decide(e: Effect, f: PolicyFacts): PolicyAnswer {
     return never(`Policy error: ${err instanceof Error ? err.message : String(err)}`, 'try again once the error is fixed');
   }
 }
+
+// The tools a session may use and the unknown actions the owner allowed once, with the hash the runner's hook checks them by.
+export const policyTable = (tools: string[], allowOnce: string[]): PolicyTable => ({ tools, allowOnce, hash: sha256hex(canonical({ tools, allowOnce })) });
 
 // The built-in kinds classify found, every one of them, plus the kinds the Charter adds that match a risk field. The Charter can add,
 // never remove: a kind it does not know is kept, and asks.

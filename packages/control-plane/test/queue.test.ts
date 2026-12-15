@@ -1,6 +1,7 @@
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Sha, TaskSummary } from '@dulystaff/contract';
+import type { Inbound } from '@dulystaff/contract/runner';
 import { createBus, type Bus, type BusEvent } from '../src/bus.ts';
 import { canonical, sha256hex } from '../src/canonical.ts';
 import { DAY_MS, DIFF_SEGMENT_MAX_CHARS, LOGIN_WARN_MS, REPORT_MAX_BYTES, STEPS, TASK_TITLE_MAX, UI_CHECK_FILES_MAX } from '../src/constants.ts';
@@ -9,13 +10,16 @@ import { getState, tx, type Db } from '../src/db.ts';
 import { createDecisions, type ApprovalRow, type Decisions } from '../src/decisions.ts';
 import { createLedger, type Ledger } from '../src/ledger.ts';
 import { createNotices, type Notices } from '../src/notices.ts';
+import type { Log } from '../src/log.ts';
+import { policyTable } from '../src/policy.ts';
 import type { CheckResult, Effect, EffectContext, RepoFile } from '../src/ports.ts';
-import { canStart, createQueue, paceNow, type NewTask, type Queue, type QueueSettings } from '../src/queue.ts';
+import { canStart, createQueue, NoBase, paceNow, type NewTask, type Queue, type QueueDeps, type QueueSettings } from '../src/queue.ts';
 import type { Question } from '../src/reports.ts';
 import { fakeClock, runActive, type FakeClock } from './helpers/clock.ts';
 import { approveFaceId, insertSession, tempDb } from './helpers/db.ts';
 import { fakeEffects, fakePublisher, fakeRunner, type FakeEffects, type FakePublisher, type FakeRunner } from './helpers/fake-runner.ts';
 import { outsideFences } from './helpers/fences.ts';
+import { changeOf as oneTestChanged, exampleAgent, inboundOf } from './helpers/queue-deps.ts';
 
 const R = 'alex/site';
 const B0 = '0'.repeat(40), C1 = 'c'.repeat(40), C2 = 'd'.repeat(40);
@@ -23,26 +27,34 @@ const H = ['1', '2', '3', '4', '5'].map((c) => c.repeat(40)) as [Sha, Sha, Sha, 
 const H1 = H[0];
 const MINUTE = 60_000, HOUR = 3_600_000;
 const UNKNOWN_TOOL = 'FrobnicateWidget'; // made up: no real tool name in tests
-const repoFile: RepoFile = { test: 'npm test', newTests: null, docsBuild: null, preview: 'npm run preview', designTokens: null,
+const repoFile: RepoFile = { install: 'npm ci', test: 'npm test', newTests: null, docsBuild: null, preview: 'npm run preview', designTokens: null,
   paths: { tests: ['test/**'], docs: ['docs/**'], ui: ['web/**'], manifests: ['package.json'], lockfiles: ['package-lock.json'], migrations: ['migrations/**'], auth: [] } };
 
 let db: Db, clock: FakeClock, bus: Bus, events: BusEvent[], ledger: Ledger, notices: Notices, decisions: Decisions, control: Control;
 let runner: FakeRunner, effects: FakeEffects, publisher: FakePublisher, q: Queue, settings: QueueSettings;
 let baseOf: (repo: string) => Promise<Sha>; // main's head on GitHub, as the queue asks for it
 let trusted: Sha | null; // the trusted Charter commit, as main reads it from the Charter loader
+let inbound: QueueDeps['inbound']; // the bundle the runner starts a step from; the queue's calls are in `inbounds`
+let inbounds: Parameters<QueueDeps['inbound']>[]; let changes: Parameters<QueueDeps['changeOf']>[]; let changeOf: QueueDeps['changeOf'];
+let logged: string[];
 
 const makeQueue = () => {
   const queue = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher, settings: () => settings, clock, agentName: 'Otto', ownerName: 'Alex', charterCommit: () => trusted,
-    baseOf: (r) => baseOf(r), repoFile: async () => repoFile });
+    baseOf: (r) => baseOf(r), repoFile: async () => repoFile, inbound: (...a) => inbound(...a), changeOf: (...a) => changeOf(...a),
+    log: { info: () => {}, warn: (m, f) => { logged.push(`${m} ${JSON.stringify({ ...f, error: String(f?.['error']) })}`); }, error: () => {} } satisfies Log });
   runner.attach(queue.events);
   return queue;
 };
 
 beforeEach(() => {
   db = tempDb(); clock = fakeClock(); bus = createBus(); events = []; baseOf = async () => B0; trusted = C1;
+  inbounds = []; changes = []; logged = [];
+  inbound = async (...a) => { inbounds.push(a); return inboundOf(...a); };
+  changeOf = async (...a) => { changes.push(a); return oneTestChanged(...a); };
   bus.subscribe((e) => events.push(e));
   settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: (step) => ({ maxPlanShare: 0.05, maxMinutes: step === 'plan' ? 20 : 60 }),
-    brief: (step) => (step.startsWith('verifier') ? '# Verifier\n\nFind the reason this change should not merge.' : '# Coder\n\nTurn the plan into a small PR.') };
+    brief: (step) => (step.startsWith('verifier') ? '# Verifier\n\nFind the reason this change should not merge.' : '# Coder\n\nTurn the plan into a small PR.'),
+    agent: exampleAgent, restartSessions: false };
   ledger = createLedger(db, bus, clock);
   notices = createNotices(db, () => control.publishState(), clock);
   decisions = createDecisions(db, ledger, bus, clock, 'Alex', () => control.activeNow());
@@ -154,7 +166,6 @@ test('code checks do not count toward the session cap', async () => {
   runner.end(coder, 'done', changeReport(), H1); await q.tick();
   assert.equal(q.running().length, 5);
   assert.deepEqual(runner.checks.map((c) => [c.taskId, c.head, c.base]), [[a.id, H1, B0]]);
-  assert.deepEqual(runner.checks[0]!.repoFile, repoFile);
 });
 
 test('pacing', () => {
@@ -1376,4 +1387,161 @@ test('a step that started after a Pause ended, and is then stopped while work is
   const coder = await startCoder();
   runner.end(coder, 'stopped', '', C1); await q.tick();
   assert.equal(taskRow(t.id).attempts, 2);
+});
+
+// ---- what start_step and run_checks carry
+
+const pick = <T extends object, K extends keyof T>(o: T, keys: K[]): Pick<T, K> => Object.fromEntries(keys.map((k) => [k, o[k]])) as Pick<T, K>;
+const startOf = (step: string) => runner.started.filter((s) => s.step === step).at(-1)!;
+const CODER_TOOLS = ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash'];
+
+test('a coder step carries the coder\'s model, tools, max turns, report kind and policy table', async () => {
+  q.create(siteTask()); await startCoder();
+  assert.deepEqual(pick(startOf('coder'), ['agent', 'cli', 'model', 'effort', 'tools', 'maxTurns', 'reportKind']),
+    { agent: 'coder', cli: 'claude', model: 'claude-sonnet-5-5', effort: null, tools: CODER_TOOLS, maxTurns: 200, reportKind: 'change' });
+  assert.deepEqual(startOf('coder').policy, policyTable(CODER_TOOLS, []));
+});
+
+test('the plan step runs on the planning model with Read, Grep and Glob only', async () => {
+  q.create(siteTask()); await q.tick();
+  assert.deepEqual(pick(startOf('plan'), ['agent', 'model', 'effort', 'tools', 'reportKind']),
+    { agent: 'coder', model: 'claude-opus-5-5', effort: null, tools: ['Read', 'Grep', 'Glob'], reportKind: 'plan' });
+  assert.deepEqual(startOf('plan').policy, policyTable(['Read', 'Grep', 'Glob'], []));
+});
+
+test('each verifier run takes its own run\'s effort and model, and the verifier\'s tools', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t); runner.checksEnded(t.id, H1, true); await q.tick();
+  assert.deepEqual(pick(startOf('verifier_1'), ['agent', 'cli', 'model', 'effort', 'tools', 'reportKind']),
+    { agent: 'verifier', cli: 'claude', model: 'claude-opus-5-5', effort: 'high', tools: ['Read', 'Grep', 'Glob', 'Bash'], reportKind: 'verdict' });
+  assert.deepEqual(pick(startOf('verifier_2'), ['effort', 'cli', 'model']), { effort: 'xhigh', cli: 'claude', model: 'claude-opus-5-5' });
+  assert.equal(startOf('verifier_1').budget.maxPlanShare, 0.05, 'what the coder used is not taken from a review\'s budget');
+});
+
+test('the designer\'s review runs on its model, and its directions on its planning model, both with Read, Grep and Glob', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t); runner.checksEnded(t.id, H1, true, { files: ['web/a.css'] }); await q.tick();
+  assert.deepEqual(pick(startOf('designer_review'), ['agent', 'model', 'effort', 'tools', 'reportKind']),
+    { agent: 'designer', model: 'claude-opus-5-5', effort: null, tools: ['Read', 'Grep', 'Glob'], reportKind: 'verdict' });
+  q.create({ ...siteTask(1), type: 'new_design' }); await q.tick();
+  for (const s of runner.started.filter((x) => x.step === 'plan' && x.taskId !== t.id)) runner.end(s.stepId, 'done', planReport());
+  await q.tick();
+  assert.deepEqual(pick(startOf('designer_directions'), ['agent', 'model', 'tools', 'reportKind']),
+    { agent: 'designer', model: 'claude-fable-5-2', tools: ['Read', 'Grep', 'Glob'], reportKind: 'directions' });
+});
+
+test('a step whose agent the Charter no longer has starts nothing, and stays queued', async () => {
+  settings.agent = () => null;
+  q.create(siteTask()); await q.tick();
+  assert.deepEqual([runner.started.length, live(1).map((s) => s.state)], [0, ['queued']]);
+  settings.agent = exampleAgent; await q.tick();
+  assert.equal(startOf('plan').agent, 'coder');
+});
+
+test('an approved unknown action is in the task\'s next start_step once, and not in the one after', async () => {
+  const t = q.create(siteTask())!; await q.tick(); const plan = lastStarted().stepId;
+  assert.deepEqual(startOf('plan').policy.allowOnce, []);
+  q.events.unknownAction(plan, UNKNOWN_TOOL); const ask = card(t.id).id;
+  await q.tick(); runner.end(plan, 'done', planReport()); await q.tick(); // not approved yet: the coder's table has nothing extra
+  assert.deepEqual(startOf('coder').policy, policyTable(CODER_TOOLS, []));
+  const coder = startOf('coder').stepId;
+  approveFaceId(decisions, ask);
+  runner.end(coder, 'failed', ''); await q.tick();
+  assert.deepEqual(startOf('coder').policy, policyTable(CODER_TOOLS, [UNKNOWN_TOOL]));
+  assert.equal(decisions.get(ask)!.state, 'answered', 'its approval is used up');
+  runner.end(startOf('coder').stepId, 'failed', ''); await q.tick();
+  assert.deepEqual(startOf('coder').policy, policyTable(CODER_TOOLS, []));
+});
+
+test('an approved unknown action of another task, or one not approved, is not in the table, and a start that fails keeps the approval', async () => {
+  const a = q.create(siteTask(0))!, b = q.create(siteTask(1))!; await q.tick();
+  const [planA, planB] = runner.started.map((s) => s.stepId) as [number, number];
+  q.events.unknownAction(planA, UNKNOWN_TOOL); approveFaceId(decisions, card(a.id).id);
+  runner.end(planB, 'done', planReport()); await q.tick();
+  assert.deepEqual(startOf('coder').policy.allowOnce, [], `task ${b.id}'s coder is not given task ${a.id}'s approval`);
+  runner.end(planA, 'done', planReport());
+  const start = runner.startStep; runner.startStep = async () => { throw new Error('the runner is not connected'); };
+  await q.tick();
+  assert.equal(live(a.id)[0]!.state, 'queued');
+  runner.startStep = start; await q.tick();
+  assert.deepEqual(runner.started.filter((s) => s.taskId === a.id && s.step === 'coder').map((s) => s.policy.allowOnce), [[UNKNOWN_TOOL]]);
+});
+
+test('the coder\'s plan-share budget is what the task has left, and never less than nothing', async () => {
+  q.create(siteTask()); const coder = await startCoder();
+  assert.equal(startOf('coder').budget.maxPlanShare, 0.05);
+  runner.end(coder, 'failed', ''); db.prepare('UPDATE steps SET plan_share = 0.02 WHERE id = ?').run(coder); await q.tick();
+  assert.deepEqual(startOf('coder').budget, { maxPlanShare: 0.03, maxMinutes: 60 });
+  const second = startOf('coder').stepId;
+  runner.end(second, 'failed', ''); db.prepare('UPDATE steps SET plan_share = 0.06 WHERE id = ?').run(second); await q.tick();
+  assert.equal(startOf('coder').budget.maxPlanShare, 0);
+  assert.equal(startOf('plan').budget.maxPlanShare, 0.05, 'the plan is not a coder step');
+});
+
+test('every step starts from an inbound bundle written for it, and fromCommit is the last pushed commit', async () => {
+  const t = q.create(siteTask())!; const branch = `agent/task-${t.id}`;
+  await q.tick();
+  assert.deepEqual(inbounds, [[t.id, R, B0, branch]]);
+  assert.deepEqual(startOf('plan').inbound, { file: `${'a'.repeat(64)}.bundle`, sha256: 'a'.repeat(64), size: 1, base: B0, branch, tip: null } satisfies Inbound);
+  runner.end(startOf('plan').stepId, 'done', planReport()); await q.tick();
+  assert.deepEqual([startOf('coder').fromCommit, inbounds.at(-1)], [B0, [t.id, R, B0, branch]]);
+  runner.end(startOf('coder').stepId, 'failed', '', C1); await q.tick(); // C1 was pushed, then the session failed
+  assert.deepEqual([startOf('coder').fromCommit, inbounds.length], [C1, 3]);
+});
+
+test('an inbound fetch that fails keeps the step queued, and the next tick starts it; NoBase still fails the task', async () => {
+  let fail = true;
+  inbound = async (...a) => { if (fail) { fail = false; throw new Error('GitHub did not answer'); } return inboundOf(...a); };
+  const t = q.create(siteTask())!; await q.tick();
+  assert.deepEqual([live(t.id).map((s) => s.state), runner.started.length, q.summary(t.id).state], [['queued'], 0, 'planning']);
+  assert.equal(logged.length, 1); assert.match(logged[0]!, /stays queued.*GitHub did not answer/);
+  await q.tick();
+  assert.equal(startOf('plan').step, 'plan'); assert.deepEqual(live(t.id).map((s) => s.state), ['running']);
+  baseOf = async () => { throw new NoBase('no_branch'); };
+  const u = q.create(siteTask(1))!; await q.tick();
+  assert.equal(q.summary(u.id).state, 'failed'); assert.equal(logged.length, 1);
+});
+
+test('a bundle that cannot be written for the code checks, or a diff that cannot be read, keeps them queued too', async () => {
+  const t = q.create(siteTask())!; await startCoder();
+  let boom = 2;
+  changeOf = async (...a) => { if (boom-- > 0) throw new Error('GitHub did not answer'); return oneTestChanged(...a); };
+  await finishCoder(t);
+  assert.deepEqual([runner.checks.length, live(t.id).map((s) => [s.step, s.state])], [0, [['code_checks', 'queued']]]);
+  await q.tick(); assert.equal(runner.checks.length, 0);
+  await q.tick(); assert.equal(runner.checks.length, 1);
+  assert.equal(logged.length, 2);
+});
+
+test('run_checks carries the kind, the changed test files and the repo file\'s commands', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  const c = runner.checks.at(-1)!;
+  assert.deepEqual(pick(c, ['taskId', 'base', 'head', 'kind', 'tests']), { taskId: t.id, base: B0, head: H1, kind: 'behaviour', tests: ['test/footer.test.ts'] });
+  assert.equal(c.stepId, q.steps(t.id).find((s) => s.step === 'code_checks')!.id);
+  assert.deepEqual(c.repo, { install: 'npm ci', test: 'npm test', newTests: null, docsBuild: null });
+  assert.deepEqual(c.inbound, { file: `${'a'.repeat(64)}.bundle`, sha256: 'a'.repeat(64), size: 1, base: B0, branch: `agent/task-${t.id}`, tip: null });
+  assert.deepEqual(Object.keys(c).sort(), ['base', 'head', 'inbound', 'kind', 'repo', 'stepId', 'taskId', 'tests'], 'no designer flag, no refactor flag, and no repo file');
+  assert.deepEqual(changes.at(-1), [R, B0, H1, repoFile, false]);
+});
+
+test('the plan\'s refactor flag goes to the classification of the change', async () => {
+  const t = q.create(siteTask())!; await runPlan({ refactor: true }); await q.tick();
+  await finishCoder(t);
+  assert.deepEqual(changes.at(-1), [R, B0, H1, repoFile, true]);
+});
+
+test('restartSessions follows the Charter, false when unset', async () => {
+  q.create(siteTask(0)); await q.tick();
+  assert.equal(startOf('plan').restartSessions, false);
+  settings.restartSessions = true;
+  q.create(siteTask(1)); await q.tick();
+  assert.deepEqual(runner.started.map((s) => s.restartSessions), [false, true]);
+});
+
+test('a verdict step\'s prompt holds the head\'s code checks, so the verifier knows which the code checks marked pre-existing', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  const checks: CheckResult[] = [line('full_suite', true), line('tests', false)];
+  runner.checksEnded(t.id, H1, true, { checks }); await q.tick();
+  assert.doesNotMatch(startOf('coder').prompt, /## Code checks/);
+  const quoted = /## Code checks\n[^\n]*\n(`{3,})text\n([\s\S]*?)\n\1\n/.exec(startOf('verifier_1').prompt)!;
+  assert.deepEqual(JSON.parse(quoted[2]!), checks);
+  assert.match(startOf('verifier_2').prompt, /## Code checks/);
 });

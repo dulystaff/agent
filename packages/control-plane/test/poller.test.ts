@@ -21,6 +21,7 @@ import { appConfig, configFixture } from './helpers/config.ts';
 import { approveFaceId, question, tempDb } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub, type FakeRequest } from './helpers/fake-github.ts';
 import { fakeEffects, fakePublisher, fakeRunner } from './helpers/fake-runner.ts';
+import { changeOf as oneTestChanged, exampleAgent, inboundOf } from './helpers/queue-deps.ts';
 
 const R = 'alex/site';
 const ALEX = 1001, OUTSIDER = 2002; // the owner's GitHub account ID, and someone else's
@@ -57,11 +58,11 @@ beforeEach(async () => {
   notices = createNotices(db, () => {}, clock);
   decisions = createDecisions(db, ledger, bus, clock, 'Alex', () => control.activeNow());
   const runner = fakeRunner();
-  const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => ({ maxPlanShare: 0.05, maxMinutes: 20 }), brief: () => '' };
+  const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => ({ maxPlanShare: 0.05, maxMinutes: 20 }), brief: () => '', agent: exampleAgent, restartSessions: false };
   control = createControl({ db, decisions, ledger, notices, bus, clock, agentName: 'Otto', ownerName: 'Alex', runner,
     pace: () => paceNow(getState(db, 'plan_usage'), settings.weeklyShare, clock.now()), sessionsRunning: () => 0 });
   q = createQueue({ db, bus, ledger, decisions, control, notices, effects: fakeEffects(), runner, publisher: fakePublisher(H1), settings: () => settings, clock,
-    agentName: 'Otto', ownerName: 'Alex', charterCommit: () => null, baseOf: async () => H1, repoFile: async () => { throw new Error('not used'); } });
+    agentName: 'Otto', ownerName: 'Alex', charterCommit: () => null, baseOf: async () => H1, repoFile: async () => { throw new Error('not used'); }, inbound: inboundOf, changeOf: oneTestChanged });
   // The real queue, watched: `created` holds each task it made, `headMoved` each head it was told of.
   const queue = { create: (n: NewTask) => { const t = q.create(n); if (t) created.push(t); return t; }, headMoved: (id: number, h: Sha) => { headMoved.push([id, h]); q.headMoved(id, h); } };
   sameDeps = { db, gh, queue, decisions, guard, notices, clock, onLost: async (repo, why) => { revokedOwners.push(repo.split('/')[0]!); lostRepos.push([repo, why]); },

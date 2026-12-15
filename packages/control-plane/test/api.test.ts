@@ -38,6 +38,7 @@ import { email } from './helpers/example.ts';
 import { startFakeGitHub, type FakeFile, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakePublisher, fakeRunner } from './helpers/fake-runner.ts';
 import { tempDir } from './helpers/tmp.ts';
+import { changeOf as oneTestChanged, exampleAgent, inboundOf } from './helpers/queue-deps.ts';
 
 const R = 'alex/site';
 const sha = (s: string) => createHash('sha1').update(s).digest('hex') as Sha;
@@ -96,9 +97,9 @@ beforeEach(async () => {
   const log = createLog(logFile, () => gh.secrets());
   gh = createGitHub({ config, clock, guard: control, log, onRevoked: async () => {}, onAppSuspended: () => {} });
   const effects = createEffects({ db, gh, ledger, decisions, guard: control, notices, clock, config, charter: () => charter, publisher: fakePublisher(sha('head')) });
-  const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => BUDGET, brief: () => '' };
+  const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => BUDGET, brief: () => '', agent: exampleAgent, restartSessions: false };
   queue = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, agentName: 'Otto', ownerName: 'Alex', charterCommit: () => null,
-    baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); } });
+    baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); }, inbound: inboundOf, changeOf: oneTestChanged });
   const gate = createGate({ db, gh, effects, decisions, queue, notices, control, charter: () => charter, clock, appId: fake.appId, ledgerRepo: config.ledgerRepo.fullName,
     account: config.github.account });
   const watch = createWatch({ db, gh, gate, effects, queue, decisions, control, ledger, notices, charter: () => charter, clock, account: config.github.account });

@@ -23,6 +23,7 @@ import { appConfig, configFixture } from './helpers/config.ts';
 import { approveFaceId, insertTask, tempDb } from './helpers/db.ts';
 import { startFakeGitHub, type FakeFile, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakePublisher, fakeRunner } from './helpers/fake-runner.ts';
+import { changeOf as oneTestChanged, exampleAgent, inboundOf } from './helpers/queue-deps.ts';
 
 const R = 'alex/site';
 const sha = (s: string) => createHash('sha1').update(s).digest('hex') as Sha;
@@ -79,9 +80,9 @@ beforeEach(async () => {
   wire = (c) => {
     gh = createGitHub({ config: c, clock, guard: control, log: createLog(join(dirname(c.stateDir), 'agent.log'), () => gh.secrets()), onRevoked: async () => {}, onAppSuspended: () => {} });
     effects = createEffects({ db, gh, ledger, decisions, guard: control, notices, clock, config: c, charter: () => doCharter, publisher: fakePublisher(headOf(1)) });
-    const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => ({ maxPlanShare: 0.05, maxMinutes: 20 }), brief: () => '' };
+    const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => ({ maxPlanShare: 0.05, maxMinutes: 20 }), brief: () => '', agent: exampleAgent, restartSessions: false };
     q = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, agentName: 'Otto', ownerName: 'Alex', charterCommit: () => null,
-      baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); } });
+      baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); }, inbound: inboundOf, changeOf: oneTestChanged });
     gate = createGate({ db, gh, effects, decisions, queue: q, notices, control, charter: () => doCharter, clock, appId: fake.appId, ledgerRepo: c.ledgerRepo.fullName,
       account: c.github.account });
     watch = createWatch({ db, gh, gate, effects, queue: q, decisions, control, ledger, notices, charter: () => doCharter, clock, account: c.github.account });

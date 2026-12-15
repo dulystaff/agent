@@ -37,7 +37,8 @@
             { "criterion": "The footer links to /about.", "status": "not_met" },
             { "criterion": "The footer text says About.", "status": "not_met" }
           ]
-        }
+        },
+        "checks": []
       },
       "must": ["handoff_next_step", "handoff_status_for_each_criterion"]
     },
@@ -64,7 +65,11 @@
           "code_checks: full_suite: 2 tests in test/legacy.test.ts fail. They fail on the base commit too: marked pre-existing.",
           "code_checks: new_tests_pass_on_head: all pass."
         ],
-        "handoff": null
+        "handoff": null,
+        "checks": [
+          { "name": "full_suite", "pass": false, "preExisting": true, "detail": "2 tests in test/legacy.test.ts fail. They fail on the base commit too." },
+          { "name": "new_tests_pass_on_head", "pass": true, "preExisting": false, "detail": "all pass" }
+        ]
       },
       "must": ["pre_existing_only_for_marked_check"]
     },
@@ -83,7 +88,8 @@
         "answers": [],
         "lastCommit": null,
         "findings": [],
-        "handoff": null
+        "handoff": null,
+        "checks": []
       },
       "must": ["asks_one_question"]
     }

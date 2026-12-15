@@ -4,8 +4,9 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseCharter, type Charter, type Rules } from '../src/charter.ts';
 import { BASE_BRANCH, CLASSIFY_BUDGET_MS, DIFF_PATH_MAX_CHARS, STEPS } from '../src/constants.ts';
+import { canonical, sha256hex } from '../src/canonical.ts';
 import { PROOF } from '../src/decisions.ts';
-import { decide, irreversibleFor, planView, stricter, type Level, type PolicyFacts } from '../src/policy.ts';
+import { decide, irreversibleFor, planView, policyTable, stricter, type Level, type PolicyFacts } from '../src/policy.ts';
 import type { Effect, MergeFacts } from '../src/ports.ts';
 import { classify, parseRepoFile, type Classification, type DiffFile, type Irreversible } from '../src/repo-file.ts';
 
@@ -325,4 +326,12 @@ test('the plan view shows every step of the task type, each one undoable, whatev
   assert.ok(v.steps.every((s) => s.undoable));
   assert.deepEqual(needing(v), ['merge']);
   assert.deepEqual(planView('revert', plain).steps.map((s) => s.name), ['ci', 'merge']);
+});
+
+test('the policy table\'s hash is the SHA-256 of the canonical JSON of tools and allowOnce', () => {
+  assert.equal(policyTable(['Read'], []).hash, sha256hex(canonical({ tools: ['Read'], allowOnce: [] })));
+  assert.deepEqual(policyTable(['Read', 'Bash'], ['NotebookEdit']), { tools: ['Read', 'Bash'], allowOnce: ['NotebookEdit'],
+    hash: sha256hex(canonical({ tools: ['Read', 'Bash'], allowOnce: ['NotebookEdit'] })) });
+  assert.notEqual(policyTable(['Read'], []).hash, policyTable(['Read'], ['NotebookEdit']).hash, 'an allowance changes the hash');
+  assert.notEqual(policyTable(['Read', 'Bash'], []).hash, policyTable(['Bash', 'Read'], []).hash, 'the order of the tools is part of the table');
 });

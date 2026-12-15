@@ -20,9 +20,11 @@ import type http from 'node:http';
 import { dirname, join, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { paths, type AgentState, type Sha, type StepName } from '@dulystaff/contract';
+import { INBOUND_DIR, OUTBOUND_DIR } from '@dulystaff/contract/runner';
 import { createAccess } from './access.ts';
 import { createAlerts } from './alerts.ts';
 import { createAppSetup } from './app-setup.ts';
+import { createBundles, type Bundles } from './bundles.ts';
 import { createBus } from './bus.ts';
 import { createCharterLoader } from './charter.ts';
 import { hasIdentity, loadConfig } from './config.ts';
@@ -47,7 +49,7 @@ import { createPasskeys } from './passkeys.ts';
 import { createPoller } from './poller.ts';
 import type { BranchPublisher, Clock, Effects, RunnerEvents, RunnerPort } from './ports.ts';
 import { createQueue, NoBase, paceNow, type Queue, type QueueSettings } from './queue.ts';
-import { readRepoFile } from './repo-file.ts';
+import { changeOf, readRepoFile } from './repo-file.ts';
 import { createReported } from './reported.ts';
 import { close, createSiteServer, listenOnSocket } from './server.ts';
 import { createSessions } from './sessions.ts';
@@ -58,6 +60,7 @@ import { createWatch } from './watch.ts';
 export interface StartOptions {
   runner?: RunnerPort & { attach(events: RunnerEvents): void; close?(): Promise<void> }; // the runner link; without one, a runner that starts nothing
   publisher?: BranchPublisher; // the runner link's push from a verified bundle
+  bundles?: Bundles; // the inbound and outbound bundles; without one, main makes its own, in the folders of the contract
   clock?: Clock;
   fetch?: typeof fetch; // for Cloudflare Access's certs and the terms pages
   every?: (ms: number, fn: () => Promise<void>) => () => void; // a repeating timer, and what clears it
@@ -197,9 +200,10 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     // From the trusted Charter. Without one no session starts, so nothing runs on a default nobody wrote.
     const settings = (): QueueSettings => {
       const c = charter.current();
-      if (!c) return { maxSessions: 0, attempts: 1, ciReruns: 1, weeklyShare: 0, budget: () => NO_BUDGET, brief: () => '' };
+      if (!c) return { maxSessions: 0, attempts: 1, ciReruns: 1, weeklyShare: 0, budget: () => NO_BUDGET, brief: () => '', agent: () => null, restartSessions: false };
       return { maxSessions: c.rules.claudePlan.maxParallelSessions, attempts: c.rules.taskCaps.attempts, ciReruns: c.rules.taskCaps.ciReruns,
-        weeklyShare: c.rules.claudePlan.weeklyShare, budget: (step) => c.agents.get(AGENT_OF[step])?.budget ?? NO_BUDGET, brief: (step) => c.agents.get(AGENT_OF[step])?.brief ?? '' };
+        weeklyShare: c.rules.claudePlan.weeklyShare, budget: (step) => c.agents.get(AGENT_OF[step])?.budget ?? NO_BUDGET, brief: (step) => c.agents.get(AGENT_OF[step])?.brief ?? '',
+        agent: (name) => c.agents.get(name) ?? null, restartSessions: c.rules.runner.restartSessions };
     };
     // The queue swallows a runner that cannot let a task go (a worktree is left), so it is logged here.
     const logged = <T>(what: string, task: number, p: Promise<T>) => p.catch((e: unknown) => { log.warn(`main: the runner did not ${what}`, { task, error: e }); throw e; });
@@ -238,8 +242,12 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       if (e.kind === 'check_run' && r.status === 'done' && !github.appSuspended()) notices.clear('check_runs_stopped', 'app'); // and no installation is still suspended
       return r;
     } };
+    // The runner's bundles: a bare mirror of each repo in the control plane's state folder, fetched and pushed as Otto, in the contract's folders.
+    const bundles = o.bundles ?? createBundles({ stateDir: config.stateDir, inboundDir: INBOUND_DIR, outboundDir: OUTBOUND_DIR, remote: (repo) => `https://github.com/${repo}.git`,
+      auth: (repo) => github.gitAuth(repo), log });
     queue = createQueue({ db, bus, ledger, decisions, control, notices, effects: sent, runner: link, publisher: effects.publisher, settings, clock, agentName: config.agentName, ownerName: config.ownerName,
-      charterCommit: () => charter.current()?.commit ?? null,
+      charterCommit: () => charter.current()?.commit ?? null, log,
+      inbound: (taskId, repo, base, branch) => bundles.inbound(taskId, repo, base, branch), changeOf: (repo, base, head, rf, refactor) => changeOf(github, repo, base, head, rf, refactor),
       baseOf: async (repo) => { // tried again after a 5xx or no answer; a branch that is not there is not
         for (const wait of BASE_READ_WAITS_MS) {
           try { return await readMain(repo); } catch (e) { if (!(e instanceof GitHubError && (e.status === 0 || e.status >= 500))) throw e; await sleep(wait); }

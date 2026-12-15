@@ -1,5 +1,8 @@
 // The module seams, types only. The runner-link plan implements RunnerPort and BranchPublisher and calls RunnerEvents.
-import type { Sha, StepName } from '@dulystaff/contract';
+import type { Sha } from '@dulystaff/contract';
+import type { RunChecks, StartStep } from '@dulystaff/contract/runner';
+
+export type { RunChecks, StartStep }; // written once, in the contract: the runner checks the same shapes
 
 export interface Clock { now(): number }
 export type GuardAction = 'start_step' | 'github_read' | 'github_write' | 'ledger_repo' | 'charter_fetch' | 'terms_fetch';
@@ -38,19 +41,14 @@ export type EffectResult =
 // from it rolls the receipt back and nothing is sent.
 export interface Effects { perform(effect: Effect, ctx: EffectContext, onIntended?: (seq: number) => void): Promise<EffectResult> }
 
-// The runner-link plan adds model, effort, tools, the inbound bundle and the policy table to StartStep.
-export interface StartStep { stepId: number; taskId: number; step: StepName; fromCommit: Sha | null; prompt: string;
-  budget: { maxPlanShare: number; maxMinutes: number } }
 export type StopWhy = 'stop' | 'pause' | 'lockdown' | 'token_revoked';
 
 // A repo's .dulystaff/repo.yaml, read from the base commit (docs/design.md, "Repos in v0.1"). Commands and paths, never policy.
-// Task 8's parser produces it; it is declared here so RunChecks can carry it before that task exists.
+// The runner gets only its commands (RunChecks.repo); the paths stay here.
 export type PathKey = 'tests' | 'docs' | 'ui' | 'manifests' | 'lockfiles' | 'migrations' | 'auth';
-export interface RepoFile { test: string; newTests: string | null; docsBuild: string | null; preview: string | null; designTokens: string | null;
+export interface RepoFile { install: string | null; test: string; newTests: string | null; docsBuild: string | null; preview: string | null; designTokens: string | null;
   paths: Record<PathKey, string[]> }
-// repoFile: the commands and paths the code checks run with. The runner never reads the file itself. stepId: the code_checks step, which
-// status() lists in `running` while the checks run.
-export interface RunChecks { stepId: number; taskId: number; base: Sha; head: Sha; refactor: boolean; designer: boolean; repoFile: RepoFile }
+// RunChecks.stepId: the code_checks step, which status() lists in `running` while the checks run. The runner never reads the repo file itself.
 
 export interface RunnerPort {
   startStep(m: StartStep): Promise<void>; // a second start for a running step starts nothing
