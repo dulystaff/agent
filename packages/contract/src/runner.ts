@@ -71,7 +71,11 @@ const hex64 = matches(/^[0-9a-f]{64}$/);
 const messageId = matches(/^[A-Za-z0-9-]{1,64}$/);
 // A name inside one folder: never a path, never a folder's own or parent's name.
 const fileName: Check<string> = (v): v is string => typeof v === 'string' && v.length >= 1 && v.length <= 255 && !/[/\0]/.test(v) && v !== '.' && v !== '..';
-const ISO = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/;
+// A branch name, as far as `git check-ref-format` goes without git: never an option (a leading -), whitespace, control characters or the
+// characters git reserves, and no empty parts at the end. Every ref field uses it; the only one today is Inbound.branch.
+const BAD_REF = /^-|[\s\x00-\x1f\x7f-\x9f~^:?*[\\]|\.\.|\/$|\.lock$/;
+const branch: Check<string> = (v): v is string => typeof v === 'string' && v !== '' && Buffer.byteLength(v) <= 255 && !BAD_REF.test(v);
+const ISO =/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/;
 const iso: Check<string> = (v): v is string => typeof v === 'string' && ISO.test(v) && !Number.isNaN(Date.parse(v));
 // A fixed list of strings. The record makes the compiler hold the list to the type, in both directions.
 const oneOf = <T extends string>(members: Record<T, true>): Check<T> => (v): v is T => typeof v === 'string' && Object.hasOwn(members, v);
@@ -90,7 +94,7 @@ const ackReason = oneOf<AckReason>({ signed_out: true, wrong_login: true, locks:
 
 const bundleFields: Shape<BundleRef> = { file: fileName, sha256: hex64, size: id };
 const bundle = shape<BundleRef>(bundleFields);
-const inbound = shape<Inbound>({ ...bundleFields, base: sha, branch: text, tip: nul(sha) });
+const inbound = shape<Inbound>({ ...bundleFields, base: sha, branch, tip: nul(sha) });
 const policy = shape<PolicyTable>({ tools: list(text), allowOnce: list(text), hash: hex64 });
 const repoCommands = shape<RepoCommands>({ install: nul(text), test: text, newTests: nul(text), docsBuild: nul(text) });
 const window = shape<Window>({ used: share, resetsAt: iso });

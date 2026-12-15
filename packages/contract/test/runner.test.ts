@@ -147,6 +147,20 @@ test('a nested object with a missing, extra or wrong field is refused', () => {
   assert.equal(badEnded([]), undefined);
 });
 
+test('a branch name is one git would take, and never an option', () => {
+  const start = fromControlPlane.start_step, checks = fromControlPlane.run_checks;
+  const branchOf = (branch: unknown) => [reason({ ...start, inbound: { ...inbound, branch } }, 'control_plane'), reason({ ...checks, inbound: { ...inbound, branch } }, 'control_plane')];
+  for (const branch of ['agent/larch-site/7', 'agent/a.b_c-d', 'agent/café', 'main', 'a'.repeat(255), 'é'.repeat(127) + 'a', 'agent/x.lockfile', 'agent/.lock/x'])
+    assert.deepEqual(branchOf(branch), [undefined, undefined], branch);
+  const refused = [
+    '', '-', '-x', '--upload-pack=x', 'agent/a b', ' agent/a', 'agent/a\t', 'agent/a\n', 'agent/a b', 'agent/a b',
+    'agent/a..b', '..', 'agent/..', 'agent/a~1', 'agent/a^', 'agent/a:b', 'agent/a?', 'agent/a*', 'agent/a[0]', 'agent/[', 'agent\\a',
+    'agent/a\0b', 'agent/a\x01b', 'agent/a\x7fb', 'agent/a\x85b', 'agent/', 'agent/a/', 'agent/a.lock', 'x.lock', '.lock',
+    'a'.repeat(256), 'é'.repeat(128), 7, null, ['agent/a'],
+  ];
+  for (const branch of refused) assert.deepEqual(branchOf(branch), ['field', 'field'], JSON.stringify(branch));
+});
+
 test('a time is ISO 8601 and a share of a window is 0 to 1', () => {
   const usage = fromRunner.usage;
   for (const resetsAt of ['soon', '', 1, '2026-12-15', '2026-13-40T10:00:00Z', '1']) assert.equal(reason({ ...usage, weekly: { ...window, resetsAt } }), 'field', String(resetsAt));
