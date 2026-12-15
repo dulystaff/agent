@@ -15,9 +15,10 @@ import type { Notices } from './notices.ts';
 import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, EffectResult, Effects, RepoFile, RunnerEvents, RunnerPort, StepOutcome } from './ports.ts';
 import { buildPrompt, quote, type Answer } from './prompt.ts';
 import { matches, pathOk, pathTooLong } from './repo-file.ts';
-import { criterionLine, cutBytes, parseReport, TAG_LABEL, type ChangeReport, type DirectionsReport, type PlanReport, type Question, type Report } from './reports.ts';
+import { counted, criterionLine, cutBytes, parseReport, TAG_LABEL, type ChangeReport, type DirectionsReport, type Handoff, type PlanReport, type Question, type Report } from './reports.ts';
 
-export interface QueueSettings { maxSessions: number; attempts: number; ciReruns: number; weeklyShare: number; budget(step: StepName): { maxPlanShare: number; maxMinutes: number } }
+export interface QueueSettings { maxSessions: number; attempts: number; ciReruns: number; weeklyShare: number; budget(step: StepName): { maxPlanShare: number; maxMinutes: number };
+  brief(step: StepName): string } // the brief of the step's agent in the Charter: the text under its header
 export interface NewTask { repo: string; source: TaskSource; mode: TaskMode; text: string; type?: TaskType; issue?: number; issueAuthor?: number; requestId?: string; pr?: number; revertsMerge?: number;
   head?: Sha } // a revert's head: the one GitHub made it with, from the revert's receipt. The gate merges a revert only at that head.
 export interface QueueDeps {
@@ -340,10 +341,28 @@ export function createQueue(deps: QueueDeps): Queue {
       case 'plan': close('done', { report: r }); return planDone(t, r);
       case 'directions': close('done', { report: r }); return askDirections(t, s, r);
       case 'change': return coderDone(t, s, r, close, failed);
-      case 'verdict':
-        if (r.verdict === 'pass') { close('done', { report: r }); return reviewEnded(t, s.head!); }
-        return failed('failed', r.findings.map((f) => `${s.step}: ${f.file}${f.line === null ? '' : `:${f.line}`}: ${TAG_LABEL[f.tag]}: ${f.confirmed ? '' : '(not confirmed) '}${f.text}`), { report: r });
+      case 'verdict': {
+        const v = counted(r, checksOf(t.id, s.head!)); // a pre-existing tag the code checks do not back counts as Important
+        if (v.verdict === 'pass') { close('done', { report: v }); return reviewEnded(t, s.head!); }
+        return failed('failed', v.findings.map((f) => `${s.step}: ${f.file}${f.line === null ? '' : `:${f.line}`}: ${TAG_LABEL[f.tag]}: ${f.confirmed ? '' : '(not confirmed) '}${f.text}`), { report: v });
+      }
     }
+  }
+
+  // The lines the latest code checks of a head ended with.
+  const checksOf = (taskId: number, head: Sha): CheckResult[] => {
+    const s = stepsOf(taskId).filter((x) => x.step === 'code_checks' && x.head === head).at(-1);
+    return s ? resultOf(s).checks ?? [] : [];
+  };
+  // The handoff note of the task's newest coder step whose report parses, whatever its outcome. An interrupted session ended with no
+  // report, so it leaves none, and the note before it stands.
+  function lastHandoff(taskId: number): Handoff | null {
+    for (const s of stepsOf(taskId).reverse()) {
+      if (s.step !== 'coder' || !s.report) continue;
+      const p = parseReport('coder', s.report);
+      if (p.ok && p.report.kind === 'change') return p.report.handoff;
+    }
+    return null;
   }
 
   function coderDone(t: TaskRow, s: StepRow, r: ChangeReport, close: (st: StepState, m?: Partial<StepResult>) => void,
@@ -361,9 +380,9 @@ export function createQueue(deps: QueueDeps): Queue {
     if (!s) return; // no checks of that task run on that head
     const t = taskRow(s.task)!;
     const given = resultOf(s);
-    const valid = Array.isArray(e.checks) && e.checks.every((c) => typeof c?.name === 'string' && typeof c.pass === 'boolean' && typeof c.detail === 'string')
+    const valid = Array.isArray(e.checks) && e.checks.every((c) => typeof c?.name === 'string' && typeof c.pass === 'boolean' && typeof c.preExisting === 'boolean' && typeof c.detail === 'string')
       && Array.isArray(e.files) && e.files.every((f) => typeof f === 'string') && typeof e.testsWeakened === 'boolean';
-    const checks = valid ? e.checks.map((c) => ({ name: cut(c.name), pass: c.pass, detail: cut(c.detail) })) : [];
+    const checks = valid ? e.checks.map((c) => ({ name: cut(c.name), pass: c.pass, preExisting: c.preExisting, detail: cut(c.detail) })) : [];
     const pass = valid && checks.length > 0 && checks.every((c) => c.pass);
     // The repo-file matcher in wide mode, dot files included. More files than UI_CHECK_FILES_MAX, or a path too long to check, counts
     // as a UI change unchecked: the designer runs, so a doubt asks for more review, never less.
@@ -477,7 +496,7 @@ export function createQueue(deps: QueueDeps): Queue {
     }
     const from = step.from_commit ?? t.base;
     const prompt = rf ? '' : buildPrompt({ agentName: deps.agentName, step: step.step, task: { ...summaryOf(t), text: t.text }, plan: t.plan ? JSON.parse(t.plan) as PlanReport : null,
-      answers: answersFor(t.id), lastCommit: from, findings: resultOf(step).findings });
+      answers: answersFor(t.id), lastCommit: from, findings: resultOf(step).findings, brief: s.brief(step.step), handoff: step.step === 'coder' ? lastHandoff(t.id) : null });
     // The guard again, in the same synchronous block as the start (ruling 3): a Pause or a Stop that landed during the awaits above starts nothing.
     if (!control.allows('start_step') || stepRow(step.id)?.state !== 'queued' || FINAL.has(taskRow(t.id)!.state)) return;
     tx(db, () => setStep(step.id, { state: 'running', started_at: iso(), from_commit: from,

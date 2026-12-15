@@ -1,5 +1,5 @@
 import type { Sha } from '@dulystaff/contract';
-import type { BranchPublisher, Effect, EffectContext, EffectResult, Effects, RunChecks, RunnerEvents, RunnerPort, StartStep, StepOutcome, StopWhy } from '../../src/ports.ts';
+import type { BranchPublisher, CheckResult, Effect, EffectContext, EffectResult, Effects, RunChecks, RunnerEvents, RunnerPort, StartStep, StepOutcome, StopWhy } from '../../src/ports.ts';
 
 // Every effect answers done: issues and PRs get rising numbers. `before` runs first, for a test that acts while an effect is in flight
 // (a promise it returns holds the effect until it settles); `reply` overrides the answer. `results` holds each answer, in call order.
@@ -38,7 +38,8 @@ export interface FakeRunner extends RunnerPort {
   attach(e: RunnerEvents): void;
   // The runner link pushes a commit and only then reports it (committed), before the step's end.
   end(stepId: number, outcome: StepOutcome, report: object | string, lastCommit?: Sha): void;
-  checksEnded(taskId: number, head: Sha, pass: boolean, o?: { files?: string[]; testsWeakened?: boolean }): void;
+  // checks: the lines to send, in place of the one line `pass` makes
+  checksEnded(taskId: number, head: Sha, pass: boolean, o?: { files?: string[]; testsWeakened?: boolean; checks?: CheckResult[] }): void;
   login(signedIn: boolean, until?: string | null): void;
 }
 export function fakeRunner(): FakeRunner {
@@ -58,7 +59,7 @@ export function fakeRunner(): FakeRunner {
       on().stepEnded({ stepId, outcome, report: typeof report === 'string' ? report : JSON.stringify(report), lastCommit: lastCommit ?? null, planShare: 0.01 });
     },
     checksEnded(taskId, head, pass, o = {}) {
-      on().checksEnded({ taskId, head, checks: [{ name: 'tests', pass, detail: pass ? 'all pass' : 'test/footer.test.ts failed' }],
+      on().checksEnded({ taskId, head, checks: o.checks ?? [{ name: 'tests', pass, preExisting: false, detail: pass ? 'all pass' : 'test/footer.test.ts failed' }],
         testsWeakened: o.testsWeakened ?? false, files: o.files ?? ['src/footer.ts'] });
     },
     login(signedIn, until = null) { on().login(signedIn, until); },

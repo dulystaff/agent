@@ -39,7 +39,8 @@ const sha = (s: string) => createHash('sha1').update(s).digest('hex') as Sha;
 const H1 = sha('the coder\'s commit');
 const REPO_FILE = 'test: npm test\npaths:\n  tests: ["test/**"]\n  docs: ["docs/**"]\n  ui: ["web/**"]\n  manifests: ["package.json"]\n  lockfiles: ["package-lock.json"]\n  migrations: ["migrations/**"]\n  auth: ["src/auth/**"]\n';
 const planReport = () => ({ kind: 'plan', title: 'Fix the footer', approach: 'Change the footer link.', acceptance: [{ text: 'The footer links to /about.', check: 'test/footer.test.ts' }], refactor: false, questions: [] });
-const changeReport = () => ({ kind: 'change', summary: 'Changed the footer link.', testing: 'A new test checks the link.', owed: [], questions: [] });
+const changeReport = () => ({ kind: 'change', summary: 'Changed the footer link.', testing: 'A new test checks the link.', owed: [], questions: [],
+  handoff: { decisions: [], failed: [], lastFailure: '', next: 'Nothing is left to do.', criteria: [{ criterion: 'The footer links to /about.', status: 'met' }] } });
 const pass = () => ({ kind: 'verdict', verdict: 'pass', checked: ['src/footer.ts'], findings: [] });
 const MAIN_TS = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 
@@ -318,6 +319,17 @@ test('a fresh start shows an empty Today: no card, no session, no receipt', asyn
   assert.deepEqual(t.state.notices.map((n) => n.kind), ['terms_fetch_failed']);
   assert.deepEqual(t.doneToday.map((r) => r.what), ['Passkey added: Alex\'s phone']);
   assert.equal(((await api('GET', '/api/ledger')).json as { receipts: unknown[] }).receipts.length, 1);
+});
+
+test('wiring: each step\'s prompt holds its agent\'s brief from the Charter', STREAMED, async () => {
+  await launch();
+  await signIn();
+  await toPR();
+  const prompt = (step: StepName) => runner.started.filter((s) => s.step === step).at(-1)!.prompt;
+  assert.match(prompt('plan'), /## Your brief\n`{3,}text\n# Coder\n/);
+  assert.match(prompt('coder'), /## Your brief\n`{3,}text\n# Coder\n/);
+  assert.match(prompt('verifier_1'), /## Your brief\n`{3,}text\n# Verifier\n\nFind the reason this change should not merge\./);
+  assert.match(prompt('verifier_2'), /Write a test meant to break the change\. Run it in this copy\. Never commit it\./);
 });
 
 test('end to end: your label becomes a merged PR with receipts and a copy off the machine', STREAMED, async () => {

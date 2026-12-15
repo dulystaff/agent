@@ -9,7 +9,7 @@ import { getState, tx, type Db } from '../src/db.ts';
 import { createDecisions, type ApprovalRow, type Decisions } from '../src/decisions.ts';
 import { createLedger, type Ledger } from '../src/ledger.ts';
 import { createNotices, type Notices } from '../src/notices.ts';
-import type { Effect, EffectContext, RepoFile } from '../src/ports.ts';
+import type { CheckResult, Effect, EffectContext, RepoFile } from '../src/ports.ts';
 import { canStart, createQueue, paceNow, type NewTask, type Queue, type QueueSettings } from '../src/queue.ts';
 import type { Question } from '../src/reports.ts';
 import { fakeClock, runActive, type FakeClock } from './helpers/clock.ts';
@@ -41,7 +41,8 @@ const makeQueue = () => {
 beforeEach(() => {
   db = tempDb(); clock = fakeClock(); bus = createBus(); events = []; baseOf = async () => B0; trusted = C1;
   bus.subscribe((e) => events.push(e));
-  settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: (step) => ({ maxPlanShare: 0.05, maxMinutes: step === 'plan' ? 20 : 60 }) };
+  settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: (step) => ({ maxPlanShare: 0.05, maxMinutes: step === 'plan' ? 20 : 60 }),
+    brief: (step) => (step.startsWith('verifier') ? '# Verifier\n\nFind the reason this change should not merge.' : '# Coder\n\nTurn the plan into a small PR.') };
   ledger = createLedger(db, bus, clock);
   notices = createNotices(db, () => control.publishState(), clock);
   decisions = createDecisions(db, ledger, bus, clock, 'Alex', () => control.activeNow());
@@ -56,9 +57,11 @@ beforeEach(() => {
 const siteTask = (i = 0): NewTask => ({ repo: R, source: 'site', mode: 'start', text: `Fix the footer link ${i}.`, requestId: `req-${i}` });
 const labelTask = (o: Partial<NewTask> = {}): NewTask => ({ repo: R, source: 'label', mode: 'start', text: 'Fix the header.', issue: 7, issueAuthor: 1, ...o });
 const planReport = (o: object = {}) => ({ kind: 'plan', title: 'Fix the footer', approach: 'Change the footer link.', acceptance: [{ text: 'The footer links to /about.', check: 'test/footer.test.ts' }], refactor: false, questions: [], ...o });
-const changeReport = (o: object = {}) => ({ kind: 'change', summary: 'Changed the footer link.', testing: 'A new test checks the link.', owed: [], questions: [], ...o });
+const handoff = (next = 'Change the link in src/footer.ts.', o: object = {}) => ({ decisions: ['Keep the footer a plain link.'], failed: [{ approach: 'A redirect in the router', why: 'It broke the back button.' }],
+  lastFailure: 'test/footer.test.ts: expected /about, got /home', next, criteria: [{ criterion: 'The footer links to /about.', status: 'not_met' }], ...o });
+const changeReport = (o: object = {}) => ({ kind: 'change', summary: 'Changed the footer link.', testing: 'A new test checks the link.', owed: [], questions: [], handoff: handoff(), ...o });
 const verdict = (v: 'pass' | 'fail' = 'pass') => ({ kind: 'verdict', verdict: v, checked: ['src/footer.ts'],
-  findings: v === 'pass' ? [] : [{ file: 'src/footer.ts', line: 3, text: 'The link still points to /home.', confirmed: true, tag: 'important' }] });
+  findings: v === 'pass' ? [] : [{ file: 'src/footer.ts', line: 3, text: 'The link still points to /home.', confirmed: true, tag: 'important', check: null }] });
 const q1 = (o: Partial<Question> = {}): Question => ({
   id: 'q1', text: 'Which endpoint should the footer call?',
   options: [{ id: 'a', label: 'Old endpoint', instruction: 'Use the old endpoint.' }, { id: 'b', label: 'New endpoint', instruction: 'Use the new endpoint.' }],
@@ -618,7 +621,7 @@ test('a failing verifier sends its findings to the coder once both have ended', 
 });
 
 test('a verifier run with only Nit or Pre-existing findings passes; one Important finding fails the PR, and the coder gets each tag', async () => {
-  const finding = (tag: string, text: string) => ({ file: 'src/footer.ts', line: 3, text, confirmed: true, tag });
+  const finding = (tag: string, text: string) => ({ file: 'src/footer.ts', line: 3, text, confirmed: true, tag, check: null });
   const t = q.create(siteTask())!; publisher.head = H1; await startCoder(); await finishCoder(t);
   runner.checksEnded(t.id, H1, true); await q.tick();
   let [v1, v2] = q.steps(t.id).filter((s) => s.state === 'running').map((s) => s.id) as [number, number];
@@ -631,6 +634,114 @@ test('a verifier run with only Nit or Pre-existing findings passes; one Importan
   [v1, v2] = q.steps(t.id).filter((s) => s.state === 'running').map((s) => s.id) as [number, number];
   runner.end(v1, 'done', { ...verdict('fail'), findings: [finding('nit', 'Name the constant.')] }); runner.end(v2, 'done', verdict()); await q.tick();
   assert.deepEqual([stepRow(v1).state, q.summary(t.id).state], ['done', 'merging']);
+});
+
+// ---- older failures: a finding tagged pre-existing that names a code check
+
+// A task whose code checks ended at H1 with these lines, and both verifiers running. Task 7 decides what a failing line marked
+// pre-existing does to the code checks, so these lines pass, and the verifiers run.
+const line = (name: string, preExisting: boolean): CheckResult => ({ name, pass: true, preExisting, detail: preExisting ? 'Fails on the base commit too.' : 'All pass.' });
+async function verifiersAfter(checks: CheckResult[]): Promise<[TaskSummary, number, number]> {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  runner.checksEnded(t.id, H1, true, { checks }); await q.tick();
+  const [v1, v2] = q.steps(t.id).filter((s) => s.state === 'running').map((s) => s.id) as [number, number];
+  return [t, v1, v2];
+}
+const oldFailure = (check: string | null) => ({ ...verdict('pass'),
+  findings: [{ file: 'test/old.test.ts', line: null, text: 'The old suite fails.', confirmed: true, tag: 'pre-existing', check }] });
+
+test('a pre-existing finding about a check the code checks did not mark pre-existing counts as Important', async () => {
+  const [t, v1, v2] = await verifiersAfter([line('full_suite', false)]);
+  runner.end(v1, 'done', oldFailure('full_suite')); runner.end(v2, 'done', verdict()); await q.tick();
+  assert.deepEqual([stepRow(v1).state, stepRow(v2).state, lastStarted().step, coderRuns(t.id)], ['failed', 'done', 'coder', 2]);
+  assert.match(lastStarted().prompt, /verifier_1: test\/old\.test\.ts: Important: The old suite fails\./);
+  assert.equal((JSON.parse(String(stepRow(v1).result)) as { report: { findings: { tag: string }[] } }).report.findings[0]!.tag, 'important');
+  assert.equal(publisher.calls.length, 0);
+});
+
+test('a pre-existing finding about a check the code checks marked pre-existing passes', async () => {
+  const [t, v1, v2] = await verifiersAfter([line('full_suite', true)]);
+  runner.end(v1, 'done', oldFailure('full_suite')); runner.end(v2, 'done', verdict()); await q.tick();
+  assert.deepEqual([stepRow(v1).state, q.summary(t.id).state, coderRuns(t.id)], ['done', 'merging', 1]);
+});
+
+test('a pre-existing finding that names no check passes, and one that names a check the code checks do not have counts as Important', async () => {
+  const [t, v1, v2] = await verifiersAfter([line('full_suite', true)]);
+  runner.end(v1, 'done', oldFailure(null)); runner.end(v2, 'done', oldFailure('docs_build')); await q.tick();
+  assert.deepEqual([stepRow(v1).state, stepRow(v2).state, coderRuns(t.id)], ['done', 'failed', 2]);
+});
+
+test('the code checks keep each line\'s preExisting', async () => {
+  const [t] = await verifiersAfter([line('full_suite', true), line('tests', false)]);
+  const result = JSON.parse(String(stepRow(q.steps(t.id).find((s) => s.step === 'code_checks')!.id).result)) as { checks: CheckResult[] };
+  assert.deepEqual(result.checks.map((c) => [c.name, c.preExisting]), [['full_suite', true], ['tests', false]]);
+});
+
+test('a code check line without a true or false preExisting cannot be read, and fails the code checks', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  const id = q.steps(t.id).find((s) => s.step === 'code_checks')!.id;
+  q.events.checksEnded({ taskId: t.id, head: H1, checks: [{ name: 'tests', pass: true, detail: '' } as CheckResult], testsWeakened: false, files: [] });
+  assert.equal(stepRow(id).state, 'failed');
+  assert.match((JSON.parse(String(stepRow(id).result)) as { failures: string[] }).failures[0]!, /could not be read/);
+});
+
+// ---- the handoff note and each agent's brief
+
+const promptOf = (step: string) => runner.started.filter((s) => s.step === step).at(-1)!.prompt;
+const noteOf = (prompt: string) => /## Handoff note\n(.*)/.exec(prompt)![1];
+
+test('the coder\'s prompt holds the task\'s last handoff note, quoted as data, and the commit to continue from', async () => {
+  const t = q.create(siteTask())!; const first = await startCoder();
+  assert.equal(noteOf(runner.started.find((s) => s.stepId === first)!.prompt), 'None yet.', 'the first coder has no note');
+  await finishCoder(t);
+  runner.checksEnded(t.id, H1, false); await q.tick();
+  assert.equal(lastStarted().step, 'coder');
+  assert.match(lastStarted().prompt, /## Handoff note\n`{3,}text\n/);
+  assert.match(lastStarted().prompt, /Commit [0-9a-f]{40}\./);
+  assert.match(lastStarted().prompt, /"next": "Change the link in src\/footer\.ts\."/);
+});
+
+test('an interrupted session leaves no note, so the next prompt holds the note before it', async () => {
+  const t = q.create(siteTask())!; const first = await startCoder();
+  runner.end(first, 'done', changeReport({ handoff: handoff('Note from the first session.') }), H1); await q.tick();
+  runner.checksEnded(t.id, H1, false); await q.tick();
+  runner.end(lastStarted().stepId, 'stopped', ''); await q.tick(); // the second session was interrupted: no report, no note
+  assert.deepEqual([coderRuns(t.id), lastStarted().step], [3, 'coder']);
+  assert.match(lastStarted().prompt, /Note from the first session\./);
+});
+
+test('the newest note wins, whatever the outcome of the step that wrote it', async () => {
+  const t = q.create(siteTask())!; const first = await startCoder();
+  runner.end(first, 'over_budget', changeReport({ handoff: handoff('Note one.') }), H1); await q.tick();
+  assert.match(lastStarted().prompt, /Note one\./);
+  runner.end(lastStarted().stepId, 'failed', changeReport({ handoff: handoff('Note two.') })); await q.tick();
+  assert.deepEqual([coderRuns(t.id), lastStarted().step], [3, 'coder']);
+  assert.match(lastStarted().prompt, /Note two\./); assert.doesNotMatch(lastStarted().prompt, /Note one\./);
+});
+
+test('a report that did not parse leaves no note, and only a coder step is given one', async () => {
+  q.create(siteTask()); const first = await startCoder();
+  runner.end(first, 'done', changeReport({ handoff: undefined }), H1); await q.tick(); // refused: a coder report ends with its note
+  assert.equal(stepRow(first).state, 'failed');
+  assert.equal(noteOf(lastStarted().prompt), 'None yet.');
+  assert.match(lastStarted().prompt, /A coder report ends with a handoff note/, 'the refusal tells the next session what to do');
+  assert.doesNotMatch(promptOf('plan'), /## Handoff note/);
+});
+
+test('each step\'s prompt holds its agent\'s brief from the Charter', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  runner.checksEnded(t.id, H1, true); await q.tick();
+  assert.match(promptOf('verifier_1'), /## Your brief\n`{3,}text\n# Verifier\n\nFind the reason this change should not merge\./);
+  assert.match(promptOf('verifier_2'), /Find the reason this change should not merge/);
+  assert.match(promptOf('coder'), /Turn the plan into a small PR\./); assert.doesNotMatch(promptOf('coder'), /Find the reason/);
+  assert.match(promptOf('plan'), /Turn the plan into a small PR\./); // the plan is the coder's
+});
+
+test('verifier run 2 on Claude is told to write a test meant to break the change, in its throwaway copy, never committed', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  runner.checksEnded(t.id, H1, true); await q.tick();
+  assert.match(promptOf('verifier_2'), /Write a test meant to break the change\. Run it in this copy\. Never commit it\./);
+  assert.doesNotMatch(promptOf('verifier_1'), /Write a test meant to break the change/);
 });
 
 test('a coder that ends with no new commit fails its step', async () => {
@@ -667,11 +778,11 @@ test('runner messages for a step or head it was not given change nothing', async
   q.events.stepEnded({ stepId: 999, outcome: 'done', report: JSON.stringify(changeReport()), lastCommit: C1, planShare: null });
   q.events.committed(999, C1);
   q.events.committed(coder - 1, C1); // the plan step, which has ended
-  q.events.checksEnded({ taskId: t.id, head: H1, checks: [{ name: 'tests', pass: true, detail: '' }], testsWeakened: false, files: [] }); // no checks running
+  q.events.checksEnded({ taskId: t.id, head: H1, checks: [{ name: 'tests', pass: true, preExisting: false, detail: '' }], testsWeakened: false, files: [] }); // no checks running
   q.events.committed(coder, 'not a sha');
   assert.equal(snapshot(), before);
   runner.end(coder, 'done', changeReport(), H1); await q.tick();
-  q.events.checksEnded({ taskId: t.id, head: H[1], checks: [{ name: 'tests', pass: true, detail: '' }], testsWeakened: false, files: [] }); await q.tick();
+  q.events.checksEnded({ taskId: t.id, head: H[1], checks: [{ name: 'tests', pass: true, preExisting: false, detail: '' }], testsWeakened: false, files: [] }); await q.tick();
   assert.equal(q.steps(t.id).find((s) => s.step === 'code_checks')!.state, 'running', 'checks for another head are not these');
   runner.end(coder, 'done', changeReport(), H[2]); // a second end for the same step
   assert.equal(q.steps(t.id).filter((s) => s.step === 'code_checks').length, 1);

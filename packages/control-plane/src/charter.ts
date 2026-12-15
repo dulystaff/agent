@@ -28,6 +28,7 @@ export interface Rules {
 export interface AgentHeader {
   name: string; description: string; model: string; planningModel: string | null; tools: string[]; budget: { maxPlanShare: number; maxMinutes: number };
   runs: { effort: string; model: string | null }[] | null; checks: Record<string, unknown> | null;
+  brief: string; // the soft part: the text under the header, which goes into the agent's prompts
 }
 export interface Charter { commit: Sha; rules: Rules; repos: Map<string, { merge: 'do' | 'ask' }>; agents: Map<string, AgentHeader>; brain: string; owner: string }
 
@@ -146,7 +147,7 @@ export function parseCharter(files: Map<string, string>, commit: Sha): Charter {
         planningModel: h['planning_model'] == null ? null : r.text(h['planning_model'], 'planning_model'),
         tools: typeof h['tools'] === 'string' ? h['tools'].split(',').map((t) => t.trim()).filter(Boolean) : r.names(h['tools'], 'tools'), // Claude Code's comma form, or a list
         budget: { maxPlanShare: r.share(budget['max_plan_share'], 'budget.max_plan_share'), maxMinutes: r.count(budget['max_minutes'], 'budget.max_minutes') },
-        runs, checks: h['checks'] == null ? null : r.map(h['checks'], 'checks', DESIGNER_CHECKS),
+        runs, checks: h['checks'] == null ? null : r.map(h['checks'], 'checks', DESIGNER_CHECKS), brief: text.slice(header[0].length).trim(),
       });
     }
   }

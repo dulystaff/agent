@@ -77,7 +77,7 @@ const REVOKED: Record<CutCause, (agent: string, owner: string) => string> = {
 const APP_SUSPENDED = (agent: string) => `The check-run App is suspended on GitHub, so ${agent}'s verdicts no longer show as check runs. Nothing is paused. Unsuspend the App in its GitHub settings.`;
 const COPY_BEHIND = (since: string) => `The ledger copy in your ledger repo has been behind since ${since}: pushes to it fail. Check the network and the ledger repo's deploy key. Pushes keep trying.`;
 const CHECK_FAILED = 'The ledger copy in your ledger repo could not be read, so the ledger on this machine was not checked against it. The check runs again tomorrow.';
-// The Charter's agent whose budget a step runs on. code_checks is not a session and has none.
+// The Charter's agent whose budget and brief a step runs on. code_checks is not a session and has none.
 const AGENT_OF: Record<StepName, string> = { plan: 'coder', coder: 'coder', code_checks: 'coder', verifier_1: 'verifier', verifier_2: 'verifier',
   designer_review: 'designer', designer_directions: 'designer' };
 const NO_BUDGET = { maxPlanShare: 0, maxMinutes: 0 };
@@ -197,9 +197,9 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     // From the trusted Charter. Without one no session starts, so nothing runs on a default nobody wrote.
     const settings = (): QueueSettings => {
       const c = charter.current();
-      if (!c) return { maxSessions: 0, attempts: 1, ciReruns: 1, weeklyShare: 0, budget: () => NO_BUDGET };
+      if (!c) return { maxSessions: 0, attempts: 1, ciReruns: 1, weeklyShare: 0, budget: () => NO_BUDGET, brief: () => '' };
       return { maxSessions: c.rules.claudePlan.maxParallelSessions, attempts: c.rules.taskCaps.attempts, ciReruns: c.rules.taskCaps.ciReruns,
-        weeklyShare: c.rules.claudePlan.weeklyShare, budget: (step) => c.agents.get(AGENT_OF[step])?.budget ?? NO_BUDGET };
+        weeklyShare: c.rules.claudePlan.weeklyShare, budget: (step) => c.agents.get(AGENT_OF[step])?.budget ?? NO_BUDGET, brief: (step) => c.agents.get(AGENT_OF[step])?.brief ?? '' };
     };
     // The queue swallows a runner that cannot let a task go (a worktree is left), so it is logged here.
     const logged = <T>(what: string, task: number, p: Promise<T>) => p.catch((e: unknown) => { log.warn(`main: the runner did not ${what}`, { task, error: e }); throw e; });

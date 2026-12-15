@@ -1,7 +1,7 @@
 import { beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,17 +19,12 @@ import { fakeClock } from './helpers/clock.ts';
 import { configFixture } from './helpers/config.ts';
 import { approveFaceId, tempDb } from './helpers/db.ts';
 import { charterRemote, commitFiles, identity, signingEnv, sshKeyPair } from './helpers/git-fixtures.ts';
+import { readTree } from './helpers/tree.ts';
 import { tempDir } from './helpers/tmp.ts';
 
 const SHA = 'c'.repeat(40);
 const EXAMPLE = fileURLToPath(new URL('../../../examples/charter/', import.meta.url));
 
-// Every file of a Charter folder, by its path inside the folder.
-function readTree(dir: string): Map<string, string> {
-  const files = new Map<string, string>();
-  for (const p of readdirSync(dir, { recursive: true, encoding: 'utf8' })) if (statSync(join(dir, p)).isFile()) files.set(p, readFileSync(join(dir, p), 'utf8'));
-  return files;
-}
 const edited = (path: string, from: string, to: string) => {
   const files = readTree(EXAMPLE);
   assert.ok(files.get(path)!.includes(from), `${path} holds ${from}`);
@@ -77,6 +72,16 @@ test('the example Charter parses', () => {
   assert.deepEqual(c.agents.get('verifier')!.budget, { maxPlanShare: 0.02, maxMinutes: 45 });
   assert.match(c.brain, /^# Otto/);
   assert.match(c.owner, /^# Owner: Alex/);
+});
+
+test('an agent keeps its brief: the text under its header, without the header', () => {
+  const agents = parseCharter(readTree(EXAMPLE), SHA).agents;
+  assert.match(agents.get('verifier')!.brief, /^# Verifier\n\nFind the reason this change should not merge\./);
+  assert.match(agents.get('coder')!.brief, /^# Coder\n[\s\S]*## Your handoff note[\s\S]*do not retry what it says failed\.$/);
+  for (const a of agents.values()) assert.doesNotMatch(a.brief, /^(?:---|name:|model:|budget:)/m, a.name);
+  const bare = readTree(EXAMPLE);
+  bare.set('agents/coder.md', bare.get('agents/coder.md')!.replace(/\n---\n[\s\S]*$/, '\n---'));
+  assert.equal(parseCharter(bare, SHA).agents.get('coder')!.brief, '', 'a header with nothing under it: an empty brief');
 });
 
 test('a repo file with no merge mode stops the load, so a repo never merges on evidence by default', () => {
