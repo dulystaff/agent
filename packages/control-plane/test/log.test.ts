@@ -6,7 +6,7 @@ import { REDACTED } from '@dulystaff/contract';
 import { createLog, redact } from '../src/log.ts';
 import { email, sshUrl } from './helpers/example.ts';
 import { tempDir } from './helpers/tmp.ts';
-import { linearity } from '../../../tests/linear.ts';
+import { linearity, RUNS } from '../../../tests/linear.ts';
 
 const lines = (file: string) => readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
 
@@ -147,6 +147,29 @@ test('the linear-time check passes a linear shape and catches a quadratic one', 
   assert.equal(linearity((k) => 4_000_000 * k, spin, 1).problem, null);
   assert.match(linearity((k) => 1_500 * k, (n) => { for (let i = 0; i < n; i++) spin(n); }, 1).problem ?? '', /not linear/);
   assert.ok(sink > 0);
+});
+// CI on PR #30 timed a linear shape at 12.6 ms, then 153.2 ms: the machine got busy after the smaller size's runs and before the
+// larger's, as when other test files start beside it. Fake clocks make such a stretch exact: from timed run `from` up to `to`, a run
+// waits for the CPU 20 times as long as it works, and its work takes twice as long, as on a shared core.
+test('a busy stretch of the machine, wherever it starts and ends, neither fails a linear shape nor hides a quadratic one', (t) => {
+  let [wall, cpu] = [0, 0];
+  t.mock.method(performance, 'now', () => wall);
+  t.mock.method(process, 'threadCpuUsage', () => ({ user: cpu * 1_000, system: 0 }));
+  for (let from = 0; from < 2 * RUNS; from++) {
+    for (let to = from + 1; to <= 2 * RUNS; to++) {
+      const machine = (ms: (n: number) => number) => {
+        let i = 0;
+        return (n: number) => {
+          const busy = i >= from && i < to;
+          i++;
+          cpu += ms(n) * (busy ? 2 : 1);
+          wall += ms(n) * (busy ? 2 + 40 : 1);
+        };
+      };
+      assert.equal(linearity((k) => 10 * k, machine((n) => n), 1).problem, null, `linear, busy from run ${from} to ${to}`);
+      assert.match(linearity((k) => 10 * k, machine((n) => (n * n) / 10), 1).problem ?? '', /not linear/, `quadratic, busy from run ${from} to ${to}`);
+    }
+  }
 });
 
 // Each shape at 0.25 MB and at 1 MB: tests/linear.ts says how the two times are judged.
