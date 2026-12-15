@@ -1,0 +1,196 @@
+// Repo contents move between GitHub and the runner as git bundles (docs/design.md, "How it works"). Inbound: the control plane fetches
+// the base and the task's branch into its own bare mirror of the repo, and writes a bundle of them that the runner's group can read.
+// Outbound: the runner's bundle is untrusted. It is copied out of the outbound folder, then checked as spike S5 says before anything of
+// it can be pushed: its name, size, hash and header; git's own checks; exactly one ref, the task's branch, at the commit the runner
+// named; descending from the base and from the last pushed commit. Only then is that commit pushed, by its SHA, with no force. Nothing
+// is ever checked out, and git runs with no hooks (git.ts), so nothing in a bundle runs here.
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
+import { join } from 'node:path';
+import { REPORTED_REPO_PATTERN, type Sha } from '@dulystaff/contract';
+import type { BundleRef, Inbound } from '@dulystaff/contract/runner';
+import { BASE_BRANCH, BUNDLE_GIT_TIMEOUT_MS, BUNDLE_MAX_BYTES } from './constants.ts';
+import { git, GitError } from './git.ts';
+import type { Log } from './log.ts';
+
+export interface Bundles {
+  // Fetches main and the task's branch from GitHub and writes <inboundDir>/task-<id>/<sha256>.bundle with refs/dulystaff/base at `base`
+  // and, once the branch is on GitHub, refs/heads/<branch> at its tip.
+  inbound(taskId: number, repo: string, base: Sha, branch: string): Promise<Inbound>;
+  // Checks the runner's bundle `b` in the outbound folder. Throws BundleRefused, and logs the reason, when it fails a check. Each take
+  // first drops what the one before it took, so push only ever pushes what the latest take accepted.
+  take(taskId: number, repo: string, b: BundleRef, commit: Sha, base: Sha, lastPushed: Sha | null): Promise<void>;
+  push(taskId: number, repo: string, branch: string): Promise<Sha>; // the commit take accepted, to the task's branch; never forced
+  forget(taskId: number): Promise<void>; // the task's inbound folder, and what was taken for it
+}
+export type RefusedReason = 'link' | 'too_large' | 'hash' | 'not_a_bundle' | 'corrupt' | 'refs' | 'tip' | 'not_from_base' | 'rewrite';
+export class BundleRefused extends Error {
+  reason: RefusedReason;
+  constructor(reason: RefusedReason, detail: string) { super(`The bundle was refused (${reason}): ${detail}`); this.name = new.target.name; this.reason = reason; }
+}
+
+const HEADERS = ['# v2 git bundle\n', '# v3 git bundle\n'];
+// The runner's name for its bundle is untrusted: a name in the outbound folder only, with no separator, no `..` and no control character,
+// and at most NAME_MAX bytes (the contract counts characters). A name that could lead elsewhere counts as a link.
+const BAD_NAME = /[/\\\x00-\x1f\x7f-\x9f]|\.\./;
+const NAME_MAX = 255;
+const MAIN = 'refs/dulystaff/main', BASE = 'refs/dulystaff/base';
+const taken = (taskId: number) => `refs/dulystaff/in/task-${taskId}`; // what take accepted, and push pushes
+const refuse = (reason: RefusedReason, detail: string): never => { throw new BundleRefused(reason, detail); };
+const code = (e: unknown) => (e as NodeJS.ErrnoException).code ?? '';
+
+// Reads `from` to its end into `to`, hashing what it copies. Stops once more than `max` bytes were read, so a file that grows is not followed.
+async function copy(from: FileHandle, to: FileHandle, max = Infinity): Promise<{ size: number; sha256: string }> {
+  const hash = createHash('sha256'); const buf = Buffer.alloc(1 << 20); let size = 0;
+  for (;;) {
+    const { bytesRead } = await from.read(buf, 0, buf.length, null);
+    if (bytesRead === 0) break;
+    size += bytesRead;
+    if (size > max) break;
+    hash.update(buf.subarray(0, bytesRead)); await to.write(buf, 0, bytesRead);
+  }
+  return { size, sha256: hash.digest('hex') };
+}
+const create = (path: string) => open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+
+export function createBundles(deps: { stateDir: string; inboundDir: string; outboundDir: string; remote(repo: string): string;
+  auth(repo: string): Promise<Record<string, string>>; log: Log }): Bundles {
+  const { stateDir, inboundDir, outboundDir, log } = deps;
+  const scratch = join(stateDir, 'taken'); // copies the control plane works on: the runner cannot reach them
+  mkdirSync(scratch, { recursive: true, mode: 0o700 });
+  const repos = join(stateDir, 'repos');
+
+  // One bare mirror per repo. Every call on a mirror waits for the one before it, so the refs a call sets are its own until it ends.
+  const queues = new Map<string, Promise<unknown>>();
+  const serial = <T>(mirror: string, f: () => Promise<T>): Promise<T> => {
+    const p = (queues.get(mirror) ?? Promise.resolve()).then(f, f);
+    queues.set(mirror, p.catch(() => undefined));
+    return p;
+  };
+  const mirrorOf = (repo: string): string => {
+    if (!REPORTED_REPO_PATTERN.test(repo)) throw new Error(`Not a repo name: ${repo}`);
+    const [owner, name] = repo.toLowerCase().split('/') as [string, string]; // GitHub's names ignore case
+    return join(repos, owner, `${name}.git`);
+  };
+  const ready = async (m: string) => {
+    if (existsSync(join(m, 'HEAD'))) return;
+    mkdirSync(m, { recursive: true, mode: 0o700 });
+    await git(['init', '-q', '--bare', '-b', BASE_BRANCH, m], { cwd: m });
+  };
+  // Only the task's own branch is ever fetched for it or pushed to: never main, never another task's.
+  const own = (taskId: number, branch: string) => { if (branch !== `agent/task-${taskId}`) throw new Error(`Task ${taskId} works on agent/task-${taskId}, not ${branch}`); };
+  const network = async (repo: string, m: string) => ({ cwd: m, env: await deps.auth(repo), timeoutMs: BUNDLE_GIT_TIMEOUT_MS });
+
+  async function inbound(taskId: number, repo: string, base: Sha, branch: string): Promise<Inbound> {
+    own(taskId, branch);
+    const m = mirrorOf(repo);
+    return serial(m, async () => {
+      await ready(m);
+      const url = deps.remote(repo); const net = await network(repo, m); const head = `refs/heads/${branch}`;
+      const listed = (await git(['ls-remote', '--', url, `refs/heads/${BASE_BRANCH}`, head], net)).split('\n').map((l) => l.split('\t')[1]);
+      const onGitHub = listed.includes(head);
+      // The local refs go first and the fetch makes them again, so no refspec needs a +: GitHub's branch may have moved any way.
+      for (const r of [MAIN, head]) await git(['update-ref', '-d', r], { cwd: m });
+      await git(['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--', url, `refs/heads/${BASE_BRANCH}:${MAIN}`,
+        ...(onGitHub ? [`${head}:${head}`] : [])], net);
+      await git(['update-ref', BASE, base], { cwd: m }); // fails when the base is not in what was fetched
+      const tip = onGitHub ? (await git(['rev-parse', head], { cwd: m })).trim() : null;
+      const made = join(scratch, `inbound-${randomBytes(6).toString('hex')}.bundle`);
+      try {
+        await git(['bundle', 'create', '-q', made, BASE, ...(onGitHub ? [head] : [])], { cwd: m });
+        const dir = join(inboundDir, `task-${taskId}`);
+        mkdirSync(dir, { recursive: true }); chmodSync(dir, 0o750); // the inbound folder is the control plane's: no one else can put a link here
+        // A new name made with O_EXCL, its mode set through the descriptor, then renamed: the runner never sees a part-written bundle.
+        const next = join(dir, `.${randomBytes(6).toString('hex')}.new`);
+        const from = await open(made, 'r'); let to: FileHandle | undefined; let got: { size: number; sha256: string };
+        try {
+          to = await create(next); await to.chmod(0o640);
+          got = await copy(from, to); await to.sync();
+        } catch (e) { rmSync(next, { force: true }); throw e; } finally { await from.close(); await to?.close(); }
+        const file = `${got.sha256}.bundle`;
+        renameSync(next, join(dir, file));
+        return { file, sha256: got.sha256, size: got.size, base, branch, tip };
+      } finally { rmSync(made, { force: true }); }
+    });
+  }
+
+  // The S5 checks, in order, on a copy in the control plane's own folder: the runner can change nothing once it is copied.
+  async function check(m: string, taskId: number, b: BundleRef, commit: Sha, base: Sha, lastPushed: Sha | null, copied: string): Promise<void> {
+    if (BAD_NAME.test(b.file) || Buffer.byteLength(b.file) > NAME_MAX) refuse('link', 'its name is not a plain file name in the outbound folder');
+    if (b.size > BUNDLE_MAX_BYTES) refuse('too_large', `it is over ${BUNDLE_MAX_BYTES} bytes`);
+    let from: FileHandle;
+    // O_NOFOLLOW: a link is refused, not followed. O_NONBLOCK: a pipe opens without waiting for a writer, and is then not a file.
+    try { from = await open(join(outboundDir, b.file), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+    catch (e) { if (['ELOOP', 'EMLINK'].includes(code(e))) refuse('link', 'it is a link'); throw e; }
+    let got: { size: number; sha256: string };
+    try {
+      const st = await from.stat();
+      if (!st.isFile()) refuse('not_a_bundle', 'it is not a file');
+      if (st.nlink !== 1) refuse('link', 'it has another name, a hard link'); // it could be a file of someone else's
+      if (st.size > BUNDLE_MAX_BYTES) refuse('too_large', `it is over ${BUNDLE_MAX_BYTES} bytes`);
+      const to = await create(copied);
+      try { got = await copy(from, to, BUNDLE_MAX_BYTES); } finally { await to.close(); }
+    } finally { await from.close(); }
+    if (got.size > BUNDLE_MAX_BYTES) refuse('too_large', `it grew past ${BUNDLE_MAX_BYTES} bytes while it was read`);
+    if (got.size !== b.size || got.sha256 !== b.sha256) refuse('hash', 'its size or SHA-256 is not the one the runner sent');
+    const head = Buffer.alloc(16); const fd = openSync(copied, 'r');
+    try { readSync(fd, head, 0, head.length, 0); } finally { closeSync(fd); }
+    if (!HEADERS.includes(head.toString('latin1'))) refuse('not_a_bundle', 'it does not start as a git bundle');
+    await git(['bundle', 'verify', '-q', copied], { cwd: m }).catch(() => refuse('corrupt', 'git bundle verify refused it'));
+    const heads = (await git(['bundle', 'list-heads', copied], { cwd: m })).split('\n').filter((l) => l !== '');
+    const branch = `refs/heads/agent/task-${taskId}`;
+    if (heads.length !== 1 || heads[0]!.slice(heads[0]!.indexOf(' ') + 1) !== branch) refuse('refs', `it does not hold exactly one ref, ${branch}`);
+    if (heads[0]!.slice(0, heads[0]!.indexOf(' ')) !== commit) refuse('tip', 'its branch is not at the commit the runner named');
+    // Objects only: no ref moves until every check has passed. A pack that is cut short or bad fails here.
+    await git(['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--', copied, branch], { cwd: m })
+      .catch(() => refuse('corrupt', 'git could not fetch from it'));
+    const descends = (from: Sha) => git(['merge-base', '--is-ancestor', from, commit], { cwd: m })
+      .then(() => true, (e: unknown) => { if (e instanceof GitError && e.code === 1) return false; throw e; });
+    if (!(await descends(base))) refuse('not_from_base', 'its commit does not descend from the task\'s base');
+    if (lastPushed !== null && !(await descends(lastPushed))) refuse('rewrite', 'its commit does not descend from the last pushed one');
+  }
+
+  // shortcut: the objects of a refused bundle stay in the mirror, unreachable, since git never collects them here (gc.auto=0); a
+  // runner that sends bad bundles fills the disk at most BUNDLE_MAX_BYTES at a time. Prune the mirror in forget before v0.1.
+  async function take(taskId: number, repo: string, b: BundleRef, commit: Sha, base: Sha, lastPushed: Sha | null): Promise<void> {
+    const m = mirrorOf(repo);
+    return serial(m, async () => {
+      await ready(m);
+      await git(['update-ref', '-d', taken(taskId)], { cwd: m });
+      const copied = join(scratch, `task-${taskId}.bundle`);
+      rmSync(copied, { force: true });
+      try {
+        await check(m, taskId, b, commit, base, lastPushed, copied);
+        await git(['update-ref', taken(taskId), commit], { cwd: m });
+      } catch (e) {
+        if (e instanceof BundleRefused) log.warn('bundle refused', { taskId, repo, reason: e.reason, detail: e.message });
+        throw e;
+      } finally { rmSync(copied, { force: true }); }
+    });
+  }
+
+  async function push(taskId: number, repo: string, branch: string): Promise<Sha> {
+    own(taskId, branch);
+    const m = mirrorOf(repo);
+    return serial(m, async () => {
+      await ready(m);
+      const commit = await git(['rev-parse', '--verify', '--quiet', `${taken(taskId)}^{commit}`], { cwd: m }).then((s) => s.trim(), () => '');
+      if (commit === '') throw new Error(`Task ${taskId} has no checked bundle to push`);
+      // The SHA read above, not the ref, so what is pushed is what was checked. A branch that moved on GitHub refuses it: no force.
+      await git(['push', '--', deps.remote(repo), `${commit}:refs/heads/${branch}`], await network(repo, m));
+      log.info('bundle pushed', { taskId, repo, commit });
+      return commit;
+    });
+  }
+
+  async function forget(taskId: number): Promise<void> {
+    rmSync(join(inboundDir, `task-${taskId}`), { recursive: true, force: true });
+    const mirrors = existsSync(repos) ? readdirSync(repos).flatMap((o) => readdirSync(join(repos, o)).map((r) => join(repos, o, r))) : [];
+    for (const m of mirrors) {
+      await serial(m, async () => { for (const r of [taken(taskId), `refs/heads/agent/task-${taskId}`]) await git(['update-ref', '-d', r], { cwd: m }); });
+    }
+  }
+
+  return { inbound, take, push, forget };
+}

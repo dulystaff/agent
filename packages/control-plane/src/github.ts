@@ -81,6 +81,9 @@ export interface GitHub {
   // the owners it forgot are returned, and their repos are lost with no new pause (Poller.drop).
   rearm(): string[];
   appSuspended(): boolean; // an installation of the check-run App is known to be suspended
+  // git's environment for HTTPS as Otto on the repo's owner: GIT_CONFIG_COUNT, and http.https://github.com/.extraHeader with the
+  // credential as Basic auth. The token never goes on a command line. NoToken, TokenRevoked and GuardRefused as for request.
+  gitAuth(repo: string): Promise<Record<string, string>>;
 }
 // Why Otto was cut off: path B's token was refused; path A's App was uninstalled from the owner or suspended there; an owner listed
 // in github.owners now has another login; or the App itself was deleted, or its key is refused (the owner is then the App's own login).
@@ -237,11 +240,17 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     });
   };
 
-  async function callOtto(method: string, path: string, owner: string | null, action: GuardAction, o: { body?: unknown; ifNoneMatch?: string }): Promise<Raw> {
-    if (pathA) return callApp(method, path, owner, action, o);
+  // Path B: the owner's token. Known revoked, its file is read again first: no request until the file holds another token.
+  async function tokenOf(owner: string | null): Promise<OttoToken> {
     const st = owner === null ? undefined : ottos.get(owner.toLowerCase());
     if (!st) throw new NoToken(owner);
-    if (st.revoked && !reread(st, st.token)) return cut(st, 'github token revoked'); // no request until the file holds another token
+    if (st.revoked && !reread(st, st.token)) return cut(st, 'github token revoked');
+    return st;
+  }
+
+  async function callOtto(method: string, path: string, owner: string | null, action: GuardAction, o: { body?: unknown; ifNoneMatch?: string }): Promise<Raw> {
+    if (pathA) return callApp(method, path, owner, action, o);
+    const st = await tokenOf(owner);
     let used = st.token;
     let r = await http(method, path, used, action, o);
     if (r.status === 401) {
@@ -254,25 +263,41 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     return r;
   }
 
-  // Path A: the owner's call goes with the token of the App's installation on that owner. No installation there: NoToken, and nothing
-  // is sent. Cut off there, or the App itself gone: TokenRevoked, and nothing is sent. An installation the call finds gone is looked
-  // for once in a new list: a quick reinstall made another one, which the call then takes, with no pause.
-  async function callApp(method: string, path: string, owner: string | null, action: GuardAction, o: { body?: unknown; ifNoneMatch?: string }): Promise<Raw> {
-    if (owner === null) throw new NoToken(null);
+  // Path A: the App's installation on the owner. None there: NoToken. Cut off there, or the App itself gone: TokenRevoked. Neither sends
+  // anything but, the first time, the list of installations.
+  async function installationOf(owner: string): Promise<{ id: number; k: Known }> {
     if (appGone.revoked) return cut(appGone, APP_GONE); // no request until a list works again
     if (!installed) await refreshInstallations();
     const lower = owner.toLowerCase();
+    const id = installed?.byAccount.get(lower);
+    const k = id !== undefined ? known.get(id) : [...known.values()].find((x) => x.revoked && x.owner.toLowerCase() === lower);
+    if (k?.revoked) return cut(k, APP_CUT); // no request until a list shows the App installed there again
+    if (!k || id === undefined) throw new NoToken(owner);
+    return { id, k };
+  }
+
+  // Path A: the owner's call goes with the token of the App's installation on that owner (installationOf). An installation the call
+  // finds gone is looked for once in a new list: a quick reinstall made another one, which the call then takes, with no pause.
+  async function callApp(method: string, path: string, owner: string | null, action: GuardAction, o: { body?: unknown; ifNoneMatch?: string }): Promise<Raw> {
+    if (owner === null) throw new NoToken(null);
     for (let again = true; ; again = false) {
-      const id = installed?.byAccount.get(lower);
-      const k = id !== undefined ? known.get(id) : [...known.values()].find((x) => x.revoked && x.owner.toLowerCase() === lower);
-      if (k?.revoked) return cut(k, APP_CUT); // no request until a list shows the App installed there again
-      if (!k || id === undefined) throw new NoToken(owner);
+      const { id, k } = await installationOf(owner);
       const r = await viaInstallation(id, method, path, action, o);
       if (r === 'suspended') return cut(k, APP_CUT);
       if (r === 'gone') { if (again) { await refreshInstallations(); continue; } return cut(k, APP_CUT); } // gone or not, the next list decides
-      note(lower, r);
+      note(owner.toLowerCase(), r);
       return r;
     }
+  }
+
+  // git's environment to fetch from and push to the repo as Otto: the credential goes in a header through git's config in its
+  // environment, never on its command line, which every user of the machine can read. Asks the guard as a read; a push is the caller's to hold.
+  async function gitAuth(repo: string): Promise<Record<string, string>> {
+    ask('github_read');
+    const owner = repo.split('/')[0]!;
+    const token = pathA ? await installationToken((await installationOf(owner)).id) : (await tokenOf(owner)).token;
+    return { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraHeader',
+      GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}` };
   }
   // One call through installation `id`. 'gone' (404) or 'suspended' when its token could not be made, or GitHub refused the call
   // (refusedFor), and a read of the installation says so. Still installed after a 401, the call goes once more with a new token.
@@ -585,7 +610,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     return told.map((k) => k.owner);
   };
 
-  return { request, graphql, installations, repos, pollAllowed, tokenEnds, secrets, rearm, appSuspended: () => suspended.size > 0 };
+  return { request, graphql, installations, repos, pollAllowed, tokenEnds, secrets, rearm, appSuspended: () => suspended.size > 0, gitAuth };
 }
 
 // Path A before the App is made (hasIdentity is false): the control plane still starts, and serves the site.
@@ -597,5 +622,5 @@ export const NO_IDENTITY = (agent: string) => `${agent} has no GitHub identity y
 export function idleGitHub(): GitHub {
   const refuse = () => Promise.reject(new NoIdentity());
   return { request: refuse, graphql: refuse, installations: refuse, repos: refuse, pollAllowed: () => false, tokenEnds: () => [], secrets: () => [],
-    rearm: () => [], appSuspended: () => false };
+    rearm: () => [], appSuspended: () => false, gitAuth: refuse };
 }

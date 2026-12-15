@@ -188,3 +188,7 @@ export const LOG_DIR = '/Library/Logs/Dulystaff';
 // Task 4: the verifier's runs
 // Codex runs only once spike S10 has passed (docs/decisions.md). Until then a codex/ run runs on the agent's own model (open point 12).
 export const CODEX_READY = false;
+
+// The runner plan, Task 8: bundles
+export const BUNDLE_MAX_BYTES = 104_857_600; // proposed: the most bytes of an outbound bundle; a bigger one is refused before it is read
+export const BUNDLE_GIT_TIMEOUT_MS = 10 * 60_000; // proposed: a fetch or push of a bundle's repo is killed after this, so a hung one cannot hold that repo's queue
