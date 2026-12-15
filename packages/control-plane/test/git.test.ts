@@ -103,6 +103,13 @@ test('the caller\'s environment does not reach git, and the env option does', as
   } finally { delete process.env['CANARY_FROM_PARENT']; }
 });
 
+test('wrap runs git under another program, such as a sandbox, with the same settings and environment', async () => {
+  const dir = tempDir('plain');
+  const r = await gitWithStderr(['config', '--get', 'core.hooksPath'], { cwd: dir, env: { CANARY_FROM_CALLER: 'given' },
+    wrap: ['/bin/sh', '-c', 'echo "wrapped $CANARY_FROM_CALLER $GIT_CONFIG_NOSYSTEM" >&2; exec "$0" "$@"'] }); // git is $0
+  assert.deepEqual(r, { stdout: '/dev/null\n', stderr: 'wrapped given 1\n' });
+});
+
 test('a subcommand comes first, so no caller can override the settings above', async () => {
   const dir = tempDir('plain');
   await assert.rejects(git(['-c', 'core.hooksPath=.git/hooks', 'status'], { cwd: dir }), /subcommand/);

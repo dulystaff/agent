@@ -32,7 +32,8 @@ const SETTINGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'
 const SAFE_PATH = /^[\w@%+=:,./-]+$/; // a key or known hosts path goes into a shell command line, so it holds no space, quote or metacharacter
 
 // timeoutMs: the call fails after this long, and git and everything it started (ssh) are killed. None by default.
-export interface GitOptions { cwd: string; sshKey?: string; knownHosts?: string; env?: Record<string, string>; input?: string; timeoutMs?: number }
+// wrap: a program git runs under, with its arguments, such as the runner's sandbox: `wrap[0] ...wrap[1..] git <settings> <args>`.
+export interface GitOptions { cwd: string; sshKey?: string; knownHosts?: string; env?: Record<string, string>; input?: string; timeoutMs?: number; wrap?: string[] }
 
 // Runs `git <args>` in `o.cwd` and resolves with its stdout, unchanged. The first argument is the subcommand, so no caller can
 // pass its own -c over the settings above. The environment is built here: nothing of the process's own reaches git, only `o.env`.
@@ -66,7 +67,8 @@ export function gitWithStderr(args: string[], o: GitOptions): Promise<{ stdout: 
     };
     // With a timeout, git leads its own process group, so the kill reaches the ssh it started too. The promise fails at once: ssh holds
     // a copy of git's stderr, so waiting for 'close' would wait for ssh.
-    const child = spawn('git', [...SETTINGS, ...args], { cwd: o.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: o.timeoutMs !== undefined });
+    const [program, ...before] = [...(o.wrap ?? []), 'git'];
+    const child = spawn(program!, [...before, ...SETTINGS, ...args], { cwd: o.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: o.timeoutMs !== undefined });
     const timer = o.timeoutMs === undefined ? undefined : setTimeout(() => {
       try { process.kill(-child.pid!, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
       child.stdout.destroy(); child.stderr.destroy();
