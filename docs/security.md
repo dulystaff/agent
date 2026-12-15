@@ -46,7 +46,7 @@ These will be fixed in code, mostly by not giving the agent a tool for them. You
 12. Keep working while paused.
 13. Read, copy or proxy your Claude credentials, or use a second Claude account.
 
-**The irreversible set is different.** Migrations, secrets, permission and auth settings, and changes to the Charter can happen, but only after [your approval](#approvals-in-v01). A migration is code in a PR: once you approve it, your own deploy runs it. The agent never runs it against production itself.
+**The irreversible set is different.** Migrations, secrets, permission and auth settings, the instruction files agents read in a repo, and changes to the Charter can happen, but only after [your approval](#approvals-in-v01). A migration is code in a PR: once you approve it, your own deploy runs it. The agent never runs it against production itself.
 
 ## Approvals in v0.1
 

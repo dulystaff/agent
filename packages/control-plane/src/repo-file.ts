@@ -18,8 +18,10 @@ export type { PathKey, RepoFile } from './ports.ts';
 
 // Paths in the irreversible set in every repo, whatever its repo file says (docs/design.md, "Approvals"; docs/security.md, the
 // irreversible set and CODEOWNERS): a repo file cannot list them away. Secrets are found by name only; reading contents is F24.
-export const BUILT_IN_IRREVERSIBLE: Record<'repo_file' | 'permissions_and_auth_settings' | 'ci_and_deploy' | 'secrets', string[]> = {
+export const BUILT_IN_IRREVERSIBLE: Record<'repo_file' | 'permissions_and_auth_settings' | 'ci_and_deploy' | 'secrets' | 'instruction_files', string[]> = {
   repo_file: ['.dulystaff/**'], // the whole folder, not only repo.yaml: it moves the paths the policy reads
+  // What every later agent session in the repo reads as its instructions, in any folder: a change there is a change to those sessions.
+  instruction_files: ['**/CLAUDE.md', '**/CLAUDE.local.md', '**/AGENTS.md', '**/.claude/**'],
   permissions_and_auth_settings: ['**/firestore.rules', '**/storage.rules', '**/database.rules.json'], // Firebase rules: who may read and write the data
   ci_and_deploy: [
     '.github/**', 'CODEOWNERS', 'docs/CODEOWNERS', // workflows, dependabot, and CODEOWNERS wherever GitHub reads it: who must review
@@ -179,7 +181,8 @@ export async function readRepoFile(gh: GitHub, repo: string, base: Sha): Promise
 
 // link: the path, or the old path of a rename, is a symlink or a submodule at the head or at the base.
 // chart: either path is under a folder whose tree, at the head or at the base, holds a Chart.yaml (a Helm chart).
-export interface DiffFile { path: string; status: 'added' | 'modified' | 'removed' | 'renamed'; previousPath: string | null; link: boolean; chart: boolean }
+// patch: the file's diff as GitHub sent it; GitHub sends none for a binary file or a large diff.
+export interface DiffFile { path: string; status: 'added' | 'modified' | 'removed' | 'renamed'; previousPath: string | null; link: boolean; chart: boolean; patch?: string }
 // GitHub's statuses: a copy is a new file; a mode change, or an entry listed as unchanged, is a change. Any other status is refused.
 const STATUS = new Map<string, DiffFile['status']>([
   ['added', 'added'], ['modified', 'modified'], ['removed', 'removed'], ['renamed', 'renamed'], ['copied', 'added'], ['changed', 'modified'], ['unchanged', 'modified'],
@@ -193,7 +196,7 @@ function toDiffFile(f: unknown): DiffFile {
   if (!pathOk(path) || status === undefined || (prev !== null && !pathOk(prev)) || (status === 'renamed' && prev === null)) {
     throw new DiffError(`GitHub listed a changed file it did not describe in full: ${JSON.stringify(f)?.slice(0, 200)}`);
   }
-  return { path, status, previousPath: prev as string | null, link: false, chart: false };
+  return { path, status, previousPath: prev as string | null, link: false, chart: false, ...(typeof m['patch'] === 'string' ? { patch: m['patch'] } : {}) };
 }
 
 // From one commit's whole tree (the compare API gives no mode): the paths that are a symlink (mode 120000) or a submodule (160000),
@@ -380,14 +383,16 @@ function touches(memo: Memo, p: string, globs: string[]): boolean {
 
 export type RiskField = 'migration' | 'repo_file' | 'auth' | 'dependency' | 'ui' | 'tests_changed' | 'tests_removed';
 // path_unreadable: a path too long to check. unchecked: a file classify had no time left for (CLASSIFY_BUDGET_MS).
-export type Irreversible = 'migration' | 'repo_file' | 'permissions_and_auth_settings' | 'ci_and_deploy' | 'secrets' | 'links_and_submodules' | 'path_unreadable' | 'unchecked';
+export type Irreversible = 'migration' | 'repo_file' | 'permissions_and_auth_settings' | 'ci_and_deploy' | 'secrets' | 'instruction_files' | 'links_and_submodules'
+  | 'path_unreadable' | 'unchecked';
 export interface Classification { kind: ChangeKind; risk: RiskField[]; irreversible: Irreversible[]; ui: boolean; testsRemoved: string[]; why: string[] }
 const RISKS: RiskField[] = ['migration', 'repo_file', 'auth', 'dependency', 'ui', 'tests_changed', 'tests_removed'];
-const IRREVERSIBLE: Irreversible[] = ['migration', 'repo_file', 'permissions_and_auth_settings', 'ci_and_deploy', 'secrets', 'links_and_submodules', 'path_unreadable', 'unchecked'];
+const IRREVERSIBLE: Irreversible[] = ['migration', 'repo_file', 'permissions_and_auth_settings', 'ci_and_deploy', 'secrets', 'instruction_files', 'links_and_submodules',
+  'path_unreadable', 'unchecked'];
 const RISK_OF: Partial<Record<Irreversible, RiskField>> = { migration: 'migration', repo_file: 'repo_file', permissions_and_auth_settings: 'auth' };
 const REASON: Record<Irreversible, string> = {
   migration: 'a migration', repo_file: 'the .dulystaff folder', permissions_and_auth_settings: 'permission and auth settings',
-  ci_and_deploy: 'CI or deploy settings', secrets: 'a file that may hold secrets', links_and_submodules: 'a symlink or a submodule',
+  ci_and_deploy: 'CI or deploy settings', secrets: 'a file that may hold secrets', instruction_files: 'the instruction files agents read', links_and_submodules: 'a symlink or a submodule',
   path_unreadable: 'a file path too long to check', unchecked: 'too many files or patterns to check in time',
 };
 const VERB = { added: 'adds', modified: 'changes', removed: 'removes', renamed: 'moves' } as const;
@@ -429,4 +434,43 @@ export function classify(files: DiffFile[], rf: RepoFile, refactor: boolean, clo
   if (testsRemoved.length > 0) risk.add('tests_removed');
   const kind: ChangeKind = !whole ? 'behaviour' : docs ? 'docs' : dependency ? 'dependency' : refactor ? 'refactor' : 'behaviour';
   return { kind, risk: RISKS.filter((r) => risk.has(r)), irreversible: IRREVERSIBLE.filter((i) => irreversible.has(i)), ui: risk.has('ui'), testsRemoved, why };
+}
+
+// A weakened gate (docs/design.md, "A weakened gate"), read from each file's patch: one line per flag, in the order the diff shows them.
+// The matching is plain on purpose: a flag asks for your Face ID and never blocks, so a false alarm costs one approval. Files under the docs
+// paths describe gates and hold none.
+// shortcut: a file GitHub sends no patch for (binary, or a large diff) is not read; read its contents if a gate ever hides there.
+// shortcut: a required test step that ran no tests is not flagged, as CI's check runs do not say how many tests ran; the runner's code
+// checks can count them once it is built.
+const SUPPRESSION = /eslint-disable|@ts-(?:ignore|expect-error|nocheck)|biome-ignore|#\s*noqa\b|#\s*type:\s*ignore|pylint:\s*disable|\/\/\s*nolint\b|rubocop:\s*disable|@SuppressWarnings|"(?:strict|noImplicitAny|strictNullChecks)"\s*:\s*false/g;
+const ESLINT_OFF = /["']off["']/g; // a rule switched off, in a file whose name says eslint
+const BYPASS = /\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]|--no-verify\b|continue-on-error:\s*true/gi;
+const NUMBER = /([A-Za-z_][\w-]*)["']?\s*[:=(]\s*["']?(\d+(?:\.\d+)?)/g; // a name and its number: timeout: 5000, fail_under = 80, setTimeout(5000)
+const LARGER_IS_WEAKER = /timeout|retr(?:y|ies)|attempts/i;
+const SMALLER_IS_WEAKER = /threshold|coverage|fail[_-]?under|^(?:branches|functions|lines|statements)$/i;
+const SNAPSHOT = /\.snap(?:shot)?$/; // Jest's and Vitest's __snapshots__/x.test.ts.snap, node:test's x.test.js.snapshot: named for the test that owns it
+const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1);
+
+export function weakenedGates(files: DiffFile[], rf: RepoFile): string[] {
+  const out = new Set<string>();
+  const owners = new Set(files.filter((f) => !SNAPSHOT.test(f.path)).map((f) => baseName(f.path)));
+  for (const f of files) {
+    if (matches(f.path, rf.paths.docs)) continue;
+    const flag = (what: string) => out.add(`${f.path}: ${what}`);
+    if (SNAPSHOT.test(f.path) && f.status !== 'removed' && !owners.has(baseName(f.path).replace(SNAPSHOT, ''))) flag('rewrites a snapshot, and no test that owns it changed');
+    const lines = (f.patch ?? '').split('\n');
+    const was = new Map<string, number>(); // each name's number on a removed line
+    for (const l of lines) if (l.startsWith('-')) for (const [, name, n] of l.matchAll(NUMBER)) was.set(name!, Number(n));
+    for (const l of lines.filter((x) => x.startsWith('+'))) {
+      for (const [m] of l.matchAll(SUPPRESSION)) flag(`switches off a lint or type check (${m})`);
+      if (/eslint/i.test(baseName(f.path))) for (const [m] of l.matchAll(ESLINT_OFF)) flag(`switches off a lint or type check (${m})`);
+      for (const [m] of l.matchAll(BYPASS)) flag(`adds a way past the checks (${m})`);
+      for (const [, name, n] of l.matchAll(NUMBER)) {
+        const before = was.get(name!); const now = Number(n);
+        if (before !== undefined && LARGER_IS_WEAKER.test(name!) && now > before) flag(`raises ${name} from ${before} to ${now}`);
+        if (before !== undefined && SMALLER_IS_WEAKER.test(name!) && now < before) flag(`lowers ${name} from ${before} to ${now}`);
+      }
+    }
+  }
+  return [...out];
 }

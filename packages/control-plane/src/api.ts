@@ -25,7 +25,7 @@ import { planView } from './policy.ts';
 import type { Clock } from './ports.ts';
 import type { Queue, QueueSettings } from './queue.ts';
 import type { Reported } from './reported.ts';
-import type { PlanReport } from './reports.ts';
+import { criterionLine, type PlanReport } from './reports.ts';
 import { SIGNED_OUT_COOKIE, type Sessions } from './sessions.ts';
 import type { StepUp } from './stepup.ts';
 import type { Watch } from './watch.ts';
@@ -108,7 +108,7 @@ async function taskDetail(d: SiteDeps, id: number): Promise<TaskDetail> {
   let plan: PlanView | null = null;
   if (typeof planText === 'string' && repo && charter) {
     const p = JSON.parse(planText) as PlanReport;
-    plan = { approach: p.approach, acceptance: p.acceptance, refactor: p.refactor, ...planView(t.type, { charter, repo: t.repo,
+    plan = { approach: p.approach, acceptance: p.acceptance.map(criterionLine), refactor: p.refactor, ...planView(t.type, { charter, repo: t.repo,
       firstMerge: Number(repo['merges_total']) === 0, askingAfterRevert: Number(repo['asking_after_revert']) === 1,
       budgets: STEPS[t.type].filter((s) => SESSIONS_AFTER_PLAN.has(s)).map((s) => d.budget(s as StepName)) }) };
   }

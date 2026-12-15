@@ -9,7 +9,7 @@ import {
 import { createGitHub, GitHubError, WrongCredential, type GitHub } from '../src/github.ts';
 import { createLog } from '../src/log.ts';
 import {
-  BUILT_IN_IRREVERSIBLE, classify, DiffError, diffFiles, globMatcher, matches, parseRepoFile, readRepoFile, RepoFileError,
+  BUILT_IN_IRREVERSIBLE, classify, DiffError, diffFiles, globMatcher, matches, parseRepoFile, readRepoFile, RepoFileError, weakenedGates,
   type DiffFile, type Irreversible, type PathKey, type RepoFile,
 } from '../src/repo-file.ts';
 import { fakeClock } from './helpers/clock.ts';
@@ -375,6 +375,20 @@ test('a change to .dulystaff/repo.yaml, or anything else in .dulystaff, is irrev
   assert.deepEqual(classify([f('.dulystaff/repo.yaml')], rf, false).why, ['changes .dulystaff/repo.yaml: the .dulystaff folder']);
 });
 
+test('the instruction files agents read are irreversible: CLAUDE.md, CLAUDE.local.md and AGENTS.md in any folder, and anything under .claude/', () => {
+  for (const file of [f('CLAUDE.md'), f('AGENTS.md', 'added'), f('CLAUDE.local.md'), f('docs/CLAUDE.md'), f('packages/api/AGENTS.md', 'removed'),
+    f('.claude/settings.json'), f('.claude/commands/ship.md', 'added'), f('.claude/agents/.hidden.md'), f('web/.claude/settings.local.json'),
+    f('.claude', 'added'), f('claude.md'), f('src/Agents.MD'), f('./CLAUDE.md'), f('.CLAUDE/hooks/x.sh'), // any case or spelling, and a dot file
+    moved('CLAUDE.md', 'notes/old.md'), moved('notes/a.md', 'pkg/AGENTS.md')]) { // a rename either way
+    const c = classify([file], bare, false);
+    assert.deepEqual(c.irreversible, ['instruction_files'], file.path);
+  }
+  assert.deepEqual(classify([f('CLAUDE.md')], rf, false).why, ['changes CLAUDE.md: the instruction files agents read']);
+  assert.deepEqual(classify([moved('CLAUDE.md', 'old.md')], rf, false).why, ['moves CLAUDE.md to old.md: the instruction files agents read']);
+  for (const path of ['docs/claude-notes.md', 'src/CLAUDE.md.ts', 'MY_CLAUDE.md', 'AGENTS.txt', '.claudeignore', 'src/claude/x.ts', 'docs/.claude.md'])
+    assert.deepEqual(classify([f(path)], bare, false).irreversible, [], path);
+});
+
 test('one file in several protected sets is one line naming each', () => {
   const both: RepoFile = { ...rf, paths: { ...rf.paths, auth: ['migrations/auth/**'] } };
   const c = classify([f('migrations/auth/0001_roles.sql', 'added')], both, false);
@@ -607,6 +621,7 @@ const SAMPLES: Record<string, string> = {
     '**/cloudbuild.json': 'deploy/cloudbuild.json', '**/skaffold.yml': 'skaffold.yml', '**/Pulumi.yaml': 'infra/Pulumi.yaml', '**/Pulumi.*.yaml': 'infra/Pulumi.prod.yaml',
     '**/buildspec.yml': 'buildspec.yml', '**/appspec.yml': 'appspec.yml', '**/amplify.yml': 'amplify.yml', '**/cdk.json': 'infra/cdk.json', '**/heroku.yml': 'heroku.yml',
     '**/apprunner.yaml': 'apprunner.yaml', '**/appspec.yaml': 'deploy/appspec.yaml', '**/taskdef.json': 'ecs/taskdef.json', '**/Pulumi.yml': 'infra/Pulumi.yml',
+    '**/CLAUDE.md': 'docs/CLAUDE.md', '**/CLAUDE.local.md': 'CLAUDE.local.md', '**/AGENTS.md': 'AGENTS.md', '**/.claude/**': '.claude/settings.json',
 };
 
 test('built-in irreversible paths apply whatever the repo file says, and each glob in the list is needed', () => {
@@ -623,6 +638,50 @@ test('built-in irreversible paths apply whatever the repo file says, and each gl
   assert.equal(docs.kind, 'docs'); assert.deepEqual(docs.irreversible, ['secrets']);
   assert.deepEqual(classify([f('.github/workflows/ci.yml'), f('certs/server.pem', 'added')], bare, false).why,
     ['changes .github/workflows/ci.yml: CI or deploy settings', 'adds certs/server.pem: a file that may hold secrets']);
+});
+
+// --- a weakened gate (docs/design.md, "A weakened gate") ---
+
+const patched = (path: string, patch: string, status: DiffFile['status'] = 'modified'): DiffFile => ({ ...f(path, status), patch });
+const hunk = (removed: string[], added: string[]) => ['@@ -1,3 +1,3 @@', ' const a = 1;', ...removed.map((l) => `-${l}`), ...added.map((l) => `+${l}`)].join('\n');
+
+test('a fixture diff for each kind of weakened gate is flagged, with one line per flag', () => {
+  const cases: [DiffFile[], string[]][] = [
+    // a lint or type check switched off, by a comment or a setting
+    [[patched('src/a.ts', hunk([], ['  // eslint-disable-next-line no-console']))], ['src/a.ts: switches off a lint or type check (eslint-disable)']],
+    [[patched('src/a.ts', hunk([], ['  // @ts-ignore', '  /* @ts-expect-error */']))], ['src/a.ts: switches off a lint or type check (@ts-ignore)', 'src/a.ts: switches off a lint or type check (@ts-expect-error)']],
+    [[patched('app/x.py', hunk(['x = f()'], ['x = f()  # noqa: E501', 'y = g()  # type: ignore']))], ['app/x.py: switches off a lint or type check (# noqa)', 'app/x.py: switches off a lint or type check (# type: ignore)']],
+    [[patched('tsconfig.json', hunk(['    "strict": true,'], ['    "strict": false,']))], ['tsconfig.json: switches off a lint or type check ("strict": false)']],
+    [[patched('eslint.config.js', hunk(["    'no-console': 'error',"], ["    'no-console': 'off',"]))], ["eslint.config.js: switches off a lint or type check ('off')"]],
+    // a timeout or a retry count made larger, a threshold made lower
+    [[patched('jest.config.js', hunk(['  testTimeout: 5000,'], ['  testTimeout: 30000,']))], ['jest.config.js: raises testTimeout from 5000 to 30000']],
+    [[patched('playwright.config.ts', hunk(['  retries: 0,'], ['  retries: 3,']))], ['playwright.config.ts: raises retries from 0 to 3']],
+    [[patched('.github/workflows/ci.yml', hunk(['    timeout-minutes: 10'], ['    timeout-minutes: 60']))], ['.github/workflows/ci.yml: raises timeout-minutes from 10 to 60']],
+    [[patched('jest.config.js', hunk(['  coverageThreshold: { global: { branches: 80, lines: 90 } },'], ['  coverageThreshold: { global: { branches: 60, lines: 90 } },']))],
+      ['jest.config.js: lowers branches from 80 to 60']],
+    [[patched('setup.cfg', hunk(['fail_under = 85'], ['fail_under = 70']))], ['setup.cfg: lowers fail_under from 85 to 70']],
+    // a way past the checks
+    [[patched('scripts/release.sh', hunk([], ['git commit -m "Bump [skip ci]"', 'git push --no-verify']))], ['scripts/release.sh: adds a way past the checks ([skip ci])', 'scripts/release.sh: adds a way past the checks (--no-verify)']],
+    [[patched('.github/workflows/ci.yml', hunk([], ['        continue-on-error: true']))], ['.github/workflows/ci.yml: adds a way past the checks (continue-on-error: true)']],
+    // a snapshot rewritten while no test that owns it changed
+    [[f('src/__snapshots__/Button.test.tsx.snap')], ['src/__snapshots__/Button.test.tsx.snap: rewrites a snapshot, and no test that owns it changed']],
+    [[f('test/footer.test.js.snapshot', 'added'), f('src/footer.ts')], ['test/footer.test.js.snapshot: rewrites a snapshot, and no test that owns it changed']],
+  ];
+  for (const [diff, want] of cases) assert.deepEqual(weakenedGates(diff, rf), want, diff.map((x) => x.patch ?? x.path).join('\n'));
+});
+
+test('an ordinary diff flags no weakened gate', () => {
+  const ordinary = [
+    patched('src/footer.ts', hunk(["  const link = '/home';"], ["  const link = '/about';", '  // explains why the link moved'])),
+    patched('jest.config.js', hunk(['  testTimeout: 30000,', '  coverageThreshold: { global: { branches: 60 } },'], ['  testTimeout: 5000,', '  coverageThreshold: { global: { branches: 80 } },'])), // stricter
+    patched('src/a.ts', hunk(['  // eslint-disable-next-line no-console', '  timeout: 9000,'], ['  console.info(x);', '  wait: 9000,'])), // a suppression removed; a new name
+    patched('docs/ci.md', hunk([], ['Never use `--no-verify` or `[skip ci]`; no `eslint-disable` either.'])), // docs describe gates; they are none
+    patched('src/a.ts', hunk([], ['  retries: 3,'])), // a new setting: nothing it was raised from
+    f('src/__snapshots__/Button.test.tsx.snap'), f('src/Button.test.tsx'), // its test changed too
+    f('src/__snapshots__/Old.test.tsx.snap', 'removed'), f('bin/tool'), // a removed snapshot; a file with no patch (binary, or too large)
+  ];
+  assert.deepEqual(weakenedGates(ordinary, rf), []);
+  assert.deepEqual(weakenedGates([], rf), []);
 });
 
 test('the risk fields and ui come from the paths', () => {
@@ -714,6 +773,12 @@ test('the diff is read from the compare API, every page (GitHub pages the commit
   ]);
   assert.equal(got.at(-1)!.path, 'src/f299.ts');
   assert.ok(classify(got, rf, false).irreversible.includes('migration'));
+});
+
+test('the diff keeps the patch of each file GitHub sends one for, for the weakened-gate flags', async () => {
+  fake.setCompare('alex/site', BASE, HEAD, [{ filename: 'src/a.ts', status: 'modified', patch: '@@ -1 +1 @@\n-a\n+b' }, { filename: 'logo.png', status: 'added' }]);
+  const got = await diffFiles(gh, 'alex/site', BASE, HEAD);
+  assert.deepEqual(got.map((x) => x.patch), ['@@ -1 +1 @@\n-a\n+b', undefined]);
 });
 
 test('a later page that does list files is counted, never dropped', async () => {

@@ -17,12 +17,12 @@ import type { Notices } from './notices.ts';
 import { decide, IRREVERSIBLE_ASKS, irreversibleFor, type PolicyAnswer } from './policy.ts';
 import type { Clock, Effect, EffectContext, Effects, MergeFacts } from './ports.ts';
 import type { Queue } from './queue.ts';
-import { classify, DiffError, diffFiles, readRepoFile, RepoFileError } from './repo-file.ts';
+import { classify, DiffError, diffFiles, readRepoFile, RepoFileError, weakenedGates } from './repo-file.ts';
 
 export interface RequiredCheck { context: string; appId: number | null }
 export interface EvidencePack {
   head: Sha; base: Sha; kind: ChangeKind; items: EvidenceItem[]; pass: boolean; pending: boolean; failing: string[];
-  irreversible: string[]; why: string[]; testsWeakened: boolean; ui: boolean;
+  irreversible: string[]; why: string[]; testsWeakened: boolean; weakened: string[]; ui: boolean; // weakened: one line per flag (repo-file's weakenedGates)
 }
 export interface GateDeps {
   db: Db; gh: GitHub; effects: Effects; decisions: Decisions; queue: Pick<Queue, 'ciFailed' | 'headMoved' | 'fail' | 'merged' | 'setKind'>; notices: Notices;
@@ -35,11 +35,11 @@ export interface Gate {
   tick(repo: string): Promise<void>;
   evidence(taskId: number): Promise<EvidencePack>;
   requiredChecks(repo: string, branch: string): Promise<RequiredCheck[]>;
-  ci(repo: string, head: Sha): Promise<{ result: Signal; failing: string[] }>;
+  ci(repo: string, head: Sha): Promise<{ result: Signal; failing: string[]; runs: FailedRun[] | null }>;
   liveHead(repo: string, pr: number): Promise<Sha>; // main passes it to StepUp for merge cards
   // The watch's read of main: its head and CI there, as ci() judges it, and whether the branch's protection wants a PR up to date with
   // it before it merges (strict). A revert is never brought up to date, so there it can never be sure to merge. One protection read.
-  main(repo: string): Promise<{ head: Sha; strict: boolean; result: Signal; failing: string[] }>;
+  main(repo: string): Promise<{ head: Sha; strict: boolean; result: Signal; failing: string[]; runs: FailedRun[] | null }>;
   // The repo still holds what the gate must do with no task in merging: merges to write down, or a designer notice to clear. The poller
   // wakes the gate for it then too.
   owes(repo: string): boolean;
@@ -51,7 +51,10 @@ interface RepoRow { gh_id: number | null; lost_at: string | null; merges_stopped
 interface TaskRow { id: number; repo: string; issue: number | null; type: string; plan: string | null; branch: string | null; pr: number | null; head: Sha | null; reverts_merge: number | null }
 interface Pull { head: Sha; base: Sha; baseRef: unknown; open: boolean; merged: boolean; mergeCommit: unknown; mergedBy: unknown; mergedAt: unknown; url: string | null }
 interface Protection { checks: RequiredCheck[]; review: boolean; strict: boolean; head: unknown } // head: the branch's commit, as GitHub gave it
-interface Ci { result: Signal; failing: string[] }
+// runs: the newest failing run of each failing required check, which the watch runs once more; null when one failed through a commit status,
+// which cannot be run again.
+export interface FailedRun { id: number; name: string }
+interface Ci { result: Signal; failing: string[]; runs: FailedRun[] | null }
 type Pack = EvidencePack & { added: string[] }; // added: the kinds the Charter put in the irreversible set, which no file line names
 
 const obj = (v: unknown): Json => (typeof v === 'object' && v !== null ? v as Json : {});
@@ -211,11 +214,11 @@ export function createGate(deps: GateDeps): Gate {
   // CI on exactly this head: every required check, met by a check run (not the check-run App's, and the required app's when it names one;
   // each app's newest run counts) or a commit status of that name. None yet is pending. No required check at all is a fail.
   async function judge(repo: string, head: Sha, required: RequiredCheck[]): Promise<Ci> {
-    if (required.length === 0) return { result: 'fail', failing: [] };
+    if (required.length === 0) return { result: 'fail', failing: [], runs: null };
     const runs = (await list(`/repos/${repo}/commits/${head}/check-runs?filter=all`, repo, (d) => obj(d)['check_runs']))
       .filter((r) => r['head_sha'] === head && Number.isSafeInteger(obj(r['app'])['id']) && obj(r['app'])['id'] !== deps.appId);
     const statuses = await list(`/repos/${repo}/commits/${head}/status`, repo, (d) => obj(d)['statuses']);
-    const failing: string[] = []; let pending = false;
+    const failing: string[] = []; const failed: FailedRun[] = []; let pending = false, statusFailed = false;
     for (const { context, appId } of required) {
       const newest = new Map<unknown, Json>();
       for (const r of runs) {
@@ -227,9 +230,14 @@ export function createGate(deps: GateDeps): Gate {
       const signals: Signal[] = [...newest.values()].map((r) => (r['status'] !== 'completed' ? 'pending' : PASSES.has(String(r['conclusion'])) ? 'pass' : 'fail'));
       const status = appId === null ? statuses.filter((s) => s['context'] === context).at(-1) : undefined; // a status names no app
       if (status) signals.push(status['state'] === 'success' ? 'pass' : status['state'] === 'pending' ? 'pending' : 'fail');
-      if (signals.includes('fail')) { if (!failing.includes(context)) failing.push(context); } else if (signals.length === 0 || signals.includes('pending')) pending = true;
+      if (signals.includes('fail')) {
+        if (!failing.includes(context)) failing.push(context);
+        const runs = [...newest.values()].filter((r) => r['status'] === 'completed' && !PASSES.has(String(r['conclusion'])));
+        if (runs.length === 0) statusFailed = true;
+        for (const r of runs) if (Number.isSafeInteger(r['id']) && !failed.some((x) => x.id === r['id'])) failed.push({ id: r['id'] as number, name: context });
+      } else if (signals.length === 0 || signals.includes('pending')) pending = true;
     }
-    return { result: failing.length > 0 ? 'fail' : pending ? 'pending' : 'pass', failing };
+    return { result: failing.length > 0 ? 'fail' : pending ? 'pending' : 'pass', failing, runs: statusFailed ? null : failed };
   }
 
   // ---- the evidence pack
@@ -260,7 +268,7 @@ export function createGate(deps: GateDeps): Gate {
     const failing = items.filter((i) => i.result === 'fail').map((i) => i.name);
     const irreversible = irreversibleFor(k, c.rules);
     return { head: pull.head, base: pull.base, kind: k.kind, items, pass: items.every((i) => i.result === 'pass'), pending: failing.length === 0 && items.some((i) => i.result === 'pending'),
-      failing, irreversible, why: k.why, testsWeakened: checks.testsWeakened === true || k.testsRemoved.length > 0, ui,
+      failing, irreversible, why: k.why, testsWeakened: checks.testsWeakened === true || k.testsRemoved.length > 0, weakened: weakenedGates(files, rf), ui,
       added: irreversible.filter((i) => !(k.irreversible as string[]).includes(i)) };
   }
 
@@ -377,7 +385,7 @@ export function createGate(deps: GateDeps): Gate {
   // result but a clean refusal, so no second merge goes out in the same tick.
   async function merge(t: TaskRow, head: Sha, row: RepoRow, c: Charter, p: Protection, pull: Pull, pack: Pack, clean: boolean): Promise<boolean> {
     const effect = mergeOf(t, head);
-    const facts: MergeFacts = { evidencePass: pack.pass, failing: pack.failing, irreversible: pack.irreversible, testsWeakened: pack.testsWeakened,
+    const facts: MergeFacts = { evidencePass: pack.pass, failing: pack.failing, irreversible: pack.irreversible, testsWeakened: pack.testsWeakened, weakened: pack.weakened,
       firstMerge: row.merges_total === 0, askingAfterRevert: row.asking_after_revert !== 0, cleanRevert: clean, head };
     const answer = decide(effect, { charter: c, ledgerRepo: deps.ledgerRepo, merge: facts,
       task: { repo: t.repo, issue: t.issue, pr: t.pr, head, branch: t.branch } });

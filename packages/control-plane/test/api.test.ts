@@ -456,7 +456,7 @@ test('stop a task, with its reason', async () => {
 test('the task page: the plan view, steps, the evidence pack, links, cards and receipts', async () => {
   const t = prTask(9);
   db.prepare('UPDATE tasks SET issue = 4, plan = ? WHERE id = ?').run(JSON.stringify({ kind: 'plan', title: 'Fix the footer', approach: 'Move the links into one list.',
-    acceptance: ['The footer shows every link'], refactor: false, questions: [] }), t);
+    acceptance: [{ text: 'The footer shows every link', check: 'test/footer.test.ts' }], refactor: false, questions: [] }), t);
   const head = sha('head of PR 9');
   for (const s of ['code_checks', 'verifier_1', 'verifier_2']) db.prepare("INSERT INTO steps (task, step, state, head, result) VALUES (?, ?, 'done', ?, '{\"findings\":[]}')").run(t, s, head);
   fake.checkRun(R, head, 'test', 'success');

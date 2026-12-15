@@ -15,7 +15,7 @@ import type { Notices } from './notices.ts';
 import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, EffectResult, Effects, RepoFile, RunnerEvents, RunnerPort, StepOutcome } from './ports.ts';
 import { buildPrompt, quote, type Answer } from './prompt.ts';
 import { matches, pathOk, pathTooLong } from './repo-file.ts';
-import { cutBytes, parseReport, type ChangeReport, type DirectionsReport, type PlanReport, type Question, type Report } from './reports.ts';
+import { criterionLine, cutBytes, parseReport, TAG_LABEL, type ChangeReport, type DirectionsReport, type PlanReport, type Question, type Report } from './reports.ts';
 
 export interface QueueSettings { maxSessions: number; attempts: number; ciReruns: number; weeklyShare: number; budget(step: StepName): { maxPlanShare: number; maxMinutes: number } }
 export interface NewTask { repo: string; source: TaskSource; mode: TaskMode; text: string; type?: TaskType; issue?: number; issueAuthor?: number; requestId?: string; pr?: number; revertsMerge?: number;
@@ -342,7 +342,7 @@ export function createQueue(deps: QueueDeps): Queue {
       case 'change': return coderDone(t, s, r, close, failed);
       case 'verdict':
         if (r.verdict === 'pass') { close('done', { report: r }); return reviewEnded(t, s.head!); }
-        return failed('failed', r.findings.map((f) => `${s.step}: ${f.file}${f.line === null ? '' : `:${f.line}`}: ${f.confirmed ? '' : '(not confirmed) '}${f.text}`), { report: r });
+        return failed('failed', r.findings.map((f) => `${s.step}: ${f.file}${f.line === null ? '' : `:${f.line}`}: ${TAG_LABEL[f.tag]}: ${f.confirmed ? '' : '(not confirmed) '}${f.text}`), { report: r });
     }
   }
 
@@ -453,7 +453,7 @@ export function createQueue(deps: QueueDeps): Queue {
       tx(db, () => setTask(t.id, { issue }));
     }
     const body = ['The plan for this task, as the coder wrote it:', '',
-      quote([`Title: ${plan.title}`, '', 'Approach:', plan.approach, '', 'Acceptance:', ...plan.acceptance.map((a) => `- ${a}`)].join('\n'))].join('\n');
+      quote([`Title: ${plan.title}`, '', 'Approach:', plan.approach, '', 'Acceptance:', ...plan.acceptance.map((a) => `- ${criterionLine(a)}`)].join('\n'))].join('\n');
     if (!(await post(t, { kind: 'comment', repo: t.repo, issue, body }, { taskId: t.id, what: `Post the plan on issue #${issue}`, undo: 'Not undone by a revert' }, 'post the plan'))) return false;
     return tx(db, () => {
       if (FINAL.has(taskRow(t.id)!.state)) return false; // stopped while the plan posted: the work never started

@@ -79,6 +79,11 @@ test('the example Charter parses', () => {
   assert.match(c.owner, /^# Owner: Alex/);
 });
 
+test('a repo file with no merge mode stops the load, so a repo never merges on evidence by default', () => {
+  assert.throws(() => parseCharter(edited('repos/larch-site.yaml', 'merge: ask', ''), SHA), /merge must be do or ask/); // the line left holds only its comment
+  assert.throws(() => parseCharter(edited('repos/larch-site.yaml', 'merge: ask', 'merge: maybe'), SHA), /merge must be do or ask/);
+});
+
 test('an unknown key in a hard file stops the load', () => {
   assert.throws(() => parseCharter(withRule('mrege: {}'), SHA), /unknown key mrege/);
   assert.throws(() => parseCharter(edited('repos/larch-site.yaml', 'merge: ask', 'merge: ask\nmerge_mode: do'), SHA), /repos\/larch-site\.yaml: unknown key merge_mode/);

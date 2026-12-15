@@ -76,7 +76,8 @@ export interface FakeEvent { id: number; issue: number; event: 'labeled' | 'unla
 export interface FakeCheckRun { id: number; head: string; name: string; conclusion: string | null; appId: number; at: string; output: unknown; externalId?: string | null }
 export interface FakeStatus { sha: string; context: string; state: 'success' | 'failure' | 'error' | 'pending' }
 // A changed file as GitHub's compare API lists it.
-export interface FakeFile { filename: string; status: string; previous_filename?: string; additions?: number; deletions?: number }
+// patch: the file's diff, as the compare API sends it; GitHub sends none for a binary file or a large diff.
+export interface FakeFile { filename: string; status: string; previous_filename?: string; additions?: number; deletions?: number; patch?: string }
 // An entry of a commit's tree as GitHub's trees API lists it: mode 100644 a file, 100755 an executable, 120000 a symlink, 160000 a submodule.
 export interface FakeTreeEntry { path: string; mode: string }
 export interface FakeRepo {

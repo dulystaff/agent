@@ -55,10 +55,10 @@ beforeEach(() => {
 
 const siteTask = (i = 0): NewTask => ({ repo: R, source: 'site', mode: 'start', text: `Fix the footer link ${i}.`, requestId: `req-${i}` });
 const labelTask = (o: Partial<NewTask> = {}): NewTask => ({ repo: R, source: 'label', mode: 'start', text: 'Fix the header.', issue: 7, issueAuthor: 1, ...o });
-const planReport = (o: object = {}) => ({ kind: 'plan', title: 'Fix the footer', approach: 'Change the footer link.', acceptance: ['The footer links to /about.'], refactor: false, questions: [], ...o });
+const planReport = (o: object = {}) => ({ kind: 'plan', title: 'Fix the footer', approach: 'Change the footer link.', acceptance: [{ text: 'The footer links to /about.', check: 'test/footer.test.ts' }], refactor: false, questions: [], ...o });
 const changeReport = (o: object = {}) => ({ kind: 'change', summary: 'Changed the footer link.', testing: 'A new test checks the link.', owed: [], questions: [], ...o });
 const verdict = (v: 'pass' | 'fail' = 'pass') => ({ kind: 'verdict', verdict: v, checked: ['src/footer.ts'],
-  findings: v === 'pass' ? [] : [{ file: 'src/footer.ts', line: 3, text: 'The link still points to /home.', confirmed: true }] });
+  findings: v === 'pass' ? [] : [{ file: 'src/footer.ts', line: 3, text: 'The link still points to /home.', confirmed: true, tag: 'important' }] });
 const q1 = (o: Partial<Question> = {}): Question => ({
   id: 'q1', text: 'Which endpoint should the footer call?',
   options: [{ id: 'a', label: 'Old endpoint', instruction: 'Use the old endpoint.' }, { id: 'b', label: 'New endpoint', instruction: 'Use the new endpoint.' }],
@@ -371,6 +371,15 @@ test('a report with a question that has no default or deadline fails the step, a
   assert.match(lastStarted().prompt, /default that can be undone, and a deadline/);
 });
 
+test('a plan with an acceptance criterion that names no check fails the step, and the session is asked again', async () => {
+  const t = q.create(siteTask())!;
+  await runPlan({ acceptance: [{ text: 'The footer links to /about.', check: 'test/footer.test.ts' }, { text: 'It looks right.', check: '' }] });
+  assert.equal(stepRow(lastStarted().stepId).state, 'failed'); assert.equal(decisions.forTask(t.id).length, 0);
+  await q.tick();
+  assert.equal(lastStarted().step, 'plan');
+  assert.match(lastStarted().prompt, /Each acceptance criterion names its check/);
+});
+
 test('an outcome of question with no question in the report fails the step', async () => {
   const t = q.create(siteTask())!; const coder = await startCoder();
   runner.end(coder, 'question', changeReport(), C1);
@@ -606,6 +615,22 @@ test('a failing verifier sends its findings to the coder once both have ended', 
   assert.deepEqual([lastStarted().step, coderRuns(t.id), stepRow(v1).state], ['coder', 2, 'failed']);
   assert.match(lastStarted().prompt, /The link still points to \/home\./);
   assert.equal(publisher.calls.length, 0);
+});
+
+test('a verifier run with only Nit or Pre-existing findings passes; one Important finding fails the PR, and the coder gets each tag', async () => {
+  const finding = (tag: string, text: string) => ({ file: 'src/footer.ts', line: 3, text, confirmed: true, tag });
+  const t = q.create(siteTask())!; publisher.head = H1; await startCoder(); await finishCoder(t);
+  runner.checksEnded(t.id, H1, true); await q.tick();
+  let [v1, v2] = q.steps(t.id).filter((s) => s.state === 'running').map((s) => s.id) as [number, number];
+  runner.end(v1, 'done', { ...verdict('fail'), findings: [finding('nit', 'Name the constant.'), finding('pre-existing', 'The old test was flaky.')] });
+  runner.end(v2, 'done', { ...verdict('pass'), findings: [finding('important', 'The link still points to /home.'), finding('nit', 'A typo.')] }); await q.tick();
+  assert.deepEqual([stepRow(v1).state, stepRow(v2).state, lastStarted().step, coderRuns(t.id)], ['done', 'failed', 'coder', 2]);
+  assert.match(lastStarted().prompt, /verifier_2: src\/footer\.ts:3: Important: The link still points to \/home\./);
+  assert.match(lastStarted().prompt, /verifier_2: src\/footer\.ts:3: Nit: A typo\./);
+  publisher.head = H[1]; await finishCoder(t, H[1]); runner.checksEnded(t.id, H[1], true); await q.tick();
+  [v1, v2] = q.steps(t.id).filter((s) => s.state === 'running').map((s) => s.id) as [number, number];
+  runner.end(v1, 'done', { ...verdict('fail'), findings: [finding('nit', 'Name the constant.')] }); runner.end(v2, 'done', verdict()); await q.tick();
+  assert.deepEqual([stepRow(v1).state, q.summary(t.id).state], ['done', 'merging']);
 });
 
 test('a coder that ends with no new commit fails its step', async () => {
@@ -919,12 +944,12 @@ test('a check run that failed because the App is not installed on the repo does 
 
 test('model text reaches GitHub only inside a fence, and the issue title is cut', async () => {
   const t = q.create(siteTask())!;
-  await runPlan({ title: 'T'.repeat(300), approach: 'Ping @someone. Closes #9.', acceptance: ['Fixes #10 for @other.'] }); await q.tick();
+  await runPlan({ title: 'T'.repeat(300), approach: 'Ping @someone. Closes #9.', acceptance: [{ text: 'Fixes #10 for @other.', check: 'Closes #11 for @third.' }] }); await q.tick();
   assert.ok(TASK_TITLE_MAX <= 256, 'GitHub allows 256 characters');
   assert.equal((effects.calls[0] as { title: string }).title, 'T'.repeat(TASK_TITLE_MAX));
   const comment = (effects.calls[1] as { body: string }).body;
-  assert.match(comment, /Closes #9/); assert.match(comment, /Fixes #10/);
-  assert.doesNotMatch(outsideFences(comment).join('\n'), /@someone|@other|Closes #9|Fixes #10|TTTT/);
+  assert.match(comment, /Closes #9/); assert.match(comment, /Fixes #10/); assert.match(comment, /Closes #11/); // each criterion with its check
+  assert.doesNotMatch(outsideFences(comment).join('\n'), /@someone|@other|@third|Closes #9|Fixes #10|Closes #11|TTTT/);
   await finishCoder(t); await passReviews(t);
   const pr = effects.calls.find((c) => c.kind === 'open_pr') as { body: string; title: string };
   assert.ok(pr.title.length <= TASK_TITLE_MAX);

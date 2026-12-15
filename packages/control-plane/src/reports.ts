@@ -4,9 +4,16 @@ import { DIRECTIONS_MAX, QUESTION_DEADLINE_MAX_MS, QUESTION_DEADLINE_MIN_MS, REP
 // default: the option that applies if you do not answer, and how to undo it. deadlineMinutes: how long to wait for you, within the QUESTION_DEADLINE limits.
 export interface Question { id: string; text: string; options: { id: string; label: string; instruction: string }[]; recommended: string;
   default: { optionId: string; undo: string }; deadlineMinutes: number; evidence: string }
-export interface PlanReport { kind: 'plan'; title: string; approach: string; acceptance: string[]; refactor: boolean; questions: Question[] }
+// check: how the criterion is checked: a test, a command, or a check code computes (docs/design.md, "The plan").
+export interface Criterion { text: string; check: string }
+export interface PlanReport { kind: 'plan'; title: string; approach: string; acceptance: Criterion[]; refactor: boolean; questions: Question[] }
+// One criterion as a line for the owner: on the plan's issue and on the site.
+export const criterionLine = (c: Criterion): string => `${c.text} (check: ${c.check})`;
 export interface ChangeReport { kind: 'change'; summary: string; testing: string; owed: string[]; questions: Question[] }
-export interface VerdictReport { kind: 'verdict'; verdict: 'pass' | 'fail'; findings: { file: string; line: number | null; text: string; confirmed: boolean }[]; checked: string[] }
+// tag: important stops the merge; nit is worth fixing, not blocking; pre-existing was there before the change (docs/design.md, "Agents").
+export type FindingTag = 'important' | 'nit' | 'pre-existing';
+export interface VerdictReport { kind: 'verdict'; verdict: 'pass' | 'fail'; findings: { file: string; line: number | null; text: string; confirmed: boolean; tag: FindingTag }[]; checked: string[] }
+export const TAG_LABEL: Record<FindingTag, string> = { important: 'Important', nit: 'Nit', 'pre-existing': 'Pre-existing' };
 export interface DirectionsReport { kind: 'directions'; directions: { id: string; title: string; summary: string }[] } // 1 to DIRECTIONS_MAX
 export type Report = PlanReport | ChangeReport | VerdictReport | DirectionsReport;
 export type Parsed = { ok: true; report: Report } | { ok: false; text: string; reason: string };
@@ -18,6 +25,7 @@ export const REPORT_KIND: Record<StepName, Report['kind'] | null> = {
 
 const MIN_MINUTES = QUESTION_DEADLINE_MIN_MS / 60_000, MAX_MINUTES = QUESTION_DEADLINE_MAX_MS / 60_000;
 const DEFAULT_REASON = `Each question needs a default that can be undone, and a deadline from ${MIN_MINUTES} to ${MAX_MINUTES} minutes`;
+const CHECK_REASON = 'Each acceptance criterion names its check: a test, a command, or a check code computes';
 
 // A reason goes into the next session's prompt. It names only places in the fixed shape, never a key or a value from the report.
 class Refused extends Error {}
@@ -74,7 +82,12 @@ function parse(kind: Report['kind'], v: unknown): Report {
   switch (kind) {
     case 'plan': {
       const o = obj(v, at, ['kind', 'title', 'approach', 'acceptance', 'refactor', 'questions']);
-      const acceptance = texts(o, 'acceptance', at);
+      // Every way a criterion can lack its check gets the one reason, as a question's default does. An unknown field is refused as anywhere.
+      const acceptance = list(o, 'acceptance', at, (x, p) => {
+        const c = typeof x === 'object' && x !== null && !Array.isArray(x) ? obj(x, p, ['text', 'check']) : refuse(CHECK_REASON);
+        if (typeof c['text'] !== 'string' || c['text'].trim() === '' || typeof c['check'] !== 'string' || c['check'].trim() === '') refuse(CHECK_REASON);
+        return { text: c['text'] as string, check: c['check'] as string };
+      });
       if (acceptance.length === 0) refuse('A plan needs at least one acceptance criterion');
       return { kind, title: text(o, 'title', at), approach: text(o, 'approach', at), acceptance, refactor: bool(o, 'refactor', at), questions: questions(o) };
     }
@@ -86,13 +99,15 @@ function parse(kind: Report['kind'], v: unknown): Report {
       const o = obj(v, at, ['kind', 'verdict', 'findings', 'checked']);
       if (o['verdict'] !== 'pass' && o['verdict'] !== 'fail') refuse('The report\'s $.verdict must be "pass" or "fail"');
       const findings = list(o, 'findings', at, (x, p) => {
-        const f = obj(x, p, ['file', 'line', 'text', 'confirmed']);
+        const f = obj(x, p, ['file', 'line', 'text', 'confirmed', 'tag']);
         const line = f['line'];
         if (line !== null && !(Number.isSafeInteger(line) && (line as number) > 0)) refuse(`The report's ${p}.line must be a line number or null`);
-        return { file: text(f, 'file', p, true), line: line as number | null, text: text(f, 'text', p), confirmed: bool(f, 'confirmed', p) };
+        if (typeof f['tag'] !== 'string' || !Object.hasOwn(TAG_LABEL, f['tag'])) refuse('Each finding is tagged "important", "nit" or "pre-existing"');
+        return { file: text(f, 'file', p, true), line: line as number | null, text: text(f, 'text', p), confirmed: bool(f, 'confirmed', p), tag: f['tag'] as FindingTag };
       });
       if (o['verdict'] === 'fail' && findings.length === 0) refuse('A fail verdict needs at least one finding');
-      return { kind, verdict: o['verdict'] as 'pass' | 'fail', findings, checked: texts(o, 'checked', at) };
+      // Code sets the verdict from the tags: only an Important finding fails the PR, so a style note or an older failure never blocks it.
+      return { kind, verdict: findings.some((f) => f.tag === 'important') ? 'fail' : 'pass', findings, checked: texts(o, 'checked', at) };
     }
     case 'directions': {
       const o = obj(v, at, ['kind', 'directions']);
