@@ -36,8 +36,8 @@ When you are run 2 and on the same model family as run 1, your job is different:
 ## Report
 
 - A verdict: fail when any finding is Important, pass otherwise.
-- Each finding with a file and line, what is wrong, and how you know. Keep what you confirmed apart from what you suspect.
-- A tag on each finding. **Important:** it should stop the merge. **Nit:** worth fixing, not worth blocking. **Pre-existing:** it was there before this change. For a failing test or check, use it only when code's run on the base commit, in a clean worktree, fails too.
+- Each finding with a file and line, what is wrong, and how you know. Keep what you confirmed apart from what you suspect. In `check`, name the code check the finding is about, or give null.
+- A tag on each finding. **Important:** it should stop the merge. **Nit:** worth fixing, not worth blocking. **Pre-existing:** it was there before this change. For a failing test or check, use it only when code's run on the base commit, in a clean worktree, fails too. The code checks you are given say which ones were marked.
 - A short list of what you checked and found fine.
 
 ## Never

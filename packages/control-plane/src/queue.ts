@@ -1,24 +1,30 @@
 import type { Agent, AgentState, ChangeKind, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
   TaskSummary, TaskType } from '@dulystaff/contract';
 import { cut as cutTo } from '@dulystaff/contract';
+import type { Inbound } from '@dulystaff/contract/runner';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
-import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, LOGIN_WARN_MS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX,
-  TOOL_NAME_MAX, UI_CHECK_FILES_MAX } from './constants.ts';
+import { runModel, type AgentHeader } from './charter.ts';
+import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, LOGIN_WARN_MS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, SESSION_MAX_TURNS, STEPS,
+  TASK_TITLE_MAX, TOOL_NAME_MAX, UI_CHECK_FILES_MAX } from './constants.ts';
 import type { Control } from './control.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
 import { performApproved } from './effects.ts';
 import { BadRequestError, NotFoundError, StaleError } from './errors.ts';
 import type { Ledger } from './ledger.ts';
+import type { Log } from './log.ts';
 import type { Notices } from './notices.ts';
-import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, EffectResult, Effects, RepoFile, RunnerEvents, RunnerPort, StepOutcome } from './ports.ts';
+import { policyTable } from './policy.ts';
+import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, EffectResult, Effects, RepoFile, RunnerEvents, RunnerPort, StartStep, StepOutcome } from './ports.ts';
 import { buildPrompt, quote, type Answer } from './prompt.ts';
-import { matches, pathOk, pathTooLong } from './repo-file.ts';
-import { counted, criterionLine, cutBytes, parseReport, TAG_LABEL, type ChangeReport, type DirectionsReport, type Handoff, type PlanReport, type Question, type Report } from './reports.ts';
+import { DiffError, matches, pathOk, pathTooLong } from './repo-file.ts';
+import { counted, criterionLine, cutBytes, parseReport, REPORT_KIND, TAG_LABEL, type ChangeReport, type DirectionsReport, type Handoff, type PlanReport, type Question, type Report } from './reports.ts';
 
 export interface QueueSettings { maxSessions: number; attempts: number; ciReruns: number; weeklyShare: number; budget(step: StepName): { maxPlanShare: number; maxMinutes: number };
-  brief(step: StepName): string } // the brief of the step's agent in the Charter: the text under its header
+  brief(step: StepName): string; // the brief of the step's agent in the Charter: the text under its header
+  agent(name: Agent): AgentHeader | null; // the agent's header in the Charter: its model, planning model, runs and tools; null when the Charter has no such agent
+  restartSessions: boolean } // the Charter's runner.restart_sessions
 export interface NewTask { repo: string; source: TaskSource; mode: TaskMode; text: string; type?: TaskType; issue?: number; issueAuthor?: number; requestId?: string; pr?: number; revertsMerge?: number;
   head?: Sha } // a revert's head: the one GitHub made it with, from the revert's receipt. The gate merges a revert only at that head.
 export interface QueueDeps {
@@ -27,6 +33,11 @@ export interface QueueDeps {
   charterCommit(): Sha | null; // the trusted Charter's commit, which each entry the queue writes records; null before one is trusted
   baseOf(repo: string): Promise<Sha>; // the head of the repo's main branch: the commit a task starts from
   repoFile(repo: string, base: Sha): Promise<RepoFile>; // .dulystaff/repo.yaml at the base commit (Task 8's readRepoFile), for the code checks
+  // The bundle a step starts from (Task 8's Bundles.inbound). A failure here or in changeOf is temporary: the step stays queued and the next tick tries again.
+  inbound(taskId: number, repo: string, base: Sha, branch: string): Promise<Inbound>;
+  // The kind of the change from base to head, and its changed test files that exist at the head, for the code checks.
+  changeOf(repo: string, base: Sha, head: Sha, rf: RepoFile, refactor: boolean): Promise<{ kind: ChangeKind; tests: string[] }>;
+  log?: Log; // a step it could not prepare is logged here, with the error of GitHub or git, never a report
 }
 export interface Queue {
   create(t: NewTask): TaskSummary | null;
@@ -105,10 +116,19 @@ const TOOL_NAME = new RegExp(`^[A-Za-z0-9_.:-]{1,${TOOL_NAME_MAX}}$`); // a tool
 const isSha = (v: unknown): v is Sha => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
 const cut = (s: string, n = RUNNER_TEXT_MAX) => cutTo(s, n); // the runner's texts default to RUNNER_TEXT_MAX
 const STOP_INSTRUCTION = 'Stop the task. The branch is kept.';
+const DIFF_UNREADABLE = 'Could not read the whole diff from GitHub, so the code checks cannot tell what changed.';
+const PLAN_TOOLS = ['Read', 'Grep', 'Glob'];
+// The model, effort and tools of a session, from its agent's header. The plan and the designer's directions run on the planning model, the
+// plan with read tools only; each verifier run takes its own run's model and effort (runModel keeps a Codex run on Claude until S10 passes).
+function sessionOf(step: StepName, a: AgentHeader): Pick<StartStep, 'cli' | 'model' | 'effort' | 'tools'> {
+  const run = step === 'verifier_1' ? 0 : step === 'verifier_2' ? 1 : null;
+  const { cli, model } = run === null ? { cli: 'claude' as const, model: step === 'plan' || step === 'designer_directions' ? a.planningModel ?? a.model : a.model } : runModel(a, run);
+  return { cli, model, effort: run === null ? null : a.runs?.[run]?.effort ?? null, tools: [...(step === 'plan' ? PLAN_TOOLS : a.tools)] };
+}
 
 // Tasks and their steps: the fixed steps per type, the session cap, pacing, questions and their defaults, the attempt and CI caps, and
 // recovery after a restart. Everything the runner sends is data: a message for a step or head the queue did not give is dropped, and a
-// report is parsed strictly (reports.ts). It writes no log, so no report text can reach one.
+// report is parsed strictly (reports.ts). It logs only a step it could not prepare, with the error of GitHub or git, so no report text can reach a log.
 export function createQueue(deps: QueueDeps): Queue {
   const { db, bus, ledger, decisions, control, notices, effects, runner, publisher, clock } = deps;
   const iso = () => new Date(clock.now()).toISOString();
@@ -131,6 +151,9 @@ export function createQueue(deps: QueueDeps): Queue {
   const sessions = db.prepare(`SELECT s.*, t.title AS task_title, t.repo AS task_repo, t.branch AS task_branch FROM steps s JOIN tasks t ON t.id = s.task
     WHERE s.state = 'running' AND s.step <> 'code_checks' ORDER BY s.id`);
   const runningChecks = db.prepare("SELECT * FROM steps WHERE task = ? AND head = ? AND step = 'code_checks' AND state = 'running'");
+  const coderShare = db.prepare("SELECT COALESCE(SUM(plan_share), 0) AS used FROM steps WHERE task = ? AND step = 'coder' AND id <> ?");
+  // Unknown actions the owner allowed once with Face ID, whose approval no session has used yet.
+  const allowedOnce = db.prepare("SELECT id, action FROM decisions WHERE task = ? AND kind = 'unknown_action' AND state = 'approved' AND json_extract(action, '$.kind') = 'unknown_action' ORDER BY id");
   const working = db.prepare("SELECT * FROM tasks WHERE state = 'working' ORDER BY id");
   const answers = db.prepare(`SELECT a.choice, a.instruction, a.method, d.shows FROM approvals a JOIN decisions d ON d.id = a.decision
     WHERE d.task = ? AND d.kind = 'question' AND json_extract(d.action, '$.kind') IN ('question', 'directions') ORDER BY a.id`);
@@ -494,21 +517,58 @@ export function createQueue(deps: QueueDeps): Queue {
     } catch (e) {
       return fail(t, e instanceof NoBase ? e.message : step.step === 'code_checks' ? 'Could not read .dulystaff/repo.yaml at the base commit.' : 'Could not reach GitHub to start the step.');
     }
-    const from = step.from_commit ?? t.base;
+    const from = step.from_commit ?? t.base!;
+    const header = rf ? null : s.agent(AGENT[step.step]);
+    // The Charter has no such agent (it requires none): the step waits, and starts when the agent is added. One notice says why, per agent, and
+    // goes when a step of that agent starts. The agent's name is one of ours, so the words are fixed.
+    if (!rf && header === null) { notices.raise('agent_missing', AGENT[step.step], `No ${AGENT[step.step]} agent in your Charter, so its steps wait. Add agents/${AGENT[step.step]}.md to the Charter repo.`); return; }
+    if (!rf) notices.clear('agent_missing', AGENT[step.step]);
+    // The bundle the runner starts from and, for the code checks, the kind and test files of the change. GitHub or git failing here can pass:
+    // the step stays queued, and the next tick tries again. A diff that cannot be read in full never will (DiffError): it fails the task,
+    // once, in fixed words (GitHub's own are not copied into the task). NoBase and an unreadable repo file fail the task above.
+    const refactor = t.plan ? (JSON.parse(t.plan) as PlanReport).refactor : false;
+    let inbound: Inbound; let change: Awaited<ReturnType<QueueDeps['changeOf']>> | null = null;
+    try {
+      inbound = await deps.inbound(t.id, t.repo, t.base!, `agent/task-${t.id}`);
+      if (rf) change = await deps.changeOf(t.repo, t.base!, step.head!, rf, refactor);
+    } catch (e) {
+      if (e instanceof DiffError) { deps.log?.warn('queue: the diff cannot be read in full, so the task fails', { step: step.id, task: t.id, error: e }); return fail(t, DIFF_UNREADABLE); }
+      deps.log?.warn('queue: a step could not be prepared, so it stays queued', { step: step.id, task: t.id, error: e }); return;
+    }
     const prompt = rf ? '' : buildPrompt({ agentName: deps.agentName, step: step.step, task: { ...summaryOf(t), text: t.text }, plan: t.plan ? JSON.parse(t.plan) as PlanReport : null,
-      answers: answersFor(t.id), lastCommit: from, findings: resultOf(step).findings, brief: s.brief(step.step), handoff: step.step === 'coder' ? lastHandoff(t.id) : null });
+      answers: answersFor(t.id), lastCommit: from, findings: resultOf(step).findings, brief: s.brief(step.step), handoff: step.step === 'coder' ? lastHandoff(t.id) : null,
+      checks: REPORT_KIND[step.step] === 'verdict' && step.head ? checksOf(t.id, step.head) : [] });
     // The guard again, in the same synchronous block as the start (ruling 3): a Pause or a Stop that landed during the awaits above starts nothing.
     if (!control.allows('start_step') || stepRow(step.id)?.state !== 'queued' || FINAL.has(taskRow(t.id)!.state)) return;
-    tx(db, () => setStep(step.id, { state: 'running', started_at: iso(), from_commit: from,
-      ...(rf ? { result: JSON.stringify({ ...resultOf(step), uiPaths: rf.paths.ui, docsPaths: rf.paths.docs }) } : {}) }));
+    const once = rf ? [] : (allowedOnce.all(t.id) as { id: number; action: string }[]).flatMap((r) => { const a = decisions.unusedApproval(r.id); return a ? [{ approval: a.id, tool: String((JSON.parse(r.action) as { tool: unknown }).tool) }] : []; });
+    // Each allowance is used up in the transaction that marks the step running, before the start is sent: it can never be used twice, whatever
+    // follows (a start that fails, a crash after the runner's ack). A start that fails costs the allowance, and the owner can approve it again. One that
+    // went stale meanwhile (a Stop) is no matter.
+    tx(db, () => {
+      setStep(step.id, { state: 'running', started_at: iso(), from_commit: from,
+        ...(rf ? { result: JSON.stringify({ ...resultOf(step), uiPaths: rf.paths.ui, docsPaths: rf.paths.docs }) } : {}) });
+      for (const o of once) { try { decisions.markUsed(o.approval); } catch (e) { if (!(e instanceof StaleError)) throw e; } }
+    });
     if (!rf) pausesAtStart.set(step.id, pauses);
     try {
-      if (rf) await runner.runChecks({ stepId: step.id, taskId: t.id, base: t.base!, head: step.head!, refactor: t.plan ? (JSON.parse(t.plan) as PlanReport).refactor : false,
-        designer: rf.preview !== null && rf.paths.ui.length > 0, repoFile: rf }); // screenshots are possible only with a preview and UI paths
-      else await runner.startStep({ stepId: step.id, taskId: t.id, step: step.step, fromCommit: from, prompt, budget: s.budget(step.step) });
+      if (rf) await runner.runChecks({ stepId: step.id, taskId: t.id, base: t.base!, head: step.head!, kind: change!.kind, tests: change!.tests, inbound,
+        repo: { install: rf.install, test: rf.test, newTests: rf.newTests, docsBuild: rf.docsBuild } });
+      else {
+        const spec = sessionOf(step.step, header!);
+        await runner.startStep({ stepId: step.id, taskId: t.id, step: step.step, agent: AGENT[step.step], ...spec, maxTurns: SESSION_MAX_TURNS, reportKind: REPORT_KIND[step.step]!,
+          inbound, fromCommit: from, prompt, budget: budgetOf(step, s), policy: policyTable(spec.tools, [...new Set(once.map((o) => o.tool))]), restartSessions: s.restartSessions });
+      }
     } catch {
       tx(db, () => { if (stepRow(step.id)?.state === 'running') setStep(step.id, { state: 'queued', started_at: null }); }); // a second start starts nothing
     }
+  }
+
+  // A step's budget, as its agent file sets it. The coder's plan share is per task: a coder step gets what the task has left.
+  function budgetOf(step: StepRow, s: QueueSettings): { maxPlanShare: number; maxMinutes: number } {
+    const b = s.budget(step.step);
+    if (step.step !== 'coder') return b;
+    const used = Number(coderShare.get(step.task, step.id)!['used']);
+    return { ...b, maxPlanShare: Math.max(0, Math.round((b.maxPlanShare - used) * 1e6) / 1e6) }; // rounded: 0.05 - 0.02 is 0.030000000000000002
   }
 
   // Working tasks whose code checks and reviews for the current head all passed, with nothing left to run.

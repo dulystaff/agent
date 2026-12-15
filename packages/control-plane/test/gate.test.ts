@@ -24,6 +24,7 @@ import { appConfig, configFixture } from './helpers/config.ts';
 import { approveFaceId, insertTask, tempDb } from './helpers/db.ts';
 import { ACTIONS_APP_ID, startFakeGitHub, type FakeFile, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakePublisher, fakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
+import { changeOf as oneTestChanged, exampleAgent, inboundOf } from './helpers/queue-deps.ts';
 
 const R = 'alex/site', R2 = 'alex/api';
 const H0 = '0'.repeat(40) as Sha, H1 = '1'.repeat(40) as Sha, H2 = '2'.repeat(40) as Sha;
@@ -86,9 +87,9 @@ beforeEach(async () => {
 function wire(config: Config, bus = createBus()): void {
   gh = createGitHub({ config, clock, guard: control, log: createLog(join(dirname(config.stateDir), 'agent.log'), () => gh.secrets()), onRevoked: async () => {}, onAppSuspended: () => {} });
   effects = createEffects({ db, gh, ledger, decisions, guard: control, notices, clock, config, charter: () => charter, publisher: fakePublisher(H1) });
-  const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => ({ maxPlanShare: 0.05, maxMinutes: 20 }), brief: () => '' };
+  const settings = { maxSessions: 5, attempts: 3, ciReruns: 3, weeklyShare: 0.97, budget: () => ({ maxPlanShare: 0.05, maxMinutes: 20 }), brief: () => '', agent: exampleAgent, restartSessions: false };
   q = createQueue({ db, bus, ledger, decisions, control, notices, effects, runner, publisher: effects.publisher, settings: () => settings, clock, agentName: 'Otto', ownerName: 'Alex', charterCommit: () => null,
-    baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); } });
+    baseOf: async () => mainSha(), repoFile: async () => { throw new Error('not used'); }, inbound: inboundOf, changeOf: oneTestChanged });
   gate = createGate({ db, gh, effects, decisions, queue: q, notices, control, charter: () => charter, clock, appId: fake.appId, ledgerRepo: config.ledgerRepo.fullName,
     account: config.github.account });
 }

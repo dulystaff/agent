@@ -29,6 +29,7 @@ import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD, writeAppFiles } from './helpers/co
 import { insertTask, question } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
+import { fakeBundles } from './helpers/queue-deps.ts';
 import { bareRemote, charterRemote, commitFiles, identity, sshKeyPair, workClone } from './helpers/git-fixtures.ts';
 import { tempDir } from './helpers/tmp.ts';
 
@@ -117,7 +118,7 @@ afterEach(async () => {
 });
 
 const launch = async (o: StartOptions = {}) => {
-  cp = await start(cfgFile, { runner, publisher, clock, fetch: signer.fetch, every: sched.every, exit: (code) => { exits.push(code); }, ...o });
+  cp = await start(cfgFile, { runner, publisher, bundles: fakeBundles(), clock, fetch: signer.fetch, every: sched.every, exit: (code) => { exits.push(code); }, ...o });
   return cp;
 };
 const poll = () => sched.fire(POLL_MS);

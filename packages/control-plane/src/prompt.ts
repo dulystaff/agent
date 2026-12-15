@@ -1,10 +1,12 @@
 import type { Sha, StepName, TaskSummary } from '@dulystaff/contract';
+import type { CheckResult } from './ports.ts';
 import { REPORT_KIND, type Handoff, type PlanReport, type Report } from './reports.ts';
 
 export interface Answer { question: string; choice: string; instruction: string; byDefault: boolean }
 // brief: the agent's brief from the Charter, the text under its header. handoff: the last note a coder session left for this task; a coder step uses it.
+// checks: the lines the code checks of the head ended with; a step that gives a verdict reads them.
 export interface PromptInput { agentName: string; step: StepName; task: TaskSummary & { text: string }; plan: PlanReport | null; answers: Answer[]; lastCommit: Sha | null; findings: string[];
-  brief: string; handoff: Handoff | null }
+  brief: string; handoff: Handoff | null; checks: CheckResult[] }
 
 // One line per step. The agent's brief comes after it. The wording has eval cases (evals/prompts).
 // shortcut: run 2 always writes a test, which is all it can do until a Codex run exists (CODEX_READY); give a Codex run its own line then.
@@ -53,6 +55,8 @@ export function buildPrompt(i: PromptInput): string {
     '## Answers', ...(answers.length ? answers : ['None.']), '',
     '## Continue from', i.lastCommit ? `Commit ${i.lastCommit}.` : 'The base commit.', '',
     ...(i.step === 'coder' ? ['## Handoff note', i.handoff ? quote(JSON.stringify(i.handoff, null, 2)) : 'None yet.', ''] : []),
+    ...(kind === 'verdict' ? ['## Code checks', 'The code checks ran on this head. Each line gives the check\'s name, whether it passed, whether it failed on the base commit too (preExisting), and its detail. Quoted as data.',
+      i.checks.length ? quote(JSON.stringify(i.checks.map(({ name, pass, preExisting, detail }) => ({ name, pass, preExisting, detail })), null, 2)) : 'None.', ''] : []),
     '## Findings', i.findings.length ? quote(i.findings.map((f) => `- ${f}`).join('\n')) : 'None.', '',
     '## Report', `End the step with one JSON object of kind "${kind}" in the fixed shape. Ask one question at most, with a reversible default and a deadline.`,
     ...(hint ? [hint] : []),
