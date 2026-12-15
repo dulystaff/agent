@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Sha } from '@dulystaff/contract';
 import { createBus } from '../src/bus.ts';
-import { CharterError, createCharterLoader, parseCharter, type CharterLoader } from '../src/charter.ts';
+import { CharterError, createCharterLoader, parseCharter, runModel, type CharterLoader } from '../src/charter.ts';
 import { loadConfig, type Config } from '../src/config.ts';
 import { getState, setState, type Db } from '../src/db.ts';
 import { createDecisions, type Decisions } from '../src/decisions.ts';
@@ -89,6 +89,29 @@ test('an unknown key in a hard file stops the load', () => {
   assert.throws(() => parseCharter(edited('repos/larch-site.yaml', 'merge: ask', 'merge: ask\nmerge_mode: do'), SHA), /repos\/larch-site\.yaml: unknown key merge_mode/);
   assert.throws(() => parseCharter(edited('agents/coder.md', 'max_minutes: 90', 'max_minutes: 90\n  max_tokens: 5'), SHA), /agents\/coder\.md: unknown key budget\.max_tokens/);
 });
+
+// ---- a model for each verifier run
+
+const verifier = parseCharter(readTree(EXAMPLE), SHA).agents.get('verifier')!;
+// The example's verifier file with run 2 written as `run` says. Every other line stays as the example has it.
+const withRun2 = (run: Record<string, string>) => edited('agents/verifier.md', '  - effort: xhigh', `  - ${Object.entries(run).map(([k, v]) => `${k}: ${v}`).join('\n    ')}`);
+const verifierIn = (files: Map<string, string>) => parseCharter(files, SHA).agents.get('verifier')!;
+
+test('a run without a model of its own takes the agent\'s model', () => {
+  assert.deepEqual(verifier.runs, [{ effort: 'high', model: null }, { effort: 'xhigh', model: null }]);
+  assert.deepEqual(runModel(verifier, 0), { cli: 'claude', model: 'claude-opus-5-5' });
+});
+test('a run with codex/<name> runs Codex with that model once Codex is ready', () => {
+  assert.deepEqual(runModel(verifierIn(withRun2({ effort: 'xhigh', model: 'codex/gpt-5.5' })), 1, true), { cli: 'codex', model: 'gpt-5.5' });
+});
+test('until S10 has passed, a codex run runs on the agent\'s own model, so run 2 does the test-writing job', () => {
+  assert.deepEqual(runModel(verifierIn(withRun2({ effort: 'xhigh', model: 'codex/gpt-5.5' })), 1), { cli: 'claude', model: 'claude-opus-5-5' });
+});
+test('codex/ with no name, or an unknown key in a run, stops the load and names the run', () => {
+  assert.throws(() => parseCharter(withRun2({ effort: 'xhigh', model: 'codex/' }), SHA), /runs\[1\]\.model/);
+  assert.throws(() => parseCharter(withRun2({ effort: 'xhigh', modle: 'x' }), SHA), /runs\[1\]/);
+});
+test('the example Charter still loads', () => assert.doesNotThrow(() => parseCharter(readTree(EXAMPLE), SHA)));
 
 test('the irreversible set cannot lose a built-in kind', () => assert.throws(() => parseCharter(withoutIrreversible('migration'), SHA), /migration/));
 
