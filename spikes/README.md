@@ -23,12 +23,12 @@ A spike is a throwaway experiment that tests one part of the [design](../docs/de
 ## Order
 
 1. **S1 first.** It sets up the machine, the two macOS users and the managed settings that S2 and S3 run on.
-2. **S2 and S3** run on the machine S1 set up. **No build plan for the runner until S1, S2 and S3 pass.**
+2. **S2 and S3** run on the machine S1 set up. The runner's build plan waited for them. It was written on 2026-12-15, before S1's last rerun, and the parts that depend on S1's checks 3 and 10 wait behind a gate task in the [plan](../docs/plans/2026-12-15-runner.md) ([why](../docs/decisions.md)).
 3. **S4 to S9** run once S1 to S3 have passed, in any order, except that S8 reuses the stand-ins from S5 and S6 and so runs after them. **All of them must pass before v0.1 ships.** S2 and S3 also run again on the release build, as the roadmap's "done when" says.
 
 | Spike | Spec | Gates |
 |---|---|---|
-| S1 | [A machine of its own, with managed settings](S1.md) | the runner's build plan |
+| S1 | [A machine of its own, with managed settings](S1.md) | the runner plan's gate task |
 | S2 | [No session can read a credential or a token](S2.md) | the runner's build plan |
 | S3 | [The policy hook covers every session and fails closed](S3.md) | the runner's build plan |
 | S4 | [Worktrees and a week of plan usage](S4.md) | v0.1 |
