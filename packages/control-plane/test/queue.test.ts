@@ -1429,12 +1429,28 @@ test('the designer\'s review runs on its model, and its directions on its planni
     { agent: 'designer', model: 'claude-fable-5-2', tools: ['Read', 'Grep', 'Glob'], reportKind: 'directions' });
 });
 
-test('a step whose agent the Charter no longer has starts nothing, and stays queued', async () => {
-  settings.agent = () => null;
-  q.create(siteTask()); await q.tick();
-  assert.deepEqual([runner.started.length, live(1).map((s) => s.state)], [0, ['queued']]);
+test('a step whose agent the Charter lacks waits with one notice that names the agent, and starts once the agent is there', async () => {
+  const missing = () => notices.open().filter((n) => n.kind === 'agent_missing');
+  settings.agent = (name) => (name === 'designer' ? null : exampleAgent(name));
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  runner.checksEnded(t.id, H1, true, { files: ['web/a.css'] }); await q.tick();
+  assert.deepEqual(live(t.id).map((s) => [s.step, s.state]).sort(), [['designer_review', 'queued'], ['verifier_1', 'running'], ['verifier_2', 'running']],
+    'the steps whose agents are there start, and the designer\'s waits');
+  assert.deepEqual(missing().map((n) => n.text), ['No designer agent in your Charter, so its steps wait. Add agents/designer.md to the Charter repo.']);
+  await q.tick(); await q.tick(); assert.equal(missing().length, 1, 'one notice, not one for each tick');
+  assert.equal(runner.started.some((s) => s.step === 'designer_review'), false);
   settings.agent = exampleAgent; await q.tick();
-  assert.equal(startOf('plan').agent, 'coder');
+  assert.equal(startOf('designer_review').agent, 'designer'); assert.deepEqual(missing(), [], 'the notice goes when the step starts');
+  assert.equal(runner.started.filter((s) => s.step === 'designer_review').length, 1);
+});
+
+test('with no agent at all in the Charter, the first step waits with its own notice, and the plan starts once the Charter has the coder', async () => {
+  settings.agent = () => null;
+  const t = q.create(siteTask())!; await q.tick(); await q.tick();
+  assert.deepEqual([runner.started.length, live(t.id).map((s) => s.state), q.summary(t.id).state], [0, ['queued'], 'planning']);
+  assert.deepEqual(notices.open().filter((n) => n.kind === 'agent_missing').map((n) => n.text), ['No coder agent in your Charter, so its steps wait. Add agents/coder.md to the Charter repo.']);
+  settings.agent = exampleAgent; await q.tick();
+  assert.equal(startOf('plan').agent, 'coder'); assert.equal(notices.open().filter((n) => n.kind === 'agent_missing').length, 0);
 });
 
 test('an approved unknown action is in the task\'s next start_step once, and not in the one after', async () => {

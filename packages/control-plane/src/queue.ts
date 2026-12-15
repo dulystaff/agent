@@ -519,7 +519,10 @@ export function createQueue(deps: QueueDeps): Queue {
     }
     const from = step.from_commit ?? t.base!;
     const header = rf ? null : s.agent(AGENT[step.step]);
-    if (!rf && header === null) return; // the Charter has no such agent now: the step waits
+    // The Charter has no such agent (it requires none): the step waits, and starts when the agent is added. One notice says why, per agent, and
+    // goes when a step of that agent starts. The agent's name is one of ours, so the words are fixed.
+    if (!rf && header === null) { notices.raise('agent_missing', AGENT[step.step], `No ${AGENT[step.step]} agent in your Charter, so its steps wait. Add agents/${AGENT[step.step]}.md to the Charter repo.`); return; }
+    if (!rf) notices.clear('agent_missing', AGENT[step.step]);
     // The bundle the runner starts from and, for the code checks, the kind and test files of the change. GitHub or git failing here can pass:
     // the step stays queued, and the next tick tries again. A diff that cannot be read in full never will (DiffError): it fails the task,
     // once, in fixed words (GitHub's own are not copied into the task). NoBase and an unreadable repo file fail the task above.
