@@ -27,7 +27,9 @@ export const RUNNER_LABEL = 'com.dulystaff.runner'; // the launchd label
 export const HOOK_ENTRY = '/usr/local/lib/dulystaff/current/packages/runner/src/hook-entry.ts';
 
 // The sandbox's two lists, for the managed settings and for the code checks. A `~/` path is under the home of the user the sandbox runs for.
-export const SANDBOX_ALLOWED_DOMAINS = ['registry.npmjs.org', 'registry.yarnpkg.com', 'pypi.org', 'files.pythonhosted.org']; // the package registries, and nothing else
+// This list must match the `sandbox.network.allowedDomains` of the managed settings the installer writes (S1's baseline allows exactly these
+// three, with allowManagedDomainsOnly, no unix sockets and no local binding). One list, one place: the installer reads it from here.
+export const SANDBOX_ALLOWED_DOMAINS = ['registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org'];
 export const SANDBOX_DENY_READ = [CLAUDE_CONFIG_DIR, '~/.claude', '~/Library/Keychains', CONTROL_PLANE_STATE_DIR, RUNNER_LOG_ROOT, RUNNER_STATE_DIR, RUNNER_RUN_DIR,
   '~/.env', '~/.config/gh', '~/.git-credentials'];
 

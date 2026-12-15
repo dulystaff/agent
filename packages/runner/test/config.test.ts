@@ -50,6 +50,10 @@ test('the sandbox deny list closes every place the runner and the control plane 
   assert.ok(SANDBOX_ALLOWED_DOMAINS.length > 0 && SANDBOX_ALLOWED_DOMAINS.every((d) => /^[a-z0-9.-]+$/.test(d) && !d.startsWith('*')));
 });
 
+test('the sandbox allows exactly the three hosts of the S1 baseline', () => {
+  assert.deepEqual(SANDBOX_ALLOWED_DOMAINS, ['registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org']);
+});
+
 test('the runner state and run folders are inside the runner folder', () => {
   assert.equal(RUNNER_STATE_DIR, `${RUNNER_DIR}/state`);
   assert.equal(RUNNER_RUN_DIR, `${RUNNER_DIR}/run`);
