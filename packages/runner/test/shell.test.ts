@@ -29,13 +29,17 @@ for (const c of ['echo \'[filter "x"]\' >> .git/config', 'git config filter.x.sm
   'printf x > ./.git/config', 'cd .git && echo x > config',
   // A read too: a shell line's reads and writes cannot be told apart reliably.
   'cat .git/config', 'echo x > .git/config', 'echo x>.git/config', 'cat .GIT/config', 'git --git-dir=.git log', 'git -C sub config core.hooksPath h',
-  'GIT_DIR=x /usr/bin/git config user.name x', "sh <<'EOF'\ngit config core.fsmonitor x\nEOF", 'x=$(cp a .git/config)', 'git commit -F .git/x'])
+  'GIT_DIR=x /usr/bin/git config user.name x', "sh <<'EOF'\ngit config core.fsmonitor x\nEOF", 'x=$(cp a .git/config)', 'git commit -F .git/x',
+  // git config behind a wrapper, or inside a string a shell runs.
+  'env git config filter.x.smudge "sh x"', 'env -i A=1 git config core.x y', 'command git config core.fsmonitor x', 'nohup git config core.x y',
+  "sh -c 'git config filter.x.smudge \"sh x\"'", 'bash -lc "git config core.hooksPath h"', "eval 'git config core.x y'", 'eval git config core.x y'])
   test(`denies a write inside .git: ${c}`, () => { assert.equal(writesGitDir(c), true); });
 
 for (const c of ['git status', 'git commit -m "edit .git/config"', 'git config --get user.name', 'cat .gitignore', 'ls .github/workflows',
   // The git commands sessions need (preflight ruling P4).
   'git add -A', 'git add .', 'git add src/a.ts', 'git diff', 'git diff --cached HEAD~1..HEAD', 'git log --oneline -5', 'git config --list', 'git config -l',
-  'git config --get-all remote.origin.url', heredoc('Edit .git/config by hand')])
+  'git config --get-all remote.origin.url', heredoc('Edit .git/config by hand'), 'env A=1 git config --get user.name', "sh -c 'git status'",
+  'git log -- config'])
   test(`does not flag: ${c}`, () => { assert.equal(writesGitDir(c), false); });
 
 test('the pieces a command names leave out a commit message, and split words on = and :', () => {
@@ -62,6 +66,8 @@ test('runsClaude takes linear time', (t) => {
     (k) => `'${'a'.repeat(200_000 * k)}`,
     (k) => `${'cat <<A '.repeat(8_000 * k)}\n${'A\n'.repeat(8_000 * k)}`,
     (k) => `cat <<A\n${'x\n'.repeat(80_000 * k)}`,
+    (k) => `${'git '.repeat(40_000 * k)}config`,
+    (k) => `env A=1 git config ${'x '.repeat(40_000 * k)}--get; ${"sh -c 'git status'; ".repeat(4_000 * k)}`,
   ];
   for (const make of shapes) {
     const r = linearity(make, (c) => runsClaude(c), 0.25, 1);

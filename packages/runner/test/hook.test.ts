@@ -2,11 +2,11 @@ import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
-import { CLONE_ENV, answer, runHook, type HookIO, type PolicyQuestion } from '../src/hook.ts';
-import { tempDir, testConfig, writeConfig } from './helpers.ts';
+import { CLONE_ENV, answer, readHookConfig, runHook, type HookIO, type PolicyQuestion } from '../src/hook.ts';
+import { tempDir } from './helpers.ts';
 
 // A work folder with two tasks' clones: the session's own (task 7) and another task's (task 9).
 const root = tempDir();
@@ -107,6 +107,8 @@ test('an Edit or Write inside .git is denied, and the question says so', async (
 test('a link to .git does not hide it from an Edit or Write; a Read there, and a write beside it, are not denied for .git', async () => {
   symlinkSync(join(clone, '.git'), join(clone, 'g'));
   assert.equal((await askedFor({ tool_name: 'Write', tool_input: { file_path: 'g/config' } })).staticDeny, 'writes inside .git: g/config');
+  // A missing folder, then .., then the link: Write makes the missing folder, so the kernel goes through g after all.
+  assert.equal((await askedFor({ tool_name: 'Write', tool_input: { file_path: 'nope/../g/config' } })).staticDeny, 'writes inside .git: nope/../g/config');
   assert.equal((await askedFor({ tool_input: { file_path: '.git/HEAD' } })).staticDeny, null);
   assert.equal((await askedFor({ tool_name: 'Write', tool_input: { file_path: '.gitignore' } })).staticDeny, null);
 });
@@ -192,6 +194,36 @@ test('a link inside the clone does not reach another clone', async () => {
   assert.equal((await askedFor({ tool_input: { file_path: 'peek/x' } })).staticDeny, 'outside its clone: peek/x');
   // To the file system peek/.. is the other task's folder, though as text it reads as the clone.
   assert.equal((await askedFor({ tool_input: { file_path: 'peek/../x' } })).staticDeny, 'outside its clone: peek/../x');
+  // And the other way round: a missing folder, then .., then the link.
+  assert.equal((await askedFor({ tool_input: { file_path: 'nope/../peek/secret' } })).staticDeny, 'outside its clone: nope/../peek/secret');
+  assert.equal((await askedFor({ tool_name: 'Write', tool_input: { file_path: 'nope/../peek/new' } })).staticDeny, 'outside its clone: nope/../peek/new');
+});
+
+test('a Grep or Glob rooted at the work folder, in it or above it is denied, also through a wildcard, a brace or a link', async () => {
+  const grep = (path: string) => ({ tool_name: 'Grep', tool_input: { pattern: 'key', path } });
+  const glob = (pattern: string, path?: string) => ({ tool_name: 'Glob', tool_input: path === undefined ? { pattern } : { pattern, path } });
+  for (const [over, p] of [[grep(root), root], [grep('/'), '/'], [grep('../../..'), '../../..'], [grep('peek'), 'peek'], [glob('**/secret', root), root],
+    [glob('*/work/task-9/repo/*', '/'), '/'], [glob(`${root}/wor?/task-9/repo/*`), `${root}/wor?/task-9/repo/*`],
+    [glob(`${root}/{work,x}/task-9/repo/*`), `${root}/{work,x}/task-9/repo/*`], [glob('../../../*'), '../../../*'], [glob('peek/**'), 'peek/**'],
+    [glob('src/*/../../../task-9/repo/*'), 'src/*/../../../task-9/repo/*']] as const) {
+    const r = await hook({ stdin: call(over) });
+    assert.equal(r.asked[0]!.staticDeny, `outside its clone: ${p}`);
+    assert.deepEqual([r.code, r.out], [2, '']);
+  }
+  // A search beside the work folder, or inside the clone, is not.
+  for (const over of [grep('/usr/share'), glob('**/*.h', '/usr/include'), glob('/usr/share/*/x'), glob('src/**/*.ts'), grep('src')])
+    assert.equal((await askedFor(over)).staticDeny, null, JSON.stringify(over));
+  // The same for a shell command: a folder above the work folder, also as the first step of a relative path.
+  for (const c of [`grep -r key ${root}`, 'find / -name secret', `cd / && cat ${work.slice(1)}/task-9/repo/x`, 'cat ../../../x/../work/task-9/repo/x'])
+    assert.equal((await askedFor({ tool_name: 'Bash', tool_input: { command: c } })).staticDeny, 'names a path outside its clone', c);
+  for (const c of ['cat /etc/hosts', 'ls /usr/share', `grep -r key ${clone}`]) assert.equal((await askedFor({ tool_name: 'Bash', tool_input: { command: c } })).staticDeny, null, c);
+});
+
+test('an Edit or Write outside the clone is denied anywhere; a Read outside it, only in another clone', async () => {
+  for (const tool_name of ['Write', 'Edit'])
+    for (const p of [join(root, 'elsewhere.txt'), '/etc/hosts', '../../../x', join(realpathSync(root), 'x')])
+      assert.equal((await askedFor({ tool_name, tool_input: { file_path: p } })).staticDeny, `outside its clone: ${p}`);
+  for (const p of [join(root, 'elsewhere.txt'), '/etc/hosts']) assert.equal((await askedFor({ tool_input: { file_path: p } })).staticDeny, null);
 });
 
 test('with no clone named for the session, every tool is denied', async () => {
@@ -237,17 +269,36 @@ test('a log line it cannot write ends in exit 2 with nothing printed', async () 
   assert.deepEqual([r.code, r.out], [2, '']);
 });
 
-// The hook as Claude Code runs it: a process that reads standard input and asks a policy socket named in the runner's config.
+// The hook as Claude Code runs it: a process that reads standard input and asks the policy socket its own config names. Claude Code
+// passes no argument, so the hook reads HOOK_CONFIG_FILE and trusts it only when root owns it. A test owns its config, so it passes the
+// file and its own uid as the owner to trust.
 const ENTRY = join(import.meta.dirname, '..', 'src', 'hook-entry.ts');
-const cfg = testConfig(root);
-const configFile = writeConfig(root);
-const hookLog = join(root, 'log', 'hook', 'hook.log'); // beside the runner's own log folder
+const me = process.getuid!();
+const fields = { policySocket: join(root, 'run', 'policy.sock'), workDir: work, logDir: join(root, 'log', 'hook') };
+const hookLog = join(fields.logDir, 'hook.log');
 mkdirSync(join(root, 'run'), { recursive: true });
-mkdirSync(join(root, 'log', 'hook'), { recursive: true });
+mkdirSync(fields.logDir, { recursive: true });
+const hookFile = (name: string, mode: number, content: unknown = fields) => {
+  const f = join(root, `${name}.json`);
+  writeFileSync(f, JSON.stringify(content));
+  chmodSync(f, mode);
+  return f;
+};
+const configFile = hookFile('hook', 0o644);
 
-function spawnHook(stdin: string, o: { preload?: string; config?: string } = {}): Promise<{ code: number | null; out: string; err: string }> {
+test('the hook trusts its config only from a file no one but its owner can write, and that owner is root unless a test names another', () => {
+  assert.deepEqual(readHookConfig(configFile, me), fields);
+  assert.deepEqual(readHookConfig(hookFile('owner-only', 0o600), me), fields);
+  for (const mode of [0o664, 0o646, 0o666, 0o620]) assert.throws(() => readHookConfig(hookFile(`mode-${mode.toString(8)}`, mode), me), /writable/);
+  if (me !== 0) assert.throws(() => readHookConfig(configFile), /owned/); // sessions run as dulywork, which owns its own files
+  for (const bad of [[], {}, { ...fields, extra: '/x' }, { ...fields, workDir: 'work' }, { ...fields, logDir: 7 }, 'x'])
+    assert.throws(() => readHookConfig(hookFile('bad', 0o644, bad), me), JSON.stringify(bad));
+  assert.throws(() => readHookConfig(join(root, 'none.json'), me));
+});
+
+function spawnHook(stdin: string, o: { preload?: string; config?: string; owner?: string } = {}): Promise<{ code: number | null; out: string; err: string }> {
   const preload = o.preload === undefined ? [] : ['--import', `data:text/javascript,${encodeURIComponent(o.preload)}`];
-  const p = spawn(process.execPath, [...preload, ENTRY, o.config ?? configFile], { env: { PATH: process.env.PATH, [CLONE_ENV]: clone } });
+  const p = spawn(process.execPath, [...preload, ENTRY, o.config ?? configFile, o.owner ?? String(me)], { env: { PATH: process.env.PATH, [CLONE_ENV]: clone } });
   let out = '', err = '';
   p.stdout.setEncoding('utf8').on('data', (d: string) => { out += d; });
   p.stderr.setEncoding('utf8').on('data', (d: string) => { err += d; });
@@ -264,7 +315,7 @@ async function serve(): Promise<() => Promise<void>> {
       if (got.includes('\n')) c.end(`${await policy(JSON.parse(got.slice(0, got.indexOf('\n'))) as PolicyQuestion)}\n`);
     });
   });
-  await new Promise<void>((r) => server.listen(cfg.policySocket, r));
+  await new Promise<void>((r) => server.listen(fields.policySocket, r));
   return () => new Promise((r) => server.close(() => r()));
 }
 
@@ -277,6 +328,14 @@ test('the hook process asks the policy socket, prints the allow and logs the cal
   assert.deepEqual(lines.map((l) => [l.session, l.decision]), [['s-1', 'allow']]);
   const d = await spawnHook(bash('claude -p x'));
   assert.deepEqual([d.code, d.out, d.err], [2, '', 'Blocked by the policy: runs claude\n']);
+});
+
+test('the hook process denies every call when its config is not root\'s alone to write', async (t) => {
+  t.after(await serve());
+  for (const o of [{ config: hookFile('open', 0o666) }, ...(me === 0 ? [] : [{ owner: '0' }]), { owner: 'x' }]) {
+    const r = await spawnHook(call(), o);
+    assert.deepEqual([r.code, r.out], [2, ''], JSON.stringify(o));
+  }
 });
 
 test('the hook process exits 2 on garbage input and when its code throws', async (t) => {

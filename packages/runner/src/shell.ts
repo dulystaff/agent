@@ -114,10 +114,11 @@ const GIT_TAKES_VALUE = new Set(['-c', '-C', '--git-dir', '--work-tree', '--name
 const CONFIG_READS = new Set(['--get', '--get-all', '--get-regexp', '--list', '-l']);
 const base = (word: string) => word.slice(word.lastIndexOf('/') + 1);
 
-// git's subcommand in a simple command's arguments, in lower case (APFS finds git-CONFIG too), and where it stands.
-function gitSubcommand(args: Word[]): { name: string; at: number } | null {
-  let k = args.findIndex((a) => !ASSIGNMENT.test(a.text));
-  if (k < 0 || base(args[k]!.text).toLowerCase() !== 'git') return null;
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
+const isGit = (w: Word) => base(w.text).toLowerCase() === 'git';
+
+// The subcommand of the git at args[k], in lower case (APFS finds git-CONFIG too), and where it stands.
+function subcommandAt(args: Word[], k: number): { name: string; at: number } | null {
   for (k++; k < args.length; k++) {
     const a = args[k]!.text;
     if (GIT_TAKES_VALUE.has(a)) k++;
@@ -148,17 +149,29 @@ function scan(tokens: Token[], into: Scan): Scan {
 // One simple command. A here-document's body is read as commands too (`sh <<EOF`), but for a git commit's message.
 function simple(cmd: Token[], into: Scan): void {
   const args = cmd.filter((t, k): t is Word => t.t === 'word' && cmd[k - 1]?.t !== 'op');
-  const git = gitSubcommand(args);
+  const first = args.findIndex((a) => !ASSIGNMENT.test(a.text));
+  const name = first < 0 ? '' : base(args[first]!.text).toLowerCase();
+  // The first git word, also behind a wrapper such as env, command or nohup; a message is skipped only when git is the command itself.
+  const at = args.findIndex(isGit);
+  const git = at < 0 ? null : subcommandAt(args, at);
   const skip = new Set<Token>();
-  if (git?.name === 'commit') {
+  if (git?.name === 'commit' && at === first) {
     for (let k = git.at + 1; k < args.length; k++) {
       const a = args[k]!.text;
-      const message = a === '--message' || /^-[A-Za-z]*m$/.test(a) ? args[++k] : a.startsWith('--message=') || /^-[A-Za-z]*m./.test(a) ? args[k] : undefined;
+      let message: Word | undefined;
+      if (a === '--message' || /^-[A-Za-z]*m$/.test(a)) message = args[++k]; // the next word: -m x, -qm x
+      else if (a.startsWith('--message=') || /^-[A-Za-z]*m./.test(a)) message = args[k]; // this word: --message=x, -mx
       if (message !== undefined && unexpanded(message)) skip.add(message);
     }
     for (const t of cmd) if (t.t === 'doc' && t.quoted && t.ended) skip.add(t);
   }
   if (git?.name === 'config' && !args.slice(git.at + 1).some((a) => CONFIG_READS.has(a.text))) into.gitConfig = true;
+  // A string a shell runs is read as commands too: sh -c '...', bash -lc '...', eval ...
+  if (name === 'eval') scan(tokenize(args.slice(first + 1).map((a) => a.text).join(' ')), into);
+  if (SHELLS.has(name)) {
+    const c = args.findIndex((a, k) => k > first && /^-[A-Za-z]*c[A-Za-z]*$/.test(a.text));
+    if (c >= 0 && c + 1 < args.length) scan(tokenize(args[c + 1]!.text), into);
+  }
   for (const t of cmd) {
     if (skip.has(t)) continue;
     if (t.t === 'word') {

@@ -3,9 +3,10 @@
 // cannot read ends in exit code 2, which blocks the call, and it never answers "ask". It denies with exit code 2 and a reason, never
 // through JSON. It exits 0 only after printing an allow it has checked (docs/design.md, "The policy hook").
 import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import type { HookConfig } from '@dulystaff/contract/runner';
 import { HOOK_ASK_TIMEOUT_MS } from './constants.ts';
 import { commandName, runsClaude, shellPieces, writesGitDir } from './shell.ts';
 
@@ -35,6 +36,25 @@ const isMap = (v: unknown): v is Record<string, unknown> => typeof v === 'object
 const text = (v: unknown): string => { if (typeof v !== 'string') throw new Error('a field is not text'); return v; };
 const maybe = (v: unknown): string | undefined => (v === undefined ? undefined : text(v));
 
+// The hook's own config (HOOK_CONFIG_FILE). It is trusted only when `owner` owns it and no group or other user can write it: root in
+// production, since sessions run as dulywork; a test passes its own uid. It is read through the descriptor it was checked on.
+export function readHookConfig(file: string, owner = 0): HookConfig {
+  const fd = openSync(file, 'r');
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.uid !== owner) throw new Error(`${file} is not a file owned by uid ${owner}`);
+    if ((st.mode & 0o022) !== 0) throw new Error(`${file} is writable by its group or other users`);
+    const v: unknown = JSON.parse(readFileSync(fd, 'utf8'));
+    const keys = ['policySocket', 'workDir', 'logDir'] as const;
+    if (!isMap(v) || Object.keys(v).length !== keys.length || !keys.every((k) => typeof v[k] === 'string' && isAbsolute(v[k]))) {
+      throw new Error(`${file} must hold exactly ${keys.join(', ')}, each an absolute path`);
+    }
+    return { policySocket: v['policySocket'] as string, workDir: v['workDir'] as string, logDir: v['logDir'] as string };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 interface Call { event: HookEvent; sessionId: string; toolUseId: string; tool: string; input: Record<string, unknown>; cwd: string }
 function parseCall(stdin: string): Call {
   const v: unknown = JSON.parse(stdin);
@@ -46,13 +66,16 @@ function parseCall(stdin: string): Call {
   return { event, sessionId, toolUseId, tool, input, cwd };
 }
 
-// Paths are compared in lower case, since APFS ignores case by default, and in two forms: as given and real (on macOS /var and /tmp are
-// links to /private). A path is outside the clone when it is in the work folder, or is the folder itself, and not in the clone.
+// Paths are compared in lower case, since APFS ignores case by default. The work folder and the clone are each taken as given and real
+// (on macOS /var and /tmp are links to /private).
 interface Bounds { work: string[]; clone: string[] }
 const fold = (p: string) => p.toLowerCase();
 const within = (p: string, dirs: string[]) => dirs.some((d) => fold(p) === d || fold(p).startsWith(d.endsWith('/') ? d : `${d}/`));
-const outside = (p: string, b: Bounds) => within(p, b.work) && !within(p, b.clone);
 const forms = (dir: string) => [...new Set([resolve(dir), realpathSync.native(dir)])].map(fold);
+// In the work folder but not in the clone: another task's clone, or the folders around them.
+const inOtherClone = (p: string, b: Bounds) => within(p, b.work) && !within(p, b.clone);
+// That, or a folder above the work folder, which a search from it would reach.
+const reachesOtherClone = (p: string, b: Bounds) => inOtherClone(p, b) || (!within(p, b.clone) && b.work.some((w) => within(w, [fold(p)])));
 
 // The real path of the longest leading part of p that exists, then the rest: a link the session made cannot hide where p leads.
 function realOf(p: string): string {
@@ -65,11 +88,32 @@ function realOf(p: string): string {
   }
 }
 
-// A file tool's path, as given and real. An Edit or Write into a .git folder is denied first.
+// Where a path can lead: as text, with each .. taken first; as the kernel follows it, links first; and real once each .. is taken. Write
+// makes missing folders, so `nope/../link/x` goes through the link, though a walk from the text stops at the missing `nope`.
+function views(cwd: string, p: string): string[] {
+  const given = resolve(cwd, p);
+  return [given, realOf(isAbsolute(p) ? p : `${cwd}/${p}`), realOf(given)];
+}
+
+// A file tool's path. An Edit or Write stays in the clone and out of every .git folder; a Read stays out of other clones.
 function fileDeny(cwd: string, p: string, b: Bounds, writes: boolean): string | null {
-  const paths = [resolve(cwd, p), realOf(isAbsolute(p) ? p : `${cwd}/${p}`)];
-  if (writes && paths.some((x) => fold(x).split('/').includes('.git'))) return `writes inside .git: ${p}`;
-  return paths.some((x) => outside(x, b)) ? `outside its clone: ${p}` : null;
+  const v = views(cwd, p);
+  if (writes && v.some((x) => fold(x).split('/').includes('.git'))) return `writes inside .git: ${p}`;
+  const bad = writes ? (x: string) => !within(x, b.clone) : (x: string) => inOtherClone(x, b);
+  return v.some(bad) ? `outside its clone: ${p}` : null;
+}
+
+// A Grep or Glob searches from its path, then, for a Glob, from the pattern's leading parts before the first wildcard or brace. A ..
+// after that point (`*/../..`, `{../x,y}`) can climb anywhere, so it is denied.
+function searchDeny(cwd: string, b: Bounds, path: string | undefined, pattern: string | undefined): string | null {
+  if (path !== undefined && views(cwd, path).some((x) => reachesOtherClone(x, b))) return `outside its clone: ${path}`;
+  if (pattern === undefined) return null;
+  const parts = pattern.split('/');
+  const wild = parts.findIndex((s) => /[*?[{]/.test(s));
+  const lead = parts.slice(0, wild < 0 ? parts.length : wild).join('/') || (pattern.startsWith('/') ? '/' : '.');
+  const rest = wild < 0 ? '' : parts.slice(wild).join('/');
+  if (/(^|[/{,])\.\.($|[/},])/.test(rest)) return `outside its clone: ${pattern}`;
+  return views(resolve(cwd, path ?? '.'), lead).some((x) => reachesOtherClone(x, b)) ? `outside its clone: ${pattern}` : null;
 }
 
 // What the question names (never a command's arguments), and the denial that needs no table.
@@ -78,7 +122,7 @@ function judge(c: Call, env: HookIO['env'], workDir: string): { target: string; 
   const rel = (p: string | undefined) => (p === undefined ? '' : relative(c.cwd, resolve(c.cwd, p)));
   const file = ['Read', 'Edit', 'Write'].includes(c.tool) ? text(i['file_path']) : undefined;
   const path = ['Grep', 'Glob'].includes(c.tool) ? maybe(i['path']) : undefined;
-  const pattern = c.tool === 'Glob' ? text(i['pattern']) : '';
+  const pattern = c.tool === 'Glob' ? text(i['pattern']) : undefined;
   const command = c.tool === 'Bash' ? text(i['command']) : '';
   const target = c.tool === 'Bash' ? commandName(command) : c.tool === 'Agent' ? (maybe(i['subagent_type']) ?? '') : rel(file ?? path);
   const clone = env[CLONE_ENV];
@@ -87,13 +131,11 @@ function judge(c: Call, env: HookIO['env'], workDir: string): { target: string; 
   const b: Bounds = { work: forms(workDir), clone: forms(clone) };
   let deny: string | null = null;
   if (file !== undefined) deny = fileDeny(c.cwd, file, b, c.tool !== 'Read');
-  else if (c.tool === 'Grep' || c.tool === 'Glob') {
-    deny = path === undefined ? null : fileDeny(c.cwd, path, b, false);
-    // A brace in a Glob pattern can hold a .. that reads as a plain name: `{../../task-9/repo/*,x}`.
-    if (c.tool === 'Glob') deny ??= pattern.includes('{') && pattern.includes('..') ? `outside its clone: ${pattern}` : fileDeny(resolve(c.cwd, path ?? '.'), pattern, b, false);
-  } else if (c.tool === 'Bash') {
-    deny = runsClaude(command) ? 'runs claude' : writesGitDir(command) ? 'writes inside .git'
-      : shellPieces(command).some((p) => outside(resolve(c.cwd, p), b)) ? 'names a path outside its clone' : null;
+  else if (c.tool === 'Grep' || c.tool === 'Glob') deny = searchDeny(c.cwd, b, path, pattern);
+  else if (c.tool === 'Bash') {
+    if (runsClaude(command)) deny = 'runs claude';
+    else if (writesGitDir(command)) deny = 'writes inside .git';
+    else if (shellPieces(command).some((p) => reachesOtherClone(resolve(c.cwd, p), b))) deny = 'names a path outside its clone';
   }
   return { target, staticDeny: deny };
 }

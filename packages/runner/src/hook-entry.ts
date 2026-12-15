@@ -1,4 +1,5 @@
-// The policy hook's process: `node <HOOK_ENTRY>`, as Claude Code runs it, as dulywork. A test passes another config file as its argument.
+// The policy hook's process: `node <HOOK_ENTRY>`, as Claude Code runs it, as dulywork. It reads HOOK_CONFIG_FILE and trusts it only when
+// root owns it. A test passes its own config file and the uid to trust as two arguments; Claude Code passes none.
 // The two handlers come before anything else, the hook's own modules included, so every error ends in exit code 2.
 import type { PolicyQuestion } from './hook.ts';
 
@@ -6,11 +7,10 @@ process.on('uncaughtException', () => process.exit(2));
 process.on('unhandledRejection', () => process.exit(2));
 
 try {
-  const [{ connect }, { appendFileSync }, { dirname, join }, { text }, { RUNNER_CONFIG_FILE }, { loadConfig }, { runHook }] = await Promise.all([
-    import('node:net'), import('node:fs'), import('node:path'), import('node:stream/consumers'), import('@dulystaff/contract/runner'),
-    import('./config.ts'), import('./hook.ts')]);
-  const config = loadConfig(process.argv[2] ?? RUNNER_CONFIG_FILE);
-  const logFile = join(dirname(config.logDir), 'hook', 'hook.log'); // the hook folder beside the runner's own (HOOK_LOG_DIR), made by the installer
+  const [{ connect }, { appendFileSync }, { join }, { text }, { HOOK_CONFIG_FILE }, { readHookConfig, runHook }] = await Promise.all([
+    import('node:net'), import('node:fs'), import('node:path'), import('node:stream/consumers'), import('@dulystaff/contract/runner'), import('./hook.ts')]);
+  const config = readHookConfig(process.argv[2] ?? HOOK_CONFIG_FILE, process.argv[3] === undefined ? 0 : Number(process.argv[3]));
+  const logFile = join(config.logDir, 'hook.log');
   // One question line out, one answer line back. runHook holds it to HOOK_ASK_TIMEOUT_MS.
   const ask = (q: PolicyQuestion) => new Promise<string>((resolve, reject) => {
     let got = '';

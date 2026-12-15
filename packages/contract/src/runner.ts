@@ -25,6 +25,11 @@ export const USAGE_LOG_DIR = `${RUNNER_LOG_ROOT}/usage`;
 export const CLAUDE_CONFIG_DIR = '/Library/Application Support/dulystaff/claude'; // dulywork's Claude config folder (docs/design.md, "Processes and users")
 export const RUNNER_LABEL = 'com.dulystaff.runner'; // the launchd label
 export const HOOK_ENTRY = '/usr/local/lib/dulystaff/current/packages/runner/src/hook-entry.ts';
+// What the policy hook trusts, and nothing else: sessions run as dulywork, so the hook reads no file dulywork can write. The installer
+// writes it as root:wheel, 0644, in a folder root owns, with POLICY_SOCKET, RUNNER_WORK_DIR and HOOK_LOG_DIR. The hook denies every call
+// when root does not own it or another user can write it.
+export const HOOK_CONFIG_FILE = '/Library/Application Support/dulystaff/hook.json';
+export interface HookConfig { policySocket: string; workDir: string; logDir: string }
 
 // The sandbox's two lists, for the managed settings and for the code checks. A `~/` path is under the home of the user the sandbox runs for.
 // This list must match the `sandbox.network.allowedDomains` of the managed settings the installer writes (S1's baseline allows exactly these
