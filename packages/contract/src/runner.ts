@@ -5,6 +5,32 @@
 
 import type { ChangeKind, Sha, StepName } from './index.ts';
 
+// Where things are, for the runner and for the control plane's installer. The control plane's own folders stay in its constants.ts and
+// install.ts; the two below repeat theirs, because the sandbox must close them, and a test in the runner holds them equal.
+export const RUNNER_DIR = '/var/db/dulywork'; // dulywork, 0700
+export const RUNNER_STATE_DIR = `${RUNNER_DIR}/state`; // the runner's config
+export const RUNNER_WORK_DIR = `${RUNNER_DIR}/work`; // one clone per task
+export const RUNNER_RUN_DIR = `${RUNNER_DIR}/run`; // the policy socket
+export const RUNNER_CONFIG_FILE = `${RUNNER_STATE_DIR}/config.json`;
+export const POLICY_SOCKET = `${RUNNER_RUN_DIR}/policy.sock`;
+export const SHARE_DIR = '/var/db/dulystaff-share'; // dulywork:_dulystaff, 0750: the control plane connects here
+export const RUNNER_SOCKET = `${SHARE_DIR}/runner.sock`; // 0660
+export const OUTBOUND_DIR = `${SHARE_DIR}/outbound`; // dulywork:_dulystaff, 0750: the bundles the runner hands back
+export const INBOUND_DIR = '/var/db/dulystaff-inbound'; // _dulystaff:dulywork, 0750: the bundles the control plane hands over
+export const CONTROL_PLANE_STATE_DIR = '/var/db/dulystaff';
+export const RUNNER_LOG_ROOT = '/Library/Logs/Dulystaff';
+export const RUNNER_LOG_DIR = `${RUNNER_LOG_ROOT}/runner`; // this folder, hook/ and usage/ are each dulywork, 0700
+export const HOOK_LOG_DIR = `${RUNNER_LOG_ROOT}/hook`;
+export const USAGE_LOG_DIR = `${RUNNER_LOG_ROOT}/usage`;
+export const CLAUDE_CONFIG_DIR = '/Library/Application Support/dulystaff/claude'; // dulywork's Claude config folder (docs/design.md, "Processes and users")
+export const RUNNER_LABEL = 'com.dulystaff.runner'; // the launchd label
+export const HOOK_ENTRY = '/usr/local/lib/dulystaff/current/packages/runner/src/hook-entry.ts';
+
+// The sandbox's two lists, for the managed settings and for the code checks. A `~/` path is under the home of the user the sandbox runs for.
+export const SANDBOX_ALLOWED_DOMAINS = ['registry.npmjs.org', 'registry.yarnpkg.com', 'pypi.org', 'files.pythonhosted.org']; // the package registries, and nothing else
+export const SANDBOX_DENY_READ = [CLAUDE_CONFIG_DIR, '~/.claude', '~/Library/Keychains', CONTROL_PLANE_STATE_DIR, RUNNER_LOG_ROOT, RUNNER_STATE_DIR, RUNNER_RUN_DIR,
+  '~/.env', '~/.config/gh', '~/.git-credentials'];
+
 export const RUNNER_PROTOCOL = 1;
 export const RUNNER_MESSAGE_MAX_BYTES = 1_048_576; // proposed
 type Envelope<T extends string> = { v: typeof RUNNER_PROTOCOL; type: T; id: string }; // id: 1 to 64 of [A-Za-z0-9-]
