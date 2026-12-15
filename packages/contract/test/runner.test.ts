@@ -240,9 +240,19 @@ test('every object in a report schema names its fields, requires them all and al
 test('each report schema lists the fields its report has, no more and no fewer', () => {
   const fields = (kind: keyof typeof REPORT_SCHEMAS) => Object.keys((REPORT_SCHEMAS[kind] as { properties: object }).properties).sort();
   assert.deepEqual(fields('plan'), ['acceptance', 'approach', 'kind', 'questions', 'refactor', 'title']);
-  assert.deepEqual(fields('change'), ['kind', 'owed', 'questions', 'summary', 'testing']);
+  assert.deepEqual(fields('change'), ['handoff', 'kind', 'owed', 'questions', 'summary', 'testing']);
   assert.deepEqual(fields('verdict'), ['checked', 'findings', 'kind', 'verdict']);
   assert.deepEqual(fields('directions'), ['directions', 'kind']);
+});
+
+test('the change schema ends with the handoff note, and each finding names its check or null', () => {
+  type Node = { properties: Record<string, Node>; items: Node };
+  const at = (s: unknown, ...path: string[]) => path.reduce((n, k) => (k === '[]' ? n.items : n.properties[k]!), s as Node); // '[]': the items of a list
+  const note = at(REPORT_SCHEMAS.change, 'handoff');
+  assert.deepEqual(Object.keys(note.properties).sort(), ['criteria', 'decisions', 'failed', 'lastFailure', 'next']);
+  assert.deepEqual(Object.keys(at(note, 'failed', '[]').properties).sort(), ['approach', 'why']);
+  assert.deepEqual(at(note, 'criteria', '[]').properties['status'], { type: 'string', enum: ['met', 'not_met', 'unknown'] });
+  assert.deepEqual(at(REPORT_SCHEMAS.verdict, 'findings', '[]').properties['check'], { anyOf: [{ type: 'string' }, { type: 'null' }] });
 });
 
 test('a report schema is plain JSON', () => {

@@ -149,8 +149,8 @@ export function encodeRunnerLine(m: FromControlPlane | FromRunner): string { // 
   return line;
 }
 
-// JSON Schemas for `claude --json-schema`: each report's fixed shape, as control-plane/src/reports.ts parses it. Task 5 checks the two
-// agree. A schema asks for the shape; parseReport still checks every report strictly, and its rules on counts and limits stay there.
+// JSON Schemas for `claude --json-schema`: each report's fixed shape, as control-plane/src/reports.ts parses it. A test in the control plane
+// holds the two to the same fields. A schema asks for the shape; parseReport still checks every report strictly, and its rules on counts and limits stay there.
 const schema = (properties: Record<string, object>) => ({ type: 'object', properties, required: Object.keys(properties), additionalProperties: false });
 const array = (items: object, minItems?: number) => ({ type: 'array', items, ...(minItems ? { minItems } : {}) });
 const kindOf = (kind: ReportKind) => ({ type: 'string', enum: [kind] });
@@ -160,13 +160,18 @@ const question = schema({
   id: string, text: string, options: array(schema({ id: string, label: string, instruction: string })), recommended: string,
   default: schema({ optionId: string, undo: string }), deadlineMinutes: { type: 'integer' }, evidence: string,
 });
+// The note a coder's report ends with, for the next session of the task.
+const handoff = schema({
+  decisions: strings, failed: array(schema({ approach: string, why: string })), lastFailure: string, next: string,
+  criteria: array(schema({ criterion: string, status: { type: 'string', enum: ['met', 'not_met', 'unknown'] } })),
+});
 export const REPORT_SCHEMAS: Record<ReportKind, object> = {
   plan: schema({ kind: kindOf('plan'), title: string, approach: string, acceptance: array(schema({ text: string, check: string }), 1), refactor: { type: 'boolean' }, questions: array(question) }),
-  change: schema({ kind: kindOf('change'), summary: string, testing: string, owed: strings, questions: array(question) }),
+  change: schema({ kind: kindOf('change'), summary: string, testing: string, owed: strings, questions: array(question), handoff }),
   verdict: schema({
     kind: kindOf('verdict'), verdict: { type: 'string', enum: ['pass', 'fail'] }, checked: strings,
     findings: array(schema({ file: string, line: { anyOf: [{ type: 'integer' }, { type: 'null' }] }, text: string, confirmed: { type: 'boolean' },
-      tag: { type: 'string', enum: ['important', 'nit', 'pre-existing'] } })),
+      tag: { type: 'string', enum: ['important', 'nit', 'pre-existing'] }, check: { anyOf: [{ type: 'string' }, { type: 'null' }] } })),
   }),
   directions: schema({ kind: kindOf('directions'), directions: array(schema({ id: string, title: string, summary: string }), 1) }),
 };

@@ -61,7 +61,8 @@ export interface RunnerPort {
   cleanup(taskId: number): Promise<void>;
 }
 export type StepOutcome = 'done' | 'question' | 'failed' | 'stopped' | 'over_budget';
-export interface CheckResult { name: string; pass: boolean; detail: string }
+// preExisting: the check failed on the base commit too (docs/design.md, "Older failures"). The code checks mark only a failing full suite or docs build.
+export interface CheckResult { name: string; pass: boolean; preExisting: boolean; detail: string }
 export interface RunnerEvents {
   stepStarted(stepId: number, sessionId: string): void;
   // A commit of the step is on GitHub. The queue stores it as the step's last pushed commit (steps.last_pushed), where a restart
