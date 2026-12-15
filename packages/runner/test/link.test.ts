@@ -130,6 +130,34 @@ test('a message is acked after handle settles, in order, and a handle that fails
   assert.equal(logText().includes('SECRET-ARGUMENTS'), false);
 });
 
+test('handling is one at a time across connections: a message on a new connection waits for the one still being handled on the old', async (t) => {
+  const events: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => { release = r; });
+  let started!: () => void;
+  const slowStarted = new Promise<void>((r) => { started = r; });
+  const { socket } = await setup(t, {
+    handle: async (m) => {
+      events.push(`start ${m.id}`);
+      if (m.id === 'slow') { started(); await gate; }
+      events.push(`end ${m.id}`);
+      return OK;
+    },
+  });
+  const first = await connectPeer(socket);
+  first.send(cleanup('slow'));
+  await slowStarted;
+  const second = await connectPeer(socket); // the control plane reconnected, and sends again
+  await first.closed;
+  second.send(cleanup('fast'));
+  assert.equal(await second.nothingFor(300), true);
+  assert.deepEqual(events, ['start slow']); // not started yet
+  release();
+  const ack = await second.next();
+  assert.deepEqual(ack.type === 'ack' && ack.re, 'fast');
+  assert.deepEqual(events, ['start slow', 'end slow', 'start fast', 'end fast']);
+});
+
 test('a newer connection replaces an older one', async (t) => {
   const { socket, link } = await setup(t);
   const first = await connectPeer(socket);

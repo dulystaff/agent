@@ -13,8 +13,10 @@ export interface Link { send(m: Unenveloped<FromRunner>): void; close(): Promise
 
 export interface LinkOptions {
   socket: string; log: Log;
-  // Called for every message but `status`, one at a time and in order. It returns quickly (a start_step is acked before its clone is made);
-  // what it returns is the ack. A throw is acked as not done, with no reason.
+  // Called for every message but `status`, one at a time and in order, across connections too. It returns quickly (a start_step is acked
+  // before its clone is made); what it returns is the ack. A throw is acked as not done, with no reason. A message the control plane
+  // never saw acked is sent again on its next connection, and the old one may have been handled already: a handler must cope with a
+  // resent message.
   handle(m: FromControlPlane): Promise<Ack>;
   status(): { running: number[]; signedIn: boolean | null };
 }
@@ -44,6 +46,8 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
     }
   };
 
+  // One chain for the whole link, not one per connection: after a reconnect, a message waits for the one still being handled on the old.
+  let chain: Promise<void> = Promise.resolve();
   // One message in, its one reply out, on the connection it came on. Never rejects.
   const answer = async (sock: Socket, m: FromControlPlane): Promise<void> => {
     try {
@@ -69,7 +73,6 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
     log.info('control plane connected');
     for (const x of outbox.splice(0)) write(sock, x.line);
 
-    let chain: Promise<void> = Promise.resolve();
     let pending = EMPTY; // the start of a line whose newline has not come
     let skipping = false; // the rest of a line that was too long: dropped to its newline
     const line = (bytes: Buffer) => {
