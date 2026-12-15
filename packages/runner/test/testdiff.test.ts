@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { dependencyReport, ranNoTests, weakenedTests } from '../src/testdiff.ts';
+import { linearity } from '../../../tests/linear.ts';
 
 const files = (o: Record<string, string>) => new Map(Object.entries(o));
 const lock = (packages: Record<string, object>, lockfileVersion = 3) => JSON.stringify({ lockfileVersion, packages: { '': { name: 'larch-site' }, ...packages } });
@@ -67,7 +68,7 @@ test('a run that ran no tests is seen in node:test, Vitest and Jest output', () 
 
 test('a run that ran no tests is seen in the other reporters and phrasings, and a run that ran some is not taken for one', () => {
   for (const o of ['TAP version 13\n# tests 0\n# pass 0\n', 'ℹ tests 0\nℹ pass 0', 'No test files found, exiting with code 1', 'No tests found, exiting with code 1',
-    'collected 0 items', '=== no tests ran in 0.01s ==='])
+    'collected 0 items', '=== no tests ran in 0.01s ===', '# tests 0\r\n# pass 0\r\n', '  # tests 0 \t'])
     assert.equal(ranNoTests(o), true, o);
   for (const o of ['ℹ tests 10\nℹ pass 10', '# tests 05', '# tests 100', 'ok 1 - tests 0 of them pass', 'collected 3 items', '', 'a note that says tests 0 mid-line # tests 0 x'])
     assert.equal(ranNoTests(o), false, o);
@@ -121,4 +122,29 @@ test('lockfile version 2 reads as version 3, and a lock with no packages table o
   assert.deepEqual(dependencyReport(lock({}), JSON.stringify({ lockfileVersion: 1, dependencies: { a: { version: '1.0.0' } } })), { added: [], pass: true });
   assert.deepEqual(dependencyReport(lock({}), 'not json'), { added: [], pass: true });
   assert.deepEqual(dependencyReport(lock({}), '[1]'), { added: [], pass: true });
+});
+
+// The checks' output and the test files are what a session wrote, and the regexes run on the runner's one event loop. Each shape is timed at
+// a quarter of its size and at its size (about 1 MB), as tests/linear.ts says. Reading blank lines with \s* at each line start, under the m
+// flag, took 0.2 s at 20,000 lines and 3 s at 80,000.
+const shapes: ((k: number) => string)[] = [
+  (k) => '\n'.repeat(1_000_000 * k) + 'x', (k) => ' \n'.repeat(500_000 * k) + 'x', (k) => '\r\n'.repeat(500_000 * k) + 'x', (k) => '\t\n'.repeat(500_000 * k) + 'x',
+  (k) => '#\n'.repeat(500_000 * k) + 'x', (k) => '# tests 0'.repeat(110_000 * k) + 'x', (k) => '# tests 0' + ' '.repeat(1_000_000 * k) + 'x', (k) => ' '.repeat(1_000_000 * k) + 'x',
+];
+test('ranNoTests reads 1 MB of blank lines and runs of spaces in linear time', (t) => {
+  for (const make of shapes) {
+    const r = linearity(make, (o) => assert.equal(ranNoTests(o), false), 0.25, 1);
+    t.diagnostic(`${(make(1).length / 1e6).toFixed(2)} MB: quarter ${r.small.toFixed(1)} ms, whole ${r.large.toFixed(1)} ms, ratio ${r.ratio.toFixed(2)}`);
+    assert.equal(r.problem, null, JSON.stringify(make(0.0001).slice(0, 12)));
+  }
+});
+
+test('weakenedTests reads 1 MB of hostile test files in linear time', (t) => {
+  const bad: ((k: number) => string)[] = [...shapes, (k) => 'skip:'.repeat(200_000 * k), (k) => 'skip:' + ' '.repeat(1_000_000 * k) + 'x', (k) => 'assert '.repeat(140_000 * k),
+    (k) => 'assert' + 'a'.repeat(1_000_000 * k), (k) => 'assert'.repeat(160_000 * k), (k) => 'xit'.repeat(300_000 * k), (k) => '.skip'.repeat(200_000 * k)];
+  for (const make of bad) {
+    const r = linearity(make, (o) => { weakenedTests(files({ 'a.test.ts': 'expect(1)' }), files({ 'a.test.ts': o })); }, 0.25, 1);
+    t.diagnostic(`${(make(1).length / 1e6).toFixed(2)} MB: quarter ${r.small.toFixed(1)} ms, whole ${r.large.toFixed(1)} ms, ratio ${r.ratio.toFixed(2)}`);
+    assert.equal(r.problem, null, JSON.stringify(make(0.0001).slice(0, 12)));
+  }
 });

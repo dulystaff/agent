@@ -6,8 +6,9 @@
 // A mark that a test does not run. A skip that depends on the machine, skip: process.platform !== 'darwin', is not one.
 const SKIP = /\.skip\(|\.todo\(|\bx(?:it|describe|test)\(|\bskip:\s*(?:true\b|["'`])|@(?:pytest\.mark|unittest)\.skip\b|\bt\.Skip\(/g;
 const ASSERTION = /\b(?:expect|assert\w*)\b[\s.(!]/g;
-// node:test (TAP, or the spec reporter's ℹ), Vitest, Jest and pytest.
-const NO_TESTS = /^\s*(?:#|ℹ)\s*tests 0\s*$|\bno tests? (?:files? )?found\b|\bcollected 0 items\b|\bno tests ran\b/im;
+// node:test (TAP, or the spec reporter's ℹ), Vitest, Jest and pytest. A session's test wrote this output: [ \t] and not \s at a line's
+// start, which under m would run on through every blank line after it, again from each one (quadratic).
+const NO_TESTS = /^[ \t]*(?:#|ℹ)[ \t]*tests 0[ \t]*$|\bno tests? (?:files? )?found\b|\bcollected 0 items\b|\bno tests ran\b/im;
 
 const count = (re: RegExp, text: string) => text.match(re)?.length ?? 0;
 
