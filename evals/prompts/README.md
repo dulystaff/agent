@@ -3,7 +3,7 @@
 These cases check what Otto's sessions write back, not the code around them. Each case in [cases.json](cases.json) is a prompt input and the parts its report must hold. The three cases today:
 
 - A coder report's handoff note names the next step and a status for every acceptance criterion.
-- A verifier tags a finding pre-existing only with a `check` that the code checks marked pre-existing.
+- A verifier tags a finding that names a code check pre-existing only when the code checks marked that check pre-existing. A pre-existing finding that names no check stands.
 - A question has a default that can be undone, and a deadline.
 
 ## A case

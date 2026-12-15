@@ -30,7 +30,7 @@ export function quote(text: string): string {
 // What a report must also hold, by its kind: the parts a fixed shape cannot say in words.
 const REPORT_HINT: Partial<Record<Report['kind'], string>> = {
   change: 'End the report with the handoff note for the next session of this task, which starts without your transcript: the decisions in force, each approach that failed and why, the last failure cut to a few lines, the exact next step, and the status of each acceptance criterion.',
-  verdict: 'Give each finding the name of the code check it is about, or null. Tag a finding "pre-existing" only for a check the code checks marked pre-existing; any other counts as Important.',
+  verdict: 'Give each finding the name of the code check it is about, or null. A finding tagged "pre-existing" that names a code check counts as Important unless the code checks marked that check pre-existing.',
 };
 
 // A session's prompt: fixed sections in a fixed order. Every piece of text from outside is quoted as data: the agent's brief, the owner's

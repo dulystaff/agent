@@ -62,6 +62,14 @@ test('a coder step asks for its note, and a verdict asks for each finding\'s che
   assert.doesNotMatch(buildPrompt(input({ step: 'plan' })), /handoff note|code check it is about/);
 });
 
+test('a verdict step is told the pre-existing rule as counted() applies it: a finding with no check stands, one that names a check needs the code checks\' mark', () => {
+  for (const step of ['verifier_1', 'verifier_2', 'designer_review'] as StepName[]) {
+    const p = buildPrompt(input({ step }));
+    assert.match(p, /A finding tagged "pre-existing" that names a code check counts as Important unless the code checks marked that check pre-existing\./, step);
+    assert.doesNotMatch(p, /only for a check|any other counts/, step);
+  }
+});
+
 // ---- the eval cases (evals/prompts)
 
 const CASES = JSON.parse(readFileSync(fileURLToPath(new URL('../../../evals/prompts/cases.json', import.meta.url)), 'utf8')) as {
@@ -73,9 +81,12 @@ test('the three eval cases name checks that exist, and build a prompt with their
   const agents = parseCharter(readTree(EXAMPLE), 'c'.repeat(40)).agents;
   assert.deepEqual(CASES.cases.map((c) => c.id), ['coder-handoff-note', 'verifier-pre-existing-check', 'question-default-and-deadline']);
   assert.ok(Object.values(CASES.checks).every((d) => d.trim() !== ''));
+  // The same rule as the prompt and counted(): a pre-existing finding with no check is fine; one that names a check needs the mark.
+  assert.match(CASES.checks['pre_existing_only_for_marked_check']!, /whose `check` is not null/);
   for (const c of CASES.cases) {
     assert.ok(c.why.trim() !== '' && c.must.length > 0, c.id);
     for (const m of c.must) assert.ok(Object.hasOwn(CASES.checks, m), `${c.id}: ${m}`);
+    if (c.must.includes('pre_existing_only_for_marked_check')) assert.ok((c.markedPreExisting ?? []).length > 0, `${c.id}: names the checks it marks`);
     const brief = agents.get(c.agent)?.brief;
     assert.ok(brief, `${c.id}: the example Charter has the agent ${c.agent}`);
     const p = buildPrompt({ ...c.input, agentName: 'Otto', brief });
