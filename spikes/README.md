@@ -25,6 +25,7 @@ A spike is a throwaway experiment that tests one part of the [design](../docs/de
 1. **S1 first.** It sets up the machine, the two macOS users and the managed settings that S2 and S3 run on.
 2. **S2 and S3** run on the machine S1 set up. The runner's build plan waited for them. It was written on 2026-12-15, before S1's last rerun, and the parts that depend on S1's checks 3 and 10 wait behind a gate task in the [plan](../docs/plans/2026-12-15-runner.md) ([why](../docs/decisions.md)).
 3. **S4 to S9** run once S1 to S3 have passed, in any order, except that S8 reuses the stand-ins from S5 and S6 and so runs after them. **All of them must pass before v0.1 ships.** S2 and S3 also run again on the release build, as the roadmap's "done when" says.
+4. **S10** runs on the machine S1 set up, once S2 and S3 have passed, and reuses S2's canaries. It gates only Codex as the verifier's second run, not v0.1.
 
 | Spike | Spec | Gates |
 |---|---|---|
@@ -37,6 +38,7 @@ A spike is a throwaway experiment that tests one part of the [design](../docs/de
 | S7 | [The installer, update and rollback](S7.md) | v0.1 |
 | S8 | [Planted instructions and outside pull requests](S8.md) | v0.1 |
 | S9 | The front door and Face ID approvals (spec to come, written and merged before the run) | v0.1 |
+| S10 | [Codex as the verifier's second run](S10.md) | Codex as the verifier's second run (the runner plan's Task 22) |
 
 ## Shared setup
 
