@@ -6,7 +6,7 @@
 //   4. is settled by a done, failed or unknown receipt. With no clear answer (no connection, a 5xx, a crash) GitHub is read back. What GitHub
 //      does not show yet stays open, and holds the same action, until SETTLE_SINCE_SLACK_MS has passed; only then has it failed.
 // So nothing is done twice. It writes no log: a body may hold text from outside.
-import type { Sha } from '@dulystaff/contract';
+import { redact, type Sha } from '@dulystaff/contract';
 import { canonical, sha256hex } from './canonical.ts';
 import type { Charter, Weekday } from './charter.ts';
 import type { Config } from './config.ts';
@@ -69,6 +69,16 @@ const letter = (ref: string, hex: string | undefined, dec: string | undefined) =
 };
 export const neutralize = (text: string): string => text.replace(LETTER_REF, letter).replace(COMMENT, '')
   .replace(AT, `@${ZWSP}`).replace(CLOSING, (k) => `${k[0]}${ZWSP}${k.slice(1)}`);
+
+// The scan before a text goes to GitHub (docs/design.md, "Modules": the GitHub client). A hit asks for Face ID; it never blocks. The token
+// patterns are the contract's redact, the same list the log and your Mac's reports use, which also takes email addresses. A local path is a
+// home folder on macOS or Linux, which names a user and a machine. shortcut: no internal IDs, as the design names none; add them here.
+const LOCAL_PATH = /(?<![\w.~-])\/(?:Users|home)\/[^\s/]+/;
+const TEXT_FIELDS = ['title', 'body', 'summary'];
+function scanned(e: Effect): string[] {
+  const texts = Object.entries(e).filter(([k, v]) => TEXT_FIELDS.includes(k) && typeof v === 'string').map(([, v]) => v as string);
+  return [...(texts.some((t) => redact(t) !== t) ? ['a token, a key or an email address'] : []), ...(texts.some((t) => LOCAL_PATH.test(t)) ? ['a local path'] : [])];
+}
 
 // ---- the checks around the policy
 
@@ -189,7 +199,11 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
     const t = ctx.taskId === null ? undefined : taskQ.get(ctx.taskId) as unknown as TaskRow | undefined;
     const facts = factsFor(e, ctx, c, t);
     const policy = decide(e, facts);
-    const a = policy.level === 'never' ? policy : stricter(e, config.ledgerRepo.fullName) ?? policy;
+    const checked = policy.level === 'never' ? policy : stricter(e, config.ledgerRepo.fullName) ?? policy;
+    // The scan: not in your private ledger repo, whose notification issues must never wait on a card of their own.
+    const hits = checked.level === 'never' || e.repo.toLowerCase() === config.ledgerRepo.fullName.toLowerCase() ? [] : scanned(e);
+    const why = `Rule: text bound for GitHub that holds ${hits.join(', or ')} asks first`;
+    const a: PolicyAnswer = hits.length === 0 ? checked : { level: 'ask', rule: checked.level === 'ask' ? `${checked.rule}; ${why}` : why, nearest: null };
     if (a.level === 'never') return refuse(e, ctx, c, a);
     const head = AT_HEAD.has(e.kind) ? t?.head ?? null : e.kind === 'merge' ? e.sha : null; // the head the card shows and its approval binds
     const action = AT_HEAD.has(e.kind) ? { ...e, head } : e;
@@ -242,6 +256,8 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
         // sha: the head GitHub made the revert with. The revert task is bound to it, so the gate knows a clean revert from a later push.
         return pick(made && { number: made.number, html_url: made.url, node_id: made.id, sha: made.headRefOid });
       }
+      // GitHub Actions' re-run of a job, whose ID is its check run's. A check run another App made is refused there, so its revert goes on.
+      case 'rerun_check': return send('POST', `/repos/${r}/actions/jobs/${e.run}/rerun`, {});
       case 'push_branch': { // the policy bound taskId and ref
         const pushed = await deps.publisher.publish(ctx.taskId as number, e.ref.slice('refs/heads/'.length));
         if (pushed === null) throw new Error('the runner link did not push'); // its publisher never holds
@@ -291,6 +307,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
           ? { status: 'done', data: { sha: p.merge_commit_sha } } : { status: 'unknown', error: `the PR was merged, but not at this head or not by ${config.agentName}` };
       }
       case 'update_branch': { const p = await get<Item>(`/repos/${r}/pulls/${e.pr}`, r); return p.head?.sha !== e.expectedHead ? { status: 'done', data: {} } : null; }
+      case 'rerun_check': return { status: 'unknown', error: 'GitHub does not show who asked for a re-run' }; // the watch reverts then, as before the rule
       case 'push_branch': {
         const br = await get<Item>(`/repos/${r}/branches/${e.ref.slice('refs/heads/'.length)}`, r);
         return b.head !== null && br.commit?.sha === b.head ? { status: 'done', data: { sha: b.head } } : null;

@@ -21,7 +21,7 @@ const f = (path: string, link = false): DiffFile => ({ path, status: 'modified',
 const H = 'a'.repeat(40), OTHER = 'b'.repeat(40), OLD = 'c'.repeat(40);
 const LEDGER = 'alex/otto-ledger';
 const facts: PolicyFacts = { charter, task: { repo: 'alex/site', issue: 7, pr: 9, head: H, branch: 'agent/task-7' }, ledgerRepo: LEDGER };
-const passing: MergeFacts = { evidencePass: true, failing: [], irreversible: [], testsWeakened: false, firstMerge: false, askingAfterRevert: false, cleanRevert: false, head: H };
+const passing: MergeFacts = { evidencePass: true, failing: [], irreversible: [], testsWeakened: false, weakened: [], firstMerge: false, askingAfterRevert: false, cleanRevert: false, head: H };
 const withMerge = (m: Partial<MergeFacts>): PolicyFacts => ({ ...facts, merge: { ...passing, ...m } });
 const withCharterRules = (r: Rules): Charter => ({ ...charter, rules: r });
 const withRules = (r: { autonomy: Partial<Rules['autonomy']> }, m?: Partial<MergeFacts>): PolicyFacts =>
@@ -92,6 +92,8 @@ const TABLE: [string, Effect, PolicyFacts, Level][] = [
   ['a revert of another PR asks', revert('alex/site', 6), { ...facts, ownMerge: { repo: 'alex/site', pr: 5 } }, 'ask'],
   ['a revert with no merge of the agent\'s asks', revert(), facts, 'ask'],
   ['a revert where ownMerge is a bare true asks', revert(), { ...facts, ownMerge: true as never }, 'ask'],
+  ['running a failing check once more before a revert is do', { kind: 'rerun_check', repo: 'alex/site', run: 77 }, facts, 'do'],
+  ['a re-run with no check run is never', { kind: 'rerun_check', repo: 'alex/site', run: 0 } as Effect, facts, 'never'],
   // merges
   ['a merge on passing evidence in a do repo is do', merge, withMerge({}), 'do'],
   ['a merge of another PR is never: the evidence is not for it', { ...merge, pr: 10 } as Effect, withMerge({}), 'never'],
@@ -155,7 +157,8 @@ test('a merge without passing evidence is never, and names the nearest option', 
 
 test('each merge rule that asks, and its rule says why', () => {
   for (const [m, why] of [[{ firstMerge: true }, /first merge in a repo asks/], [{ askingAfterRevert: true }, /revert/],
-    [{ irreversible: ['migration'] }, /irreversible set.*migration/], [{ testsWeakened: true }, /test/]] as [Partial<MergeFacts>, RegExp][]) {
+    [{ irreversible: ['migration'] }, /irreversible set.*migration/], [{ testsWeakened: true }, /test/],
+    [{ weakened: ['src/a.ts: switches off a lint or type check (eslint-disable)'] }, /^Rule: a PR that weakens a gate asks: src\/a\.ts: switches off a lint or type check \(eslint-disable\)$/]] as [Partial<MergeFacts>, RegExp][]) {
     const a = decide(merge, withMerge({ ...passing, ...m }));
     assert.equal(a.level, 'ask', JSON.stringify(m)); assert.match(a.rule, why);
   }
@@ -166,15 +169,16 @@ test('each merge rule that asks, and its rule says why', () => {
 });
 
 test('a merge fact that is missing or not a boolean asks', () => {
-  for (const k of ['firstMerge', 'askingAfterRevert', 'testsWeakened'] as const)
+  for (const k of ['firstMerge', 'askingAfterRevert', 'testsWeakened', 'weakened'] as const)
     assert.equal(decide(merge, withMerge({ [k]: undefined })).level, 'ask', k);
+  assert.equal(decide(merge, withMerge({ weakened: 'src/a.ts' as unknown as string[] })).level, 'ask'); // only an empty list is none
   assert.equal(decide(merge, { ...withMerge({}), charter: withRepos([['alex/site', { merge: 'sometimes' as 'do' }]]) }).level, 'ask');
 });
 
 test('a clean revert with passing CI merges at once', () => {
   assert.equal(decide(merge, withMerge({ ...passing, cleanRevert: true, firstMerge: true })).level, 'do');
   assert.equal(decide(merge, withMerge({ cleanRevert: true })).rule, 'Rule: a clean revert with passing CI merges at once');
-  assert.equal(decide(merge, { ...withMerge({ cleanRevert: true, askingAfterRevert: true, testsWeakened: true }), charter: withRepos([['alex/site', { merge: 'ask' }]]) }).level, 'do'); // a revert removes the tests its PR added
+  assert.equal(decide(merge, { ...withMerge({ cleanRevert: true, askingAfterRevert: true, testsWeakened: true, weakened: ['x: y'] }), charter: withRepos([['alex/site', { merge: 'ask' }]]) }).level, 'do'); // a revert removes the tests its PR added, and undoes what it weakened
   assert.equal(decide(merge, withMerge({ cleanRevert: true, evidencePass: false, failing: ['ci'] })).level, 'never');
   assert.equal(decide(merge, withMerge({ cleanRevert: true, irreversible: ['migration'] })).level, 'ask'); // a revert cannot undo a migration that ran
   const almost = decide(merge, withMerge({ cleanRevert: 'yes' as unknown as boolean })); // only true is a clean revert, in the level and in the rule
@@ -212,7 +216,7 @@ test('the Charter adds irreversible kinds', () => {
   assert.deepEqual(irreversibleFor(authRisk, rules), ['permissions_and_auth_settings']); // the risk field auth is the Charter's permissions_and_auth_settings
 });
 
-// Ruling 1: whatever the Charter lists, every kind classify returns stays, and needs Face ID. Each of the eight, alone, from classify itself.
+// Ruling 1: whatever the Charter lists, every kind classify returns stays, and needs Face ID. Each of the nine, alone, from classify itself.
 test('every irreversible kind from classify needs Face ID, with a Charter that lists none of them', () => {
   let t = 0; const spent = { now: () => (t += CLASSIFY_BUDGET_MS + 1) }; // the budget is spent before the first file
   const cases: [Irreversible, () => Classification][] = [
@@ -222,6 +226,7 @@ test('every irreversible kind from classify needs Face ID, with a Charter that l
     ['ci_and_deploy', () => classify([f('.github/workflows/ci.yml')], baseFile, false)],
     ['secrets', () => classify([f('.env.production')], baseFile, false)],
     ['links_and_submodules', () => classify([f('vendor/lib', true)], baseFile, false)],
+    ['instruction_files', () => classify([f('src/CLAUDE.md')], baseFile, false)],
     ['path_unreadable', () => classify([f(`src/${'p'.repeat(DIFF_PATH_MAX_CHARS)}.ts`)], baseFile, false)],
     ['unchecked', () => classify([f('docs/a.md')], baseFile, false, spent)],
   ];

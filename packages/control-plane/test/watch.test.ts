@@ -115,7 +115,23 @@ async function merged(pr: number, files?: FakeFile[]): Promise<void> {
   if (card) { approveFaceId(decisions, card.id); await gate.tick(R); }
   assert.ok(mergeOf(pr), `PR #${pr} merged`);
 }
+// The fake has no re-run route unless a test adds one (reruns() below), so GitHub refuses the re-run of a failing check with a 404, and the
+// watch reverts at once: what it does with any check that cannot be run again.
 const mainFails = () => fake.checkRun(R, mainSha(), 'test', 'failure');
+// GitHub Actions' re-run of a job (POST .../actions/jobs/{id}/rerun, where a job's ID is its check run's): a new run of the same check on the
+// same head, in progress. Returns the check runs asked for; rerunEnds() gives the newest run its conclusion.
+function reruns(): number[] {
+  const asked: number[] = [];
+  fake.route('POST', '/repos/:o/:r/actions/jobs/:id/rerun', (req) => {
+    const old = fake.state.repos[R]!.checkRuns.find((c) => c.id === Number(req.params['id']));
+    if (!old) return { status: 404, body: { message: 'Not Found' } };
+    asked.push(old.id); fake.checkRun(R, old.head, old.name, null, old.appId);
+    return { status: 201, body: {} };
+  });
+  return asked;
+}
+const rerunEnds = (conclusion: string) => { fake.state.repos[R]!.checkRuns.at(-1)!.conclusion = conclusion; };
+const flakeReceipts = () => ledger.rowsAfter(0).filter((r) => r.kind === 'system' && /ran once more, and passed/.test(r.body));
 const mainGreen = () => fake.checkRun(R, mainSha(), 'test', 'success');
 const pushToMain = (what: string) => { fake.state.repos[R]!.branches['main'] = { sha: sha(what) }; };
 // The open revert tasks' PRs pass CI, and the gate merges them.
@@ -169,6 +185,39 @@ test('a failing required check on main reverts the newest merge since the last g
   await watch.tick(); assert.deepEqual(revertCalls(), [10], 'one at a time: it waits while the revert is open');
   await revertMergesClean(); mainFails(); await watch.tick(); // main at the revert's merge still fails
   assert.deepEqual(revertCalls(), [10, 9]);
+});
+
+test('a red required check on main is run once more before any revert: a pass then reverts nothing, and a receipt notes the flake', async () => {
+  const asked = reruns();
+  await merged(9); mainFails(); const failed = fake.state.repos[R]!.checkRuns.at(-1)!.id; await watch.tick();
+  assert.deepEqual([asked, revertCalls()], [[failed], []], 'the failing run is run again, and nothing is reverted yet');
+  const rerun = ledger.rowsAfter(0).find((r) => r.body.includes('once more, before any revert'))!;
+  assert.deepEqual([rerun.kind, rerun.status, JSON.parse(rerun.body).undo], ['effect', 'intended', 'Not undone by a revert']);
+  await watch.tick(); assert.deepEqual([asked.length, revertCalls()], [1, []], 'nothing while it runs');
+  rerunEnds('success'); await watch.tick();
+  assert.deepEqual([revertCalls(), mergeOf(9)!['green'], repoRow()['asking_after_revert']], [[], 1, 0]);
+  const [flake] = flakeReceipts(); assert.ok(flake, 'a receipt notes the flake');
+  assert.match(JSON.parse(flake.body).what, new RegExp(`^A required check failed on main at ${mainSha().slice(0, 7)}, ran once more, and passed`));
+  await watch.tick(); assert.equal(flakeReceipts().length, 1, 'noted once');
+});
+
+test('a second failure of the check, run once more, reverts the newest merge; a later failure at that head runs nothing again', async () => {
+  const asked = reruns();
+  await merged(9); mainFails(); await watch.tick();
+  watchEnds(); await watch.tick(); assert.deepEqual(revertCalls(), [], 'the re-run keeps the repo watched past its window');
+  rerunEnds('failure'); await watch.tick();
+  assert.deepEqual([asked.length, revertCalls(), flakeReceipts().length], [1, [9], 0]);
+  await watch.tick(); assert.equal(asked.length, 1, 'once per head of main');
+});
+
+test('a failing check GitHub will not run again, or a failing commit status, reverts at once', async () => {
+  await merged(9); mainFails(); await watch.tick(); // no re-run route: GitHub answers 404
+  assert.deepEqual(revertCalls(), [9]);
+  const rerun = ledger.rowsAfter(0).find((r) => r.body.includes('once more, before any revert'))!;
+  assert.equal(db.prepare('SELECT status FROM receipts WHERE settles = ?').get(rerun.seq)!['status'], 'failed');
+  const asked = reruns(); await revertMergesClean(); await merged(10);
+  fake.commitStatus(R, mainSha(), 'test', 'failure'); await watch.tick(); // a status has no run to run again
+  assert.deepEqual([asked, revertCalls()], [[], [9, 10]]);
 });
 
 test('the newest merge is the one GitHub merged last, by its merge time', async () => {

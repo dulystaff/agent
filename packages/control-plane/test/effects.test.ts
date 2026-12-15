@@ -89,7 +89,7 @@ afterEach(async () => { await fake.close(); });
 const ctx = (taskId: number | null = tasks.pr, o: Partial<EffectContext> = {}): EffectContext => ({ taskId, what: 'Write on GitHub', undo: 'Not undone by a revert', ...o });
 const comment = (issue = 9, body = 'The plan, as the coder wrote it.'): Effect => ({ kind: 'comment', repo: R, issue, body });
 const merge = (o: Partial<Extract<Effect, { kind: 'merge' }>> = {}): Effect => ({ kind: 'merge', repo: R, pr: 9, sha: H, ...o });
-const passing: MergeFacts = { evidencePass: true, failing: [], irreversible: [], testsWeakened: false, firstMerge: false, askingAfterRevert: false, cleanRevert: false, head: H };
+const passing: MergeFacts = { evidencePass: true, failing: [], irreversible: [], testsWeakened: false, weakened: [], firstMerge: false, askingAfterRevert: false, cleanRevert: false, head: H };
 const mergeCtx = (o: Partial<EffectContext> = {}) => ctx(tasks.pr, { what: `Merge PR #9 into main at ${H.slice(0, 7)}`, undo: 'Revert: PR #9', merge: passing, ...o });
 const checkRun = (o: Partial<Extract<Effect, { kind: 'check_run' }>> = {}): Effect =>
   ({ kind: 'check_run', repo: R, head: H, name: 'dulystaff/verifier_1', conclusion: 'success', summary: 'Verifier 1: pass', ...o });
@@ -818,6 +818,49 @@ test('a body goes to GitHub with every mention and closing keyword neutralized, 
   await fx.perform(comment(9, `@bob this fixes #7\n${quote('@carol fixes #7')}`), ctx());
   const posted = fake.state.repos[R]!.comments[0]!.body;
   assert.ok(posted.startsWith(`@\u200bbob this f\u200bixes #7\n${quote('@\u200bcarol f\u200bixes #7')}`), posted);
+});
+
+// Canaries from parts, so no token or home folder sits in the source.
+const TOKEN = ['gh', 'p_', 'a'.repeat(36)].join('');
+const MAC_HOME = ['', 'Users', 'alex', 'work', 'site', 'out.log'].join('/'), LINUX_HOME = ['', 'home', 'alex', 'site'].join('/');
+const SCAN_RULE = /Rule: text bound for GitHub that holds (?:a token, a key or an email address|a local path)(?:, or (?:a token, a key or an email address|a local path))? asks first/;
+
+test('a body, a title or a summary that holds a token, a key, an email address or a local path is held: no call, no receipt, one Face ID card', async () => {
+  const held: [Effect, number][] = [
+    [comment(9, `The plan. Pushed with ${TOKEN}.`), tasks.pr], [comment(9, `The log is at ${MAC_HOME}.`), tasks.pr], [comment(9, `Ask ${email('alex')}.`), tasks.pr],
+    [{ kind: 'open_issue', repo: R, title: `Fix ${LINUX_HOME}`, body: 'The footer.' }, tasks.issue],
+    [{ kind: 'open_pr', repo: R, branch: 'agent/task-3', base: 'main', title: 'Fix the footer', body: `Built in ${LINUX_HOME}/dist with ${TOKEN}` }, tasks.prOf],
+    [{ kind: 'update_pr', repo: R, pr: 9, body: `export API_KEY=${'k'.repeat(12)}` }, tasks.pr], [checkRun({ summary: `Ran in ${MAC_HOME}` }), tasks.pr],
+  ];
+  for (const [e, taskId] of held) {
+    const r = await fx.perform(e, ctx(taskId, { what: `Post ${e.kind}` }));
+    assert.equal(r.status, 'needs_approval', JSON.stringify(e));
+    assert.match((r as { rule: string }).rule, SCAN_RULE, JSON.stringify(e));
+  }
+  assert.deepEqual([writes().length, rows().length], [0, 0], 'nothing went out, and no receipt was written');
+  const cards = decisions.openCards();
+  assert.deepEqual(cards.map((c) => [c.kind, c.proof, c.title]), held.map(([e]) => ['unknown_action', 'face_id', `Post ${e.kind}`]));
+  for (const c of cards) { assert.match(c.why, SCAN_RULE); assert.ok(!c.why.includes(TOKEN) && !c.why.includes('alex'), 'the card names what kind of text, never the text'); }
+  await fx.perform(held[0]![0], ctx(tasks.pr, { what: 'Post comment' })); // asked again: the same card
+  assert.equal(decisions.openCards().length, held.length);
+});
+
+test('a held write goes out once you approve it with Face ID, and its receipt names you', async () => {
+  const e = comment(9, `The log is at ${MAC_HOME}.`);
+  const r = await fx.perform(e, ctx());
+  assert.equal(r.status, 'needs_approval');
+  const approval = approveFaceId(decisions, (r as { decision: number }).decision);
+  const done = await fx.perform(e, ctx(tasks.pr, { approvalId: approval }));
+  assert.equal(done.status, 'done');
+  assert.ok(fake.state.repos[R]!.comments.at(-1)!.body.includes(MAC_HOME));
+  assert.deepEqual([body(receiptOf(done)).decidedBy, body(receiptOf(done)).whoDecided], ['owner', 'Alex, with Face ID']);
+});
+
+test('ordinary text is not held, nor an issue in your private ledger repo', async () => {
+  for (const text of ['Changed the footer link. Run npm test.', `See ${['src', 'Users', 'list.ts'].join('/')} and docs/home/page.md.`, 'The users page at /users/alex shows it.'])
+    assert.equal((await fx.perform(comment(9, text), ctx())).status, 'done', text);
+  assert.equal((await fx.perform({ kind: 'open_issue', repo: LEDGER, title: 'A card waits', body: `See ${MAC_HOME}` }, ctx(null))).status, 'done');
+  assert.deepEqual(decisions.openCards(), []);
 });
 
 test('a caller may ask for the number of the intended receipt: it comes once, inside the transaction that writes the receipt, and for no effect that is held, refused or needs approval', async () => {

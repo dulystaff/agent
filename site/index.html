@@ -370,11 +370,11 @@
     <ol class="steps">
       <li>
         <h3>Merge only on evidence</h3>
-        <p>Every pull request carries an evidence pack. Code runs what it can compute: a new test fails on the base commit and passes on the head, no test is deleted, emptied or skipped, CI passes, and the risk fields come from the diff. Then two verifier runs try to prove the change wrong, and neither sees the other's verdict. When every signal passes, plain code merges. Not a model.</p>
+        <p>Every pull request carries an evidence pack. Code runs what it can compute: a new test fails on the base commit and passes on the head, no test is deleted, emptied or skipped and no other gate is weakened without your approval, CI passes, and the risk fields come from the diff. Then two verifier runs try to prove the change wrong, and neither sees the other's verdict. When every signal passes, plain code merges. Not a model.</p>
       </li>
       <li>
         <h3>Watch and revert</h3>
-        <p>For an hour after each merge, it watches main. When a required check fails, it reverts its own newest merge first, then the one before, until main is green again. That repo then asks you before each merge, until five clean merges and your approval. Mistakes can still land on main. The watch and the undo make them shorter.</p>
+        <p>For an hour after each merge, it watches main. When a required check fails, it runs that check once more, so a flaky check does not undo good work. When it fails again, it reverts its own newest merge first, then the one before, until main is green again. That repo then asks you before each merge, until five clean merges and your approval. Mistakes can still land on main. The watch and the undo make them shorter.</p>
       </li>
       <li>
         <h3>One record, with an undo line</h3>
@@ -382,7 +382,7 @@
       </li>
       <li>
         <h3>Face ID for what has no undo</h3>
-        <p>Migrations, secrets, and permission and auth settings always wait for you. You approve with Face ID, a passkey on your phone, after the evidence. Each approval is tied to one exact action and one commit, so a new push needs a new one. An approval has no deadline. If you do nothing, nothing happens.</p>
+        <p>Migrations, secrets, permission and auth settings, and the instruction files agents read always wait for you. You approve with Face ID, a passkey on your phone, after the evidence. Each approval is tied to one exact action and one commit, so a new push needs a new one. An approval has no deadline. If you do nothing, nothing happens.</p>
       </li>
       <li>
         <h3>Its own identity and machine</h3>

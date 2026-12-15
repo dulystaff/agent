@@ -11,7 +11,7 @@ const q1 = (o: Partial<Question> = {}): Question => ({
   options: [{ id: 'a', label: 'Old endpoint', instruction: 'Use the old endpoint.' }, { id: 'b', label: 'New endpoint', instruction: 'Use the new endpoint.' }],
   recommended: 'b', default: { optionId: 'a', undo: 'Switch to the new endpoint in a later PR.' }, deadlineMinutes: 120, evidence: 'The issue names both.', ...o,
 });
-const planReport = (o: object = {}) => ({ kind: 'plan', title: 'Fix the footer', approach: 'Change the footer link.', acceptance: ['The footer links to /about.'], refactor: false, questions: [], ...o });
+const planReport = (o: object = {}) => ({ kind: 'plan', title: 'Fix the footer', approach: 'Change the footer link.', acceptance: [{ text: 'The footer links to /about.', check: 'test/footer.test.ts' }], refactor: false, questions: [], ...o });
 const changeReport = (o: object = {}) => ({ kind: 'change', summary: 'Changed the footer link.', testing: 'A new test checks the link.', owed: [], questions: [], ...o });
 const verdict = (o: object = {}) => ({ kind: 'verdict', verdict: 'pass', findings: [], checked: ['src/footer.ts'], ...o });
 const directions = (n: number) => ({ kind: 'directions', directions: Array.from({ length: n }, (_, i) => ({ id: `d${i}`, title: `Direction ${i}`, summary: 'A calm footer.' })) });
@@ -54,17 +54,38 @@ test('every field is checked for its type', () => {
     ['plan', planReport({ title: 7 })], ['plan', planReport({ title: '  ' })], ['plan', planReport({ acceptance: 'one' })],
     ['plan', planReport({ acceptance: [] })], ['plan', planReport({ acceptance: [3] })], ['plan', planReport({ refactor: 'no' })],
     ['plan', planReport({ questions: null })], ['coder', changeReport({ owed: [null] })], ['coder', changeReport({ testing: undefined })],
-    ['verifier_1', verdict({ verdict: 'maybe' })], ['verifier_1', verdict({ findings: [{ file: 'a', line: 1.5, text: 'x', confirmed: true }] })],
-    ['verifier_1', verdict({ findings: [{ file: 'a', line: 0, text: 'x', confirmed: true }] })],
-    ['verifier_1', verdict({ findings: [{ file: 'a', line: null, text: 'x', confirmed: 'yes' }] })], ['verifier_1', verdict({ checked: [1] })],
+    ['verifier_1', verdict({ verdict: 'maybe' })], ['verifier_1', verdict({ findings: [{ file: 'a', line: 1.5, text: 'x', confirmed: true, tag: 'important' }] })],
+    ['verifier_1', verdict({ findings: [{ file: 'a', line: 0, text: 'x', confirmed: true, tag: 'important' }] })],
+    ['verifier_1', verdict({ findings: [{ file: 'a', line: null, text: 'x', confirmed: 'yes', tag: 'important' }] })], ['verifier_1', verdict({ checked: [1] })],
     ['designer_directions', { kind: 'directions', directions: [{ id: 'a', title: 'A' }] }],
   ];
   for (const [step, r] of bad) assert.equal(parse(step, r).ok, false, JSON.stringify(r));
 });
 
+test('each acceptance criterion names its check, or the plan is refused, as a question with no default is', () => {
+  for (const bad of [['The footer links to /about.'], [{ text: 'The footer links to /about.' }], [{ text: 'The footer links to /about.', check: '' }],
+    [{ text: 'The footer links to /about.', check: '  ' }], [{ text: 'The footer links to /about.', check: 3 }], [{ text: '', check: 'test/footer.test.ts' }],
+    [{ text: 'a', check: 'b' }, { text: 'c' }]])
+    assert.equal(reason('plan', planReport({ acceptance: bad })), 'Each acceptance criterion names its check: a test, a command, or a check code computes', JSON.stringify(bad));
+  assert.match(reason('plan', planReport({ acceptance: [{ text: 'a', check: 'b', why: 'c' }] })), /a field the fixed shape does not have/);
+  const two = [{ text: 'The footer links to /about.', check: 'test/footer.test.ts' }, { text: 'The build passes.', check: 'npm run build' }];
+  assert.deepEqual(parse('plan', planReport({ acceptance: two })), { ok: true, report: planReport({ acceptance: two }) });
+});
+
+test('each finding is tagged Important, Nit or Pre-existing, and only an Important one makes the verdict fail, whatever the report says', () => {
+  const finding = (tag: unknown) => ({ file: 'src/footer.ts', line: 3, text: 'The link is wrong.', confirmed: true, tag });
+  const verdictOf = (r: object) => { const p = parse('verifier_1', verdict(r)); assert.equal(p.ok, true, JSON.stringify(r)); return (p as { report: { verdict: string } }).report.verdict; };
+  assert.equal(verdictOf({ verdict: 'fail', findings: [finding('nit'), finding('pre-existing')] }), 'pass');
+  assert.equal(verdictOf({ verdict: 'pass', findings: [finding('nit'), finding('important')] }), 'fail');
+  assert.equal(verdictOf({ verdict: 'pass', findings: [finding('nit')] }), 'pass');
+  assert.equal(verdictOf({ verdict: 'fail', findings: [finding('important')] }), 'fail');
+  for (const tag of [undefined, 'Important', 'high', '', null, 1])
+    assert.equal(reason('verifier_1', verdict({ verdict: 'fail', findings: [finding(tag)] })), 'Each finding is tagged "important", "nit" or "pre-existing"', String(tag));
+});
+
 test('a fail verdict needs a finding', () => {
   assert.match(reason('verifier_1', verdict({ verdict: 'fail' })), /A fail verdict needs at least one finding/);
-  assert.equal(parse('verifier_1', verdict({ verdict: 'fail', findings: [{ file: 'src/footer.ts', line: 3, text: 'The link is wrong.', confirmed: true }] })).ok, true);
+  assert.equal(parse('verifier_1', verdict({ verdict: 'fail', findings: [{ file: 'src/footer.ts', line: 3, text: 'The link is wrong.', confirmed: true, tag: 'important' }] })).ok, true);
 });
 
 // ---- the trust boundary
@@ -94,7 +115,7 @@ test('a field the fixed shape does not have is refused, at every level', () => {
   for (const r of [changeReport({ branch: 'main' }), changeReport({ repo: 'alex/other' }), planReport({ step: 'merge' }),
     changeReport({ questions: [{ ...q1(), repo: 'alex/other' }] }), changeReport({ questions: [{ ...q1(), default: { ...q1().default, branch: 'main' } }] }),
     changeReport({ questions: [{ ...q1(), options: [...q1().options, { id: 'c', label: 'C', instruction: 'x', step: 'merge' }] }] }),
-    verdict({ findings: [{ file: 'a', line: null, text: 'x', confirmed: true, severity: 'high' }] }), JSON.parse('{"kind":"change","summary":"s","testing":"t","owed":[],"questions":[],"__proto__":{"x":1}}')])
+    verdict({ findings: [{ file: 'a', line: null, text: 'x', confirmed: true, tag: 'nit', severity: 'high' }] }), JSON.parse('{"kind":"change","summary":"s","testing":"t","owed":[],"questions":[],"__proto__":{"x":1}}')])
     assert.match(reason(r.kind === 'plan' ? 'plan' : r.kind === 'verdict' ? 'verifier_1' : 'coder', r), /a field the fixed shape does not have/);
 });
 

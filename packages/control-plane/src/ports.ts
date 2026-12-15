@@ -15,9 +15,10 @@ export type Effect =
   | { kind: 'update_branch'; repo: string; pr: number; expectedHead: Sha }
   | { kind: 'merge'; repo: string; pr: number; sha: Sha }
   | { kind: 'revert'; repo: string; pr: number }
+  | { kind: 'rerun_check'; repo: string; run: number } // a failing required check run on main, run once more before a revert (the watch)
   | { kind: 'push_branch'; repo: string; ref: string; force: boolean }; // judged by policy here; pushed by the runner-link plan
-export interface MergeFacts { evidencePass: boolean; failing: string[]; irreversible: string[]; testsWeakened: boolean;
-  firstMerge: boolean; askingAfterRevert: boolean; cleanRevert: boolean; head: Sha } // head: the commit the evidence is for
+export interface MergeFacts { evidencePass: boolean; failing: string[]; irreversible: string[]; testsWeakened: boolean; weakened: string[];
+  firstMerge: boolean; askingAfterRevert: boolean; cleanRevert: boolean; head: Sha } // head: the commit the evidence is for; weakened: repo-file's weakenedGates
 // approvalId: an approval row's id (decisions.unusedApproval). merge: the gate's evidence for a merge, `irreversible` from policy's
 // irreversibleFor; effects reads firstMerge and askingAfterRevert again from the repos table, and the stricter wins. The merge mode is
 // the Charter's alone, and the policy reads it there.

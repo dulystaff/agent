@@ -156,7 +156,7 @@ const pollOnce = () => createPoller({ db, gh, queue: q, decisions, guard: contro
 async function mergedThenCrashed(t: number) {
   const pack = await gate.evidence(t);
   const r = await effects.perform({ kind: 'merge', repo: R, pr: 9, sha: H1 }, { taskId: t, what: 'Merge PR #9 into main at 1111111', undo: 'Revert: PR #9',
-    merge: { evidencePass: true, failing: [], irreversible: pack.irreversible, testsWeakened: false, firstMerge: false, askingAfterRevert: false, cleanRevert: false, head: H1 } });
+    merge: { evidencePass: true, failing: [], irreversible: pack.irreversible, testsWeakened: false, weakened: [], firstMerge: false, askingAfterRevert: false, cleanRevert: false, head: H1 } });
   assert.equal(r.status, 'done');
 }
 // Every sentence of a notice says "so" at most once.
@@ -203,7 +203,8 @@ test('only required checks count as CI', async () => {
   fake.checkRun(R, H1, 'test', 'success'); fake.checkRun(R, H1, 'lint-optional', 'failure');
   assert.equal((await gate.ci(R, H1)).result, 'pass');
   fake.checkRun(R, H2, 'test', 'failure'); fake.checkRun(R, H2, 'lint-optional', 'success');
-  assert.deepEqual(await gate.ci(R, H2), { result: 'fail', failing: ['test'] });
+  const failed = fake.state.repos[R]!.checkRuns.find((c) => c.head === H2 && c.name === 'test')!.id;
+  assert.deepEqual(await gate.ci(R, H2), { result: 'fail', failing: ['test'], runs: [{ id: failed, name: 'test' }] }); // the run the watch may run once more
 });
 
 test('a required name posted by another app, or by the check-run App, is not CI', async () => {
@@ -220,6 +221,7 @@ test('the newest run of a check counts, success, neutral and skipped pass, and a
   fake.checkRun(R, H2, 'test', null); assert.equal((await gate.ci(R, H2)).result, 'pending', 'still running');
   fake.commitStatus(R, H0, 'test', 'success'); assert.equal((await gate.ci(R, H0)).result, 'pass');
   const h3 = sha('status failed'); fake.commitStatus(R, h3, 'test', 'error'); assert.equal((await gate.ci(R, h3)).result, 'fail');
+  assert.equal((await gate.ci(R, h3)).runs, null, 'a commit status has no run to run again');
 });
 
 test('required checks come from branch protection and from rulesets', async () => {
@@ -232,7 +234,7 @@ test('required checks come from branch protection and from rulesets', async () =
 test('a repo with no required check fails CI, and the task stops with a notice', async () => {
   fake.state.repos[R]!.protection.checks = [];
   fake.checkRun(R, H1, 'test', 'success');
-  assert.deepEqual(await gate.ci(R, H1), { result: 'fail', failing: [] });
+  assert.deepEqual(await gate.ci(R, H1), { result: 'fail', failing: [], runs: null });
   const t = readyToMerge(9); await gate.tick(R);
   assert.equal(mergeCalls(), 0); assert.equal(taskRow(t)['state'], 'failed');
   assert.deepEqual(noticeKinds(), ['no_required_checks']);
@@ -726,6 +728,15 @@ test('a test deleted in the diff asks, as a weakened test does', async () => {
   assert.equal(card.why, 'a PR that deletes, empties or skips a test asks'); assert.equal(mergeCalls(), 0);
 });
 
+test('a weakened gate in the diff asks, in a repo set to do, and the card names each flag', async () => {
+  const patch = ['@@ -1,2 +1,3 @@', ' export const a = 1;', '-  testTimeout: 5000,', '+  testTimeout: 60000,', '+  // eslint-disable-next-line'].join('\n');
+  const card = await askedFor([{ ...file('src/footer.ts'), patch }]);
+  assert.equal(card.why, 'a PR that weakens a gate asks: src/footer.ts: raises testTimeout from 5000 to 60000; src/footer.ts: switches off a lint or type check (eslint-disable)');
+  assert.equal(mergeCalls(), 0);
+  approveFaceId(decisions, card.id); await gate.tick(R);
+  assert.equal(mergeCalls(), 1, 'your Face ID merges it');
+});
+
 test('a kind the Charter adds to the irreversible set stays in why, beside the files', async () => {
   charter = { ...doCharter, rules: { ...doCharter.rules, irreversibleSet: [...doCharter.rules.irreversibleSet, 'dependency'] } };
   const card = await askedFor([file('migrations/0042_drop_legacy_token.sql', 'added'), file('package.json')]);
@@ -953,7 +964,7 @@ test('comment_on_issues_you_labelled: ask holds the plan\'s post on a Face ID ca
   charter = asking('comment_on_issues_you_labelled'); runner.attach(q.events);
   const t = q.create({ repo: R, source: 'site', mode: 'start', text: 'Fix the footer link.', requestId: 'req-ask-1' })!;
   await q.tick();
-  runner.end(runner.started.at(-1)!.stepId, 'done', { kind: 'plan', title: 'Fix the footer', approach: 'Change the link.', acceptance: ['It links to /about.'], refactor: false, questions: [] });
+  runner.end(runner.started.at(-1)!.stepId, 'done', { kind: 'plan', title: 'Fix the footer', approach: 'Change the link.', acceptance: [{ text: 'It links to /about.', check: 'test/footer.test.ts' }], refactor: false, questions: [] });
   await q.tick(); await q.tick(); // a second try holds as well: no task fails, and no second card opens
   assert.equal(q.summary(t.id).state, 'working');
   const cards = openUnknown();

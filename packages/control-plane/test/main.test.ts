@@ -38,7 +38,7 @@ const ALEX = 1001; // Alex's GitHub account ID
 const sha = (s: string) => createHash('sha1').update(s).digest('hex') as Sha;
 const H1 = sha('the coder\'s commit');
 const REPO_FILE = 'test: npm test\npaths:\n  tests: ["test/**"]\n  docs: ["docs/**"]\n  ui: ["web/**"]\n  manifests: ["package.json"]\n  lockfiles: ["package-lock.json"]\n  migrations: ["migrations/**"]\n  auth: ["src/auth/**"]\n';
-const planReport = () => ({ kind: 'plan', title: 'Fix the footer', approach: 'Change the footer link.', acceptance: ['The footer links to /about.'], refactor: false, questions: [] });
+const planReport = () => ({ kind: 'plan', title: 'Fix the footer', approach: 'Change the footer link.', acceptance: [{ text: 'The footer links to /about.', check: 'test/footer.test.ts' }], refactor: false, questions: [] });
 const changeReport = () => ({ kind: 'change', summary: 'Changed the footer link.', testing: 'A new test checks the link.', owed: [], questions: [] });
 const pass = () => ({ kind: 'verdict', verdict: 'pass', checked: ['src/footer.ts'], findings: [] });
 const MAIN_TS = fileURLToPath(new URL('../src/main.ts', import.meta.url));
