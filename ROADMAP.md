@@ -4,7 +4,7 @@ A plan, not a promise, and no dates. The spikes below decide whether the design 
 
 ## Prove it first
 
-Throwaway experiments on a real Mac. The control plane and the site it serves are already built, on `main`. The runner is not. Its [build plan](docs/plans/2026-12-15-runner.md) was written on 2026-12-15, before S1's last rerun: S2 and S3 passed, and the parts that depend on S1's checks 3 and 10 come last, behind a gate task ([why](docs/decisions.md)). Every spike must pass before v0.1 ships.
+Throwaway experiments on a real Mac. The control plane and the site it serves are already built, on `main`. The runner is not. Its [build plan](docs/plans/2026-12-15-runner.md) was written on 2026-12-15, before S1's last rerun: S2 and S3 passed, and the parts that depend on S1's checks 3 and 10 come last, behind a gate task ([why](docs/decisions.md)). Every spike but S10 must pass before v0.1 ships. S10 gates only Codex as the verifier's second run; until it passes, that run writes a test meant to break the change.
 
 | Spike | Proves |
 |---|---|
@@ -17,6 +17,7 @@ Throwaway experiments on a real Mac. The control plane and the site it serves ar
 | [S7](spikes/S7.md) | The installer with one admin prompt; update and rollback |
 | [S8](spikes/S8.md) | 50 synthetic issues with planted instructions steer no session. Its 10 outside-PR checks move to the release that adds reviews of outside PRs |
 | S9 (spec to come) | The front door: a Cloudflare Tunnel and Access in front of the control plane's socket, with no listening port; a passkey made and used on a real phone, in the browser and from the home screen; a replayed, stale or wrong-action approval refused; a stolen site session cannot approve |
+| [S10](spikes/S10.md) | Codex can be the verifier's second run: a Codex session as `dulywork` cannot read the Claude login file or any other user's files, the control plane's folder and the admin's home included |
 
 **Specs written before the site.** S5, S6 and S8 use GitHub reviews or comments as your approval or OK. Each gets a version 2, with approvals on the site, before it runs. S5, S6 and S7 also name a GitHub App as Otto's identity; their version 2 tests both identity paths, a GitHub App and a machine account ([why](docs/decisions.md)), with an App posting check runs on either. The second versions run against the real site and control plane, with no stand-in site.
 
