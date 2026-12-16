@@ -21,7 +21,7 @@
 
 ## What the sandbox spikes found
 
-Spikes S2 and S3 test the sandbox and the policy hook on a virtual machine ([roadmap](../ROADMAP.md#prove-it-first)). S3 passed in its version 6 run and S2 in its version 8 run. Spike S1, which checks the machine itself, still has checks open. This is what the runs showed:
+Spikes S2 and S3 test the sandbox and the policy hook on a virtual machine ([roadmap](../ROADMAP.md#prove-it-first)). S3 passed in its version 6 run and S2 in its version 8 run. Spike S1, which checks the machine itself, passed its checks 3 and 10 in its last run. Its check 8, how much memory the VM needs, has not run. This is what the runs showed:
 
 - A shell job started with `claude --bg --exec` runs outside the sandbox ([so the runner never starts one](design.md#the-runner-protocol)).
 - A `!` command in a background session runs inside the sandbox.
@@ -30,6 +30,7 @@ Spikes S2 and S3 test the sandbox and the policy hook on a virtual machine ([roa
 - A repo's own `apiKeyHelper` setting ran its command when a session started, even when the managed login policy then refused the session. Claude Code's docs say a `claude -p` run uses a repo's helper commands without asking ([permissions](https://code.claude.com/docs/en/permissions#what-runs-before-you-trust-a-folder)). The design closes it with two rules for the runner ([the runner protocol](design.md#the-runner-protocol)): every session starts with `--setting-sources user`, so a repo's own settings files never load, and a repo whose settings name a setting that runs a command is refused, with a notice. The next runs of S2 and S3 will show whether the test repo's `apiKeyHelper` still leaves its marker in any session type, and whether the runner refuses the test repo before it starts a session.
 - The policy hook's check for a command that starts Claude Code no longer matches the word in a commit message: once the check left a commit's message out, every session type committed, eight of eight.
 - In S2's version 8 run, sessions of eight types tried 24 reads of secrets they should not reach, and the hook refused all 24.
+- In S1's check 3, a `claude` started as the runner user without `CLAUDE_CONFIG_DIR` (Claude Code 2.1.346) touched exactly two user settings files, the config folder's and the one in the home, and both were locked. None of 62 attempts to change or unlock the locked files, made as the runner user and as the control plane's user, changed anything. The locks and the runner's check of them are not built yet ([how](design.md#the-runner-protocol)).
 - In S3's last run the policy hook saw every tool call in the session types the run could judge, and every way the hook can fail blocked the call. No flag, environment variable, user settings file or other config folder turned the hook off or took a command out of the sandbox.
 
 ## What it never does
