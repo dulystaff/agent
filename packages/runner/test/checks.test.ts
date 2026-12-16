@@ -3,15 +3,15 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { ChangeKind, Sha } from '@dulystaff/contract';
+import { cut, type ChangeKind, type Sha } from '@dulystaff/contract';
 import { encodeRunnerLine, parseRunnerLine, RUNNER_MESSAGE_MAX_BYTES, RUNNER_PROTOCOL, type CheckLine, type FromRunner, type Inbound, type RunChecks, type Unenveloped }
   from '@dulystaff/contract/runner';
-import { UI_CHECK_FILES_MAX } from '@dulystaff/control-plane/src/constants.ts';
+import { RUNNER_TEXT_MAX, UI_CHECK_FILES_MAX } from '@dulystaff/control-plane/src/constants.ts';
 import { git, GitError } from '@dulystaff/control-plane/src/git.ts';
 import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
 import { checksRunner, runChecks, type ChecksEnded } from '../src/checks.ts';
 import type { RunnerConfig } from '../src/config.ts';
-import { CHECK_FILES_MAX, CHECK_TIMEOUT_MS } from '../src/constants.ts';
+import { CHECK_DETAIL_MAX_CHARS, CHECK_FILES_MAX, CHECK_TIMEOUT_MS } from '../src/constants.ts';
 import type { Log } from '../src/log.ts';
 import type { InSandbox, Sandbox } from '../src/sandbox.ts';
 import { cleanEnv } from '../src/start.ts';
@@ -132,6 +132,22 @@ test('a new test that also passes on the base fails new_tests_fail_on_base, afte
   await check(behaviour());
   assert.deepEqual(line('new_tests_fail_on_base'), { name: 'new_tests_fail_on_base', pass: false, preExisting: false, detail: 'It passed.\n# tests 1\n# pass 1' });
   assert.equal(runs(NEW_TESTS).filter((c) => c.where === 'base').length, 1);
+});
+
+// The control plane keeps the first RUNNER_TEXT_MAX characters of a detail (queue.ts, with the contract's cut). The runner cuts first,
+// keeping the end, so the end of a failing run's output is what is stored, after its opening sentence.
+test('a detail is never longer than the control plane keeps, so a long failure\'s last line reaches the stored detail', async () => {
+  assert.ok(CHECK_DETAIL_MAX_CHARS <= RUNNER_TEXT_MAX);
+  const long = `${Array.from({ length: 60 }, (_, i) => `not ok ${i} - ${'a long assertion message '.repeat(8)}`).join('\n')}\nnot ok 99 - the last line\n`;
+  outcome = (c) => (c.command === NEW_TESTS && c.where === 'head' ? { code: 1, out: long } : c.command === 'npm ci' && c.where === 'base' ? { code: 1, out: long } : behaving(c));
+  await check(behaviour());
+  const stored = cut(line('install').detail, RUNNER_TEXT_MAX);
+  assert.ok(stored.startsWith('On the base commit:\n') && stored.endsWith('not ok 99 - the last line'), stored);
+  outcome = (c) => (c.command === NEW_TESTS && c.where === 'head' ? { code: 1, out: long } : behaving(c));
+  await check(behaviour());
+  for (const l of ended.checks) assert.ok(l.detail.length <= CHECK_DETAIL_MAX_CHARS, l.name);
+  const head = cut(line('new_tests_pass_on_head').detail, RUNNER_TEXT_MAX);
+  assert.ok(head.startsWith('It failed with exit code 1.\n') && head.endsWith('not ok 99 - the last line'), head);
 });
 
 test('a run past the time limit fails its check, even where a failure was wanted', async () => {

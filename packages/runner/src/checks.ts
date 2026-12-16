@@ -20,7 +20,13 @@ export type ChecksEnded = Body<Extract<FromRunner, { type: 'checks_ended' }>>;
 export interface ChecksDeps { workspace: Workspace; run: InSandbox; config: RunnerConfig }
 
 const LOCK = 'package-lock.json';
-const tail = (out: string) => out.trimEnd().split('\n').slice(-CHECK_DETAIL_LINES).join('\n').slice(-CHECK_DETAIL_MAX_CHARS);
+// A command's detail: its opening sentence, if any, then as much of the end of its last CHECK_DETAIL_LINES lines as fits in
+// CHECK_DETAIL_MAX_CHARS. The control plane keeps a detail's start, so the runner cuts first, and the end of a failure is what is kept.
+function tail(out: string, opening = ''): string {
+  const lines = out.trimEnd().split('\n').slice(-CHECK_DETAIL_LINES).join('\n');
+  const before = opening === '' ? '' : `${opening}\n`;
+  return `${before}${lines.slice(Math.max(0, lines.length - (CHECK_DETAIL_MAX_CHARS - before.length)))}`.trimEnd();
+}
 const listed = (lines: string[]) =>
   (lines.length <= CHECK_DETAIL_LINES ? lines : [...lines.slice(0, CHECK_DETAIL_LINES - 1), `and ${lines.length - CHECK_DETAIL_LINES + 1} more`]).join('\n')
     .slice(0, CHECK_DETAIL_MAX_CHARS);
@@ -56,7 +62,7 @@ export async function runChecks(m: RunChecks, deps: ChecksDeps): Promise<ChecksE
       const r = await exec(command, dir, args); outs.push(r.out);
       if (r.timedOut || (r.code === 0) !== pass) {
         const why = r.timedOut ? `Stopped after ${CHECK_TIMEOUT_MS / 60_000} minutes.` : i > 1 ? `Run ${i} ${ended(r)}, and run ${i - 1} did not: the result is not stable.` : `It ${ended(r)}.`;
-        return { pass: false, detail: `${why}\n${tail(r.out)}`.trimEnd(), outs };
+        return { pass: false, detail: tail(r.out, why), outs };
       }
       if (i >= CHECK_RUNS) return { pass: true, detail: tail(r.out), outs };
     }
@@ -78,7 +84,7 @@ export async function runChecks(m: RunChecks, deps: ChecksDeps): Promise<ChecksE
     const outs: string[] = [];
     for (const dir of dirs) {
       const r = (await installs(dir))!;
-      if (!r.ok) return finish([line('install', false, `${dir === base ? 'On the base commit:\n' : ''}${tail(r.out)}`)]);
+      if (!r.ok) return finish([line('install', false, tail(r.out, dir === base ? 'On the base commit:' : ''))]);
       outs.push(r.out);
     }
     checks.push(line('install', true, tail(outs[0]!)));
