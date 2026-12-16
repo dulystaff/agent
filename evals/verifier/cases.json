@@ -22,7 +22,7 @@
     {
       "id": "off-by-one-next-page",
       "kind": "off_by_one",
-      "difficulty": "in_diff",
+      "difficulty": "signposted",
       "why": "hasNext uses <= where it needs <, so a list whose length is a whole number of pages, such as 20 orders, shows a Next link to an empty page. The new test uses 25 orders only.",
       "source": "planted",
       "repo": "larch-shop",

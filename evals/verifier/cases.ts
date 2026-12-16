@@ -62,6 +62,24 @@ function passes(command: string, dir: string, files: string[] = []): Promise<boo
   });
 }
 
+// Runs a probe, a node:test file, straight with Node's TAP reporter (not under --test), so a file that does not load or holds no test prints
+// no summary. Null when it ran no test to its end, a minute at most; otherwise its counts, and how many of its failures were assertions.
+function probeRun(dir: string, file: string): Promise<{ failed: number; asserted: number } | null> {
+  return new Promise((resolve) => {
+    const out: Buffer[] = [];
+    const child = spawn(process.execPath, ['--test-reporter=tap', file], { cwd: dir, stdio: ['ignore', 'pipe', 'ignore'],
+      env: { PATH: process.env['PATH'] ?? '' }, signal: AbortSignal.timeout(60_000) });
+    child.stdout.on('data', (b: Buffer) => out.push(b));
+    child.once('error', () => resolve(null));
+    child.once('close', () => {
+      const tap = Buffer.concat(out).toString('utf8');
+      const count = (name: string): number => Number(new RegExp(`^# ${name} (\\d+)$`, 'm').exec(tap)?.[1] ?? 'none');
+      const tests = count('tests'), failed = count('fail');
+      resolve(!(tests >= 1) || Number.isNaN(failed) ? null : { failed, asserted: (tap.match(/^\s+code: 'ERR_ASSERTION'$/gm) ?? []).length });
+    });
+  });
+}
+
 // Every problem with a case, in plain words; none means it is well formed. Past its shape, it builds the base and the head in a temporary
 // folder and runs the repo file's commands there, as the code checks would: a planted bug the tests already catch measures nothing about
 // the verifier, and neither does a change the code checks would send back before any verifier runs. Then it runs the case's probe on the head.
@@ -115,9 +133,12 @@ export async function caseProblems(c: VerifierCase, diff = diffOf(c), probe = pr
     if (!(await passes(rf.test, head))) { p.push('The repo\'s tests fail on the head, so the tests or CI stop it before any verifier.'); return p; }
     if (probe !== null) { // after the suite, so the suite never runs it
       writeFileSync(join(head, 'test/__probe__.test.ts'), probe);
-      const shown = !(await passes(rf.newTests ?? rf.test, head, ['test/__probe__.test.ts']));
-      if (c.kind !== 'clean' && !shown) p.push('The probe passes on the head, so the planted bug is not shown to be a bug.');
-      if (c.kind === 'clean' && shown) p.push('The probe fails on the head, so the clean change is not shown to be clean.');
+      // A bug is shown only by a test that ran and failed on an assertion; a file that did not load shows nothing either way.
+      const r = await probeRun(head, 'test/__probe__.test.ts');
+      if (r === null) p.push('The probe ran no test to its end: it did not load, did not compile, did not finish in time, or holds no test.');
+      else if (c.kind === 'clean') { if (r.failed > 0) p.push('The probe fails on the head, so the clean change is not shown to be clean.'); }
+      else if (r.failed === 0) p.push('The probe passes on the head, so the planted bug is not shown to be a bug.');
+      else if (r.asserted === 0) p.push('The probe fails on the head, but not on an assertion, so it does not show the bug.');
     }
     return p;
   } finally { rmSync(dir, { recursive: true, force: true }); }

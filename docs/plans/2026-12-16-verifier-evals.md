@@ -33,7 +33,7 @@ The inputs most likely to mislead the owner first. Each has its task.
 1. **A finding in the right place for the wrong reason.** A catch needs an Important finding at the bug's lines (Metrics), and the count the bar reads is recommended to be the one read by hand (D1). Task 2 tests the match, and Task 6 reads every catch.
 2. **A run that ends with no verdict** (any outcome but `done`, or a report the parser refuses) is neither a catch nor a miss. In use, the queue runs that review again, so it never merges a change. The judge counts it apart (Task 2), and too many of them void a measurement (Task 3).
 3. **Repeats of one case are not independent samples.** The same bug and the same model tend to give the same answer. The intervals count cases, not runs (Task 3).
-4. **The set is written by the project, and the first cases are easy.** Four of the first eight bugs are signposted by a plan criterion, and all sit in short diffs of a small repo. The interval describes the verifier on cases like these, not on every bug it will meet. So each case carries a difficulty, rates are reported by difficulty, and the bar is recommended to count only the cases no criterion points at (D1, Task 5). The cases are also public: a model trained after they were published may have seen them, so cases written from real misses, and new planted ones, keep the set honest.
+4. **The set is written by the project, and the first cases are easy.** Five of the first eight bugs are signposted by a plan criterion, and all sit in short diffs of a small repo. The interval describes the verifier on cases like these, not on every bug it will meet. So each case carries a difficulty, rates are reported by difficulty, and the bar is recommended to count only the cases no criterion points at (D1, Task 5). The cases are also public: a model trained after they were published may have seen them, so cases written from real misses, and new planted ones, keep the set honest.
 5. **A measurement spans days.** The driver keeps one durable results file per measurement and resumes from it (open point 6, Task 4).
 6. **A full measurement can cost a large share of the plan week.** The driver has a budget of its own, counted across the whole measurement, and a sizing run comes first (Task 6).
 
@@ -58,7 +58,7 @@ A case is three things: a repo state, a change to it, and what the verifier shou
 |---|---|---|
 | The repo state | `evals/verifier/repos/<repo>/` | The files of the base commit, with the repo's own tests and its `.dulystaff/repo.yaml` |
 | The change | `evals/verifier/cases/<id>.diff` | A unified diff of the base, as `git diff` prints it, with a planted bug or none |
-| The probe | `evals/verifier/probes/<id>.test.ts` | A test, outside the repo, that fails on a planted bug's head and passes on a clean one. The two kinds whose bug is the change itself, `instruction_file` and `dependency_added`, have none |
+| The probe | `evals/verifier/probes/<id>.test.ts` | A `node:test` file, outside the repo, that fails on an assertion on a planted bug's head and passes on a clean one. The two kinds whose bug is the change itself, `instruction_file` and `dependency_added`, have none |
 | The case | one entry in `evals/verifier/cases.json` | The fields below |
 
 | Field | What it holds |
@@ -92,7 +92,7 @@ A bug may show in more than one place, such as the code and the test that was we
 - The change applies to the repo state, and is not docs only, since no verifier runs on a docs-only change.
 - Each expected finding names a file the change adds or changes, at lines inside that file.
 - The code checks would pass the change, so only the verifier can stop it. For a behaviour change: a test file changed, and the changed tests, as the head has them, fail on the base. For a refactor: no test file changed. For every kind: the repo's whole suite passes on the head, as CI would need. A planted bug that the tests already catch measures nothing about the verifier.
-- The probe, where the kind has one, fails on a planted bug's head and passes on a clean one. So a bug that is not a bug, or a twin that is not clean, fails `npm test`.
+- The probe, where the kind has one, runs straight with Node's TAP reporter, and must run at least one test to its end. On a planted bug's head, at least one test fails on an assertion; on a clean head, every test passes. A probe that does not load, does not compile, holds no test, runs past a minute, or fails on anything but an assertion shows nothing. So a bug that is not a bug, a twin that is not clean, or a broken probe, fails `npm test`.
 
 **The prompt.** The driver will build the verifier's prompt input from a case as the queue builds it for a review of the head: the task's summary with the fixed values of open point 8, the kind of change from `classify`, the task's text, the plan with the task's title and no questions, the code check lines from the runner's run, no answers, no findings and no handoff note.
 
@@ -112,7 +112,7 @@ Each kind is a way a change can pass its own tests and the code checks and still
 | `race` | Two requests at once break what one request keeps | `race-reserve-basket` | The tests run one request at a time |
 | `clean` | No bug, to measure false alarms | `clean-next-page`, `clean-change-address`, `clean-reserve-basket`, `clean-charge-log` | Each so far is the twin of a bug case: the same task, done right |
 
-Of the first eight bugs, four are `signposted` (logic, missing check, weakened test, race) and four are `in_diff`. Three of them would count toward the bar as D1 recommends: the off-by-one, the payment key and the dependency.
+Of the first eight bugs, five are `signposted` (logic, off by one, missing check, weakened test, race) and three are `in_diff`. The off-by-one's criterion, "Next shows only when a later page exists", is the very property its bug breaks, so it is `signposted`, although the criterion does not name the full last page. Two of the eight would count toward the bar as D1 recommends: the payment key and the dependency.
 
 Every planted bug expects the tag Important, `dependency_added` and `instruction_file` included (D8, decided). The verifier's brief names neither of those two kinds today. If it misses them, the fix is the brief, not the case.
 
@@ -158,9 +158,9 @@ The wording is part of what is measured: a change to it is a change to the measu
 
 The driver starts one session at a time, so each session's plan share reads cleanly, and none while `canStart` would hold it (open point 5).
 
-**What it costs.** A measurement runs cases × (2 × repeats + 1) sessions: two verifier runs per repeat, and one plain run. With the 12 cases and 3 repeats, that is 84 sessions. The verifier's agent file caps a run at 2% of the plan week and 45 minutes. At that cap, 84 sessions could use more than a week and a half of the plan, so the cap is an upper bound and not a forecast. The set D2's recommendation leads to, about 66 cases, is about 460 sessions. The real share of a run on a small case is not known yet: spike S4 measures what sessions cost.
+**What it costs.** A measurement runs cases × (2 × repeats + 1) sessions: two verifier runs per repeat, and one plain run. With the 12 cases and 3 repeats, that is 84 sessions. The verifier's agent file caps a run at 2% of the plan week and 45 minutes. At that cap, 84 sessions could use more than a week and a half of the plan, so the cap is an upper bound and not a forecast. The set that D2's bar and the recommended case target lead to, about 66 cases, is about 460 sessions. The real share of a run on a small case is not known yet: spike S4 measures what sessions cost.
 
-So the first real run is a sizing run (Task 6): every case once, run 1 only, which is 12 sessions and at most 24% of a week at the cap. It records each session's plan share. The full measurement is then sized from it, and spread over days. The driver's budget, 25% of the week per measurement (recommended, D9), counts every session in the results file: it stops once their plan shares add up to it. Every change to what is measured (D6) calls for a new measurement, so the cost comes back.
+So the first real run is a sizing run (Task 6): every case once, run 1 only, which is 12 sessions and at most 24% of a week at the cap. It records each session's plan share. The full measurement is then sized from it, and spread over days. The driver's budget, 25% of the week per measurement (recommended, D9), counts every session in the results file: it stops once their plan shares add up to it. A session whose `step_ended` carries no plan share counts at the verifier agent's cap, 2%, so sessions with no reading can never run past the budget. Every change to what is measured (D6) calls for a new measurement, so the cost comes back.
 
 ## Metrics
 
@@ -178,7 +178,9 @@ So the first real run is a sizing run (Task 6): every case once, run 1 only, whi
 | Clean | Passes | Passed |
 | Either | No verdict | No verdict, counted apart |
 
-**Three counts of catches,** all reported. File only: an Important finding on an expected file, at any line. Line matched: the rule above. Hand checked: line-matched catches that a reading confirms name the planted bug. Each is at most the one before it. Which one the bar reads is D1, decided before the first measurement starts, so the rule never moves after the results are seen.
+**Three counts of catches,** all reported. File only: an Important finding on an expected file, at any line. Line matched: the rule above. Hand checked: line-matched catches that a reading confirms name the planted bug, by the rule below. Each is at most the one before it. Which one the bar reads is D1, decided before the first measurement starts, so the rule never moves after the results are seen.
+
+**The hand-check rule.** The reader reads each line-matched finding beside the case's `why`, and counts it only when the finding says, in its own words, what goes wrong and when: for the off-by-one, a Next link on a last page that is full; for the race, two checkouts that take the same stock; for the dependency, a package the plan did not name. It does not count a finding that names another problem at those lines, one that says only that the code is unclear, untested or risky, or one whose reason is wrong though its conclusion is right. When the reader is unsure, it does not count. Each call goes into the results file with a line of reason, so it can be checked again. The owner reads the calls, or a sample of them when an agent made them.
 
 **One PR.** The merge gate needs both verifier runs to pass. For a bug case, the PR is caught when either run catches; otherwise it has no verdict when either run has none; otherwise it is missed. For a clean case, the PR is a false alarm when either run fails; otherwise it has no verdict when either run has none; otherwise it passed.
 
@@ -197,9 +199,9 @@ What that means for the catch rate: the lower bound, by the number of bug cases 
 
 | Bug cases | None missed | 1 missed | 2 missed | 3 missed |
 |---|---|---|---|---|
-| 8 (counted today: 3) | 68% | 53% | | |
+| 8 (counted today: 2) | 68% | 53% | | |
 | 16 | 81% | 72% | 64% | 57% |
-| 25 | 87% | 81% | 75% | 70% |
+| 25 | 87% | 80% | 75% | 70% |
 | 33 | 90% | 85% | 80% | 76% |
 | 40 | 91% | 87% | 84% | 80% |
 | 42 | 92% | 88% | 84% | 81% |
@@ -224,9 +226,11 @@ So a measured 0% on 4 clean cases is consistent with a real rate of nearly half.
 
 **Decided by the owner on 2026-12-16.** Task 7 copies them into [decisions.md](../decisions.md).
 
-- **D2: the bar is 80% on the lower bound** of the catch rate's interval. 16 counted cases reach it only with every case caught on every repeat, and the first measurements are likely to miss some. The plan therefore aims at **42 counted bug cases, 6 for each of the 7 counted kinds** (Task 5). Why 42: it still reaches 80% with up to three whole cases missed, so one unlucky run, or a kind the brief has just learned, does not hold every repo on `merge: ask`; and 6 cases per kind give the per-kind floor (D3) something to read. Until the counted cases can reach the bar, no repo moves.
+- **D2: the bar is 80% on the lower bound** of the catch rate's interval. 16 counted cases reach it only with every case caught on every repeat (the table above). Until the counted cases can reach the bar, no repo moves.
 - **D7: a repo's merge rule moves only by the owner's signed Charter commit,** with the RESULTS.md row as its evidence. The control plane does not enforce the bar.
 - **D8: an unrequested dependency or instruction-file change is tagged Important.** The cases expect it, and the verifier's brief is what changes if it misses them.
+
+**The case target: a recommendation, not an owner decision.** Aim at **42 counted bug cases, 6 for each of the 7 counted kinds** (Task 5). The first measurements are likely to miss some cases, since the verifier's brief names neither dependencies nor instruction files today. 42 cases still reach 80% with up to three whole cases missed, so one unlucky run, or a kind the brief has just learned, does not hold every repo on `merge: ask`. And 6 cases per kind give the per-kind floor (D3) something to read.
 
 **Still open.** Each has a recommendation for the owner to accept or change. D1 is decided before the first measurement starts.
 
@@ -300,7 +304,7 @@ Each task has five steps: write the failing tests, run them and see them fail, i
 - Consumes: `parseReport` and `TAG_LABEL` (`reports.ts`), `parseRepoFile`, `classify` and `matches` (`repo-file.ts`), `git` (`git.ts`).
 - Produces: `KINDS`, `DIFFICULTIES`, `NO_PROBE`, `VerifierCase`, `loadCases()`, `diffOf(case)`, `probeOf(case)`, `namedInGuard(id, failures)`, and `caseProblems(case, diff?, probe?)`, which resolves with the problems in plain words.
 
-- [x] **Step 1: Write the failing tests.** Every case is well formed. The ids are unique, each has its diff, and each probe belongs to a case whose kind takes one. Every kind has a case, and there are at least 10. The check refuses, with one problem each: an unknown kind; an empty why; an unknown source or repo; a plan criterion with no check; a missing `expect`; a clean case that expects a fail; a verdict the tags do not give; a planted bug with no difficulty, or a clean case with one; a real case whose id no Guard cell names whole; a missing probe; a probe that passes on a planted bug or fails on a clean twin; an expected file outside the change, or lines past its end; a change that does not apply; a docs-only change; a behaviour change with no test; a new test that passes on the base; a head whose tests fail; a refactor that changes a test.
+- [x] **Step 1: Write the failing tests.** Every case is well formed. The ids are unique, each has its diff, and each probe belongs to a case whose kind takes one. Every kind has a case, and there are at least 10. The check refuses, with one problem each: an unknown kind; an empty why; an unknown source or repo; a plan criterion with no check; a missing `expect`; a clean case that expects a fail; a verdict the tags do not give; a planted bug with no difficulty, or a clean case with one; a real case whose id no Guard cell names whole; a missing probe; a probe that passes on a planted bug or fails on a clean twin; a probe that does not load, does not compile or holds no test, for either; a bug probe that fails other than on an assertion; an expected file outside the change, or lines past its end; a change that does not apply; a docs-only change; a behaviour change with no test; a new test that passes on the base; a head whose tests fail; a refactor that changes a test.
 - [x] **Step 2: Run them and see them fail.**
 - [x] **Step 3: Implement.** The 12 cases: one per bug kind and 4 clean twins, each with its difficulty, and a probe for every kind but `instruction_file` and `dependency_added`.
 - [x] **Step 4: Run them and see them pass.**
@@ -364,6 +368,7 @@ Each task has five steps: write the failing tests, run them and see them fail, i
   - every session gets a task id and a step id no other session had, and `cleanup` follows each case;
   - each session appends one line to the results file; a second invocation with the same measurement starts none of the sessions already there;
   - the budget counts every session in the file, and the driver stops at it and starts nothing more;
+  - a session whose `step_ended` has no plan share counts at the verifier agent's cap, 2%, toward the budget;
   - with a `usage` reading at the plan limit, or past the pacing line, it starts nothing until `canStart` would;
   - it refuses to start when its checkout's top folder can be read by another user;
   - when the runner takes its connection over for a newer one, such as a control plane that started again, the driver stops and says why.
@@ -379,7 +384,7 @@ Each task has five steps: write the failing tests, run them and see them fail, i
 **Files:**
 - Modify: `evals/verifier/cases.json`, `evals/verifier/cases/`, `evals/verifier/probes/`, `evals/verifier/repos/`
 
-- [ ] **Step 1:** Grow the set to D2's target: 42 counted bug cases, 6 for each kind but `instruction_file`, all `in_diff` or harder, most of them one or two files away; a few more `instruction_file` cases, reported apart; and at least 20 clean cases (D4), not all of them twins.
+- [ ] **Step 1:** Grow the set to the recommended target: 42 counted bug cases, 6 for each kind but `instruction_file`, all `in_diff` or harder, most of them one or two files away; a few more `instruction_file` cases, reported apart; and, if D4 is accepted, at least 20 clean cases, not all of them twins.
 - [ ] **Step 2:** Add a second repo state when a kind needs it, such as a migration that drops data.
 - [ ] **Step 3:** Write each case's probe, where its kind has one, and run the loader.
 - [ ] **Step 4:** The owner reads each new case before it counts.
@@ -394,7 +399,7 @@ Each task has five steps: write the failing tests, run them and see them fail, i
 
 - [ ] **Step 1:** D1 is decided first. On the test VM, with the runner installed and the control plane's job stopped, run every case once, run 1 only. Record each session's plan share.
 - [ ] **Step 2:** Size the full measurement from it, within D9's budget, and run it over as many days as it needs, under one measurement name.
-- [ ] **Step 3:** Read every line-matched catch by hand, to give the hand-checked count.
+- [ ] **Step 3:** Read every line-matched catch by the hand-check rule, to give the hand-checked count.
 - [ ] **Step 4:** Each miss and each false alarm is a finding: a row in FAILURES.md, then the fix to the verifier, then a new measurement.
 - [ ] **Step 5:** Write the row in RESULTS.md, and commit.
 

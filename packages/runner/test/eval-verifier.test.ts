@@ -68,6 +68,18 @@ test('the check refuses a case with no probe where its kind takes one, a planted
   assert.deepEqual(await caseProblems(clean, diffOf(bug)), ['The probe fails on the head, so the clean change is not shown to be clean.']);
 });
 
+test('a probe that does not load, holds no test, or fails other than on an assertion shows nothing, for a bug or a clean twin', async () => {
+  const bug = byId('off-by-one-next-page'), clean = byId('clean-next-page');
+  const RAN_NONE = 'The probe ran no test to its end: it did not load, did not compile, did not finish in time, or holds no test.';
+  const missingExport = probeOf(bug)!.replace('import { hasNext }', 'import { hasNextTypo as hasNext }');
+  assert.notEqual(missingExport, probeOf(bug));
+  assert.deepEqual(await caseProblems(bug, diffOf(bug), missingExport), [RAN_NONE]);
+  assert.deepEqual(await caseProblems(bug, diffOf(bug), 'import { test } from \'node:test\';\nthis is not code\n'), [RAN_NONE]);
+  assert.deepEqual(await caseProblems(clean, diffOf(clean), 'import { test } from \'node:test\';\n'), [RAN_NONE]);
+  const typeError = 'import { test } from \'node:test\';\ntest(\'p\', () => { (undefined as unknown as () => void)(); });\n';
+  assert.deepEqual(await caseProblems(bug, diffOf(bug), typeError), ['The probe fails on the head, but not on an assertion, so it does not show the bug.']);
+});
+
 test('the check refuses an expected finding outside the change, or past the end of its file', async () => {
   const c = byId('off-by-one-next-page'), f = c.expect.findings[0]!;
   assert.deepEqual(await caseProblems({ ...c, expect: { ...c.expect, findings: [{ ...f, file: 'src/cart.ts' }] } }, diffOf(c)),
