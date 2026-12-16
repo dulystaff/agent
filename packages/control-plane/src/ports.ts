@@ -73,7 +73,7 @@ export interface RunnerEvents {
   progress(stepId: number, at: string, tool: string, target: string): void;
   usage(weekly: Window, fiveHour: Window | null): void; // a step stopped by the plan limit: send the usage that stopped it first, then its stepEnded
   unknownAction(stepId: number, tool: string): void;
-  // The runner's own notices: only these three kinds, so a runner cannot raise or clear one of the control plane's. The text is the runner's, kept cut.
+  // The runner's own notices: only the kinds of RunnerNoticeKind, so a runner cannot raise or clear one of the control plane's. The text is the runner's, kept cut.
   notice(kind: RunnerNoticeKind, key: string, text: string): void;
   stepEnded(e: { stepId: number; outcome: StepOutcome; report: string; lastCommit: Sha | null; planShare: number | null }): void;
   // files: changed paths, used only to decide whether the designer runs; policy reads the diff from GitHub

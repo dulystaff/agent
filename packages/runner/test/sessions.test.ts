@@ -566,16 +566,12 @@ test('a session stopped by the plan limit sends the usage that stopped it, then 
 });
 
 test('a full weekly window stops a failed session too, and a failure with no window full, or the full one already reset, is a failure', async (t) => {
-  const s = await setup(t);
-  s.logUsage(reading(100, 10));
-  await s.sessions.start(s.step({ stepId: 1, prompt: `${PROMPT} [error]` }));
-  assert.equal((await s.ended(1)).outcome, 'stopped');
-  s.logUsage(reading(99.9, 99.9));
-  await s.sessions.start(s.step({ stepId: 2, prompt: `${PROMPT} [error]` }));
-  assert.equal((await s.ended(2)).outcome, 'failed');
-  s.logUsage(reading(60, 100, FIVE_PAST)); // its reset has gone by: the log has not been written since
-  await s.sessions.start(s.step({ stepId: 3, prompt: `${PROMPT} [error]` }));
-  assert.equal((await s.ended(3)).outcome, 'failed');
+  for (const [rateLimits, outcome] of [[reading(100, 10), 'stopped'], [reading(99.9, 99.9), 'failed'], [reading(60, 100, FIVE_PAST), 'failed']] as const) { // each on a log of its own: a log's readings only rise
+    const s = await setup(t);
+    s.logUsage(rateLimits); // the last: its reset has gone by, and the log has not been written since
+    await s.sessions.start(s.step({ prompt: `${PROMPT} [error]` }));
+    assert.equal((await s.ended()).outcome, outcome, JSON.stringify(rateLimits));
+  }
 });
 
 test('a limit reading does not turn a session that finished into a stop', async (t) => {

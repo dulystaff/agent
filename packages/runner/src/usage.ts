@@ -13,13 +13,14 @@ export interface Reading { weekly: Window; fiveHour: Window | null }
 const round6 = (n: number) => Math.round(n * 1e6) / 1e6; // below the status line's own precision; it also keeps 0.42 - 0.40 from missing 0.02 by a float
 const MAX_EPOCH_S = 253_402_300_799; // 9999-12-31T23:59:59Z: the last time the contract's ISO check takes
 
-// A window as the status line gives it: percent used and the reset in epoch seconds. The share is clamped into 0 to 1, as the contract drops
-// any other. Anything else it cannot read (a string, a missing field, a time out of range) is null: never taken as 0.
+// A window as the status line gives it: percent used and the reset in epoch seconds. Only 0 to 100 percent is a reading, and the contract
+// drops a share outside 0 to 1. A negative or over-100 value, a string, a missing field or a time out of range is null: never clamped to 0
+// or 1 and taken as a reading.
 function windowOf(w: unknown): Window | null {
   if (typeof w !== 'object' || w === null) return null;
   const { used_percentage: percent, resets_at: reset } = w as Record<string, unknown>;
-  if (typeof percent !== 'number' || !Number.isFinite(percent) || typeof reset !== 'number' || !(reset >= 0 && reset <= MAX_EPOCH_S)) return null;
-  return { used: round6(Math.min(Math.max(percent / 100, 0), 1)), resetsAt: new Date(reset * 1000).toISOString() };
+  if (typeof percent !== 'number' || !(percent >= 0 && percent <= 100) || typeof reset !== 'number' || !(reset >= 0 && reset <= MAX_EPOCH_S)) return null;
+  return { used: round6(percent / 100), resetsAt: new Date(reset * 1000).toISOString() };
 }
 
 // One line of the log: a reading, 'none' when it carries no weekly window (a session's first status line comes before any answer, and a
@@ -39,13 +40,13 @@ function readingOf(line: string): Reading | 'none' | 'bad' {
 
 // The whole lines of the log from byte `from`, at most USAGE_READ_MAX_BYTES of it; `next` is where to go on. A line still being written
 // waits for its newline, and one longer than a read is dropped whole, counted in `skipped` like every line it cannot read. A log shorter
-// than `from` has been replaced and is read from its start; one that is not there yet has nothing. It throws when the log is there and
-// cannot be read, so the caller can say so.
-export function readUsage(file: string, from: number): { readings: Reading[]; next: number; skipped: number } {
+// than `from` has been replaced and is read from its start; one that is not there has nothing, is `empty` like one of no bytes, and is
+// read from its start when it comes back. It throws when the log is there and cannot be read, so the caller can say so.
+export function readUsage(file: string, from: number): { readings: Reading[]; next: number; skipped: number; empty: boolean } {
   let fd: number;
   try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); } // non-blocking: a pipe put there would block a plain open for ever
   catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { readings: [], next: from, skipped: 0 };
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { readings: [], next: 0, skipped: 0, empty: true };
     throw e;
   }
   try {
@@ -65,8 +66,18 @@ export function readUsage(file: string, from: number): { readings: Reading[]; ne
         if (r === 'bad') skipped++; else if (r !== 'none') readings.push(r);
       }
     }
-    return { readings, next: start + end, skipped };
+    return { readings, next: start + end, skipped, empty: stat.size === 0 };
   } finally { fs.closeSync(fd); }
+}
+
+// The window of a line against the highest reading `cur` of the latest window so far, and the rise it makes (null for a first reading, from
+// which nothing can be counted). A line from a later window starts it, with no rise; a line from an earlier one, or one no higher, is from
+// a session that has not seen the newest answer and changes nothing.
+function higher(cur: Window | null, w: Window): [Window, number | null] {
+  if (cur === null) return [w, null];
+  const later = Date.parse(w.resetsAt) - Date.parse(cur.resetsAt);
+  if (later > 0) return [w, 0];
+  return later < 0 || w.used <= cur.used ? [cur, 0] : [w, round6(w.used - cur.used)];
 }
 
 // A window at 100 percent holds new sessions until its reset: this is the control plane's own test for it.
@@ -92,7 +103,9 @@ export function createUsage(deps: UsageDeps): Usage {
   const steps = new Map<number, Step>();
   let since = new Set<number>(); // the sessions that ran since the last reading: those running at it, and any that started after
   let offset = 0; // where the log has been read to
-  let prev: number | null = null; // the weekly share at the last reading
+  // The highest reading of each plan window's latest reset. Every session's status line appends to the log, each with the limits of its own
+  // last answer, so the lines go up and down: only a rise above this counts, and this is what is sent and what the plan limit is judged by.
+  let week: Window | null = null; let five: Window | null = null;
   let newest: Reading | null = null; let sent: Reading | null = null;
   let broken: 'read' | 'lines' | null = null; // why the log cannot be read, while it cannot
 
@@ -106,32 +119,37 @@ export function createUsage(deps: UsageDeps): Usage {
   }
   const same = (a: Reading | null, b: Reading | null) => JSON.stringify(a) === JSON.stringify(b);
 
-  // A reading's rise (a reset or a fall is none) goes in equal parts to the sessions that ran since the last reading; a step then at its
-  // budget is stopped, once. The share is rounded where it is compared: 0.42 - 0.40 split in two must reach 0.01.
+  // A line's rise over the highest weekly reading (a reset, a fall or a stale line is none) goes in equal parts to the sessions that ran
+  // since the last reading; a step then at its budget is stopped, once. The share is rounded where it is compared: 0.42 - 0.40 split in
+  // two must reach 0.01.
   function take(r: Reading) {
-    if (prev !== null) {
-      const rise = Math.max(0, round6(r.weekly.used - prev));
+    const [w, rise] = higher(week, r.weekly);
+    week = w;
+    if (r.fiveHour !== null) five = higher(five, r.fiveHour)[0];
+    if (rise !== null) {
       for (const id of since) {
         const s = steps.get(id);
         if (s) { s.share += rise / since.size; s.known = true; }
       }
     }
-    prev = r.weekly.used; newest = r; since = new Set(deps.running());
+    newest = { weekly: week, fiveHour: five }; since = new Set(deps.running());
     for (const [id, s] of steps) if (!s.stopped && round6(s.share) >= s.max) { s.stopped = true; deps.stop(id, 'over_budget'); }
   }
 
   function check(): UsageNow {
-    let skipped = 0; let any = false;
+    let skipped = 0; let any = false; let empty = false;
     for (;;) {
       let r: ReturnType<typeof readUsage>;
       try { r = readUsage(deps.file, offset); } catch (e) { breaks('read', { code: (e as NodeJS.ErrnoException).code ?? 'unknown' }); return { newest, readable: false }; }
+      empty = r.empty;
       if (r.next === offset) break;
       offset = r.next; skipped += r.skipped; any ||= r.readings.length > 0;
       r.readings.forEach(take);
     }
-    // The log was read. It stays unreadable only while all that came of it is lines it cannot read: a reading, or no fault now, clears it.
+    // The log was read. It stays unreadable only while all that came of it is lines it cannot read: a reading, no fault now, or a log that
+    // is gone or empty (no usage yet, as at the start) clears it. Nothing can start without it, so no reading would ever come to clear it.
     let recovered = false;
-    if (any || broken === 'read') {
+    if (any || broken === 'read' || (broken === 'lines' && empty)) {
       if (broken !== null) { log.info('plan usage can be read again'); recovered = true; }
       broken = null;
     } else if (skipped > 0) breaks('lines', { skipped });

@@ -28,11 +28,17 @@ test('a status line reading becomes usage: 41.2 percent and epoch seconds become
     { used: 0.07, resetsAt: '2025-02-06T15:00:00.000Z' });
 });
 
-test('a share outside 0 to 1 is clamped into it, and its edges stay: 0, 100, just over, far over, just under and far under', () => {
-  for (const [percent, used] of [[0, 0], [100, 1], [100.0001, 1], [250, 1], [-0.0001, 0], [-40, 0], [99.9, 0.999], [0.0001, 0.000001]] as const) {
+test('a share is a reading only from 0 to 100 percent: the edges are readings, and anything past them is unreadable, not clamped to 0 or 1', () => {
+  for (const [percent, used] of [[0, 0], [100, 1], [99.9, 0.999], [0.0001, 0.000001]] as const) {
     const r = readUsage(log([{ seven_day: win(percent), five_hour: win(percent) }]), 0).readings[0]!;
     assert.equal(r.weekly.used, used, `weekly ${percent}`);
     assert.equal(r.fiveHour!.used, used, `five-hour ${percent}`);
+  }
+  for (const percent of [-0.0001, -40, 100.0001, 250]) {
+    for (const rateLimits of [{ seven_day: win(percent) }, { seven_day: win(5), five_hour: win(percent) }]) {
+      const r = readUsage(log([rateLimits]), 0);
+      assert.deepEqual(r.readings, [], `${percent} percent`); assert.equal(r.skipped, 1, `${percent} percent`);
+    }
   }
   const file = join(tempDir(), 'big.log'); // 1e999 is JSON for a number past what a double holds: it reads as infinity, which no share is
   writeFileSync(file, `{"rate_limits":{"seven_day":{"used_percentage":1e999,"resets_at":${WEEK_END}}}}\n`);
@@ -43,7 +49,7 @@ test('a reading that cannot be read is skipped and counted, never taken as zero'
   const unreadable = [
     { seven_day: win('41') }, { seven_day: win(null) }, { seven_day: { resets_at: WEEK_END } }, { seven_day: win(5, null) }, { seven_day: win(5, '2025-02-06T16:00:00Z') },
     { seven_day: win(5, -1) }, { seven_day: win(5, 1e12) }, { seven_day: win(5, Number.MAX_SAFE_INTEGER) }, { seven_day: 7 }, { seven_day: [] },
-    { seven_day: win(5), five_hour: win('x') }, { seven_day: win(5), five_hour: 3 },
+    { seven_day: win(5), five_hour: win('x') }, { seven_day: win(5), five_hour: 3 }, { seven_day: win(-1) }, { seven_day: win(101) }, { seven_day: win(5), five_hour: win(-1) },
   ];
   const r = readUsage(log(unreadable), 0);
   assert.deepEqual(r.readings, []);
@@ -59,7 +65,7 @@ test('a line with no weekly window is not a reading, and is not an error: a sess
   assert.deepEqual(r.readings, []); assert.equal(r.skipped, 0);
   const file = join(tempDir(), 'blank.log');
   writeFileSync(file, `\n\r\n${JSON.stringify({ ts: 'x', session_id: 's' })}\n`);
-  assert.deepEqual(readUsage(file, 0), { readings: [], next: Buffer.byteLength('\n\r\n') + Buffer.byteLength(JSON.stringify({ ts: 'x', session_id: 's' })) + 1, skipped: 0 });
+  assert.deepEqual(readUsage(file, 0), { readings: [], next: Buffer.byteLength('\n\r\n') + Buffer.byteLength(JSON.stringify({ ts: 'x', session_id: 's' })) + 1, skipped: 0, empty: false });
 });
 
 test('only whole lines are read: a line still being written waits, and the next read starts after the last whole one', () => {
@@ -68,15 +74,17 @@ test('only whole lines are read: a line still being written waits, and the next 
   writeFileSync(file, whole + whole.slice(0, 25));
   const a = readUsage(file, 0);
   assert.equal(a.readings.length, 1); assert.equal(a.next, Buffer.byteLength(whole));
-  assert.deepEqual(readUsage(file, a.next), { readings: [], next: a.next, skipped: 0 });
+  assert.deepEqual(readUsage(file, a.next), { readings: [], next: a.next, skipped: 0, empty: false });
   appendFileSync(file, whole.slice(25));
   const b = readUsage(file, a.next);
   assert.equal(b.readings.length, 1); assert.equal(b.next, 2 * Buffer.byteLength(whole));
 });
 
-test('a log that is not there yet has no readings and stays where it was; one that cannot be read throws; a replaced, shorter log is read from its start', () => {
+test('a log that is not there has no readings and is empty, and a new one is read from its start; one that cannot be read throws; a replaced, shorter log is read from its start', () => {
   const dir = tempDir();
-  assert.deepEqual(readUsage(join(dir, 'none.log'), 7), { readings: [], next: 7, skipped: 0 });
+  assert.deepEqual(readUsage(join(dir, 'none.log'), 7), { readings: [], next: 0, skipped: 0, empty: true });
+  writeFileSync(join(dir, 'empty.log'), '');
+  assert.deepEqual(readUsage(join(dir, 'empty.log'), 0), { readings: [], next: 0, skipped: 0, empty: true });
   assert.throws(() => readUsage(dir, 0), (e: NodeJS.ErrnoException) => e.code === 'ENOTFILE');
   const file = log([{ seven_day: win(10) }]);
   const r = readUsage(file, 100_000); // the old log was longer
@@ -143,7 +151,7 @@ test('a reading is sent once: the log is read on from where it was, and a readin
 });
 
 test('every usage message it sends passes the contract\'s check, whatever the status line gave: the control plane drops one with a share outside 0 to 1', async (t) => {
-  for (const percent of [-5, 0, 0.0001, 41.2, 99.9999, 100, 100.0001, 250]) {
+  for (const percent of [0, 0.0001, 41.2, 99.9999, 100]) {
     const u = setup(); t.after(() => { u.usage.close(); });
     u.append({ seven_day: win(percent), five_hour: win(percent, WEEK_END + 0.5) });
     await u.poll();
@@ -151,6 +159,53 @@ test('every usage message it sends passes the contract\'s check, whatever the st
     const parsed = parseRunnerLine(encodeRunnerLine({ v: 1, id: 'u1', ...m } as FromRunner).trimEnd(), 'runner');
     assert.equal(parsed.ok, true, `${percent} percent`);
   }
+});
+
+test('lines from sessions that run at once go up and down: only a rise above the highest reading counts, and the reading sent is that highest', async (t) => {
+  const u = setup(); t.after(() => { u.usage.close(); });
+  u.state.running = [1]; u.usage.start(1, 1);
+  u.append(reading(40)); u.append(reading(38)); await u.poll(); // 38 is a session that has not seen the newest answer
+  u.append(reading(42)); u.append(reading(41)); await u.poll();
+  u.append(reading(44)); await u.poll();
+  assert.deepEqual(u.usageMessages().map((m) => m.type === 'usage' && m.weekly.used), [0.4, 0.42, 0.44], 'never a lower reading than one already sent');
+  assert.equal(u.usage.end(1), 0.04); // 40 to 44, whatever the order of the lines
+});
+
+test('lines in one poll in the order 40, 42, 41, 43, 42, 44 are a rise of 0.04, not 0.06', async (t) => {
+  const u = setup(); t.after(() => { u.usage.close(); });
+  u.state.running = [1]; u.usage.start(1, 1);
+  for (const p of [40, 42, 41, 43, 42, 44]) u.append(reading(p));
+  await u.poll();
+  assert.equal(u.usage.end(1), 0.04);
+  assert.equal(u.usage.check().newest?.weekly.used, 0.44);
+});
+
+test('each window keeps its highest reading for its reset: a stale line changes neither, and a window that has reset starts again', async (t) => {
+  const u = setup(); t.after(() => { u.usage.close(); });
+  const five = (p: number, end = WEEK_END - 7_200) => ({ seven_day: win(50), five_hour: win(p, end) });
+  u.append(five(100)); u.append(five(60)); u.append({ seven_day: win(50) }); await u.poll(); // the last two know less than the first
+  assert.deepEqual(u.usage.check().newest?.fiveHour, { used: 1, resetsAt: '2025-02-06T14:00:00.000Z' });
+  assert.equal(u.usageMessages().length, 1);
+  u.append(five(20, WEEK_END - 7_200 + 18_000)); await u.poll(); // the next five-hour window
+  assert.deepEqual(u.usage.check().newest?.fiveHour, { used: 0.2, resetsAt: '2025-02-06T19:00:00.000Z' });
+  u.append(five(100)); await u.poll(); // a session still on the old window
+  assert.equal(u.usage.check().newest?.fiveHour?.used, 0.2);
+  const w = setup(); t.after(() => { w.usage.close(); });
+  w.state.running = [1]; w.usage.start(1, 1);
+  w.append({ seven_day: win(90) }); w.append({ seven_day: win(3, WEEK_END + 604_800) }); w.append({ seven_day: win(95) }); w.append({ seven_day: win(4, WEEK_END + 604_800) });
+  await w.poll(); // the week has reset: its first reading is where it starts, a stale line of the old week is nothing, and 3 to 4 is a rise
+  assert.equal(w.usage.end(1), 0.01);
+  assert.deepEqual(w.usage.check().newest?.weekly, { used: 0.04, resetsAt: '2025-02-13T16:00:00.000Z' });
+});
+
+test('a negative reading is not a reading: 40, -40, 41 is a rise of 0.01, and no zero is sent', async (t) => {
+  const u = setup(); t.after(() => { u.usage.close(); });
+  u.state.running = [1]; u.usage.start(1, 1);
+  u.append(reading(40)); await u.poll();
+  u.append(reading(-40)); await u.poll();
+  u.append(reading(41)); await u.poll();
+  assert.equal(u.usage.end(1), 0.01);
+  assert.deepEqual(u.usageMessages().map((m) => m.type === 'usage' && m.weekly.used), [0.4, 0.41]);
 });
 
 test('a rise is split evenly among the sessions that ran since the last reading', async (t) => {
@@ -280,6 +335,32 @@ test('a log that holds only lines it cannot read is unreadable too, until a read
   assert.equal(u.usage.check().readable, true);
   assert.equal(u.usageMessages().length, 1);
   assert.equal(u.usage.check().newest?.weekly.used, 0.11);
+});
+
+test('a log that held only lines it cannot read ends its outage when the log is deleted or emptied, as a log that is not there yet: sessions start, and the newest reading is sent to clear the notice', async (t) => {
+  for (const fix of [(f: string) => rmSync(f), (f: string) => writeFileSync(f, '')]) {
+    const u = setup(); t.after(() => { u.usage.close(); });
+    u.append(reading(40)); await u.poll();
+    appendFileSync(u.file, 'garbage\n'); await u.poll();
+    assert.equal(u.usage.check().readable, false);
+    fix(u.file); await u.poll();
+    assert.equal(u.usage.check().readable, true);
+    assert.deepEqual(u.sent.map((m) => m.type), ['usage', 'notice', 'usage'], 'the reading again: the control plane clears the notice on it');
+    assert.equal(u.logged.filter((l) => l.level === 'info' && /can be read again/.test(l.msg)).length, 1);
+    appendFileSync(u.file, 'garbage\n'); await u.poll(); // a later outage is a new one
+    assert.deepEqual(u.sent.map((m) => m.type), ['usage', 'notice', 'usage', 'notice']);
+  }
+});
+
+test('with no reading ever, a log that held only garbage and is deleted is readable again too, and one that is then written is read from its start', async (t) => {
+  const u = setup(); t.after(() => { u.usage.close(); });
+  writeFileSync(u.file, 'garbage\n'.repeat(5)); await u.poll();
+  assert.equal(u.usage.check().readable, false);
+  rmSync(u.file); await u.poll();
+  assert.equal(u.usage.check().readable, true);
+  assert.deepEqual(u.sent.map((m) => m.type), ['notice'], 'no reading to send: the control plane clears the notice when a session starts');
+  writeFileSync(u.file, line(reading(10)).repeat(3) + line(reading(11))); await u.poll(); // longer than the old log, so read from its start
+  assert.deepEqual(u.usageMessages().map((m) => m.type === 'usage' && m.weekly.used), [0.11]);
 });
 
 test('a log that is not there yet, or has lines with no limits, is no usage yet and not an error: nothing is sent and nothing is held', async (t) => {
