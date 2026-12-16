@@ -3,7 +3,7 @@
 // One JSON message per line, at most RUNNER_MESSAGE_MAX_BYTES. A line with another version, an unknown type for its sender, a missing or
 // extra field, or a field of the wrong type is refused with its reason, and the caller logs the reason, never the line.
 
-import type { ChangeKind, Sha, StepName } from './index.ts';
+import type { ChangeKind, RefusalLayer, Sha, StepName } from './index.ts';
 
 // Where things are, for the runner and for the control plane's installer. The control plane's own folders stay in its constants.ts and
 // install.ts; the two below repeat theirs, because the sandbox must close them, and a test in the runner holds them equal.
@@ -81,6 +81,10 @@ export const SANDBOX_DENY_READ = [CLAUDE_CONFIG_DIR, '~/.claude', '~/Library/Key
 
 export const RUNNER_PROTOCOL = 1;
 export const RUNNER_MESSAGE_MAX_BYTES = 1_048_576; // proposed
+// Every refusal inside a session goes on the ledger. proposed: a step's first REFUSALS_PER_STEP each get a refusal message and a receipt;
+// past it the runner counts them, and one refusals_more says how many when the step ends. A target is cut to REFUSAL_TARGET_MAX characters.
+export const REFUSALS_PER_STEP = 20;
+export const REFUSAL_TARGET_MAX = 200;
 type Envelope<T extends string> = { v: typeof RUNNER_PROTOCOL; type: T; id: string }; // id: 1 to 64 of [A-Za-z0-9-]
 export type ReportKind = 'plan' | 'change' | 'verdict' | 'directions';
 // usage_unreadable: no session starts until a reading comes. usage_missing: sessions ran a long time with no reading, so budgets cannot hold.
@@ -117,7 +121,9 @@ export type FromRunner =
   | Envelope<'step_ended'> & { stepId: number; outcome: Outcome; report: string; lastCommit: Sha | null; planShare: number | null }
   | Envelope<'checks_ended'> & { stepId: number; taskId: number; head: Sha; checks: CheckLine[]; testsWeakened: boolean; files: string[] }
   | Envelope<'login'> & { signedIn: boolean; until: string | null }
-  | Envelope<'notice'> & { kind: RunnerNoticeKind; key: string; text: string };
+  | Envelope<'notice'> & { kind: RunnerNoticeKind; key: string; text: string }
+  | Envelope<'refusal'> & { stepId: number; at: string; layer: RefusalLayer; tool: string; target: string }
+  | Envelope<'refusals_more'> & { stepId: number; more: number };
 
 export type AckReason = 'signed_out' | 'wrong_login' | 'locks'; // a start_step for a step that already runs is acked ok (Task 13)
 export interface Ack { ok: boolean; reason: AckReason | null }
@@ -200,6 +206,8 @@ const FROM_RUNNER: Table<FromRunner> = {
   checks_ended: { stepId: id, taskId: id, head: sha, checks: list(checkLine), testsWeakened: bool, files: list(str) },
   login: { signedIn: bool, until: nul(iso) },
   notice: { kind: oneOf<RunnerNoticeKind>({ wrong_login: true, locks_broken: true, no_progress: true, usage_unreadable: true, usage_missing: true }), key: text, text: text },
+  refusal: { stepId: id, at: iso, layer: oneOf<RefusalLayer>({ hook: true, deny_rule: true, sandbox: true }), tool: text, target: str },
+  refusals_more: { stepId: id, more: positive },
 };
 // A whole message's checker: the envelope's three fields and the type's own.
 const checkers = (table: Record<string, Record<string, Check<unknown>>>): Record<string, Check<unknown>> => Object.fromEntries(Object.entries(table).map(([type, fields]) =>

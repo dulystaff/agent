@@ -8,8 +8,9 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import { connect } from 'node:net';
 import { join } from 'node:path';
-import type { StepName } from '@dulystaff/contract';
+import type { StepName, TaskDetail } from '@dulystaff/contract';
 import { admin } from '@dulystaff/control-plane/src/admin.ts';
 import { createBundles, type Bundles } from '@dulystaff/control-plane/src/bundles.ts';
 import { ACTIVE_TICK_MS, POLL_MS } from '@dulystaff/control-plane/src/constants.ts';
@@ -218,8 +219,8 @@ async function world(t: TestContext, o: { files?: Record<string, string>; sandbo
       res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, json: JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null') }));
     }).on('error', reject).end(body === undefined ? undefined : JSON.stringify(body));
   });
+  const auth = softAuthenticator({ origin: ORIGIN, rpId: RP_ID });
   const signIn = async () => {
-    const auth = softAuthenticator({ origin: ORIGIN, rpId: RP_ID });
     const setupToken = tokenOf((await admin(['setup-link', '--config', cfgFile])).split('\n').at(-1)!);
     const options = await api('POST', '/api/passkeys/options', { setupToken });
     assert.equal((await api('POST', '/api/passkeys', { name: "Alex's phone", setupToken, response: auth.register(options.json) })).status, 200);
@@ -227,8 +228,11 @@ async function world(t: TestContext, o: { files?: Record<string, string>; sandbo
     cookie = String(signedIn.headers['set-cookie']![0]).split(';')[0]!;
   };
 
+  // Face ID on a card, as the approval sheet asks for it: its challenge, then the signed response.
+  const approve = async (id: number) => (await api('POST', `/api/decisions/${id}/approve`, { response: auth.sign((await api('POST', `/api/decisions/${id}/challenge`)).json) })).status;
+
   return {
-    fake, repo, rcfg, rclock, exits, starts, script, steps, task, notices, whats, mergeCalls, cloneHead, reported, drive, idle, label, api, signIn,
+    fake, repo, rcfg, rclock, exits, starts, script, steps, task, notices, whats, mergeCalls, cloneHead, reported, drive, idle, label, api, signIn, approve,
     // A restart of either, as launchd does after a crash or an update.
     stopControlPlane: () => cp.stop(), startControlPlane: async () => { cp = await launch(); },
     stopRunner: () => runner.stop(), startRunner: async () => { runner = await startRunner(runnerConfig, { clock: rclock, sandbox, owner: me, locks: () => [] }); },
@@ -423,4 +427,55 @@ test('code checks that throw end with one failing line and run again; a control 
   await w.drive(() => w.mergeCalls().length > 0, 'the merge');
   assert.deepEqual(checks().map((s) => s.state), ['interrupted', 'done']);
   assert.equal(w.notices().includes('checks_setup'), false);
+});
+
+// ---- the owner's decisions of 2026-12-16
+
+// The hook's question for a call, on the runner's policy socket, as hook.ts asks it: here one its own checks deny (a write inside .git).
+function askHook(socket: string, sessionId: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let got = '';
+    const sock = connect(socket, () => sock.write(`${JSON.stringify({ v: 1, event: 'PreToolUse', sessionId, toolUseId: 'toolu_hook_1', tool: 'Bash', target: 'git',
+      staticDeny: 'writes inside .git' })}\n`));
+    sock.setEncoding('utf8');
+    sock.on('data', (d: string) => { got += d; if (got.includes('\n')) { sock.destroy(); resolve(got.trim()); } });
+    sock.on('error', reject);
+  });
+}
+
+test('every refusal inside a session is a receipt: the hook\'s, a deny rule\'s and the sandbox\'s go through the link to the ledger, each under its step', async (t) => {
+  const w = await world(t);
+  w.script('plan', { asks: '[deny-rule] [sandbox]', report: PLAN });
+  w.script('change', { asks: '[stall]' });
+  await w.signIn();
+  await w.label();
+  const coder = await w.drive(() => w.starts('change')[0], 'the coder');
+  assert.match(await askHook(w.rcfg.policySocket, coder.args[coder.args.indexOf('--session-id') + 1]!), /"decision":"deny"/);
+  await w.drive(() => w.whats().some((x) => x.startsWith('Refused by the policy hook')), 'the hook\'s refusal');
+  const detail = (await w.api('GET', '/api/tasks/1')).json as TaskDetail;
+  const stepOf = (name: StepName) => detail.steps.find((s) => s.step === name)!.id;
+  assert.deepEqual(detail.receipts.filter((r) => r.refusal !== null).reverse().map((r) => [r.refusal!.stepId, r.what, r.whoDecided]), [
+    [stepOf('plan'), 'Refused by a deny rule: Read .env', 'A rule: a deny rule in the managed settings'],
+    [stepOf('plan'), 'Refused by the sandbox: Bash curl', 'A rule: the sandbox'],
+    [stepOf('plan'), 'Refused by the sandbox: Bash curl', 'A rule: the sandbox'],
+    [stepOf('coder'), 'Refused by the policy hook: Bash git', 'A rule: the policy hook'],
+  ]);
+});
+
+test('a commit whose message holds a token is held before its push, on a Face ID card that shows the finding; released, that exact commit is pushed', async (t) => {
+  const w = await world(t);
+  w.script('plan', { report: PLAN });
+  w.script('change', { asks: '[commit-token]', report: change() });
+  await w.signIn();
+  await w.label();
+  const card = await w.drive(async () => ((await w.api('GET', '/api/today')).json as { waiting: { id: number; kind: string; risk: string[]; head: string | null }[] })
+    .waiting.find((c) => c.kind === 'unknown_action'), 'the card');
+  const made = await w.cloneHead();
+  assert.equal(card.head, made, 'bound to the commit');
+  assert.deepEqual(card.risk, [`Commit ${made!.slice(0, 7)}: its message holds a token, a key or an email address`]);
+  await w.idle(300);
+  assert.equal(await w.repo.head(`refs/heads/${BRANCH}`), null, 'nothing is pushed while the card waits');
+  assert.equal(await w.approve(card.id), 200);
+  await w.drive(async () => (await w.repo.head(`refs/heads/${BRANCH}`)) === made, 'the push');
+  assert.ok(w.whats().includes(`Push ${made!.slice(0, 7)} to ${BRANCH}`));
 });

@@ -11,7 +11,7 @@ import { LOG_DIR, MANAGED_DIR, plistFile } from '../src/constants.ts';
 import { MANAGED_MCP, PF_ANCHOR, PF_FILE, PF_LABEL, PF_RULES, managedSettings, runnerSteps } from '../src/install-runner.ts';
 import { APP_DIR, STATE_DIR, install, type Have, type InstallOptions, type Step } from '../src/install.ts';
 import { ALEX_EMAIL } from './helpers/config.ts';
-import { CHECKOUT, CLAUDE, COMMIT, HOST_KEYS, PUB, SIGNING_FILE, STABLE_NODE, USERS, machine } from './helpers/machine.ts';
+import { CHECKOUT, CLAUDE, COMMIT, HOST_KEYS, MAC_PF_CONF, PUB, SIGNING_FILE, STABLE_NODE, USERS, machine } from './helpers/machine.ts';
 import { parsePlist } from './helpers/plist.ts';
 
 const O: InstallOptions = {
@@ -23,7 +23,7 @@ const NODE = STABLE_NODE; const HOOK = HOOK_ENTRY;
 const NOBODY = { exists: false, uid: null, gid: null, shell: null, home: null, password: null, hidden: null, realName: null };
 // A machine with nothing of ours on it, as install.test.ts has it.
 const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: '/opt/homebrew/bin/cloudflared', account: NOBODY, groupGid: null, freeId: 401, owner: null,
-  loaded: [], hostKeys: HOST_KEYS, files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, fileFlags: {}, acls: [], adminHome: null, appDrift: false, firewall: false,
+  loaded: [], hostKeys: HOST_KEYS, files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n`, '/etc/pf.conf': MAC_PF_CONF }, stats: {}, fileFlags: {}, acls: [], adminHome: null, appDrift: false, firewall: false,
   firewallRan: false, runner: { account: NOBODY, groupGid: null, freeId: 402, claude: CLAUDE } };
 const SETTINGS = `${MANAGED_DIR}/managed-settings.json`; const MCP = `${MANAGED_DIR}/managed-mcp.json`;
 const PLIST = `/Library/LaunchDaemons/${RUNNER_LABEL}.plist`;
@@ -482,6 +482,26 @@ test('on a machine without the firewall rule, a run from a new commit loads it b
   const kick = cmds.indexOf(`/bin/launchctl kickstart -k system/${RUNNER_LABEL}`);
   assert.ok(cmds.indexOf(PF_LOAD) >= 0 && kick > cmds.indexOf(PF_LOAD), 'the rule is loaded, then the runner restarts');
   assert.deepEqual([m.pf.enabled, m.pf.anchors.get(PF_ANCHOR), m.loaded.has(PF_LABEL)], [true, PF_RULES, true]);
+});
+
+// The rule loads into com.apple/dulystaff, which pf evaluates only where /etc/pf.conf names the anchor point com.apple/*. Without that line
+// the rule would load and block nothing, and a code check's open port would face the network. So the installer stops first: it fails closed.
+test("a /etc/pf.conf without macOS's anchor point stops the install with a clear message before anything changes or the runner starts", async () => {
+  for (const [what, conf] of [
+    ['no anchor line', MAC_PF_CONF.replace('\nanchor "com.apple/*"\n', '\n')],
+    ['the line in a comment', MAC_PF_CONF.replace('\nanchor "com.apple/*"\n', '\n# anchor "com.apple/*"\n')],
+    ['a narrower anchor', MAC_PF_CONF.replace('\nanchor "com.apple/*"\n', '\nanchor "com.apple/other"\n')],
+    ['no file', null],
+  ] as const) {
+    const m = machine();
+    if (conf === null) m.files.delete('/etc/pf.conf'); else m.files.set('/etc/pf.conf', conf);
+    await assert.rejects(install(O, m.deps), (e: Error) => e.message.startsWith('/etc/pf.conf has no line anchor "com.apple/*"') && /Nothing was changed/.test(e.message), what);
+    assert.deepEqual([m.changes, m.writes, m.loaded.has(RUNNER_LABEL)], [[], [], false], what);
+  }
+  const m = machine();
+  m.files.set('/etc/pf.conf', MAC_PF_CONF.replace('\nanchor "com.apple/*"\n', '\n  anchor   "com.apple/*"  # spaced\n'));
+  await install(O, m.deps);
+  assert.ok(m.loaded.has(RUNNER_LABEL), 'a line with other spacing and a comment after it is the anchor point too');
 });
 
 // ---- the final review of part 2

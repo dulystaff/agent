@@ -1,7 +1,7 @@
-import type { Agent, AgentState, ChangeKind, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
+import type { Agent, AgentState, ChangeKind, ProgressLine, RefusalLayer, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
   TaskSummary, TaskType } from '@dulystaff/contract';
-import { cut as cutTo } from '@dulystaff/contract';
-import { noProgressKey, signIn, type Inbound, type Window } from '@dulystaff/contract/runner';
+import { cut as cutTo, redactAndCut } from '@dulystaff/contract';
+import { REFUSAL_TARGET_MAX, REFUSALS_PER_STEP, noProgressKey, signIn, type Inbound, type Window } from '@dulystaff/contract/runner';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { runModel, type AgentHeader } from './charter.ts';
@@ -99,6 +99,7 @@ interface TaskRow {
 interface StepRow {
   id: number; task: number; step: StepName; state: StepState; session_id: string | null; from_commit: Sha | null; last_commit: Sha | null; last_pushed: Sha | null;
   head: Sha | null; started_at: string | null; ended_at: string | null; minutes: number | null; plan_share: number | null; report: string | null; result: string | null; restarted: number;
+  refusals: number;
 }
 // steps.result, as JSON: the findings the step's prompt was given, then what came of it. `failures` become the next step's findings.
 // `tries`: the run's number among the plan's (or the directions') runs; the coder's runs are tasks.attempts. `posted`, on the code checks
@@ -132,6 +133,10 @@ const AGENT: Record<StepName, Agent> = { plan: 'coder', coder: 'coder', code_che
 const LABEL: Record<StepName, string> = { plan: 'The plan', coder: 'The coder', code_checks: 'The code checks', verifier_1: 'Verifier 1', verifier_2: 'Verifier 2',
   designer_review: 'The designer\'s review', designer_directions: 'The designer\'s directions' };
 const TOOL_NAME = new RegExp(`^[A-Za-z0-9_.:-]{1,${TOOL_NAME_MAX}}$`); // a tool name the hook denied: letters, digits and a few separators, nothing that reads as a sentence
+// A refusal's layer: the words its receipt says it with, and who decided.
+const REFUSED_BY: Record<RefusalLayer, { by: string; rule: string }> = { hook: { by: 'the policy hook', rule: 'A rule: the policy hook' },
+  deny_rule: { by: 'a deny rule', rule: 'A rule: a deny rule in the managed settings' }, sandbox: { by: 'the sandbox', rule: 'A rule: the sandbox' } };
+const ISO_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/;
 const isSha = (v: unknown): v is Sha => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
 const cut = (s: string, n = RUNNER_TEXT_MAX) => cutTo(s, n); // the runner's texts default to RUNNER_TEXT_MAX
 const STOP_INSTRUCTION = 'Stop the task. The branch is kept.';
@@ -159,6 +164,7 @@ export function createQueue(deps: QueueDeps): Queue {
 
   const taskById = db.prepare('SELECT * FROM tasks WHERE id = ?');
   const stepById = db.prepare('SELECT * FROM steps WHERE id = ?');
+  const countRefusal = db.prepare('UPDATE steps SET refusals = ? WHERE id = ?'); // no step event: the receipt is the event
   const stepsOfTask = db.prepare('SELECT * FROM steps WHERE task = ? ORDER BY id');
   const byRequest = db.prepare('SELECT * FROM tasks WHERE request_id = ?');
   const openOnIssue = db.prepare("SELECT 1 FROM tasks WHERE repo = ? AND issue = ? AND state NOT IN ('done', 'stopped', 'failed')");
@@ -832,6 +838,29 @@ export function createQueue(deps: QueueDeps): Queue {
     },
     stepEnded: (e) => tx(db, () => stepEnded(e)),
     checksEnded: (e) => tx(db, () => checksEnded(e)),
+    // Every refusal inside a session is a receipt (the owner's decision of 2026-12-16), of a running step only: the runner sends a step's
+    // refusals before its end. steps.refusals counts the receipts, so a runner past its own cap writes no more than REFUSALS_PER_STEP and
+    // one summary. The target is the runner's text: redacted and cut again here. While the record is broken, none is written (requeueLost).
+    refusal(stepId, r) {
+      tx(db, () => {
+        const s = stepRow(stepId);
+        if (s?.state !== 'running' || control.recordBroken() || s.refusals >= REFUSALS_PER_STEP || typeof r?.layer !== 'string' || !Object.hasOwn(REFUSED_BY, r.layer) || typeof r.tool !== 'string'
+          || !TOOL_NAME.test(r.tool) || typeof r.target !== 'string' || typeof r.at !== 'string' || !ISO_TIME.test(r.at) || Number.isNaN(Date.parse(r.at))) return;
+        const target = redactAndCut(r.target, REFUSAL_TARGET_MAX);
+        countRefusal.run(s.refusals + 1, s.id);
+        entry(s.task, `Refused by ${REFUSED_BY[r.layer].by}: ${r.tool}${target ? ` ${target}` : ''}`, { rule: REFUSED_BY[r.layer].rule, agent: AGENT[s.step],
+          restarted: s.restarted === 1, data: { refusal: { stepId: s.id, at: new Date(Date.parse(r.at)).toISOString(), layer: r.layer, tool: r.tool, target } } });
+      });
+    },
+    refusalsMore(stepId, more) {
+      tx(db, () => {
+        const s = stepRow(stepId);
+        if (s?.state !== 'running' || control.recordBroken() || s.refusals > REFUSALS_PER_STEP || !Number.isSafeInteger(more) || more < 1) return;
+        countRefusal.run(REFUSALS_PER_STEP + 1, s.id); // the summary is the last one
+        entry(s.task, `Refused ${more} more calls in this step, not listed one by one`, { rule: `A rule: at most ${REFUSALS_PER_STEP} refusals of one step are listed`,
+          agent: AGENT[s.step], restarted: s.restarted === 1, data: { refusal: { stepId: s.id, more } } });
+      });
+    },
     login(v, until) {
       if (typeof v !== 'boolean') return;
       tx(db, () => {

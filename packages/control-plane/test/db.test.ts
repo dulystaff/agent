@@ -302,14 +302,16 @@ test('triggers fire for the deletes inside INSERT OR REPLACE, so append-only can
   assert.equal(tempDb().prepare('PRAGMA recursive_triggers').get()?.['recursive_triggers'], 1);
 });
 
-// A database as it was before steps.restarted and tasks.restarted: the schema without those two columns, with rows in it.
+// A database as it was before steps.restarted and tasks.restarted: the schema without those two columns, with rows in it, and without
+// steps.refusals, which came after them.
 const NEW_COLUMN = ', restarted INTEGER NOT NULL DEFAULT 0';
+const LATER_COLUMN = ', refusals INTEGER NOT NULL DEFAULT 0';
 function oldDatabase(o: { tasks: number; steps: number }): string {
   const file = join(tempDir('old'), 'old.db');
   const schema = readFileSync(new URL('../src/schema.sql', import.meta.url), 'utf8');
   assert.equal(schema.split(NEW_COLUMN).length, 3, 'schema.sql adds the column to tasks and to steps, and nowhere else');
   const old = new DatabaseSync(file);
-  old.exec(schema.replaceAll(NEW_COLUMN, ''));
+  old.exec(schema.replaceAll(NEW_COLUMN, '').replace(LATER_COLUMN, ''));
   for (let i = 0; i < o.tasks; i++) insertTask(old, { repo: 'a/b', issue: i + 1, state: 'working' });
   for (let i = 0; i < o.steps; i++) old.prepare("INSERT INTO steps (task, step, state) VALUES (1, 'coder', 'done')").run();
   old.close();
@@ -329,4 +331,32 @@ test('a database made before this task gets steps.restarted and tasks.restarted 
   assert.deepEqual([count(db, 'tasks'), count(db, 'steps')], [1, 2]);
   assert.deepEqual(db.prepare('select restarted from steps').all().map((r) => r['restarted']), [0, 0], 'a row that was there is not restarted');
   assert.deepEqual(columns(db, 'steps'), columns(tempDb(), 'steps'), 'the same columns as a new database, in the same order');
+});
+
+// ---- a database made by an older release. The owner's own site runs 6aa6003 (PR #21), and its schema is frozen in the fixture. Today's
+// openDb must bring a database made by it to exactly what a new one has: every table, column, index and trigger. A column added to
+// schema.sql and not to db.ts's ADDED_COLUMNS fails here, as rerun_head did (evals/FAILURES.md).
+const SCHEMA_6AA6003 = readFileSync(new URL('./fixtures/schema-6aa6003.sql', import.meta.url), 'utf8');
+function shapeOf(db: Db): string[] {
+  const objects = db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all();
+  return objects.flatMap((o) => o['type'] === 'table'
+    // A column ALTER TABLE adds goes last, so the columns are compared by name, each with its type, NOT NULL, default and key.
+    ? db.prepare(`PRAGMA table_xinfo(${String(o['name'])})`).all().map((c) => `${String(o['name'])}.${String(c['name'])} ${String(c['type'])} ${String(c['notnull'])} ${String(c['dflt_value'])} ${String(c['pk'])}`).sort()
+    : [`${String(o['type'])} ${String(o['name'])} on ${String(o['tbl_name'])}: ${String(o['sql'])}`]);
+}
+
+test('a database made by 6aa6003 opens with every table, column, index and trigger a new database has, and keeps its rows', () => {
+  const file = join(tempDir('old'), 'old.db');
+  const old = new DatabaseSync(file);
+  old.exec(SCHEMA_6AA6003);
+  old.exec("INSERT INTO repos (full_name, installation, private, revert_head) VALUES ('alex/larch-site', 7, 0, NULL)");
+  insertTask(old, { repo: 'alex/larch-site', issue: 1, state: 'working' });
+  old.prepare("INSERT INTO steps (task, step, state) VALUES (1, 'coder', 'done')").run();
+  old.close();
+  const db = openDb(file);
+  assert.deepEqual(shapeOf(db), shapeOf(tempDb()));
+  assert.deepEqual([count(db, 'repos'), count(db, 'tasks'), count(db, 'steps')], [1, 1, 1]);
+  assert.equal(db.prepare('SELECT rerun_head FROM repos').get()?.['rerun_head'], null, 'a repo that was there has no rerun of main pending');
+  db.close();
+  assert.deepEqual(shapeOf(openDb(file)), shapeOf(tempDb()), 'a second open changes nothing');
 });

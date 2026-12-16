@@ -10,7 +10,7 @@ import { RUNNER_MESSAGE_MAX_BYTES, RUNNER_PROTOCOL, encodeRunnerLine, parseRunne
 import { BundleRefused, type Bundles } from './bundles.ts';
 import { RUNNER_ACK_TIMEOUT_MS, RUNNER_RECONNECT_MS } from './constants.ts';
 import type { Decisions } from './decisions.ts';
-import { performApproved } from './effects.ts';
+import { performApproved, scanText } from './effects.ts';
 import type { Log } from './log.ts';
 import type { BranchPublisher, Clock, Effects, Guard, RunnerEvents, RunnerPort } from './ports.ts';
 
@@ -113,9 +113,11 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
       if (!(e instanceof BundleRefused)) log.warn('runner link: a bundle could not be checked, so it is not pushed', { taskId, stepId, commit, error: e });
       return; // a refusal is logged by bundles, with its reason
     }
+    // Each new commit's message and added lines, scanned as outgoing text is: a finding holds the push on a Face ID card (effects.ts).
+    const findings = await bundles.scan(taskId, repo, last ?? base, scanText);
     pushing.set(taskId, commit);
     const r = await performApproved(deps.effects(), deps.decisions, { kind: 'push_branch', repo, ref: `refs/heads/agent/task-${taskId}`, force: false },
-      { taskId, what: `Push ${commit.slice(0, 7)} to agent/task-${taskId}`, undo: 'Not undone by a revert', head: commit }) // head: the commit its card and settling are bound to
+      { taskId, what: `Push ${commit.slice(0, 7)} to agent/task-${taskId}`, undo: 'Not undone by a revert', head: commit, findings }) // head: the commit its card and settling are bound to
       .finally(() => pushing.delete(taskId));
     if (r.status === 'done' && typeof r.data.sha === 'string') {
       const sha = r.data.sha;
@@ -165,6 +167,8 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
       case 'usage': return e.usage(m.weekly, m.fiveHour);
       case 'login': return e.login(m.signedIn, m.until);
       case 'notice': return e.notice(m.kind, m.key, m.text);
+      case 'refusal': return e.refusal(m.stepId, { at: m.at, layer: m.layer, tool: m.tool, target: m.target });
+      case 'refusals_more': return e.refusalsMore(m.stepId, m.more);
     }
   }
 

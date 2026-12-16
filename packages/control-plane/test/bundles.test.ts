@@ -8,6 +8,7 @@ import type { Sha } from '@dulystaff/contract';
 import type { BundleRef } from '@dulystaff/contract/runner';
 import { BundleRefused, createBundles, PushRefused, type Bundles } from '../src/bundles.ts';
 import { BUNDLE_MAX_BYTES } from '../src/constants.ts';
+import { scanText } from '../src/effects.ts';
 import { git } from '../src/git.ts';
 import { GuardRefused } from '../src/github.ts';
 import type { Log } from '../src/log.ts';
@@ -319,4 +320,46 @@ test('ahead gives the branch\'s head on GitHub when it is past the last pushed c
   await git(['update-ref', 'refs/heads/agent/task-1', AMENDED], { cwd: remote.dir }); // rewritten by someone else: never adopted
   assert.equal(await bundles.ahead(1, R, 'agent/task-1', C1), null);
   await assert.rejects(bundles.ahead(1, R, 'agent/task-2', C1), /works on agent\/task-1/); // only the task's own branch
+});
+
+// ---- the scan before a push (the owner's decision of 2026-12-16): each new commit's message and the lines it adds, with the outbound
+// scan's patterns. A finding says where, never what: the site shows it on the card.
+const TOKEN = 'ghp_' + 'A1b2'.repeat(9);
+// A commit on `parent`, made in the work clone with `files` written.
+async function commitOn(parent: Sha, files: Record<string, string>, message: string): Promise<Sha> {
+  await git(['checkout', '-q', '--detach', parent], { cwd: work });
+  for (const [p, text] of Object.entries(files)) writeFileSync(join(work, p), text);
+  await git(['add', '-A'], { cwd: work }); await git(['commit', '-q', '-m', message], { cwd: work, env: identity });
+  return rev('HEAD');
+}
+// The commits since `since`, taken as the runner's bundle, then scanned.
+async function scanOf(commit: Sha, since: Sha = C1): Promise<string[]> {
+  const b = await bundle({ 'refs/heads/agent/task-1': commit }, [since]);
+  await bundles.take(1, R, b, commit, BASE, since);
+  return bundles.scan(1, R, since, scanText);
+}
+
+test('the scan finds a token in a new commit\'s message, and says where without saying what', async () => {
+  const c = await commitOn(C1, { 'site.txt': 'three\n' }, `Use the deploy token ${TOKEN}`);
+  const found = await scanOf(c);
+  assert.deepEqual(found, [`Commit ${c.slice(0, 7)}: its message holds a token, a key or an email address`]);
+  assert.ok(!found.join('\n').includes(TOKEN));
+});
+
+test('the scan finds a token on a line a new commit adds, in every commit since the last push, also one a later commit takes out', async () => {
+  const a = await commitOn(C1, { 'config.ts': `const a = 1;\nexport const t = '${TOKEN}';\n` }, 'Add the config');
+  const b = await commitOn(a, { 'config.ts': 'const a = 1;\n' }, 'Take the line out again');
+  assert.deepEqual(await scanOf(b), [`Commit ${a.slice(0, 7)}: config.ts, line 2, holds a token, a key or an email address`]);
+});
+
+test('a finding never shows a token in a file\'s name either: the card shows it', async () => {
+  const c = await commitOn(C1, { [`${TOKEN}.txt`]: `${TOKEN}\n` }, 'Add a file');
+  assert.deepEqual(await scanOf(c), [`Commit ${c.slice(0, 7)}: [redacted].txt, line 1, holds a token, a key or an email address`]);
+});
+
+test('a clean commit has no finding, a co-author line with a no-reply address is not one, and planted attributes run nothing', async () => {
+  const c = await commitOn(C1, { 'site.txt': 'three\n' }, `Three\n\nCo-Authored-By: Claude <${['noreply', 'anthropic.com'].join('@')}>`);
+  assert.deepEqual(await scanOf(c), []);
+  assert.deepEqual(await scanOf(PLANTED), [], 'its .gitattributes names a diff driver');
+  assert.equal(existsSync(marker), false);
 });

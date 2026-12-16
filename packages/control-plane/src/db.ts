@@ -21,8 +21,10 @@ export function openDb(file: string): Db {
 
 // schema.sql only creates missing tables, so a column added after a database was made is added here, once. The check and the ALTER are
 // one transaction, so two processes opening the same file cannot both add it. Each new column goes in this list and in schema.sql.
+// db.test.ts opens a database made by 6aa6003 (PR #21) and fails on a column missed here.
 const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
-  ['tasks', 'restarted', 'INTEGER NOT NULL DEFAULT 0'], ['steps', 'restarted', 'INTEGER NOT NULL DEFAULT 0'],
+  ['tasks', 'restarted', 'INTEGER NOT NULL DEFAULT 0'], ['steps', 'restarted', 'INTEGER NOT NULL DEFAULT 0'], ['repos', 'rerun_head', 'TEXT'],
+  ['steps', 'refusals', 'INTEGER NOT NULL DEFAULT 0'],
 ];
 function addColumns(db: Db): void {
   tx(db, () => {

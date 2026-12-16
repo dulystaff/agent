@@ -796,6 +796,31 @@ test('a push the Charter asks for is bound to the commit it pushes: an approval 
   assert.equal(publisher.calls.length, 1);
 });
 
+// The scan of the commits a push carries (the owner's decision of 2026-12-16): the runner link scans them and passes what it found.
+test('a push whose commits hold a finding waits on a Face ID card that shows each finding, and once you release it, it pushes that commit with the findings on the record', async () => {
+  const X = 'e'.repeat(40);
+  const push: Effect = { kind: 'push_branch', repo: R, ref: 'refs/heads/agent/task-1', force: false };
+  const findings = [`Commit ${X.slice(0, 7)}: its message holds a token, a key or an email address`, `Commit ${X.slice(0, 7)}: src/config.ts, line 3, holds a local path`];
+  const held = await performApproved(fx, decisions, push, ctx(tasks.pr, { head: X, findings }));
+  assert.equal(held.status, 'needs_approval');
+  assert.deepEqual(publisher.calls, [], 'nothing is pushed');
+  const card = decisions.openCards().find((c) => c.id === (held as { decision: number }).decision)!;
+  assert.deepEqual([card.kind, card.proof, card.head, card.risk], ['unknown_action', 'face_id', X, findings]);
+  assert.equal(card.why, 'Rule: a commit bound for GitHub that holds a token, a key, an email address or a local path asks first');
+  approveFaceId(decisions, card.id);
+  publisher.head = X;
+  assert.equal((await performApproved(fx, decisions, push, ctx(tasks.pr, { head: X, findings }))).status, 'done');
+  assert.deepEqual(publisher.calls, [[tasks.pr, 'agent/task-1']]);
+  const intended = body(rows().find((r) => r.status === 'intended')!.seq);
+  assert.deepEqual([intended.head, intended.whoDecided, intended.evidence], [X, 'Alex, with Face ID', findings], 'the record says what you released');
+});
+
+test('a push whose commits hold no finding goes out with no card', async () => {
+  const r = await fx.perform({ kind: 'push_branch', repo: R, ref: 'refs/heads/agent/task-1', force: false }, ctx(tasks.pr, { head: H, findings: [] }));
+  assert.equal(r.status, 'done');
+  assert.deepEqual([publisher.calls.length, decisions.openCards()], [1, []]);
+});
+
 test('a push GitHub refuses because its branch moved fails at once: nothing changed there, so nothing waits to settle', async () => {
   fx = make({ publisher: { async publish() { throw new PushRefused('agent/task-1'); } } });
   const r = await fx.perform({ kind: 'push_branch', repo: R, ref: 'refs/heads/agent/task-1', force: false }, ctx(tasks.pr, { head: H2 }));

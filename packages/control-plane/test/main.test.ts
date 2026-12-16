@@ -323,6 +323,27 @@ test('a fresh start shows an empty Today: no card, no session, no receipt', asyn
   assert.equal(((await api('GET', '/api/ledger')).json as { receipts: unknown[] }).receipts.length, 1);
 });
 
+// The owner's own site runs 6aa6003 (PR #21), so its database has that commit's schema, frozen in the fixture that db.test.ts compares
+// column by column. Today's control plane must start on it: a column it reads that the migration does not add stops it at start, and
+// launchd starts it again, in a loop.
+test('today\'s control plane starts on a database made by 6aa6003, keeps its rows, and works', async () => {
+  const file = dbFile(cfg.stateDir);
+  const init = new DatabaseSync(file); // what admin init saved: the owner, the signing key and the trusted Charter
+  const state = init.prepare('SELECT key, value FROM state').all();
+  init.close();
+  for (const f of [file, `${file}-wal`, `${file}-shm`]) rmSync(f, { force: true });
+  const old = new DatabaseSync(file);
+  old.exec(readFileSync(new URL('./fixtures/schema-6aa6003.sql', import.meta.url), 'utf8'));
+  for (const r of state) old.prepare('INSERT INTO state (key, value) VALUES (?, ?)').run(r['key']!, r['value']!);
+  old.prepare('INSERT INTO repos (full_name, installation, private) VALUES (?, 7, 0)').run(R);
+  old.close();
+  await launch();
+  await signIn();
+  assert.equal((await today()).state.paused, false);
+  await poll();
+  assert.deepEqual(peek((db) => ({ ...db.prepare('SELECT installation, rerun_head FROM repos WHERE full_name = ?').get(R) })), { installation: 7, rerun_head: null });
+});
+
 test('wiring: each step\'s prompt holds its agent\'s brief from the Charter', STREAMED, async () => {
   await launch();
   await signIn();

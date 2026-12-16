@@ -38,6 +38,8 @@ export const LOGIN_POLL_MS = 60_000; // how often the runner runs `claude auth s
 // killed and the login is unknown.
 export const LOGIN_CHECK_TIMEOUT_MS = 5_000;
 export const SESSION_OUTPUT_MAX_BYTES = 8_388_608; // a session's JSON result is kilobytes; past this its output is not kept, and it has no result
+// proposed: the largest transcript the runner reads, once a session has exited, for the sandbox's refusals; a larger one is not read, with a log line
+export const TRANSCRIPT_SCAN_MAX_BYTES = 67_108_864;
 export const ORPHAN_CHECK_MS = 100; // at start-up, how often the runner looks whether the sessions a crashed runner left have exited
 // proposed: sessions that run this long, in all, with no usage reading raise one notice: then plan usage is not being read, and the budgets
 // cannot hold. Sessions still start, as with no log at all.

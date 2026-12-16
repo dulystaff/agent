@@ -1,5 +1,5 @@
 // The module seams, types only. The runner-link plan implements RunnerPort and BranchPublisher and calls RunnerEvents.
-import type { Sha } from '@dulystaff/contract';
+import type { RefusalLayer, Sha } from '@dulystaff/contract';
 import type { CheckLine, Outcome, RunChecks, RunnerNoticeKind, StartStep, Window } from '@dulystaff/contract/runner';
 
 export type { RunChecks, StartStep }; // written once, in the contract: the runner checks the same shapes
@@ -27,8 +27,10 @@ export interface MergeFacts { evidencePass: boolean; failing: string[]; irrevers
 // the Charter's alone, and the policy reads it there.
 // byOwner: the owner asked for this write with a tap, as in "by Undo". Its receipts then name the owner (the owner's name, by Undo) where a rule
 // would stand. It is attribution only: the policy still decides, and no approval is made or used.
+// findings: what the scan of a push's new commits found (runner-link.ts), each saying where and never what. Any finding asks for Face ID,
+// the card shows each one, and the receipt lists them.
 export interface EffectContext { taskId: number | null; what: string; undo: string; evidence?: string[]; approvalId?: number;
-  merge?: MergeFacts; model?: string | null; base?: Sha | null; head?: Sha | null; byOwner?: string }
+  merge?: MergeFacts; model?: string | null; base?: Sha | null; head?: Sha | null; byOwner?: string; findings?: string[] }
 export type EffectResult =
   | { status: 'done'; receipt: number; data: { number?: number; url?: string; sha?: string; nodeId?: string } }
   | { status: 'needs_approval'; rule: string; decision?: number } // decision: the Face ID card it opened or found; none once its task has ended
@@ -79,6 +81,9 @@ export interface RunnerEvents {
   // files: changed paths, used only to decide whether the designer runs; policy reads the diff from GitHub
   checksEnded(e: { taskId: number; head: Sha; checks: CheckResult[]; testsWeakened: boolean; files: string[] }): void;
   login(signedIn: boolean, until: string | null): void;
+  // A refusal inside the step's session (the hook's, a deny rule's or the sandbox's): one receipt each, up to REFUSALS_PER_STEP for a step.
+  refusal(stepId: number, r: { at: string; layer: RefusalLayer; tool: string; target: string }): void;
+  refusalsMore(stepId: number, more: number): void; // the step's refusals past the cap: one receipt that counts them
 }
 // A push from a verified bundle. Null: held (paused, or waiting on a Face ID card), so try again later; only the queue's publisher, which
 // goes through effects, answers it. The runner link's pushes or throws.

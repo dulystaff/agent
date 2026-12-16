@@ -1,4 +1,4 @@
-import type { Agent, DecidedBy, LedgerQuery, ReceiptStatus, ReceiptView } from '@dulystaff/contract';
+import type { Agent, DecidedBy, LedgerQuery, ReceiptStatus, ReceiptView, RefusalView } from '@dulystaff/contract';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { LEDGER_PAGE_DEFAULT, LEDGER_PAGE_MAX } from './constants.ts';
@@ -127,6 +127,7 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
         undoable: r.kind === 'effect' && happened && b.undo.startsWith('Revert:') && !reverted && (r.task === null || ofRevert.get(r.task) === undefined),
         reverted, revertedBy, reported: r.kind === 'reported' && b.reported ? { device: b.reported.device, session: b.reported.session } : null,
         restarted: b.restarted === true,
+        refusal: r.kind === 'step' ? (b.data?.['refusal'] as RefusalView | undefined) ?? null : null, // the queue's refusal entries alone set it
       };
     },
   };

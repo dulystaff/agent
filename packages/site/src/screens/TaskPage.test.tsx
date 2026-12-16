@@ -412,6 +412,26 @@ it('a running lane has its log, and its caret, before its first line', async () 
   expect(log.textContent).toBe('');
   expect(log.querySelector('.caret')).toBeTruthy();
 });
+// Every refusal inside a session is a receipt (the owner's decision of 2026-12-16). The page shows them under the run they came from.
+it('a run\'s refusals show under its lane, oldest first, each with the layer that refused it, then the count past the cap; Receipts so far leaves them out', async () => {
+  const task = t13();
+  const refused = (seq: number, what: string, refusal: ReceiptView['refusal']): ReceiptView => ({ ...task.receipts[0]!, seq, agent: 'coder', what, refusal });
+  task.receipts.unshift(
+    refused(2335, 'Refused 4 more calls in this step, not listed one by one', { stepId: 31, more: 4 }),
+    refused(2334, 'Refused by a deny rule: Read .env', { stepId: 31, at: '2026-12-10T08:41:05Z', layer: 'deny_rule', tool: 'Read', target: '.env' }),
+    refused(2333, 'Refused by the policy hook: Bash git', { stepId: 31, at: '2026-12-10T08:40:30Z', layer: 'hook', tool: 'Bash', target: 'git' }),
+    refused(2332, 'Refused by the sandbox: Bash curl', { stepId: 34, at: '2026-12-10T09:08:00Z', layer: 'sandbox', tool: 'Bash', target: 'curl' }),
+  );
+  show(13, withTask(task));
+  const coder = await screen.findByRole('list', { name: 'coder refusals' });
+  expect(within(coder).getAllByRole('listitem').map((li) => li.textContent)).toEqual([
+    '08:40:30  Bash  git, refused by the policy hook', '08:41:05  Read  .env, refused by a deny rule', '4 more refused, not listed one by one']);
+  expect(within(screen.getByRole('list', { name: 'verifier, run 1 refusals' })).getAllByRole('listitem').map((li) => li.textContent))
+    .toEqual(['09:08:00  Bash  curl, refused by the sandbox']);
+  expect(screen.queryByRole('list', { name: 'planner refusals' })).toBeNull();
+  expect([...document.querySelectorAll('.tape .t-no')].map((e) => e.textContent)).toEqual(['No. 2324 08:53', 'No. 2322 08:52', 'No. 2320 08:20']);
+  expect(screen.getByRole('link', { name: 'In the ledger' }).getAttribute('href')).toBe('/ledger/2335'); // at the newest, where they all are
+});
 it('says when no agent has started', async () => {
   show(16, withTask(t16()));
   expect(await screen.findByText('No agent has started yet.')).toBeTruthy();

@@ -6,7 +6,7 @@ import { appendFileSync, existsSync, mkdirSync, promises, readdirSync, readFileS
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
-import { HOME_CLAUDE, encodeRunnerLine, signIn, type FromRunner, type Inbound, type StartStep, type Unenveloped } from '@dulystaff/contract/runner';
+import { HOME_CLAUDE, REFUSALS_PER_STEP, encodeRunnerLine, signIn, type FromRunner, type Inbound, type StartStep, type Unenveloped } from '@dulystaff/contract/runner';
 import { git } from '@dulystaff/control-plane/src/git.ts';
 import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
 import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
@@ -147,6 +147,26 @@ test('a start sends step_started, then step_ended with the structured report, th
   assert.equal(s.last('committed')!.commit, end.lastCommit);
   assert.equal(s.last('step_started')!.sessionId, s.fake.all()[0]!.sessionId);
   assert.deepEqual(s.sessions.running(), []);
+});
+
+// Every refusal inside a session goes on the ledger (the owner's decision of 2026-12-16). A deny rule's and the sandbox's never reach the
+// hook: the runner reads them from the session's result and its transcripts once the session has exited, before its step_ended.
+test('a deny rule\'s refusal, from the result, and the sandbox\'s, from the transcript and a subagent\'s, go out before step_ended, each naming its tool and target', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [deny-rule] [sandbox]` }));
+  await s.ended();
+  assert.deepEqual(s.types(), ['step_started', 'refusal', 'refusal', 'refusal', 'step_ended']);
+  assert.deepEqual(s.of('refusal').map((r) => [r.stepId, r.layer, r.tool, r.target]), [[9, 'deny_rule', 'Read', '.env'], [9, 'sandbox', 'Bash', 'curl'], [9, 'sandbox', 'Bash', 'curl']]);
+  assert.ok(s.of('refusal').every((r) => r.at === new Date(s.clock.now()).toISOString()));
+});
+
+test('past the cap a step\'s refusals are counted, and one refusals_more says how many, before step_ended', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [sandbox-many]` }));
+  await s.ended();
+  assert.equal(s.of('refusal').length, REFUSALS_PER_STEP);
+  assert.deepEqual(s.of('refusals_more'), [{ type: 'refusals_more', stepId: 9, more: 25 - REFUSALS_PER_STEP }]);
+  assert.deepEqual(s.types().slice(-2), ['refusals_more', 'step_ended']);
 });
 
 test('the prompt reaches claude on standard input, never on its command line, in the task\'s clone, which the environment names', async (t) => {

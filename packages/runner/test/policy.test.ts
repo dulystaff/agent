@@ -99,6 +99,20 @@ test('a denial whose count the disk refuses ends no step: the count stays in mem
   assert.equal(counts.get(7), 1, 'counted all the same');
 });
 
+// Every refusal inside a session goes on the ledger (the owner's decision of 2026-12-16). The hook's reach the runner here.
+test('each denial of a registered session sends one refusal: its step, the hook as the layer, the tool and its target; the same call asked again sends none', async (t) => {
+  const { ask, policy, of } = await setup(t);
+  policy.register('s-1', { stepId: 3, taskId: 7, table: CODER });
+  await ask({ tool: 'Edit', target: 'src/a.ts', toolUseId: 'toolu_a' });
+  await ask({ tool: 'Edit', target: 'src/a.ts', toolUseId: 'toolu_a' });
+  assert.equal((await ask()).decision, 'allow');
+  await ask({ tool: 'Bash', target: 'git', staticDeny: 'writes inside .git', toolUseId: 'toolu_b' });
+  await ask({ sessionId: 'other', tool: 'Edit' }); // no step's: not a session the runner started
+  const at = new Date(NOW).toISOString();
+  assert.deepEqual(of('refusal'), [{ type: 'refusal', stepId: 3, at, layer: 'hook', tool: 'Edit', target: 'src/a.ts' },
+    { type: 'refusal', stepId: 3, at, layer: 'hook', tool: 'Bash', target: 'git' }]);
+});
+
 test('a call from a session the runner did not start counts as no denial and ends no step', async (t) => {
   const { ask, limits, counts } = await setup(t);
   for (let i = 0; i < DENIALS_PER_TASK + DENIALS_IN_A_ROW; i++) await ask({ sessionId: 'other' });

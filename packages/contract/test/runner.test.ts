@@ -37,6 +37,8 @@ const fromRunner = {
     checks: [{ name: 'full_suite', pass: false, preExisting: true, detail: 'one test failed' }] },
   login: { ...env('login'), signedIn: true, until: null },
   notice: { ...env('notice'), kind: 'no_progress', key: 'step-7', text: 'A session stopped.' },
+  refusal: { ...env('refusal'), stepId: 7, at: '2026-12-16T10:00:00.000Z', layer: 'sandbox', tool: 'Bash', target: 'curl' },
+  refusals_more: { ...env('refusals_more'), stepId: 7, more: 31 },
 } satisfies Record<FromRunner['type'], unknown>;
 
 const startStep = () => fromControlPlane.start_step as FromControlPlane;
@@ -257,4 +259,13 @@ test('the change schema ends with the handoff note, and each finding names its c
 
 test('a report schema is plain JSON', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(REPORT_SCHEMAS)), REPORT_SCHEMAS);
+});
+
+// Every refusal inside a session goes on the ledger (the owner's decision of 2026-12-16): one line each, and past the cap one count.
+test('a refusal names its step, its time, the layer that refused, the tool and its target, and refusals_more counts at least one', () => {
+  for (const layer of ['hook', 'deny_rule', 'sandbox']) assert.equal(parse({ ...fromRunner.refusal, layer }).ok, true, layer);
+  for (const bad of [{ layer: 'model' }, { tool: '' }, { at: 'now' }, { stepId: -1 }, { target: null }]) assert.equal(reason({ ...fromRunner.refusal, ...bad }), 'field', JSON.stringify(bad));
+  assert.equal(parse({ ...fromRunner.refusal, target: '' }).ok, true, 'a call may name nothing');
+  for (const more of [0, 1.5, -2]) assert.equal(reason({ ...fromRunner.refusals_more, more }), 'field', String(more));
+  assert.equal(reason(fromRunner.refusal, 'control_plane'), 'type');
 });

@@ -20,6 +20,10 @@ export type ReceiptStatus = 'intended' | 'done' | 'failed' | 'unknown' | 'revert
 export type Signal = 'pass' | 'fail' | 'pending' | 'skipped';
 export type Agent = 'coder' | 'verifier' | 'designer' | 'code_checks'; // which agent did the work a receipt records
 export type DecidedBy = 'owner' | 'rule'; // you (a tap or Face ID), or a rule in code or the Charter
+export type RefusalLayer = 'hook' | 'deny_rule' | 'sandbox'; // what refused a call inside a session: the policy hook, a deny rule of the managed settings, the sandbox
+// A refusal inside one of Otto's sessions, as its receipt shows it: the step, when, the layer that refused, the tool, and what the call named
+// (a file, or a command's name, never its arguments). A step's last refusal line counts the ones past the cap instead.
+export type RefusalView = { stepId: number; at: Iso; layer: RefusalLayer; tool: string; target: string } | { stepId: number; more: number };
 
 export interface Link { label: string; url: string }
 export interface Notice { id: number; kind: string; text: string; at: Iso; link: string | null } // show text; kind is for styling
@@ -72,6 +76,7 @@ export interface ReceiptView {
   revertedBy: number | null; // the seq of the entry that reverted it; null unless `reverted`
   reported: { device: string; session: string } | null; // an entry your Mac sent: its device and your session's ID; null for every other entry
   restarted: boolean; // written after a commit of a restarted session was pushed for its task, or by a restarted step: the PR has a stricter merge
+  refusal: RefusalView | null; // a refusal inside a session; the task page shows these under their step
 }
 export interface Today { headline: string; state: AgentState; waiting: DecisionCard[]; running: RunningRow[]; ownSessions: OwnSessionView[]; doneToday: ReceiptView[] }
 export interface TaskSummary {

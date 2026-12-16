@@ -71,14 +71,21 @@ const letter = (ref: string, hex: string | undefined, dec: string | undefined) =
 export const neutralize = (text: string): string => text.replace(LETTER_REF, letter).replace(COMMENT, '')
   .replace(AT, `@${ZWSP}`).replace(CLOSING, (k) => `${k[0]}${ZWSP}${k.slice(1)}`);
 
-// The scan before a text goes to GitHub (docs/design.md, "Modules": the GitHub client). A hit asks for Face ID; it never blocks. The token
-// patterns are the contract's redact, the same list the log and your Mac's reports use, which also takes email addresses. A local path is a
-// home folder on macOS or Linux, which names a user and a machine. shortcut: no internal IDs, as the design names none; add them here.
+// The scan before a text goes to GitHub (docs/design.md, "Modules": the GitHub client), and before a push, of its new commits' messages and
+// added lines (bundles.ts, scan). A hit asks for Face ID; it never blocks. The token patterns are the contract's redact, the same list the log
+// and your Mac's reports use, which also takes email addresses. A local path is a home folder on macOS or Linux, which names a user and a
+// machine. An address GitHub or Anthropic gives out as a no-reply one names no inbox, and Claude Code puts one in the co-author line of
+// each commit it makes, so it is no hit. shortcut: no internal IDs, as the design names none; add them here.
 const LOCAL_PATH = /(?<![\w.~-])\/(?:Users|home)\/[^\s/]+/;
+const NO_REPLY = /(?<![\w.%+-])(?:[\w.+-]+@users\.noreply\.github\.com|noreply@(?:github|anthropic)\.com)\b/gi;
+export function scanText(text: string): string[] {
+  const t = text.replace(NO_REPLY, '');
+  return [...(redact(t) !== t ? ['a token, a key or an email address'] : []), ...(LOCAL_PATH.test(t) ? ['a local path'] : [])];
+}
 const TEXT_FIELDS = ['title', 'body', 'summary'];
 function scanned(e: Effect): string[] {
-  const texts = Object.entries(e).filter(([k, v]) => TEXT_FIELDS.includes(k) && typeof v === 'string').map(([, v]) => v as string);
-  return [...(texts.some((t) => redact(t) !== t) ? ['a token, a key or an email address'] : []), ...(texts.some((t) => LOCAL_PATH.test(t)) ? ['a local path'] : [])];
+  const hits = new Set(Object.entries(e).filter(([k, v]) => TEXT_FIELDS.includes(k) && typeof v === 'string').flatMap(([, v]) => scanText(v as string)));
+  return ['a token, a key or an email address', 'a local path'].filter((h) => hits.has(h)); // in this order, each once
 }
 
 // ---- the checks around the policy
@@ -176,7 +183,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
   }
 
   const bodyOf = (e: Effect | null, ctx: EffectContext, c: Charter | null, who: Pick<ReceiptBody, 'whoDecided' | 'decidedBy'>, data: Record<string, unknown>): ReceiptBody => ({
-    what: ctx.what, ...who, repo: e?.repo ?? null, agent: null, evidence: ctx.evidence ?? [], cost: null, undo: ctx.undo, model: ctx.model ?? null,
+    what: ctx.what, ...who, repo: e?.repo ?? null, agent: null, evidence: [...ctx.evidence ?? [], ...ctx.findings ?? []], cost: null, undo: ctx.undo, model: ctx.model ?? null,
     charter: c?.commit ?? null, base: ctx.base ?? null, head: ctx.head ?? null, data,
   });
   const target = (e: Effect) => Object.fromEntries(Object.entries(e).filter(([k]) => k !== 'body')); // what settling reads, without the text
@@ -191,7 +198,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
   // used already (its own action is under way or done, and a failure brings its card back).
   function needs(e: Effect, action: unknown, head: Sha | null, ctx: EffectContext, t: TaskRow | undefined, a: PolicyAnswer, open = true): EffectResult {
     const decision = open && a.level === 'ask' && !(t && FINAL.has(t.state)) ? decisions.open({ kind: card(e), taskId: ctx.taskId, head, action,
-      shows: { title: ctx.what, why: a.rule, options: [], evidence: [], risk: [], cost: null, undo: ctx.undo, links: [], githubReviewNeeded: false,
+      shows: { title: ctx.what, why: a.rule, options: [], evidence: [], risk: ctx.findings ?? [], cost: null, undo: ctx.undo, links: [], githubReviewNeeded: false,
         repo: e.repo, pr: 'pr' in e ? e.pr : null, passkeyChange: null } }) : undefined;
     return { status: 'needs_approval', rule: a.rule, ...(decision === undefined ? {} : { decision }) };
   }
@@ -205,8 +212,10 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
     const checked = policy.level === 'never' ? policy : stricter(e, config.ledgerRepo.fullName) ?? policy;
     // The scan: not in your private ledger repo, whose notification issues must never wait on a card of their own.
     const hits = checked.level === 'never' || e.repo.toLowerCase() === config.ledgerRepo.fullName.toLowerCase() ? [] : scanned(e);
-    const why = `Rule: text bound for GitHub that holds ${hits.join(', or ')} asks first`;
-    const a: PolicyAnswer = hits.length === 0 ? checked : { level: 'ask', rule: checked.level === 'ask' ? `${checked.rule}; ${why}` : why, nearest: null };
+    const found = checked.level === 'never' ? [] : ctx.findings ?? [];
+    const whys = [...(checked.level === 'ask' ? [checked.rule] : []), ...(hits.length ? [`Rule: text bound for GitHub that holds ${hits.join(', or ')} asks first`] : []),
+      ...(found.length ? ['Rule: a commit bound for GitHub that holds a token, a key, an email address or a local path asks first'] : [])];
+    const a: PolicyAnswer = hits.length === 0 && found.length === 0 ? checked : { level: 'ask', rule: whys.join('; '), nearest: null };
     if (a.level === 'never') return refuse(e, ctx, c, a);
     // The head the card shows and its approval binds. A push binds the commit it pushes, so an approval never covers a later commit.
     const head = e.kind === 'push_branch' ? ctx.head ?? t?.head ?? null : AT_HEAD.has(e.kind) ? t?.head ?? null : e.kind === 'merge' ? e.sha : null;

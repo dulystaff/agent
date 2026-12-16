@@ -38,6 +38,10 @@ pass in quick on ! lo0 proto udp from any port 547 to any port 546
 block in quick on ! lo0 proto { tcp, udp } all
 `;
 const PF_LOAD = [T.pfctl, '-E', '-a', PF_ANCHOR, '-f', PF_FILE];
+// pf evaluates an anchor under com.apple only where /etc/pf.conf names macOS's anchor point. Without that line the rule would load and
+// block nothing, so the installer stops before it changes anything: it fails closed.
+const PF_CONF = '/etc/pf.conf';
+const APPLE_ANCHOR = /^[ \t]*anchor[ \t]+"com\.apple\/\*"[ \t]*(?:#.*)?$/m;
 // A job's last exit code as `launchctl print` shows it: a number, or (never exited). admin check reads the firewall's job by it.
 export const lastExit = (printed: string): string | undefined => /^\s*last exit code = (.+)$/m.exec(printed)?.[1]?.trim();
 // What inspect reads, as root: pf is on, and the anchor holds the rule's block line as pfctl prints it back.
@@ -52,7 +56,7 @@ const HOME_CLAUDE_NEW = `${dirname(RUNNER_DIR)}/dulywork-claude.new`; // ~/.clau
 export const RUNNER_STATS = [RUNNER_DIR, RUNNER_STATE_DIR, RUNNER_WORK_DIR, RUNNER_RUN_DIR, SHARE_DIR, OUTBOUND_DIR, INBOUND_DIR, RUNNER_LOG_DIR, HOOK_LOG_DIR,
   USAGE_LOG_DIR, RUNNER_ERR, MANAGED_DIR, SHARED_DIR, CLAUDE_CONFIG_DIR, ...LOCKED_FILES, HOME_CLAUDE_NEW];
 export const RUNNER_FILES = [RUNNER_CONFIG_FILE, HOOK_CONFIG_FILE, MANAGED_SETTINGS_FILE, MANAGED_MCP_FILE, plistFile(RUNNER_LABEL), CONFIG_SETTINGS, HOME_SETTINGS, HOME_CLAUDE_JSON,
-  PF_FILE, plistFile(PF_LABEL)];
+  PF_FILE, plistFile(PF_LABEL), PF_CONF];
 
 // The tools the agent files list, and Agent for the subagent checks: the policy hook's KNOWN_TOOLS, which a runner test holds equal.
 const TOOLS = ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash', 'Agent'];
@@ -102,6 +106,7 @@ export const runnerConfigText = (node: string, claude: string): string => json({
 export const HOOK_CONFIG_TEXT = json({ policySocket: POLICY_SOCKET, workDir: RUNNER_WORK_DIR, logDir: HOOK_LOG_DIR });
 
 export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
+  if (!APPLE_ANCHOR.test(have.files[PF_CONF] ?? '')) throw new Error(`${PF_CONF} has no line anchor "com.apple/*", macOS's own anchor point, so pf would not use the firewall rule that keeps other machines away from the code checks' ports. Nothing was changed. Put the line back as macOS ships it, then run this again.`);
   if (!PLAIN_PATH.test(have.node)) throw new Error(`Node is at ${have.node}, a path that is not plain, and the policy hook's command would break on it. Install Node at a plain path, such as /opt/homebrew/bin/node, and run this with it.`);
   const { steps, run, say, file, is, folder, errors } = stepper(have);
   const R = RUNNER_USER;

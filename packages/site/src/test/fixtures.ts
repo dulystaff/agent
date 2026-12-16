@@ -113,7 +113,7 @@ const passkeyAddDecision = card({
 const receipt = (seq: number, time: string, r: Partial<ReceiptView> & Pick<ReceiptView, 'what'>, date = day): ReceiptView => ({
   seq, at: at(time, date), taskId: null, repo: 'alex/larch-shop', agent: null, status: 'done', settles: null,
   whoDecided: 'Rule: merge on evidence', decidedBy: 'rule', evidence: [], cost: null, undo: 'Not undone by a revert',
-  model: null, charter: null, base: null, head: null, undoable: false, reverted: false, revertedBy: null, reported: null, restarted: false, ...r,
+  model: null, charter: null, base: null, head: null, undoable: false, reverted: false, revertedBy: null, reported: null, restarted: false, refusal: null, ...r,
 });
 const you = { whoDecided: 'Alex, on the site', decidedBy: 'owner' } as const;
 const SONNET = 'claude-sonnet-5-5';

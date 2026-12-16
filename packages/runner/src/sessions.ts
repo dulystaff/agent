@@ -11,7 +11,8 @@ import { join } from 'node:path';
 import { noProgressKey, REPORT_SCHEMAS, RUNNER_MESSAGE_MAX_BYTES, signIn, type Ack, type Outcome, type StartStep, type StopWhy } from '@dulystaff/contract/runner';
 import type { Clock } from './clock.ts';
 import type { RunnerConfig } from './config.ts';
-import { COMMIT_POLL_MS, NO_PROGRESS_MS, ORPHAN_CHECK_MS, PROGRESS_SAMPLE_MS, SESSION_OUTPUT_MAX_BYTES, STOP_GRACE_MS } from './constants.ts';
+import { COMMIT_POLL_MS, NO_PROGRESS_MS, ORPHAN_CHECK_MS, PROGRESS_SAMPLE_MS, SESSION_OUTPUT_MAX_BYTES, STOP_GRACE_MS, TRANSCRIPT_SCAN_MAX_BYTES } from './constants.ts';
+import { targetOf } from './hook.ts';
 import type { Link } from './link.ts';
 import type { Log } from './log.ts';
 import type { PolicyRegistry } from './policy.ts';
@@ -189,12 +190,23 @@ export function createSessions(deps: SessionsDeps): Sessions {
         if (resume && refusedForLocks()) return ['stopped', '']; // a restart starts a session too
         const out = await session(run, resume);
         if (inTaskClone) { await run.polling; await poll(run); } // one last look, after the exit
+        noteRefusals(run, out);
         const end = await outcome(run, out);
         if (end !== 'restart') return end;
         void workspace.taskState.update(m.taskId, { restarted: true }); // a read sees it at once
         log.info('session restarted', { stepId: m.stepId, taskId: m.taskId });
       }
     } finally { stopPolling(); }
+  }
+
+  // The refusals Claude Code makes itself, which never reach the hook: a deny rule's, listed in the result, and the sandbox's, noted in the
+  // tool results of the transcripts. Each names what the call named, as the hook does. Never throws.
+  function noteRefusals(run: Run, out: Buffer | null): void {
+    try {
+      const add = (layer: 'deny_rule' | 'sandbox', c: Call) => policy.refusals.add(run.m.stepId, c.id, layer, c.tool, targetOf(c.tool, c.input, run.dir));
+      for (const c of (out === null ? null : parseResult(out))?.denials ?? []) add('deny_rule', c);
+      for (const c of sandboxRefusals(config.claude.configDir, run.sessionId, log)) add('sandbox', c);
+    } catch (e) { log.error('could not read a session\'s refusals', { stepId: run.m.stepId, error: e instanceof Error ? e.name : 'unknown' }); }
   }
 
   // The step's plan share: the readings up to its end count for it first. Never throws.
@@ -217,6 +229,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
     } catch (e) { log.error('could not clear a step', { stepId: run.m.stepId, error: e instanceof Error ? e.name : 'unknown' }); }
     runs.delete(run.m.stepId);
     try {
+      policy.refusals.end(run.m.stepId); // the count past the cap, before the end
       if (closing) log.info('step ended at shutdown, with no step_ended', { stepId: run.m.stepId, taskId: run.m.taskId });
       else {
         send({ type: 'step_ended', stepId: run.m.stepId, outcome: end[0], report: fit(end[1]), lastCommit: run.lastCommit, planShare });
@@ -294,14 +307,51 @@ async function isRecorded(pid: number, record: string): Promise<boolean> {
   return check ? args.includes(record) : args.includes('claude') && (args.includes(`--session-id ${record}`) || args.includes(`--resume ${record}`));
 }
 
+// A tool call as the runner reads it after a session: its ID, its tool and its input.
+interface Call { id: string; tool: string; input: Record<string, unknown> }
+const isMap = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
 // The fields of claude's result the runner reads, and nothing else. The report is the structured output as JSON, or the result's text.
-export function parseResult(out: Buffer): { subtype: unknown; isError: boolean; report: string } | null {
+// denials: the calls permission_denials lists, the authoritative record of what Claude Code's permissions refused (a deny rule's, and the
+// hook's, which refusals.ts sends once). https://code.claude.com/docs/en/agent-sdk/typescript#sdkpermissiondenial
+export function parseResult(out: Buffer): { subtype: unknown; isError: boolean; report: string; denials: Call[] } | null {
   let v: unknown;
   try { v = JSON.parse(out.toString('utf8')); } catch { return null; }
-  if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
-  const r = v as Record<string, unknown>;
+  if (!isMap(v)) return null;
+  const r = v;
   const report = r['structured_output'] !== undefined ? JSON.stringify(r['structured_output']) : typeof r['result'] === 'string' ? r['result'] : '';
-  return { subtype: r['subtype'], isError: r['is_error'] === true, report };
+  const denials = (Array.isArray(r['permission_denials']) ? r['permission_denials'] : []).flatMap((d: unknown): Call[] =>
+    isMap(d) && typeof d['tool_use_id'] === 'string' && typeof d['tool_name'] === 'string' && d['tool_name'] !== ''
+      ? [{ id: d['tool_use_id'], tool: d['tool_name'], input: isMap(d['tool_input']) ? d['tool_input'] : {} }] : []);
+  return { subtype: r['subtype'], isError: r['is_error'] === true, report, denials };
+}
+
+// The sandbox's refusals: each tool result in the session's transcripts, its subagents' included, that holds the note Claude Code adds when
+// the sandbox refused something the command did, with the call it answers. The match is plain text, so output that prints the note is
+// counted too. shortcut: a transcript over TRANSCRIPT_SCAN_MAX_BYTES is not read, with one log line; read its end if one shows up.
+const SANDBOX_NOTE = '<sandbox_violations>';
+export function sandboxRefusals(configDir: string, sessionId: string, log: Log): Call[] {
+  const calls = new Map<string, Omit<Call, 'id'>>();
+  const refused: string[] = [];
+  for (const file of transcripts(join(configDir, 'projects'), sessionId)) {
+    const size = sizeOf(file);
+    if (size === 0) continue;
+    if (size > TRANSCRIPT_SCAN_MAX_BYTES) { log.warn('a transcript is too large to read for refusals', { bytes: size }); continue; }
+    let text: string;
+    try { text = readFileSync(file, 'utf8'); } catch { continue; }
+    for (const line of text.split('\n')) {
+      if (!line.includes('"tool_')) continue;
+      let v: unknown;
+      try { v = JSON.parse(line); } catch { continue; }
+      const content = isMap(v) && isMap(v['message']) ? v['message']['content'] : undefined;
+      for (const b of Array.isArray(content) ? content : []) {
+        if (!isMap(b)) continue;
+        if (b['type'] === 'tool_use' && typeof b['id'] === 'string' && typeof b['name'] === 'string' && b['name'] !== '') calls.set(b['id'], { tool: b['name'], input: isMap(b['input']) ? b['input'] : {} });
+        if (b['type'] === 'tool_result' && typeof b['tool_use_id'] === 'string' && JSON.stringify(b['content'] ?? '').includes(SANDBOX_NOTE)) refused.push(b['tool_use_id']);
+      }
+    }
+  }
+  return refused.map((id) => ({ id, ...(calls.get(id) ?? { tool: 'Bash', input: {} }) })); // only shell commands run in the sandbox
 }
 
 // The report as one message can carry it. A real one is a few kilobytes; one too long is cut, so its step_ended still goes out.
@@ -322,15 +372,16 @@ export function sampler(configDir: string): SessionsDeps['sample'] {
 const entries = (dir: string, recursive = false) => { try { return readdirSync(dir, { withFileTypes: true, recursive }); } catch { return []; } };
 const sizeOf = (file: string) => { try { return statSync(file).size; } catch { return 0; } };
 // Claude Code keeps <projects>/<folder>/<session>.jsonl, and its subagents' transcripts under <projects>/<folder>/<session>/.
-function transcriptBytes(projects: string, sessionId: string): number {
-  let total = 0;
+function transcripts(projects: string, sessionId: string): string[] {
+  const files: string[] = [];
   for (const p of entries(projects)) {
     if (!p.isDirectory()) continue;
-    total += sizeOf(join(projects, p.name, `${sessionId}.jsonl`));
-    for (const f of entries(join(projects, p.name, sessionId), true)) if (f.isFile()) total += sizeOf(join(f.parentPath, f.name));
+    files.push(join(projects, p.name, `${sessionId}.jsonl`));
+    for (const f of entries(join(projects, p.name, sessionId), true)) if (f.isFile()) files.push(join(f.parentPath, f.name));
   }
-  return total;
+  return files;
 }
+const transcriptBytes = (projects: string, sessionId: string): number => transcripts(projects, sessionId).reduce((n, f) => n + sizeOf(f), 0);
 
 async function childCpuMs(pid: number): Promise<number> {
   const out = await new Promise<string>((resolve, reject) => {

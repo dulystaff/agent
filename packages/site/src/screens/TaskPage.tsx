@@ -1,6 +1,6 @@
 // The task page: one task's plan, live progress per agent run, evidence, decisions, receipts and Stop. Locked down, it is read-only.
 // Everything the server sends is text, and a link from the data goes out only over https.
-import type { PlanStepName, ProgressLine, Signal, StepName, StepState, StepView, TaskDetail, TaskSource, TaskState } from '@dulystaff/contract';
+import type { PlanStepName, ProgressLine, RefusalLayer, RefusalView, Signal, StepName, StepState, StepView, TaskDetail, TaskSource, TaskState } from '@dulystaff/contract';
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ApiError } from '../api';
 import { DecisionCard, haltedWord } from '../components/DecisionCard';
@@ -49,6 +49,7 @@ const CI_ROW: Record<Signal, RowState> = { pending: 'running', pass: 'done', fai
 const LANE_SAID: Record<StepState, string> = {
   queued: 'queued', running: 'running', done: 'done', question: 'asked you', failed: 'failed', stopped: 'stopped', over_budget: 'over its budget', interrupted: 'interrupted',
 };
+const REFUSED_BY: Record<RefusalLayer, string> = { hook: 'the policy hook', deny_rule: 'a deny rule', sandbox: 'the sandbox' };
 const SOURCE: Record<TaskSource, string> = { site: 'started by you', label: 'from your label', undo: 'opened by your Undo', watch: 'opened by a watch' };
 
 const short = (sha: string) => sha.slice(0, 7); // display only: the data keeps all 40
@@ -63,8 +64,8 @@ function total(values: (number | null)[], show: (n: number) => string): string |
 }
 const sameLine = (a: ProgressLine, b: ProgressLine) => a.stepId === b.stepId && a.at === b.at && a.tool === b.tool && a.target === b.target;
 
-// One run of one agent: its state, and the tool calls it made, as the policy hook logged them.
-function Lane({ step: s, lines }: { step: StepView; lines: ProgressLine[] }) {
+// One run of one agent: its state, the tool calls it made, as the policy hook logged them, and the calls refused in it, oldest first.
+function Lane({ step: s, lines, refusals }: { step: StepView; lines: ProgressLine[]; refusals: RefusalView[] }) {
   const nameId = useId();
   const name = LANE_NAME[s.step];
   const shown = lines.slice(-LINES);
@@ -83,6 +84,14 @@ function Lane({ step: s, lines }: { step: StepView; lines: ProgressLine[] }) {
           ))}
           {running && <i className="caret" aria-hidden="true" />}
         </p>
+      )}
+      {refusals.length > 0 && (
+        <ul className="stream" aria-label={`${name} refusals`}>
+          {refusals.map((r, i) => (
+            <li key={i}>{'more' in r ? `${r.more} more refused, not listed one by one`
+              : <><i>{timeOfDay(r.at)}</i>{'  '}<b>{r.tool}</b>{'  '}{`${r.target}, refused by ${REFUSED_BY[r.layer]}`}</>}</li>
+          ))}
+        </ul>
       )}
     </div>
   );
@@ -153,7 +162,9 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
     );
   }
 
-  const { task, plan, receipts, evidence } = detail;
+  const { task, plan, evidence } = detail;
+  const receipts = detail.receipts.filter((r) => !r.refusal); // a refusal shows under its run, in the lanes
+  const refusalsOf = (stepId: number) => detail.receipts.flatMap((r) => (r.refusal?.stepId === stepId ? [r.refusal] : [])).reverse();
   const halted = haltedWord(today?.state);
   // A pause or a lock down stopped every session at its last commit, whatever a step last reported.
   const steps = detail.steps.map((s): StepView => (s.state === 'running' && halted ? { ...s, state: 'stopped' } : s));
@@ -258,7 +269,7 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
           <h2 className="lbl" id={laneId}>Agents on this task</h2>
           {steps.length === 0 ? <p className="calm">No agent has started yet.</p> : (
             <div className="ruled">
-              {steps.map((s) => <Lane key={s.id} step={s} lines={detail.progress.filter((l) => l.stepId === s.id)} />)}
+              {steps.map((s) => <Lane key={s.id} step={s} lines={detail.progress.filter((l) => l.stepId === s.id)} refusals={refusalsOf(s.id)} />)}
             </div>
           )}
         </section>
@@ -284,7 +295,7 @@ function Task({ id, readOnly }: { id: number; readOnly?: boolean }) {
         </section>
 
         <section className="sec" aria-labelledby={receiptId}>
-          <h2 className="lbl"><span id={receiptId}>Receipts so far</span>{!locked && <Link to={href.ledger(receipts[0]?.seq)} className="more">In the ledger</Link>}</h2>
+          <h2 className="lbl"><span id={receiptId}>Receipts so far</span>{!locked && <Link to={href.ledger(detail.receipts[0]?.seq)} className="more">In the ledger</Link>}</h2>
           <div className="tape" role="log" aria-label="Receipts so far">
             {receipts.map((r) => <ReceiptRow key={r.seq} receipt={r} readOnly={locked} />)}
             {receipts.length === 0 && <div className="t-row"><div><span>No receipts yet.</span></div></div>}

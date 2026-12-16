@@ -346,7 +346,8 @@ export function installSteps(o: InstallOptions, have: Have): Step[] {
   }
 
   const cpPlist = job(CP, [have.node, `${CURRENT}/packages/control-plane/src/main.ts`, CONFIG], have.node, LOGS.cp, { RunAtLoad: true, KeepAlive: true });
-  const cfPlist = job(CF, [have.cloudflared, 'tunnel', '--metrics', METRICS_ADDRESS, 'run', '--token-file', TOKEN_FILE], have.node, LOGS.cf,
+  // --no-autoupdate: the pinned cloudflared never replaces itself, so it changes only with a run of the installer.
+  const cfPlist = job(CF, [have.cloudflared, 'tunnel', '--no-autoupdate', '--metrics', METRICS_ADDRESS, 'run', '--token-file', TOKEN_FILE], have.node, LOGS.cf,
     { RunAtLoad: false, KeepAlive: { PathState: { [TOKEN_FILE]: true } } });
   const cpLoaded = have.loaded.includes(CP);
   const cpPlistNew = have.files[plistFile(CP)] !== cpPlist;

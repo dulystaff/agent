@@ -16,6 +16,9 @@ export const HOST_KEYS = ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6U
 export const CELLAR_NODE = '/opt/homebrew/Cellar/node/26.14.0/bin/node'; // what the running Node calls itself
 export const STABLE_NODE = '/opt/homebrew/bin/node'; // what the PATH calls it, and survives an upgrade
 export const CLAUDE = '/opt/homebrew/bin/claude'; // where the PATH finds Claude Code
+// macOS's own /etc/pf.conf, as it ships: its anchor point com.apple/* is where the installer's firewall rule goes.
+export const MAC_PF_CONF = '#\n# com.apple anchor point\n#\nscrub-anchor "com.apple/*"\nnat-anchor "com.apple/*"\nrdr-anchor "com.apple/*"\n'
+  + 'dummynet-anchor "com.apple/*"\nanchor "com.apple/*"\nload anchor "com.apple" from "/etc/pf.anchors/com.apple"\n';
 
 interface Meta { mode: number; uid: number; gid: number }
 interface Options {
@@ -73,6 +76,7 @@ export function machine(o: Options = {}) {
   const state = { head: COMMIT, bootstrapFailures: o.bootstrapFailures ?? 0, failNth: o.failNth, changed: 0 };
   if (sudoUser !== null) { dirs.add(`${USERS}/${sudoUser}`); meta.set(`${USERS}/${sudoUser}`, { mode: o.adminHomeMode ?? 0o40755, uid: o.adminHomeOwner ?? 501, gid: 20 }); }
   files.set('/etc/hosts', 'a hosts file'); // somewhere outside any copy that does exist
+  files.set('/etc/pf.conf', MAC_PF_CONF);
   if (o.privateKeysWithoutPub || o.emptyPubs) for (const k of ['ledger', 'charter']) files.set(`${STATE_DIR}/${k}-deploy-key`, PRIVATE_BODY);
   if (o.emptyPubs) for (const k of ['ledger', 'charter']) files.set(`${STATE_DIR}/${k}-deploy-key.pub`, '');
 

@@ -1,7 +1,7 @@
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Sha, TaskSummary } from '@dulystaff/contract';
-import { noProgressKey, signIn, type Inbound } from '@dulystaff/contract/runner';
+import { REFUSAL_TARGET_MAX, REFUSALS_PER_STEP, noProgressKey, signIn, type Inbound } from '@dulystaff/contract/runner';
 import { createBus, type Bus, type BusEvent } from '../src/bus.ts';
 import { canonical, sha256hex } from '../src/canonical.ts';
 import { CHECK_RUNS, DAY_MS, DIFF_SEGMENT_MAX_CHARS, LOGIN_WARN_MS, PUSH_RERUNS, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX, UI_CHECK_FILES_MAX } from '../src/constants.ts';
@@ -2013,4 +2013,55 @@ test('the second code checks run stays the second run through a setup failure an
   runner.checksEnded(t.id, H1, true); await q.tick();
   assert.deepEqual(publisher.calls, [[t.id, `agent/task-${t.id}`]]);
   assert.deepEqual(stepNames(t.id).filter((n) => n.startsWith('verifier')), ['verifier_1', 'verifier_2'], 'still no second review round');
+});
+
+// ---- every refusal inside a session goes on the ledger (the owner's decision of 2026-12-16)
+
+const refusalRows = (taskId: number) => ledger.page({ limit: 200 }).filter((r) => r.task === taskId && ledger.toView(r).refusal !== null).reverse();
+const at = () => new Date(clock.now()).toISOString();
+
+test('each refusal the runner reports becomes one receipt: the task, the step, the tool, the target, the layer and the time, decided by that rule', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder();
+  q.events.refusal(coder, { at: at(), layer: 'hook', tool: 'Edit', target: '.git/config' });
+  q.events.refusal(coder, { at: at(), layer: 'deny_rule', tool: 'Read', target: '../../.claude/settings.json' });
+  q.events.refusal(coder, { at: at(), layer: 'sandbox', tool: 'Bash', target: 'curl' });
+  const rows = refusalRows(t.id);
+  assert.deepEqual(rows.map((r) => ledger.toView(r).refusal), [
+    { stepId: coder, at: at(), layer: 'hook', tool: 'Edit', target: '.git/config' },
+    { stepId: coder, at: at(), layer: 'deny_rule', tool: 'Read', target: '../../.claude/settings.json' },
+    { stepId: coder, at: at(), layer: 'sandbox', tool: 'Bash', target: 'curl' }]);
+  assert.deepEqual(rows.map((r) => [r.kind, ledger.toView(r).what, ledger.toView(r).whoDecided, ledger.toView(r).decidedBy, ledger.toView(r).agent, ledger.toView(r).undo]), [
+    ['step', 'Refused by the policy hook: Edit .git/config', 'A rule: the policy hook', 'rule', 'coder', 'Nothing to undo'],
+    ['step', 'Refused by a deny rule: Read ../../.claude/settings.json', 'A rule: a deny rule in the managed settings', 'rule', 'coder', 'Nothing to undo'],
+    ['step', 'Refused by the sandbox: Bash curl', 'A rule: the sandbox', 'rule', 'coder', 'Nothing to undo']]);
+});
+
+test('a refusal\'s target is redacted and cut; one of a step not running, or with a bad layer, tool or time, writes nothing', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder();
+  const secret = `ghp_${'A1b2'.repeat(9)}`;
+  q.events.refusal(coder, { at: at(), layer: 'hook', tool: 'Bash', target: `${secret} ${'x'.repeat(500)}` });
+  const kept = ledger.toView(refusalRows(t.id)[0]!).refusal as { target: string };
+  assert.ok(!kept.target.includes(secret) && kept.target.length <= REFUSAL_TARGET_MAX);
+  for (const [stepId, r] of [[999, { at: at(), layer: 'hook', tool: 'Edit', target: 'a' }], [coder, { at: at(), layer: 'model', tool: 'Edit', target: 'a' }],
+    [coder, { at: at(), layer: 'hook', tool: 'Edit me', target: 'a' }], [coder, { at: 'soon', layer: 'hook', tool: 'Edit', target: 'a' }]] as const)
+    q.events.refusal(stepId, r as never);
+  assert.equal(refusalRows(t.id).length, 1);
+});
+
+test('a step\'s refusals stop at the cap, and one summary line counts the rest, once', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder();
+  for (let i = 0; i < REFUSALS_PER_STEP + 3; i++) q.events.refusal(coder, { at: at(), layer: 'sandbox', tool: 'Bash', target: 'curl' }); // a runner past its own cap
+  q.events.refusalsMore(coder, 12); q.events.refusalsMore(coder, 4);
+  const rows = refusalRows(t.id);
+  assert.equal(rows.length, REFUSALS_PER_STEP + 1);
+  assert.deepEqual([ledger.toView(rows.at(-1)!).refusal, ledger.toView(rows.at(-1)!).what], [{ stepId: coder, more: 12 }, 'Refused 12 more calls in this step, not listed one by one']);
+  q.events.refusal(coder, { at: at(), layer: 'hook', tool: 'Edit', target: 'a' });
+  assert.equal(refusalRows(t.id).length, REFUSALS_PER_STEP + 1, 'nothing after the summary');
+});
+
+test('while the record is broken, a refusal writes no entry: the record gets only the pause\'s own receipt and what you do', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder();
+  await control.pause('ledger_broken', 1, 'chain');
+  q.events.refusal(coder, { at: at(), layer: 'hook', tool: 'Edit', target: 'a' }); q.events.refusalsMore(coder, 3);
+  assert.deepEqual(refusalRows(t.id), []);
 });
