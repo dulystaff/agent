@@ -444,6 +444,19 @@ test('restarts on: a stalled session gets its notice and is restarted once', asy
   assert.equal(s.last('step_started')!.restarted, true);
 });
 
+test('restarts on: a stalled coder session is restarted, and step_started(restarted) for its step comes before the restarted session\'s first commit', { timeout: 60_000 }, async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [commit] [stall-once]`, restartSessions: true })); // commits, stalls; resumed, commits again and ends
+  await until(() => s.fake.starts() === 1);
+  await s.clock.advance(NO_PROGRESS_MS);
+  const end = await s.ended();
+  assert.equal(end.outcome, 'done');
+  assert.equal(s.fake.starts(), 2);
+  const order = s.messages.flatMap((m) => (m.type === 'step_started' || m.type === 'committed' ? [`${m.type}:${m.restarted}`] : []));
+  assert.deepEqual(order, ['step_started:false', 'committed:false', 'step_started:true', 'committed:true']); // the control plane marks the step before the commit
+  assert.equal(s.last('step_started')!.stepId, 9);
+});
+
 test('restarts on: a Stop that comes while a stalled session is being stopped ends the step stopped, with no restart', { timeout: 30_000 }, async (t) => {
   const s = await setup(t);
   await s.sessions.start(s.review({ prompt: `${PROMPT} [stubborn]`, restartSessions: true }));
