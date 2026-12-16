@@ -436,3 +436,17 @@ test('while a connection recovers, no step starts and no checks run: a stop stil
   await new Promise((r) => setTimeout(r, 20));
   await link.startStep(start());
 });
+
+test('a held push whose step the queue has since interrupted or stopped is not pushed when it is tried again', async (t) => {
+  const { link, fake, k, order, logged, ready } = await setup(t);
+  await ready();
+  k.paused = true;
+  fake.send(committed()); fake.send(progress());
+  await new Promise((r) => setTimeout(r, 50));
+  k.steps.set(9, { taskId: 1, step: 'coder', running: false }); // the runner restarted while paused, and recovery interrupted the step
+  k.paused = false;
+  await link.retryHeld(); // Resume, before the next step starts
+  assert.deepEqual(order, ['connected', 'events.progress'], 'nothing taken or pushed: GitHub stays where the queue knows it');
+  assert.equal(fake.last('pushed'), undefined);
+  assert.equal(logged.filter((l) => l.includes('not pushed')).length, 1);
+});

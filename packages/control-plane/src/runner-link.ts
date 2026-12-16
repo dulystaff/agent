@@ -99,12 +99,13 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
 
   // The commit is pushed only for a running coder step of its task, only while writes are allowed, and only once the bundle passed every
   // check: take then push as one unit, on the task's chain. Then `pushed` tells the runner, and the queue hears of the SHA the push returned.
-  // again: a held push tried again. It goes out even if its step has ended since, as its end has waited behind it.
-  async function push(m: Committed, again = false): Promise<void> {
+  // A held push tried again passes the same check: its step's end waits behind it, so its step still runs, unless the queue itself has
+  // interrupted or stopped it since, and then GitHub must stay where the queue knows it.
+  async function push(m: Committed): Promise<void> {
     const { taskId, stepId, commit } = m;
     if (commit === tasks.lastPushed(taskId)) { tell({ type: 'pushed', taskId, commit }); return; } // on GitHub already: the runner's pushed was lost
     const s = tasks.stepOf(stepId);
-    if (!again && (s?.running !== true || s.step !== 'coder')) { log.warn('runner link: a commit not of a running coder step is not pushed', { taskId, stepId, commit }); return; }
+    if (s?.running !== true || s.step !== 'coder') { log.warn('runner link: a commit not of a running coder step is not pushed', { taskId, stepId, commit }); return; }
     const hold = (card?: number) => { held.set(taskId, { m, later: [], ...(card === undefined ? {} : { card }) }); };
     if (!deps.guard.allows('github_write')) return hold(); // paused or locked down
     const repo = tasks.repoOf(taskId); const base = tasks.baseOf(taskId); const last = tasks.lastPushed(taskId);
@@ -147,7 +148,7 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
     if (!h || (!drop && h.card !== undefined && deps.decisions.unusedApproval(h.card) === null)) return; // its card waits: nothing to try yet
     held.delete(taskId);
     if (drop) log.warn('runner link: a held push is dropped', { taskId, stepId: h.m.stepId, commit: h.m.commit });
-    else await push(h.m, true).catch((e: unknown) => { log.error('runner link: a held push could not be tried again', { taskId, error: e }); });
+    else await push(h.m).catch((e: unknown) => { log.error('runner link: a held push could not be tried again', { taskId, error: e }); });
     const again = held.get(taskId);
     if (again) { again.later.push(...h.later); return; }
     for (const x of h.later) await handle(taskId, x);
