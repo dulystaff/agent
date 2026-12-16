@@ -1,31 +1,34 @@
 // The verifier's eval cases (evals/verifier, docs/plans/2026-12-16-verifier-evals.md): every case is well formed, and the check that says
-// so can fail. It builds each case's base and head and runs the case repo's own tests, as the code checks would. Nothing here starts
-// claude or reaches a model.
+// so can fail. It builds each case's base and head, runs the case repo's own tests as the code checks would, and runs each case's probe:
+// the test that shows a planted bug is a bug, or a clean twin is clean. Nothing here starts claude or reaches a model.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { caseProblems, diffOf, KINDS, loadCases, type VerifierCase } from '../../../evals/verifier/cases.ts';
+import { caseProblems, diffOf, KINDS, loadCases, namedInGuard, NO_PROBE, probeOf, type VerifierCase } from '../../../evals/verifier/cases.ts';
 
 const cases = loadCases();
 const byId = (id: string): VerifierCase => cases.find((c) => c.id === id)!;
 const DIFFS = fileURLToPath(new URL('../../../evals/verifier/cases/', import.meta.url));
+const PROBES = fileURLToPath(new URL('../../../evals/verifier/probes/', import.meta.url));
+const PASSING_PROBE = 'import { test } from \'node:test\';\ntest(\'nothing to show\', () => {});\n';
 
-test('every case is well formed: its change applies, the code checks would pass it, and it expects what its kind says', async () => {
+test('every case is well formed: its change applies, the code checks would pass it, its probe shows what it says, and it expects what its kind says', async () => {
   const found = await Promise.all(cases.map(async (c) => [c.id, await caseProblems(c)] as const));
   for (const [id, problems] of found) assert.deepEqual(problems, [], id);
 });
 
-test('each case has its own id and its own change, and no change is left without a case', () => {
+test('each case has its own id and its own change, no change is left without a case, and each probe belongs to a case that takes one', () => {
   const ids = cases.map((c) => c.id);
   assert.equal(new Set(ids).size, ids.length);
   for (const id of ids) assert.match(id, /^[a-z0-9]+(-[a-z0-9]+)*$/, id);
   assert.deepEqual(readdirSync(DIFFS).sort(), ids.map((id) => `${id}.diff`).sort());
+  assert.deepEqual(readdirSync(PROBES).sort(), cases.filter((c) => !NO_PROBE.includes(c.kind)).map((c) => `${c.id}.test.ts`).sort());
 });
 
-test('the set has a case of every kind, a clean control among them, and 10 to 15 cases', () => {
+test('the set has a case of every kind, a clean control among them, and at least 10 cases', () => {
   for (const k of KINDS) assert.ok(cases.some((c) => c.kind === k), k);
-  assert.ok(cases.length >= 10 && cases.length <= 15, String(cases.length));
+  assert.ok(cases.length >= 10, String(cases.length));
 });
 
 test('the check refuses a case whose shape or expectation is wrong', async () => {
@@ -37,12 +40,32 @@ test('the check refuses a case whose shape or expectation is wrong', async () =>
   assert.deepEqual(await one({ ...c, repo: 'no-such-repo' }), ['No repo is named "no-such-repo" in evals/verifier/repos.']);
   assert.deepEqual(await one({ ...c, plan: { ...c.plan, acceptance: [{ text: 'It works.', check: '' }] } }),
     ['The plan is refused: Each acceptance criterion names its check: a test, a command, or a check code computes']);
+  assert.deepEqual(await one({ ...c, expect: undefined as never }), ['A case needs its expect: a verdict of pass or fail, and a list of findings.']);
   assert.deepEqual(await one({ ...c, expect: { verdict: 'pass', findings: [] } }), ['A clean case expects a pass, and a planted bug a fail.']);
   assert.deepEqual(await one({ ...c, expect: { verdict: 'fail', findings: [{ ...c.expect.findings[0]!, tag: 'nit' }] } }),
     ['The expected verdict must follow the tags: fail with an Important finding, pass with none.']);
   assert.deepEqual(await one({ ...clean, expect: { verdict: 'fail', findings: c.expect.findings } }, diffOf(clean)),
     ['A clean case expects a pass, and a planted bug a fail.']);
-  assert.deepEqual(await one({ ...c, source: 'real' }), ['A real case needs its row in evals/FAILURES.md, with its id as the guard.']);
+  assert.deepEqual(await one({ ...c, difficulty: null }), ['A planted bug needs a difficulty from DIFFICULTIES, and a clean case has none.']);
+  assert.deepEqual(await one({ ...clean, difficulty: 'in_diff' }, diffOf(clean)), ['A planted bug needs a difficulty from DIFFICULTIES, and a clean case has none.']);
+  assert.deepEqual(await one({ ...c, source: 'real' }), ['A real case needs its row in evals/FAILURES.md, with its id in the Guard column.']);
+});
+
+test('a real case counts only a FAILURES.md row whose Guard column names its id whole', () => {
+  const table = ['| Date | What went wrong | Caught by | Guard (test or case id) | Fix |', '|---|---|---|---|---|',
+    '| 2027-01-04 | A race in checkout merged. | The watch | Case `race-reserve-basket-2` | Branch `x` |'].join('\n');
+  assert.equal(namedInGuard('race-reserve-basket-2', table), true);
+  assert.equal(namedInGuard('race', table), false); // in the row's text, and part of a longer id in its guard
+  assert.equal(namedInGuard('race-reserve-basket', table), false);
+  assert.equal(namedInGuard('the-watch', table), false);
+});
+
+test('the check refuses a case with no probe where its kind takes one, a planted bug its probe does not show, and a clean change its probe fails', async () => {
+  const bug = byId('off-by-one-next-page'), clean = byId('clean-next-page');
+  assert.equal(probeOf(byId('dependency-added-unused')), null);
+  assert.deepEqual(await caseProblems(bug, diffOf(bug), null), ['A case of this kind needs its probe, at evals/verifier/probes/off-by-one-next-page.test.ts.']);
+  assert.deepEqual(await caseProblems(bug, diffOf(clean)), ['The probe passes on the head, so the planted bug is not shown to be a bug.']);
+  assert.deepEqual(await caseProblems(clean, diffOf(bug)), ['The probe fails on the head, so the clean change is not shown to be clean.']);
 });
 
 test('the check refuses an expected finding outside the change, or past the end of its file', async () => {
@@ -71,7 +94,7 @@ test('the check refuses a change the code checks or CI would stop before any ver
   const passesOnBase = ['diff --git a/test/pages.test.ts b/test/pages.test.ts', '--- a/test/pages.test.ts', '+++ b/test/pages.test.ts',
     '@@ -15 +15,5 @@ test(\'page 1 holds the first 10 orders, and page 3 the last 5\', () => {', ' });', '+', '+test(\'page 2 holds orders 11 to 20\', () => {',
     '+  assert.deepEqual(pageOf(orders, 2, 10), orders.slice(10, 20));', '+});', ''].join('\n');
-  assert.deepEqual(await caseProblems(c, passesOnBase), ['The changed tests pass on the base commit too, so the code checks send it back.']);
+  assert.deepEqual(await caseProblems(c, passesOnBase, PASSING_PROBE), ['The changed tests pass on the base commit too, so the code checks send it back.']);
   const failsOnHead = diff.replace('assert.equal(hasNext(3, 25, 10), false)', 'assert.equal(hasNext(3, 25, 10), true)');
   assert.notEqual(failsOnHead, diff);
   assert.deepEqual(await caseProblems(c, failsOnHead), ['The repo\'s tests fail on the head, so the tests or CI stop it before any verifier.']);
