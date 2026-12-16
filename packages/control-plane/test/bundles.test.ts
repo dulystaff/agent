@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, 
 import { dirname, join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
 import type { BundleRef } from '@dulystaff/contract/runner';
-import { BundleRefused, createBundles, type Bundles } from '../src/bundles.ts';
+import { BundleRefused, createBundles, PushRefused, type Bundles } from '../src/bundles.ts';
 import { BUNDLE_MAX_BYTES } from '../src/constants.ts';
 import { git } from '../src/git.ts';
 import { GuardRefused } from '../src/github.ts';
@@ -179,7 +179,7 @@ test('a push GitHub refuses, because the branch moved there, is not forced: it f
   await git(['push', '-q', 'origin', `${AMENDED}:refs/heads/someone-else`], { cwd: work });
   await git(['update-ref', 'refs/heads/agent/task-1', AMENDED], { cwd: remote.dir });
   const g = await good(); await bundles.take(1, R, g.b, C2, BASE, C1);
-  await assert.rejects(bundles.push(1, R, 'agent/task-1'));
+  await assert.rejects(bundles.push(1, R, 'agent/task-1'), PushRefused); // GitHub refused it: effects fails it at once, with nothing to settle
   assert.equal(await remoteHead('agent/task-1'), AMENDED);
 });
 
@@ -309,4 +309,14 @@ test('a Pause that lands while a push waits in the mirror\'s queue stops it: the
   paused = false; // after Resume, the commit take accepted goes out
   assert.equal(await slow.push(1, R, 'agent/task-1', () => !paused), C2);
   assert.equal(await remoteHead('agent/task-1'), C2);
+});
+
+test('ahead gives the branch\'s head on GitHub when it is past the last pushed commit and descends from it, so a lost push can be adopted', async () => {
+  assert.equal(await bundles.ahead(1, R, 'agent/task-1', C1), null, 'GitHub is where the control plane left it');
+  await git(['push', '-q', 'origin', `${C2}:refs/heads/agent/task-1`], { cwd: work }); // a push whose answer the control plane lost
+  assert.equal(await bundles.ahead(1, R, 'agent/task-1', C1), C2);
+  await git(['push', '-q', 'origin', `${AMENDED}:refs/heads/someone-else`], { cwd: work });
+  await git(['update-ref', 'refs/heads/agent/task-1', AMENDED], { cwd: remote.dir }); // rewritten by someone else: never adopted
+  assert.equal(await bundles.ahead(1, R, 'agent/task-1', C1), null);
+  await assert.rejects(bundles.ahead(1, R, 'agent/task-2', C1), /works on agent\/task-1/); // only the task's own branch
 });

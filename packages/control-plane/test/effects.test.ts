@@ -9,7 +9,8 @@ import { loadConfig, type Config } from '../src/config.ts';
 import { SETTLE_MAX_PAGES, SETTLE_SINCE_SLACK_MS } from '../src/constants.ts';
 import type { Db } from '../src/db.ts';
 import { createDecisions, type ApprovalRow, type Decisions } from '../src/decisions.ts';
-import { createEffects, MARKER, neutralize, type EffectsDeps, type EffectsModule } from '../src/effects.ts';
+import { PushRefused } from '../src/bundles.ts';
+import { createEffects, MARKER, neutralize, performApproved, type EffectsDeps, type EffectsModule } from '../src/effects.ts';
 import { createGitHub, GitHubError, type GitHub } from '../src/github.ts';
 import { createLedger, type Ledger, type ReceiptBody, type ReceiptRow } from '../src/ledger.ts';
 import { createLog } from '../src/log.ts';
@@ -770,6 +771,31 @@ test('the publisher\'s push goes through the policy as a push_branch effect', as
   guard.paused = true;
   assert.equal(await fx.publisher.publish(tasks.pr, 'agent/task-1'), null, 'held: the queue tries again later, and the task does not fail');
   assert.equal(publisher.calls.length, 2);
+});
+
+test('a push the Charter asks for is bound to the commit it pushes: an approval for one commit never pushes another', async () => {
+  const X = 'e'.repeat(40), Y = 'f'.repeat(40);
+  fx = make({ charter: () => ({ ...charter, rules: { ...charter.rules, autonomy: { ...charter.rules.autonomy, commit_in_own_worktree: 'ask' } } }) });
+  const push: Effect = { kind: 'push_branch', repo: R, ref: 'refs/heads/agent/task-1', force: false };
+  const x = await performApproved(fx, decisions, push, ctx(tasks.pr, { head: X }));
+  assert.equal(x.status, 'needs_approval');
+  const cardX = (x as { decision: number }).decision;
+  assert.equal(decisions.get(cardX)!.head, X, 'the card shows the commit it pushes');
+  approveFaceId(decisions, cardX);
+  const y = await performApproved(fx, decisions, push, ctx(tasks.pr, { head: Y })); // a newer commit, from the same task head
+  assert.equal(y.status, 'needs_approval');
+  assert.notEqual((y as { decision: number }).decision, cardX, 'a card of its own');
+  assert.deepEqual(publisher.calls, [], 'the approval of X pushed nothing else');
+  assert.equal((await performApproved(fx, decisions, push, ctx(tasks.pr, { head: X }))).status, 'done');
+  assert.equal(publisher.calls.length, 1);
+});
+
+test('a push GitHub refuses because its branch moved fails at once: nothing changed there, so nothing waits to settle', async () => {
+  fx = make({ publisher: { async publish() { throw new PushRefused('agent/task-1'); } } });
+  const r = await fx.perform({ kind: 'push_branch', repo: R, ref: 'refs/heads/agent/task-1', force: false }, ctx(tasks.pr, { head: H2 }));
+  assert.equal(r.status, 'failed');
+  assert.deepEqual(ledger.unsettled(), []);
+  assert.equal(fake.calls.length, 0, 'GitHub was not read back');
 });
 
 test('a push that crashed is settled from the branch on GitHub', async () => {

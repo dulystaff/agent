@@ -40,7 +40,10 @@ interface Knobs {
   paused: boolean; refuse: boolean; duringTake: (() => void) | null; ask: boolean;
   pushGate: { done: Promise<void>; release(): void } | null; // each push waits for it; released at the end, so a failed test does not hang close
   forgetGate: { done: Promise<void>; release(): void } | null; // and each forget
-  approval: number | null; // the approval the fake decisions hold for the push's card
+  approvals: Map<number, number>; // card ID to the approval it holds. A push of C2 asks on card 5, any other commit on card 6
+  fail: boolean; // the push effect fails, as when GitHub refuses it
+  ahead: Sha | null; // what bundles.ahead answers: GitHub's head, past the last pushed commit
+  connectedGate: { done: Promise<void>; release(): void } | null; // connected() waits for it, as main's waits for settling
 }
 
 // A link to a fake runner on a socket of its own. Every call the link makes is written to `order`, in the order made: the bundle checks
@@ -50,7 +53,8 @@ async function setup(t: TestContext, o: { ackMs?: number; socket?: string; befor
   const fake = await serveFakeRunner(join(dir, 'runner.sock'));
   o.before?.(fake);
   const k: Knobs = { steps: new Map([[9, { taskId: 1, step: 'coder', running: true }]]), lastPushed: new Map([[1, C1]]), paused: false, refuse: false, ask: false,
-    duringTake: null, pushGate: null, forgetGate: null, approval: null };
+    duringTake: null, pushGate: null, forgetGate: null, approvals: new Map(), fail: false, ahead: null, connectedGate: null };
+  let taken: Sha | null = null;
   const order: string[] = []; const logged: string[] = []; const connectedCalls: Status[] = []; const effects: [Effect, EffectContext][] = []; const forgot: number[] = [];
   const committedArgs: unknown[][] = [];
   const keep = (level: string): Log['info'] => (msg, fields) => { logged.push(`${level} ${msg} ${JSON.stringify(fields ?? {})}`); };
@@ -59,7 +63,9 @@ async function setup(t: TestContext, o: { ackMs?: number; socket?: string; befor
   const fakeEffects: Effects = {
     async perform(e, ctx) {
       order.push('push_branch effect'); effects.push([e, ctx]);
-      if (k.ask && ctx.approvalId !== k.approval) return { status: 'needs_approval', rule: 'Rule: commit_in_own_worktree is ask in rules.yaml', decision: 5 }; // its card is 5
+      const card = ctx.head === C2 ? 5 : 6; // bound to the commit, as effects binds it
+      if (k.ask && (ctx.approvalId === undefined || ctx.approvalId !== k.approvals.get(card))) return { status: 'needs_approval', rule: 'Rule: commit_in_own_worktree is ask in rules.yaml', decision: card };
+      if (k.fail) return { status: 'failed', receipt: 1, error: 'GitHub refused the push' };
       try {
         const p = await link.publisher.publish(ctx.taskId!, e.kind === 'push_branch' ? e.ref.slice('refs/heads/'.length) : '');
         return { status: 'done', receipt: 1, data: { sha: p!.head } };
@@ -77,19 +83,20 @@ async function setup(t: TestContext, o: { ackMs?: number; socket?: string; befor
         order.push('take'); assert.deepEqual([taskId, repo, b, base], [1, R, BUNDLE, BASE]); assert.equal(lastPushed, k.lastPushed.get(taskId) ?? null);
         k.duringTake?.();
         if (k.refuse) throw new BundleRefused('rewrite', 'its commit does not descend from the last pushed one');
-        void commit;
+        taken = commit;
       },
       async push(taskId, _repo, _branch, allowed) { // as Bundles does: it asks `allowed` in the mirror's queue, after its wait there
         await k.pushGate?.done;
         if (allowed && !allowed()) throw new GuardRefused('github_write');
-        order.push('push'); k.lastPushed.set(taskId, C2); return C2;
+        order.push('push'); k.lastPushed.set(taskId, taken!); return taken!;
       },
+      async ahead(taskId, _repo, _branch, since) { order.push('ahead'); assert.equal(since, k.lastPushed.get(taskId)); return k.ahead; },
       async forget(taskId) { await k.forgetGate?.done; forgot.push(taskId); },
       async prune() { order.push('prune'); },
     },
     tasks: { repoOf: () => R, baseOf: () => BASE, lastPushed: (id) => k.lastPushed.get(id) ?? null, stepOf: (id) => k.steps.get(id) ?? null },
-    decisions: { unusedApproval: (id) => (id === 5 && k.approval !== null ? { id: k.approval } as ApprovalRow : null) },
-    async connected(s) { order.push('connected'); connectedCalls.push(s); },
+    decisions: { unusedApproval: (id) => (k.approvals.has(id) ? { id: k.approvals.get(id) } as ApprovalRow : null) },
+    async connected(s) { order.push('connected'); connectedCalls.push(s); await k.connectedGate?.done; },
   });
   const events: RunnerEvents = {
     stepStarted: () => { order.push('events.stepStarted'); },
@@ -103,7 +110,7 @@ async function setup(t: TestContext, o: { ackMs?: number; socket?: string; befor
     login: () => { order.push('events.login'); },
   };
   link.attach(events);
-  t.after(async () => { k.pushGate?.release(); k.forgetGate?.release(); await link.close(); await fake.close(); });
+  t.after(async () => { k.pushGate?.release(); k.forgetGate?.release(); k.connectedGate?.release(); await link.close(); await fake.close(); });
   const ready = () => until(() => connectedCalls.length > 0, 'the link to connect');
   return { link, fake, k, order, logged, connectedCalls, effects, forgot, committedArgs, ready };
 }
@@ -229,17 +236,18 @@ test('on every connect, the status reply goes to connected(), after the pushes t
   assert.deepEqual(order.filter((x) => x === 'push' || x === 'connected'), ['push', 'connected', 'push', 'connected']);
 });
 
-test('held by a Pause, a push waits, and goes out before the task\'s next message once the Pause ends', async (t) => {
-  const { fake, k, order, committedArgs, ready } = await setup(t);
+test('held by a Pause, a push waits and the task\'s later messages wait behind it; at Resume it goes out, then they follow', async (t) => {
+  const { link, fake, k, order, committedArgs, ready } = await setup(t);
   await ready();
   k.paused = true;
-  fake.send(committed()); fake.send(progress());
-  await until(() => order.includes('events.progress'), 'the next message');
-  assert.deepEqual(order, ['connected', 'events.progress'], 'nothing is taken or pushed while paused');
+  fake.send(committed()); fake.send(progress()); fake.send(stepEnded()); // the Pause stopped the session: its end comes too
+  fake.send(progress(12)); k.steps.set(12, { taskId: 2, step: 'coder', running: true }); // another task's message does not wait
+  await until(() => order.includes('events.progress'), 'the other task\'s message');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(order, ['connected', 'events.progress'], 'nothing of task 1 is taken, pushed or delivered while paused');
   k.paused = false;
-  fake.send(stepEnded());
-  await until(() => order.includes('events.stepEnded'), 'the step to end');
-  assert.deepEqual(order.slice(2), ['take', 'push_branch effect', 'push', 'events.committed', 'events.stepEnded']);
+  await link.retryHeld(); // Resume
+  assert.deepEqual(order.slice(2), ['take', 'push_branch effect', 'push', 'events.committed', 'events.progress', 'events.stepEnded']);
   assert.deepEqual(committedArgs, [[9, C2, false]]);
 });
 
@@ -248,8 +256,9 @@ test('a Pause that lands while the bundle is checked holds the push too: the lin
   await ready();
   k.duringTake = () => { k.paused = true; };
   fake.send(committed()); fake.send(progress());
-  await until(() => order.includes('events.progress'), 'the next message');
-  assert.deepEqual(order, ['connected', 'take', 'push_branch effect', 'events.progress']);
+  await until(() => order.includes('push_branch effect'), 'the push');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect'], 'held, and the next message waits behind it');
   assert.equal(fake.last('pushed'), undefined);
 });
 
@@ -258,9 +267,11 @@ test('held by a Pause, a push waits; when a new step of the task starts, the hel
   await ready();
   k.paused = true;
   fake.send(committed()); fake.send(progress());
-  await until(() => order.includes('events.progress'), 'the held push');
+  await new Promise((r) => setTimeout(r, 50));
   k.paused = false;
-  await link.startStep(start({ stepId: 10, taskId: 1 }));
+  await link.startStep(start({ stepId: 10, taskId: 1 })); // the held bundle goes, and what waited behind it reaches the queue
+  await until(() => order.includes('events.progress'), 'the waiting message');
+  await link.retryHeld();
   fake.send(progress()); // step 9 is still marked running here: only the drop keeps its commit from going out
   await until(() => count(order, 'events.progress') === 2, 'the next message');
   assert.deepEqual(order, ['connected', 'events.progress', 'events.progress']);
@@ -313,8 +324,8 @@ test('a Pause that lands while the push waits in the mirror\'s queue holds it: t
   fake.send(committed()); fake.send(progress());
   await until(() => order.includes('push_branch effect'), 'the push to wait');
   k.paused = true; gate.release();
-  await until(() => order.includes('events.progress'), 'the next message');
-  assert.deepEqual(order, ['connected', 'take', 'push_branch effect', 'events.progress']);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect'], 'held, and the next message waits behind it');
   assert.equal(fake.last('pushed'), undefined);
 });
 
@@ -323,14 +334,12 @@ test('retryHeld sends a push the Pause held, with no new message from the runner
   await ready();
   k.paused = true;
   fake.send(committed()); fake.send(progress());
-  await until(() => order.includes('events.progress'), 'the held push');
-  link.retryHeld(); // still paused: it stays held
   await new Promise((r) => setTimeout(r, 50));
-  assert.deepEqual(order, ['connected', 'events.progress']);
+  await link.retryHeld(); // still paused: it stays held
+  assert.deepEqual(order, ['connected']);
   k.paused = false;
-  link.retryHeld(); // Resume
-  await until(() => order.includes('events.committed'), 'the push');
-  assert.deepEqual(order.slice(2), ['take', 'push_branch effect', 'push', 'events.committed']);
+  await link.retryHeld(); // Resume
+  assert.deepEqual(order.slice(1), ['take', 'push_branch effect', 'push', 'events.committed', 'events.progress']);
   assert.deepEqual(committedArgs, [[9, C2, false]]);
   await until(() => fake.last('pushed') !== undefined, 'pushed');
 });
@@ -340,12 +349,14 @@ test('a push the Charter asks for waits on its card, and goes out with the appro
   await ready();
   k.ask = true;
   fake.send(committed()); fake.send(progress());
-  await until(() => order.includes('events.progress'), 'the card');
-  assert.deepEqual(order, ['connected', 'take', 'push_branch effect', 'events.progress']);
-  k.approval = 77; // approved with Face ID
-  link.retryHeld();
-  await until(() => order.includes('events.committed'), 'the push');
-  assert.deepEqual(order.slice(4), ['take', 'push_branch effect', 'push_branch effect', 'push', 'events.committed']);
+  await until(() => order.includes('push_branch effect'), 'the card');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect']);
+  await link.retryHeld(); // another card changed: this one still waits, so its bundle is not checked again
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect']);
+  k.approvals.set(5, 77); // approved with Face ID
+  await link.retryHeld();
+  assert.deepEqual(order.slice(3), ['take', 'push_branch effect', 'push_branch effect', 'push', 'events.committed', 'events.progress']);
   assert.deepEqual(effects.map(([, ctx]) => ctx.approvalId), [undefined, undefined, 77]);
 });
 
@@ -360,4 +371,68 @@ test('a status reply does not wait for a cleanup\'s forget, and the link prunes 
   gate.release();
   await until(() => forgot.length === 1, 'forget');
   assert.equal(order.includes('prune'), false);
+});
+
+test('a step\'s end waits behind its push on a card, the status reply counts the step as running meanwhile, and a push approved after the end still goes out', async (t) => {
+  const { link, fake, k, order, committedArgs, ready } = await setup(t);
+  await ready();
+  k.ask = true;
+  fake.send(committed()); fake.send(stepEnded()); // the coder's last commit, then its end
+  await until(() => order.includes('push_branch effect'), 'the card');
+  fake.statusReply = { running: [], signedIn: true }; // the session has ended on the runner
+  assert.deepEqual(await link.status(), { running: [9], signedIn: true }, 'so recovery does not start the step again while its end waits');
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect']);
+  k.approvals.set(5, 77);
+  await link.retryHeld();
+  assert.deepEqual(order.slice(3), ['take', 'push_branch effect', 'push_branch effect', 'push', 'events.committed', 'events.stepEnded']);
+  assert.deepEqual(committedArgs, [[9, C2, false]], 'the queue has the commit before the end, so the coder\'s work is not lost');
+});
+
+test('a newer commit waits behind one held on its card, and never goes out under that card\'s approval', async (t) => {
+  const C3 = '3'.repeat(40);
+  const { link, fake, k, order, effects, ready } = await setup(t);
+  await ready();
+  k.ask = true;
+  fake.send(committed()); fake.send(committed({ commit: C3 }));
+  await until(() => order.includes('push_branch effect'), 'the card');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect'], 'C3 waits');
+  k.approvals.set(5, 77); // the card of C2
+  await link.retryHeld();
+  assert.deepEqual(effects.map(([, ctx]) => [ctx.head, ctx.approvalId]), [[C2, undefined], [C2, undefined], [C2, 77], [C3, undefined]]);
+  assert.equal(count(order, 'push'), 1, 'C2 only: C3 asks on a card of its own');
+  await until(() => fake.last('pushed') !== undefined, 'pushed');
+  const p = fake.last('pushed');
+  assert.deepEqual(p?.type === 'pushed' && p.commit, C2);
+});
+
+test('a push that fails, behind a branch GitHub moved past the last pushed commit, adopts GitHub\'s head for the queue', async (t) => {
+  const C3 = '3'.repeat(40);
+  const { fake, k, order, committedArgs, logged, ready } = await setup(t);
+  await ready();
+  k.fail = true; k.ahead = C3; // a push whose answer was lost left C3 there
+  fake.send(committed()); fake.send(stepEnded());
+  await until(() => order.includes('events.stepEnded'), 'the step to end');
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect', 'ahead', 'events.committed', 'events.stepEnded']);
+  assert.deepEqual(committedArgs, [[9, C3, false]]);
+  assert.equal(fake.last('pushed'), undefined, 'the runner\'s commit is not on GitHub');
+  assert.equal(logged.filter((l) => l.includes('adopted')).length, 1);
+  k.ahead = null; k.lastPushed.set(1, C3); // GitHub where the control plane knows it: nothing to adopt
+  fake.send(committed({ commit: C1 })); fake.send(progress());
+  await until(() => order.includes('events.progress'), 'the next message');
+  assert.deepEqual(order.slice(6), ['take', 'push_branch effect', 'ahead', 'events.progress']);
+});
+
+test('while a connection recovers, no step starts and no checks run: a stop still goes out', async (t) => {
+  const gate = deferred();
+  const { link, k, connectedCalls } = await setup(t);
+  k.connectedGate = gate; // set before the connection's reply comes: setup only starts the connect
+  await until(() => connectedCalls.length === 1, 'the recovery to start');
+  await assert.rejects(link.startStep(start()), /not connected/);
+  await assert.rejects(link.runChecks({ stepId: 11, taskId: 1, base: BASE, head: C2, kind: 'behaviour', tests: [], inbound: start().inbound,
+    repo: { install: null, test: 'npm test', newTests: null, docsBuild: null } }), /not connected/);
+  await link.stopAll('pause');
+  gate.release();
+  await new Promise((r) => setTimeout(r, 20));
+  await link.startStep(start());
 });

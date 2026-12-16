@@ -16,6 +16,7 @@ import type { BranchPublisher, Clock, Effects, Guard, RunnerEvents, RunnerPort }
 
 type Status = { running: number[]; signedIn: boolean | null };
 type Committed = Extract<FromRunner, { type: 'committed' }>;
+type OfStep = Extract<FromRunner, { stepId: number }>; // the messages of a task's step, which go on its chain
 export interface RunnerLinkDeps {
   socket: string; bundles: Bundles; effects(): Effects;
   guard: Guard; // Bundles has no guard of its own: the link gives each push this one's github_write
@@ -30,8 +31,9 @@ export interface RunnerLinkDeps {
   log: Log; clock: Clock;
   ackMs?: number; // RUNNER_ACK_TIMEOUT_MS; smaller only in tests
 }
-// retryHeld: each held push is tried again now, on its task's chain. Main calls it at Resume and when a card is answered.
-export type RunnerLink = RunnerPort & { attach(e: RunnerEvents): void; close(): Promise<void>; publisher: BranchPublisher; retryHeld(): void };
+// retryHeld: each held push is tried again now, on its task's chain; it resolves once they have been. Main calls it at Resume, when a
+// card changes, after each settling of unfinished writes, and before it recovers the steps on a new connection.
+export type RunnerLink = RunnerPort & { attach(e: RunnerEvents): void; close(): Promise<void>; publisher: BranchPublisher; retryHeld(): Promise<void> };
 
 const NOT_CONNECTED = 'The runner is not connected.';
 const NEWLINE = 0x0a;
@@ -42,13 +44,16 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
   const ackMs = deps.ackMs ?? RUNNER_ACK_TIMEOUT_MS;
   let events: RunnerEvents | null = null;
   let sock: Socket | null = null;
-  let ready = false; // the connection's first status reply went to connected(): calls may go out
+  let ready = false; // the connection's first status reply came: calls may go out
+  let recovering = false; // connected() runs: no step starts and no checks run until the steps are recovered
   let closing = false; let retry: NodeJS.Timeout | undefined;
   const waiting = new Map<string, { resolve(m: FromRunner): void; reject(e: Error): void; timer: NodeJS.Timeout }>(); // by message ID
   const chains = new Map<number, Promise<void>>(); // one per task: its messages reach the queue in order, after its pushes
-  // A commit whose push a Pause or a card held, tried again at retryHeld. One a Pause held is also tried before its task's next message;
-  // one waiting on a card is not, so a session's every progress line does not check its bundle again.
-  const held = new Map<number, { m: Committed; card: boolean }>();
+  // A commit whose push a Pause, a card or a write still settling held, per task, and the task's messages that came after it. They wait
+  // there, off the chain, until the push is settled: pushed, refused, or dropped when a new step of the task starts or the task ends.
+  // So the queue hears of a step's end only after its last commit, and a status reply never waits for a card.
+  // card: the card a push waits on; it is tried again only once that card holds an approval.
+  const held = new Map<number, { m: Committed; later: OfStep[]; card?: number }>();
   const background = new Set<Promise<void>>(); // work close waits for, which no status reply waits for
   const pushing = new Map<number, Sha>(); // the commit take just accepted, while its push_branch effect runs
 
@@ -64,7 +69,7 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
     });
   }
   async function call(m: Unenveloped<FromControlPlane>): Promise<FromRunner> {
-    if (!ready) throw new Error(NOT_CONNECTED);
+    if (!ready || (recovering && (m.type === 'start_step' || m.type === 'run_checks'))) throw new Error(NOT_CONNECTED);
     const a = await ask(m, sock);
     if (a.type === 'ack' && !a.ok) throw new Error(`The runner refused ${m.type}${a.reason ? `: ${a.reason}` : ''}.`);
     return a;
@@ -72,38 +77,44 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
   const tell = (m: Unenveloped<FromControlPlane>) => { if (sock?.writable) sock.write(line(m, randomUUID())); }; // no wait for its ack
 
   // A status reply waits for every task's chain that was open when it came, so what the runner reported before it has reached the queue.
+  // A step whose end waits behind a held push still counts as running, so recovery does not start it again meanwhile.
   function answered(m: Extract<FromRunner, { type: 'ack' | 'status' }>): void {
     const w = waiting.get(m.re);
     if (!w) return; // an answer that came too late
     waiting.delete(m.re); clearTimeout(w.timer);
-    if (m.type === 'ack') w.resolve(m);
-    else void Promise.all([...chains.values()]).then(() => w.resolve(m));
+    if (m.type === 'ack') { w.resolve(m); return; }
+    void Promise.all([...chains.values()]).then(() => {
+      const ending = [...held.values()].flatMap((h) => h.later.filter((x) => x.type === 'step_ended' || x.type === 'checks_ended').map((x) => x.stepId));
+      w.resolve({ ...m, running: [...new Set([...m.running, ...ending])] });
+    });
   }
-  const enqueue = (taskId: number, f: () => Promise<void>) => {
+  const enqueue = (taskId: number, f: () => Promise<void>): Promise<void> => {
     const p = (chains.get(taskId) ?? Promise.resolve()).then(f)
       .catch((e: unknown) => { log.error('runner link: a message of a task could not be handled', { taskId, error: e }); });
     chains.set(taskId, p);
     void p.then(() => { if (chains.get(taskId) === p) chains.delete(taskId); });
+    return p;
   };
   const safely = (type: string, f: () => void) => { try { f(); } catch (e) { log.error('runner link: the queue could not take a message', { type, error: e }); } };
 
   // The commit is pushed only for a running coder step of its task, only while writes are allowed, and only once the bundle passed every
   // check: take then push as one unit, on the task's chain. Then `pushed` tells the runner, and the queue hears of the SHA the push returned.
-  async function push(m: Committed): Promise<void> {
+  // again: a held push tried again. It goes out even if its step has ended since, as its end has waited behind it.
+  async function push(m: Committed, again = false): Promise<void> {
     const { taskId, stepId, commit } = m;
-    held.delete(taskId);
     if (commit === tasks.lastPushed(taskId)) { tell({ type: 'pushed', taskId, commit }); return; } // on GitHub already: the runner's pushed was lost
     const s = tasks.stepOf(stepId);
-    if (s?.running !== true || s.step !== 'coder') { log.warn('runner link: a commit not of a running coder step is not pushed', { taskId, stepId, commit }); return; }
-    if (!deps.guard.allows('github_write')) { held.set(taskId, { m, card: false }); return; } // paused or locked down
-    const repo = tasks.repoOf(taskId);
-    try { await bundles.take(taskId, repo, m.bundle, commit, tasks.baseOf(taskId), tasks.lastPushed(taskId)); } catch (e) {
+    if (!again && (s?.running !== true || s.step !== 'coder')) { log.warn('runner link: a commit not of a running coder step is not pushed', { taskId, stepId, commit }); return; }
+    const hold = (card?: number) => { held.set(taskId, { m, later: [], ...(card === undefined ? {} : { card }) }); };
+    if (!deps.guard.allows('github_write')) return hold(); // paused or locked down
+    const repo = tasks.repoOf(taskId); const base = tasks.baseOf(taskId); const last = tasks.lastPushed(taskId);
+    try { await bundles.take(taskId, repo, m.bundle, commit, base, last); } catch (e) {
       if (!(e instanceof BundleRefused)) log.warn('runner link: a bundle could not be checked, so it is not pushed', { taskId, stepId, commit, error: e });
       return; // a refusal is logged by bundles, with its reason
     }
     pushing.set(taskId, commit);
     const r = await performApproved(deps.effects(), deps.decisions, { kind: 'push_branch', repo, ref: `refs/heads/agent/task-${taskId}`, force: false },
-      { taskId, what: `Push ${commit.slice(0, 7)} to agent/task-${taskId}`, undo: 'Not undone by a revert', head: commit }) // head: what settling compares GitHub's branch with
+      { taskId, what: `Push ${commit.slice(0, 7)} to agent/task-${taskId}`, undo: 'Not undone by a revert', head: commit }) // head: the commit its card and settling are bound to
       .finally(() => pushing.delete(taskId));
     if (r.status === 'done' && typeof r.data.sha === 'string') {
       const sha = r.data.sha;
@@ -111,8 +122,35 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
       events!.committed(stepId, sha, m.restarted);
       return;
     }
-    if (r.status === 'held' || r.status === 'needs_approval') held.set(taskId, { m, card: r.status === 'needs_approval' });
+    if (r.status === 'held') return hold();
+    if (r.status === 'needs_approval') return hold(r.decision);
     log.warn('runner link: a commit was not pushed', { taskId, stepId, commit, status: r.status });
+    // GitHub refused it: a push whose answer was lost may have moved the branch there past what the queue knows. Adopt that head.
+    const tip = await bundles.ahead(taskId, repo, `agent/task-${taskId}`, last ?? base).catch((e: unknown) => {
+      log.warn('runner link: the branch on GitHub could not be read', { taskId, error: e }); return null;
+    });
+    if (tip === null) return;
+    log.warn('runner link: adopted the branch head on GitHub, past the last pushed commit', { taskId, stepId, head: tip });
+    events!.committed(stepId, tip, m.restarted);
+  }
+
+  // A message of a task's step, on its chain: behind a held push it waits with it.
+  async function handle(taskId: number, m: OfStep): Promise<void> {
+    const h = held.get(taskId);
+    if (h) { h.later.push(m); return; }
+    if (m.type === 'committed') return push(m);
+    safely(m.type, () => deliver(m));
+  }
+  // The held push of a task tried again, then what waited behind it, unless it is held again.
+  async function release(taskId: number, drop: boolean): Promise<void> {
+    const h = held.get(taskId);
+    if (!h || (!drop && h.card !== undefined && deps.decisions.unusedApproval(h.card) === null)) return; // its card waits: nothing to try yet
+    held.delete(taskId);
+    if (drop) log.warn('runner link: a held push is dropped', { taskId, stepId: h.m.stepId, commit: h.m.commit });
+    else await push(h.m, true).catch((e: unknown) => { log.error('runner link: a held push could not be tried again', { taskId, error: e }); });
+    const again = held.get(taskId);
+    if (again) { again.later.push(...h.later); return; }
+    for (const x of h.later) await handle(taskId, x);
   }
 
   function deliver(m: FromRunner): void {
@@ -142,12 +180,7 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
     if ((m.type === 'committed' || m.type === 'checks_ended') && m.taskId !== s.taskId) {
       log.warn('runner link: dropped a message whose task is not its step\'s', { type: m.type, stepId: m.stepId, taskId: m.taskId }); return;
     }
-    enqueue(s.taskId, async () => {
-      if (m.type === 'committed') return push(m); // a newer commit: its bundle holds the held one's commits too
-      const h = held.get(s.taskId);
-      if (h && !h.card) await push(h.m);
-      safely(m.type, () => deliver(m));
-    });
+    void enqueue(s.taskId, () => handle(s.taskId, m));
   }
 
   function open(): void {
@@ -160,8 +193,9 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
       log.info('runner link: connected');
       ask({ type: 'status' }, s).then(async (reply) => {
         if (sock !== s || reply.type !== 'status') return;
-        replied = true; ready = true; // and connected() runs now, before any other call can go out
+        replied = true; ready = true; recovering = true; // a stop may go out meanwhile; a start waits for the recovery
         try { await deps.connected({ running: reply.running, signedIn: reply.signedIn }); } catch (e) { log.error('runner link: recovery after a connect failed', { error: e }); }
+        if (sock === s) recovering = false;
       }, () => s.destroy()); // no reply: connect again
     });
     s.on('data', (chunk: Buffer) => {
@@ -192,10 +226,12 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
 
   return {
     attach(e) { const first = events === null; events = e; if (first) open(); },
-    retryHeld() {
-      for (const taskId of held.keys()) enqueue(taskId, async () => { const h = held.get(taskId); if (h) await push(h.m); });
+    async retryHeld() { await Promise.all([...held.keys()].map((taskId) => enqueue(taskId, () => release(taskId, false)))); },
+    async startStep(m) { // a new step of the task: a held push is dropped, and what waited behind it reaches the queue
+      if (!ready || recovering) throw new Error(NOT_CONNECTED);
+      if (held.has(m.taskId)) void enqueue(m.taskId, () => release(m.taskId, true));
+      await call({ type: 'start_step', ...m });
     },
-    async startStep(m) { held.delete(m.taskId); await call({ type: 'start_step', ...m }); }, // a new step of the task: a held push is dropped
     async stopStep(stepId, why) { await call({ type: 'stop_step', stepId, why }); },
     async stopAll(why) { await call({ type: 'stop_all', why }); },
     async runChecks(m) { await call({ type: 'run_checks', ...m }); },
@@ -205,7 +241,7 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
       return { running: r.running, signedIn: r.signedIn };
     },
     async cleanup(taskId) {
-      held.delete(taskId);
+      if (held.has(taskId)) void enqueue(taskId, () => release(taskId, true));
       // After the task's pushes, but on no chain: a status reply never waits for it. The queue does not wait for it either.
       const p = (chains.get(taskId) ?? Promise.resolve()).then(() => bundles.forget(taskId))
         .catch((e: unknown) => { log.warn('runner link: a task\'s bundles could not be forgotten', { taskId, error: e }); })

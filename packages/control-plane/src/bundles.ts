@@ -26,6 +26,9 @@ export interface Bundles {
   // that lands while the push waits there holds it (GuardRefused), and nothing is pushed.
   push(taskId: number, repo: string, branch: string, allowed?: () => boolean): Promise<Sha>;
   forget(taskId: number): Promise<void>; // the task's inbound folder, and what was taken for it
+  // The branch's head on GitHub when it is past `since` and descends from it: what a push the control plane lost track of left there.
+  // Null when it is at `since`, is not there, or does not descend from it.
+  ahead(taskId: number, repo: string, branch: string, since: Sha): Promise<Sha | null>;
   // Every object no ref holds goes from each mirror where a take failed since its last prune, so a runner that sends bad bundles
   // cannot fill the disk. Any other mirror runs no git.
   prune(): Promise<void>;
@@ -34,6 +37,11 @@ export type RefusedReason = 'link' | 'too_large' | 'hash' | 'not_a_bundle' | 'co
 export class BundleRefused extends Error {
   reason: RefusedReason;
   constructor(reason: RefusedReason, detail: string) { super(`The bundle was refused (${reason}): ${detail}`); this.name = new.target.name; this.reason = reason; }
+}
+
+// GitHub refused the push, as it refuses one that is not a fast-forward: nothing changed there, so nothing waits to be settled.
+export class PushRefused extends Error {
+  constructor(branch: string) { super(`GitHub refused the push to ${branch}: its branch is not where the control plane left it`); this.name = new.target.name; }
 }
 
 const HEADERS = ['# v2 git bundle\n', '# v3 git bundle\n'];
@@ -196,7 +204,10 @@ export function createBundles(deps: { stateDir: string; inboundDir: string; outb
       // The SHA read above, not the ref, so what is pushed is what was checked. A branch that moved on GitHub refuses it: no force.
       const net = await network(repo, m);
       if (!allowed()) throw new GuardRefused('github_write');
-      await git(['push', '--', url, `${commit}:refs/heads/${branch}`], net);
+      await git(['push', '--', url, `${commit}:refs/heads/${branch}`], net).catch((e: unknown) => {
+        if (e instanceof GitError && e.code > 0 && /\[(?:remote )?rejected\]/.test(e.stderr)) throw new PushRefused(branch);
+        throw e;
+      });
       // What GitHub now holds, so the pushed commit stays in the mirror whatever the next take drops, and no prune removes it.
       await git(['update-ref', `refs/heads/${branch}`, commit], { cwd: m });
       log.info('bundle pushed', { taskId, repo, commit });
@@ -212,6 +223,21 @@ export function createBundles(deps: { stateDir: string; inboundDir: string; outb
     }
   }
 
+  async function ahead(taskId: number, repo: string, branch: string, since: Sha): Promise<Sha | null> {
+    own(taskId, branch);
+    const m = mirrorOf(repo); const url = remoteOf(repo); const head = `refs/heads/${branch}`;
+    return serial(m, async () => {
+      await ready(m);
+      const net = await network(repo, m);
+      const tip = (await git(['ls-remote', '--', url, head], net)).split('\t')[0]!.trim();
+      if (tip === '' || tip === since) return null;
+      await git(['update-ref', '-d', head], { cwd: m }); // fetched again, as in inbound, so no refspec needs a +
+      await git(['fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--', url, `${head}:${head}`], net);
+      return git(['merge-base', '--is-ancestor', since, tip], { cwd: m, timeoutMs })
+        .then(() => tip, (e: unknown) => { if (e instanceof GitError && e.code === 1) return null; throw e; });
+    });
+  }
+
   // Safe at any time: every live object is held by a ref (main, the base, each task's branch at its last push, each accepted bundle).
   async function prune(): Promise<void> {
     for (const m of [...refused]) {
@@ -221,5 +247,5 @@ export function createBundles(deps: { stateDir: string; inboundDir: string; outb
     }
   }
 
-  return { inbound, take, push, forget, prune };
+  return { inbound, take, push, forget, ahead, prune };
 }

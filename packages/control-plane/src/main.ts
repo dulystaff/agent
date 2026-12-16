@@ -242,13 +242,20 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     const bundles = o.bundles ?? createBundles({ stateDir: config.stateDir, inboundDir: INBOUND_DIR, outboundDir: OUTBOUND_DIR, remote: (repo) => `https://github.com/${repo}.git`,
       auth: (repo) => github.gitAuth(repo), log });
     // The runner link. lastPushed is the task's head: the last commit on its branch on GitHub that the control plane knows, its own push
-    // or a move it saw there. It connects once attach (below) gives it the queue, and on every connection recovers the steps and sends a Pause again.
+    // or a move it saw there. It connects once attach (below) gives it the queue. On every connection it sends a Pause again, then, once
+    // the writes left unfinished by a crash are settled at start and the Charter is loaded, pushes what waited on them, and only then
+    // recovers the steps: a step starts again from the commit GitHub has, not from an older one.
+    // Until then it pushes nothing either: a push before the Charter loads is refused, and one before settling may be one already made.
+    let settledYet = false, done!: () => void;
+    const settledAtStart = new Promise<void>((r) => { done = r; });
+    const settled = () => { settledYet = true; done(); };
     const taskQ = db.prepare('SELECT repo, base, head FROM tasks WHERE id = ?'); const stepQ = db.prepare('SELECT task, step, state FROM steps WHERE id = ?');
     const taskOf = (id: number) => { const t = taskQ.get(id); if (!t) throw new Error(`There is no task ${id}`); return t; };
-    const made = o.runner || config.runnerSocket === undefined ? null : createRunnerLink({ socket: config.runnerSocket, bundles, effects: () => sent, guard: control, decisions, log, clock,
+    const made = o.runner || config.runnerSocket === undefined ? null : createRunnerLink({ socket: config.runnerSocket, bundles, effects: () => sent, decisions, log, clock,
+      guard: { allows: (a) => settledYet && control.allows(a) },
       tasks: { repoOf: (id) => String(taskOf(id)['repo']), baseOf: (id) => String(taskOf(id)['base']), lastPushed: (id) => (taskOf(id)['head'] as Sha | null) ?? null,
         stepOf: (id) => { const r = stepQ.get(id); return r ? { taskId: Number(r['task']), step: r['step'] as StepName, running: r['state'] === 'running' } : null; } },
-      connected: async (status) => { await queue.recover(status); await control.stopAgain(); } });
+      connected: async (status) => { await control.stopAgain(); await settledAtStart; await made!.retryHeld(); await queue.recover(status); } });
     if (made) runner = made;
     const effects = createEffects({ db, gh: github, ledger, decisions, guard: control, notices, clock, config, charter: () => charter.current(),
       publisher: o.publisher ?? made?.publisher ?? nullPublisher });
@@ -370,10 +377,10 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       if (!identity || !control.allows('github_read')) return; // with no identity, the work never starts: a new task says why
       if (!ready) await poller.refreshRepos();
       const r = await effects.settleUnfinished();
+      void made?.retryHeld(); // a push that waited on a write still settling
       if (ready || stopping || r.pending !== r.waiting) return;
       await loadCharter();
-      // A runner link not connected yet recovers the steps on its connection instead, so the work on GitHub does not wait for the runner.
-      await queue.recover().catch((e: unknown) => { if (dead()) throw e; log.warn('main: the runner did not answer at start', { error: e }); });
+      if (made) settled(); else await queue.recover(); // the runner link recovers on its connection, whenever that comes
       ready = true;
       // 8. The work. Without a runner nothing can start, so the queue waits, and so does a question's default, as while the process is down.
       if (hasRunner) loop(ACTIVE_TICK_MS, 'queue', unlessBroken(() => queue.tick()));
@@ -396,9 +403,9 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     loop(POLL_MS, 'settle', unlessBroken(settle));
     void run('terms', () => terms.run()); // once at start (the guard decides), then daily; not waited for: the pages may be slow
     // With an identity, settling loads the Charter, then starts the work. With none, only the Charter loads.
-    const startWork = () => (identity ? run('settle', settle) : run('charter', loadCharter));
+    const startWork = () => (identity ? run('settle', settle) : (settled(), run('charter', loadCharter))); // no identity: nothing to settle or push
     // Broken, nothing settles or works, but the steps left running are marked interrupted, so none shows as working.
-    const recoverOnly = () => run('recover', () => queue.recover());
+    const recoverOnly = () => run('recover', () => (made ? settled() : queue.recover())); // nothing settles: the link recovers on its connection
     await Promise.all([
       run('heartbeat', () => heartbeat.beat()),
       run('copy-start', async () => { if (chain.ok) await run('copy-push', pushCopy); await checkCopy(chain); }),

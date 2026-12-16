@@ -16,4 +16,4 @@ export const inboundOf = async (_taskId: number, _repo: string, base: Sha, branc
   ({ file: `${SHA256}.bundle`, sha256: SHA256, size: 1, base, branch, tip: null });
 export const changeOf: QueueDeps['changeOf'] = async () => ({ kind: 'behaviour', tests: ['test/footer.test.ts'] });
 // For main's own tests: the bundles of a machine with no GitHub to fetch from.
-export const fakeBundles = (): Bundles => ({ inbound: inboundOf, take: async () => {}, push: async () => 'f'.repeat(40), forget: async () => {}, prune: async () => {} });
+export const fakeBundles = (): Bundles => ({ inbound: inboundOf, take: async () => {}, push: async () => 'f'.repeat(40), forget: async () => {}, ahead: async () => null, prune: async () => {} });

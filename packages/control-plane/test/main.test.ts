@@ -10,6 +10,7 @@ import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { REPORTED_PATH, type ReportedAction, type ReportedBatch, type Sha, type StepName } from '@dulystaff/contract';
 import { admin } from '../src/admin.ts';
+import { canonical, sha256hex } from '../src/canonical.ts';
 import { createBus } from '../src/bus.ts';
 import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, BUNDLE_PRUNE_MS, CHARTER_REFRESH_MS, DAY_MS, HEARTBEAT_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_FAIL_NOTICE_MS, POLL_MS,
   REPOS_REFRESH_MS, SETTLE_SINCE_SLACK_MS, WATCH_POLL_MS } from '../src/constants.ts';
@@ -1131,12 +1132,15 @@ test('wiring: under a Charter whose pushes ask, a commit waits on one Face ID ca
     c.commit();
     await until(() => card().length === 1, 'the card');
     c.commit(); // the runner sends it again: still one card
+    c.real.send({ type: 'step_ended', stepId: c.stepId, outcome: 'done', report: JSON.stringify(changeReport()), lastCommit: H1, planShare: 0.01 }); // the session ends
     await new Promise((r) => setTimeout(r, 200));
-    assert.deepEqual([card().length, c.pushed()], [1, []]);
+    assert.deepEqual([card().length, c.pushed(), stepStates()], [1, [], ['coder:running']], 'the end waits behind the push');
     await signIn();
     assert.equal((await faceId(card()[0]!)).status, 200);
-    await until(() => c.pushed().length === 1, 'the push, once approved');
-    assert.deepEqual([c.pushed(), lastPushedOf(c.stepId)], [[H1], H1]);
+    await until(() => stepStates().length === 2 && c.pushed().length > 0, 'the push, then the end');
+    assert.deepEqual([[...new Set(c.pushed())], lastPushedOf(c.stepId)], [[H1], H1]); // the commit sent again is answered pushed too
+    assert.deepEqual([stepStates()[0], peek((db) => db.prepare("SELECT head FROM steps WHERE step = 'code_checks'").get()?.['head'])],
+      ['coder:done', H1], 'the coder\'s last commit is what the checks judge'); // the checks may have started already
   } finally { await cp?.stop(); await c.real.close(); }
 });
 
@@ -1145,14 +1149,46 @@ test('a push held by a Pause goes out at Resume, with no new message from the ru
   try {
     await signIn(); // the task page needs a session
     c.commit();
-    c.real.send({ type: 'progress', stepId: c.stepId, at: '2026-12-10T14:00:00.000Z', tool: 'Read', target: 'src/footer.ts' }); // after the commit, so once it shows, the commit was held
+    c.real.send({ type: 'progress', stepId: c.stepId, at: '2026-12-10T14:00:00.000Z', tool: 'Read', target: 'src/footer.ts' });
+    c.real.send({ type: 'step_ended', stepId: c.stepId, outcome: 'stopped', report: '', lastCommit: H1, planShare: null }); // the Pause stopped the session
     const shows = async () => ((await api('GET', `/api/tasks/${c.taskId}`)).json as { progress?: unknown[] }).progress?.length ?? 0;
-    for (let i = 0; i < 200 && (await shows()) === 0; i++) await new Promise((r) => setTimeout(r, 10));
-    assert.deepEqual([await shows(), c.pushed()], [1, []], 'held while paused');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual([await shows(), c.pushed()], [0, []], 'held while paused, and the progress waits behind it');
     assert.equal((await api('POST', '/api/resume')).status, 200);
     await until(() => c.pushed().length === 1, 'the push at Resume');
-    assert.deepEqual([c.pushed(), lastPushedOf(c.stepId)], [[H1], H1]);
+    await until(() => stepStates().length === 2, 'the end, after the push');
+    assert.deepEqual([c.pushed(), lastPushedOf(c.stepId), await shows(), stepStates()[0]], [[H1], H1, 1, 'coder:stopped']);
+    assert.equal(peek((db) => db.prepare('SELECT from_commit FROM steps WHERE id > ?').get(c.stepId)?.['from_commit']), H1, 'the step goes on from the commit pushed at Resume');
   } finally { await cp?.stop(); await c.real.close(); }
+});
+
+test('after a crash in the middle of a push, with the runner restarted too, the step starts again from the commit GitHub has', async () => {
+  const C1 = sha('the commit pushed before'); const socket = join(tempDir('runner'), 'runner.sock');
+  const real = await serveFakeRunner(socket);
+  try {
+    const { taskId, stepId } = peek((db) => {
+      const id = insertTask(db, { repo: R, issue: 1, state: 'working' });
+      db.prepare('UPDATE tasks SET base = ?, branch = ?, head = ? WHERE id = ?').run(sha('main'), `agent/task-${id}`, C1, id);
+      const step = Number(db.prepare("INSERT INTO steps (task, step, state, started_at, from_commit, last_pushed, result) VALUES (?, 'coder', 'running', ?, ?, ?, ?)")
+        .run(id, '2026-12-10T13:00:00.000Z', sha('main'), C1, JSON.stringify({ findings: [] })).lastInsertRowid);
+      // The push of H1 got to GitHub, and the process stopped before its receipt was settled.
+      const effect = { kind: 'push_branch', repo: R, ref: `refs/heads/agent/task-${id}`, force: false };
+      createLedger(db, createBus(), clock).append({ task: id, kind: 'effect', status: 'intended', settles: null, body: { what: `Push ${H1.slice(0, 7)} to agent/task-${id}`,
+        whoDecided: 'Rule: commit_in_own_worktree is do in rules.yaml', decidedBy: 'rule', repo: R, agent: null, evidence: [], cost: null, undo: 'Not undone by a revert',
+        model: null, charter: null, base: null, head: H1, data: { hash: sha256hex(canonical({ ...effect, head: H1 })), effect, approval: null, decision: null } } });
+      return { taskId: id, stepId: step };
+    });
+    fake.state.repos[R]!.branches[`agent/task-${taskId}`] = { sha: H1 };
+    real.statusReply = { running: [], signedIn: true }; // the runner restarted: the session is gone
+    real.onConnect = () => real.send({ type: 'committed', stepId, taskId, commit: H1, bundle: { file: 'b.bundle', sha256: 'b'.repeat(64), size: 10 }, restarted: false });
+    writeFileSync(cfgFile, JSON.stringify({ ...cfg, runnerSocket: socket }));
+    await launch({ runner: undefined, publisher: undefined, bundles: { ...fakeBundles(), push: async () => H1 } });
+    await until(() => stepStates().includes('coder:queued'), 'the step to start again');
+    const next = peek((db) => db.prepare("SELECT from_commit FROM steps WHERE task = ? AND state = 'queued'").get(taskId)?.['from_commit']);
+    const head = peek((db) => db.prepare('SELECT head FROM tasks WHERE id = ?').get(taskId)?.['head']);
+    assert.deepEqual([next, head, stepStates()], [H1, H1, ['coder:interrupted', 'coder:queued']]);
+    assert.deepEqual(real.received.flatMap((m) => (m.type === 'pushed' ? [m.commit] : [])), [H1], 'and the runner hears it is pushed');
+  } finally { await cp?.stop(); await real.close(); }
 });
 
 test('the mirrors are pruned on their own timer, never in a runner message\'s handling', async () => {
