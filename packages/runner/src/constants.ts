@@ -4,4 +4,5 @@
 // and its checkout, which take minutes at most on the machine; the control plane gives a fetch of the same bundle as long (BUNDLE_GIT_TIMEOUT_MS).
 // Past it git is killed, and the clone counts as changed: a pipe planted in .git blocks git's open() for ever.
 export const CLONE_GIT_TIMEOUT_MS = 10 * 60_000;
+export const HOOK_ASK_TIMEOUT_MS = 3_000; // the policy hook's wait for the policy socket's answer; past it, the call is denied
 export const RUNNER_OUTBOX_MAX = 10_000; // proposed: messages kept for a control plane that is not connected; past it, the oldest progress lines go first
