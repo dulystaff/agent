@@ -7,11 +7,13 @@ import type { ChangeKind, Sha, StepName } from './index.ts';
 
 // Where things are, for the runner and for the control plane's installer. The control plane's own folders stay in its constants.ts and
 // install.ts; the two below repeat theirs, because the sandbox must close them, and a test in the runner holds them equal.
-export const RUNNER_DIR = '/var/db/dulywork'; // dulywork, 0700
-export const RUNNER_STATE_DIR = `${RUNNER_DIR}/state`; // the runner's config
+export const RUNNER_USER = 'dulywork'; // the runner's macOS user, a standard one
+export const RUNNER_DIR = '/var/db/dulywork'; // dulywork, 0700, and its home
+export const RUNNER_STATE_DIR = `${RUNNER_DIR}/state`; // each task's state, and the sessions' records
 export const RUNNER_WORK_DIR = `${RUNNER_DIR}/work`; // one clone per task
 export const RUNNER_RUN_DIR = `${RUNNER_DIR}/run`; // the policy socket
-export const RUNNER_CONFIG_FILE = `${RUNNER_STATE_DIR}/config.json`;
+// The installer writes it as root. Not in state/: dulywork could swap a folder of its own for a link, which a write as root would follow.
+export const RUNNER_CONFIG_FILE = `${RUNNER_DIR}/config.json`;
 export const POLICY_SOCKET = `${RUNNER_RUN_DIR}/policy.sock`;
 export const SHARE_DIR = '/var/db/dulystaff-share'; // dulywork:_dulystaff, 0750: the control plane connects here
 export const RUNNER_SOCKET = `${SHARE_DIR}/runner.sock`; // 0660
@@ -23,6 +25,8 @@ export const RUNNER_LOG_DIR = `${RUNNER_LOG_ROOT}/runner`; // this folder, hook/
 export const HOOK_LOG_DIR = `${RUNNER_LOG_ROOT}/hook`;
 export const USAGE_LOG_DIR = `${RUNNER_LOG_ROOT}/usage`;
 export const CLAUDE_CONFIG_DIR = '/Library/Application Support/dulystaff/claude'; // dulywork's Claude config folder (docs/design.md, "Processes and users")
+// The command an administrator types on the machine to sign Claude in for the runner. `claude` is its path, where the installer knows it.
+export const signIn = (claude = 'claude'): string => `sudo -iu ${RUNNER_USER} env CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR}" ${claude} auth login`;
 export const RUNNER_LABEL = 'com.dulystaff.runner'; // the launchd label
 export const HOOK_ENTRY = '/usr/local/lib/dulystaff/current/packages/runner/src/hook-entry.ts';
 // What the policy hook trusts, and nothing else: sessions run as dulywork, so the hook reads no file dulywork can write. The installer
@@ -35,7 +39,7 @@ export interface HookConfig { policySocket: string; workDir: string; logDir: str
 // This list must match the `sandbox.network.allowedDomains` of the managed settings the installer writes (S1's baseline allows exactly these
 // three, with allowManagedDomainsOnly, no unix sockets and no local binding). One list, one place: the installer reads it from here.
 export const SANDBOX_ALLOWED_DOMAINS = ['registry.npmjs.org', 'pypi.org', 'files.pythonhosted.org'];
-export const SANDBOX_DENY_READ = [CLAUDE_CONFIG_DIR, '~/.claude', '~/Library/Keychains', CONTROL_PLANE_STATE_DIR, RUNNER_LOG_ROOT, RUNNER_STATE_DIR, RUNNER_RUN_DIR,
+export const SANDBOX_DENY_READ = [CLAUDE_CONFIG_DIR, '~/.claude', '~/Library/Keychains', CONTROL_PLANE_STATE_DIR, RUNNER_LOG_ROOT, RUNNER_STATE_DIR, RUNNER_RUN_DIR, RUNNER_CONFIG_FILE,
   '~/.env', '~/.config/gh', '~/.git-credentials'];
 
 export const RUNNER_PROTOCOL = 1;

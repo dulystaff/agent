@@ -34,3 +34,6 @@ export const ORPHAN_CHECK_MS = 100; // at start-up, how often the runner looks w
 export const USAGE_POLL_MS = 60_000; // how often the runner reads what the status line logged, sends the newest reading and checks each step's plan-share budget
 // One read of the usage log takes at most this many bytes: a week's log is large, and only the newest reading matters at start-up.
 export const USAGE_READ_MAX_BYTES = 1_048_576;
+// proposed: the status line moves a usage log this big to <log>.1, in place of the one before, and starts a new one. Every session appends
+// a line of about 200 bytes on each status update, and the runner reads the whole log at start, so the cap keeps that read short.
+export const USAGE_LOG_MAX_BYTES = 4 * 1_048_576;

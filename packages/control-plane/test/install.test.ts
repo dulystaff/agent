@@ -6,12 +6,13 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { parse, stringify } from 'yaml';
 import { paths } from '@dulystaff/contract';
+import { RUNNER_LABEL, RUNNER_SOCKET } from '@dulystaff/contract/runner';
 import { hasIdentity, loadConfig } from '../src/config.ts';
 import { APP_DIR, REBUILD_PUB, SOCKET, STATE_DIR, asUser, atLeast, inspect, install, installSteps, parseOptions, pickFreeId, readHidden, readSmall, resolveOptions, tunnelToken, writeFileSafe,
   type Have, type InstallOptions, type Step } from '../src/install.ts';
 import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD } from './helpers/config.ts';
 import { email, sshUrl } from './helpers/example.ts';
-import { CELLAR_NODE, CHECKOUT, COMMIT, HOST_KEYS, OTHER_PUB, PRIVATE_BODY, PUB, SIGNING_FILE, STABLE_NODE, USERS, machine } from './helpers/machine.ts';
+import { CELLAR_NODE, CHECKOUT, CLAUDE, COMMIT, HOST_KEYS, OTHER_PUB, PRIVATE_BODY, PUB, SIGNING_FILE, STABLE_NODE, USERS, machine } from './helpers/machine.ts';
 import { parsePlist } from './helpers/plist.ts';
 import { tempDir } from './helpers/tmp.ts';
 
@@ -24,7 +25,7 @@ const NODE = STABLE_NODE; const CLOUDFLARED = '/opt/homebrew/bin/cloudflared';
 // A machine with nothing of ours on it: no user, no group, no folder, no owner.
 const NOBODY = { exists: false, uid: null, gid: null, shell: null, home: null, password: null, hidden: null, realName: null };
 const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: CLOUDFLARED, account: NOBODY, groupGid: null, freeId: 401, owner: null, loaded: [], hostKeys: HOST_KEYS,
-  files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, adminHome: null, appDrift: false };
+  files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, adminHome: null, appDrift: false, runner: { account: NOBODY, groupGid: null, freeId: 402, claude: CLAUDE } };
 const CONFIG = `${STATE_DIR}/config.yaml`; const TOKEN_FILE = `${STATE_DIR}/tunnel-token`;
 const CP = 'com.dulystaff.control-plane'; const CF = 'com.dulystaff.cloudflared';
 const plistPath = (label: string) => `/Library/LaunchDaemons/${label}.plist`;
@@ -91,7 +92,7 @@ test('config.yaml holds no secret and loads as the control plane reads it, with 
     access: { teamDomain: O.teamDomain, aud: 'aud-123' }, github: { identity: 'app' },
     ledgerRepo: { fullName: 'alex/otto-ledger', url: sshUrl('alex/otto-ledger.git'), deployKeyFile: `${STATE_DIR}/ledger-deploy-key` },
     charterRepo: { url: sshUrl('alex/otto-charter.git'), deployKeyFile: `${STATE_DIR}/charter-deploy-key`, branch: 'main' },
-    knownHostsFile: `${STATE_DIR}/known_hosts`,
+    knownHostsFile: `${STATE_DIR}/known_hosts`, runnerSocket: RUNNER_SOCKET,
   });
   // The real loader accepts it once the two deploy keys are there (a folder of this machine's own stands in for the state folder).
   const dir = tempDir('install');
@@ -100,7 +101,7 @@ test('config.yaml holds no secret and loads as the control plane reads it, with 
   writeFileSync(file, text.text.replaceAll(STATE_DIR, dir));
   const loaded = loadConfig(file);
   assert.equal(loaded.github.identity, 'app'); assert.equal(hasIdentity(loaded), false); assert.equal(loaded.reported, null);
-  assert.equal(loaded.access.teamDomain, O.teamDomain); assert.equal(loaded.agentName, 'Otto');
+  assert.equal(loaded.access.teamDomain, O.teamDomain); assert.equal(loaded.agentName, 'Otto'); assert.equal(loaded.runnerSocket, RUNNER_SOCKET.replace(STATE_DIR, dir)); // the share's name starts with the state folder's
   // the reported section appears with both values, and then the loader reads it
   const withReported = fileAt(installSteps({ ...O, reportedAud: REPORTED_AUD, reportedClientId: CLIENT_ID }, HAVE0), CONFIG).text;
   assert.deepEqual((parse(withReported) as { reported: unknown }).reported, { aud: REPORTED_AUD, clientId: CLIENT_ID });
@@ -519,7 +520,7 @@ test('a deploy key with no .pub is made public again from the private key as _du
 test('a half-made user is made whole and keeps its ID, and a whole one is left alone', async () => {
   const m = machine({ account: { UniqueID: '777' }, group: null });
   await install(O, m.deps);
-  const dscl = (x: ReturnType<typeof machine>) => x.calls.filter((c) => c[0] === '/usr/bin/dscl' && c[2] === '-create').map((c) => c.slice(3).join(' ')).sort();
+  const dscl = (x: ReturnType<typeof machine>) => x.calls.filter((c) => c[0] === '/usr/bin/dscl' && c[2] === '-create' && c[3]!.endsWith('/_dulystaff')).map((c) => c.slice(3).join(' ')).sort();
   assert.deepEqual(dscl(m), [`${USERS}/_dulystaff IsHidden 1`, `${USERS}/_dulystaff NFSHomeDirectory ${STATE_DIR}`, `${USERS}/_dulystaff Password *`, `${USERS}/_dulystaff PrimaryGroupID 777`,
     `${USERS}/_dulystaff RealName Dulystaff control plane`, `${USERS}/_dulystaff UserShell /usr/bin/false`, '/Groups/_dulystaff', '/Groups/_dulystaff PrimaryGroupID 777'].sort());
   assert.deepEqual([m.users.attrs['UniqueID'], m.group.gid], ['777', 777]);
@@ -678,11 +679,11 @@ test('a job that was just booted out is bootstrapped again, a few times, before 
   assert.ok(stuck.waits.length >= 3 && stuck.waits.length < 10);
 });
 
-test("both plists pass the system's own check", { skip: process.platform !== 'darwin' }, async () => {
+test("every plist passes the system's own check", { skip: process.platform !== 'darwin' }, async () => {
   const m = machine();
   await install(O, m.deps);
   const dir = tempDir('plist');
-  for (const label of [CP, CF]) {
+  for (const label of [CP, CF, RUNNER_LABEL]) {
     const file = join(dir, `${label}.plist`);
     writeFileSync(file, m.files.get(plistPath(label))!);
     assert.match(execFileSync('/usr/bin/plutil', ['-lint', file], { encoding: 'utf8' }), /OK/);
@@ -692,7 +693,8 @@ test("both plists pass the system's own check", { skip: process.platform !== 'da
 test('a run that stopped at any step is finished by the next, and the machine ends as a clean run leaves it', async () => {
   const clean = machine();
   await install(O, clean.deps);
-  const ends = (m: ReturnType<typeof machine>) => ({ files: [...m.files].sort(), dirs: [...m.dirs].sort(), modes: [...m.meta].sort(), loaded: [...m.loaded].sort(), owner: m.owner, user: m.users, group: m.group });
+  const ends = (m: ReturnType<typeof machine>) => ({ files: [...m.files].sort(), dirs: [...m.dirs].sort(), modes: [...m.meta].sort(), loaded: [...m.loaded].sort(), owner: m.owner, user: m.users, group: m.group,
+    runnerUser: m.runnerUser, runnerGroup: m.runnerGroup });
   const total = clean.changes.length;
   assert.ok(total > 25, `a whole install has many changes to stop at (${total})`);
   let stops = 0;
@@ -704,7 +706,7 @@ test('a run that stopped at any step is finished by the next, and the machine en
     await install(O, m.deps);
     assert.deepEqual(ends(m), ends(clean), `stopped at change ${n} of ${total}: ${clean.changes[n - 1]?.join(' ')}`);
   }
-  assert.equal(stops, total - 1, 'every change but the retried bootstrap stopped the run');
+  assert.equal(stops, total - 2, "every change but the two retried bootstraps, the control plane's and the runner's, stopped the run");
 });
 
 test('a first run that stopped after the config was written is finished by the next, though the config cannot load yet', async () => {

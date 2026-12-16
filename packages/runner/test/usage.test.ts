@@ -5,7 +5,7 @@ import fs, { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { encodeRunnerLine, parseRunnerLine, type FromRunner, type Unenveloped } from '@dulystaff/contract/runner';
-import { USAGE_POLL_MS, USAGE_READ_MAX_BYTES } from '../src/constants.ts';
+import { USAGE_LOG_MAX_BYTES, USAGE_POLL_MS, USAGE_READ_MAX_BYTES } from '../src/constants.ts';
 import type { Log } from '../src/log.ts';
 import { recordStatus } from '../src/statusline.ts';
 import { atLimit, createUsage, readUsage } from '../src/usage.ts';
@@ -425,6 +425,22 @@ test('the status line command never fails a session: input it cannot read, no li
   assert.equal(recordStatus(JSON.stringify(STATUS), join(tempDir(), 'no-such-folder', 'usage.log'), NOW), 'week 41%, 5h 12%');
   assert.equal(recordStatus(JSON.stringify({ ...STATUS, session_id: 5 }), file, NOW), 'week 41%, 5h 12%');
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).session_id, null, 'a session that is not text is not kept');
+});
+
+test('a log at its size cap is moved to <log>.1, in place of the one before, and the reading starts a new log, which the runner reads from its start', (t) => {
+  const u = setup(); t.after(() => { u.usage.close(); });
+  const file = u.file; const cap = 300;
+  for (let i = 0; i < 2; i++) recordStatus(JSON.stringify(STATUS), file, NOW, cap); // a line is about 170 bytes
+  const before = fs.statSync(file).size;
+  assert.ok(before >= cap, 'the log reached its cap');
+  assert.equal(u.usage.check().newest?.weekly.used, 0.412); // read to its end
+  recordStatus(JSON.stringify({ ...STATUS, rate_limits: { seven_day: win(43) } }), file, NOW, cap);
+  assert.equal(fs.statSync(`${file}.1`).size, before, 'the full log is kept once, as <log>.1');
+  assert.equal(fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).length, 1, 'the new log holds the new reading only');
+  assert.equal(u.usage.check().newest?.weekly.used, 0.43, 'the runner reads the new log from its start');
+  recordStatus(JSON.stringify(STATUS), file, NOW, 1);
+  assert.equal(fs.readFileSync(`${file}.1`, 'utf8').split('\n').filter(Boolean).length, 1, 'the next rotation replaces the old one');
+  assert.ok(USAGE_LOG_MAX_BYTES >= 1_048_576 && USAGE_LOG_MAX_BYTES <= 64 * 1_048_576, 'a cap of a few MiB: a week of readings, read at start in a moment');
 });
 
 test('run as a command, it reads the status from standard input, appends to the log named on its command line, and exits 0', () => {

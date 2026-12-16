@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 
-// <RUNNER_DIR>/state/config.json, written by the installer. Every path is absolute.
+// RUNNER_CONFIG_FILE, written by the installer. Every path is absolute.
 export interface RunnerConfig {
   socket: string; // the control plane connects here
   workDir: string; stateDir: string;

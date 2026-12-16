@@ -185,6 +185,7 @@ export const CHECK_FETCH_TIMEOUT_MS = 15_000; // the check's one request to the 
 export const UNKNOWN_UID = 99; // macOS's _unknown: a folder it owns counts as owned by whoever asks, so no mode on it keeps another user out
 // The launchd labels the installer writes and the check reads.
 export const LAUNCHD_LABELS = { controlPlane: 'com.dulystaff.control-plane', cloudflared: 'com.dulystaff.cloudflared' } as const;
+export const plistFile = (label: string): string => `/Library/LaunchDaemons/${label}.plist`; // where the installer writes a job, by its label
 // Where the two jobs' errors go: a folder of root's, so the control plane's user can write the two files in it and cannot swap one for a link.
 export const LOG_DIR = '/Library/Logs/Dulystaff';
 
@@ -203,3 +204,9 @@ export const RUNNER_ACK_TIMEOUT_MS = 10_000; // proposed: a message to the runne
 
 // The runner plan, Task 6: what start_step carries
 export const SESSION_MAX_TURNS = 200; // proposed: the most turns of one session, passed to Claude Code as --max-turns
+
+// The runner plan, Task 19: the installer's runner part
+export const HOOK_TIMEOUT_S = 10; // proposed: Claude Code's wait for the policy hook; past it, onFailure "block" blocks the call
+export const CLAUDE_CODE_MIN = '2.1.345'; // the managed settings' requiredMinimumVersion: the first with sandbox.allowManagedExcludedCommandsOnly. The installer refuses an older one
+export const MANAGED_DIR = '/Library/Application Support/ClaudeCode'; // where Claude Code reads its managed settings, for every user of the machine
+export const MANAGED_SETTINGS_FILE = `${MANAGED_DIR}/managed-settings.json`;
