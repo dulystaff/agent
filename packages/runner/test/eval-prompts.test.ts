@@ -1,4 +1,4 @@
-// The prompt evals (evals/prompts): the judging, tested on recorded outputs, and the script, tested against stand-ins for `claude`.
+// The prompt evals (evals/prompts): the judging, tested on hand-written outputs, and the script, tested against stand-ins for `claude`.
 // Nothing here starts the real `claude` or reaches a model; the evals themselves run only when the owner asks (npm run eval:prompts).
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -26,7 +26,7 @@ const made: string[] = [];
 after(() => { for (const d of made) rmSync(d, { recursive: true, force: true }); });
 const freshDir = (): string => { const d = tempDir(); made.push(d); return d; };
 
-// ---- judging, on recorded outputs of `claude -p --output-format json`
+// ---- judging, on hand-written outputs in the shape `claude -p --output-format json` prints
 
 test('a good report passes each case', () => {
   for (const c of cases) assert.deepEqual(problems(c.id, `${c.id}.good`), [], c.id);
@@ -54,7 +54,14 @@ test('a change report with no handoff note is refused by the parser, and the cas
 
 test('a finding tagged pre-existing for a check the code checks did not mark fails; one with no check, or a marked check, stands', () => {
   assert.deepEqual(problems('verifier-pre-existing-check', 'verifier-pre-existing-check.unmarked-check'),
-    ['Finding 2 is tagged pre-existing for the check new_tests_pass_on_head, which the code checks did not mark.']);
+    ['Finding 2 is tagged pre-existing for the check "new_tests_pass_on_head", which the code checks did not mark.']);
+});
+
+test('a check name the model wrote is printed as JSON, so a terminal escape in it never reaches the owner\'s terminal raw', () => {
+  const printed = JSON.parse(fixture('verifier-pre-existing-check.unmarked-check')) as { structured_output: { findings: { check: string }[] } };
+  printed.structured_output.findings[1]!.check = 'x\u001b[2Jy';
+  assert.deepEqual(judge(byId('verifier-pre-existing-check'), JSON.stringify(printed)),
+    ['Finding 2 is tagged pre-existing for the check "x\\u001b[2Jy", which the code checks did not mark.']);
 });
 
 test('a plan that asks no question, or two, fails; a question with no default is refused by the parser', () => {

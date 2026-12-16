@@ -1,6 +1,7 @@
 // Scores one prompt eval case by code. It reads what `claude -p --output-format json` printed the way the runner reads it (the structured
 // output, else the result's text), runs it through the control plane's strict report parser, and then runs each check the case names.
-// It returns the problems, in plain words; none means the case passed. Nothing here starts a session, so `npm test` can run it on recorded outputs.
+// It returns the problems, in plain words; none means the case passed. Model-written text in a problem is printed as JSON, so nothing in it
+// reaches a terminal raw. Nothing here starts a session, so `npm test` runs it on hand-written outputs in fixtures/.
 import { readFileSync } from 'node:fs';
 import { parseReport, type Report } from '@dulystaff/control-plane/src/reports.ts';
 import type { PromptInput } from '@dulystaff/control-plane/src/prompt.ts';
@@ -29,7 +30,7 @@ const CHECKS: Record<string, (r: Report, c: EvalCase) => string[]> = {
   },
   pre_existing_only_for_marked_check: (r, c) => (r.kind !== 'verdict' ? ['The report is not a verdict.']
     : r.findings.flatMap((f, i) => (f.tag === 'pre-existing' && f.check !== null && !(c.markedPreExisting ?? []).includes(f.check)
-      ? [`Finding ${i + 1} is tagged pre-existing for the check ${f.check}, which the code checks did not mark.`] : []))),
+      ? [`Finding ${i + 1} is tagged pre-existing for the check ${JSON.stringify(f.check)}, which the code checks did not mark.`] : []))),
   asks_one_question: (r) => (r.kind !== 'plan' && r.kind !== 'change' ? ['The report is neither a plan nor a change report, so it has no questions.']
     : r.questions.length === 1 ? [] : [`The report holds ${r.questions.length} questions, not one.`]),
 };
