@@ -3,7 +3,7 @@
 // happen; a deny rule's in the permission_denials of the session's result, and the sandbox's in the tool results of its transcript, both
 // read once the session has exited (sessions.ts). A step's first REFUSALS_PER_STEP go out one by one; past it they are counted, and one
 // refusals_more says how many when the step ends. One tool call is sent once, whichever layers report it.
-import { cut, type RefusalLayer } from '@dulystaff/contract';
+import { redactAndCut, type RefusalLayer } from '@dulystaff/contract';
 import { REFUSAL_TARGET_MAX, REFUSALS_PER_STEP } from '@dulystaff/contract/runner';
 import type { Clock } from './clock.ts';
 import type { Link } from './link.ts';
@@ -23,7 +23,7 @@ export function createRefusals(send: Link['send'], clock: Pick<Clock, 'now'>): R
       s.seen.add(toolUseId);
       if (s.sent >= REFUSALS_PER_STEP) { s.more += 1; return; }
       s.sent += 1;
-      send({ type: 'refusal', stepId, at: new Date(clock.now()).toISOString(), layer, tool, target: cut(target, REFUSAL_TARGET_MAX) });
+      send({ type: 'refusal', stepId, at: new Date(clock.now()).toISOString(), layer, tool, target: redactAndCut(target, REFUSAL_TARGET_MAX) }); // redact, then cut
     },
     end(stepId) {
       const s = steps.get(stepId);

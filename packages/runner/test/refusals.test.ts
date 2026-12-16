@@ -27,3 +27,13 @@ test('one tool call is sent once, whichever layers report it, and a long target 
   r.add(3, 'toolu_2', 'deny_rule', 'Read', 'x'.repeat(REFUSAL_TARGET_MAX * 2));
   assert.deepEqual(sent.map((m) => m.type === 'refusal' && [m.layer, m.target.length]), [['hook', 4], ['deny_rule', REFUSAL_TARGET_MAX]]);
 });
+
+// The review of this wave (Minor 1): a cut first can leave the start of a token, which redact no longer knows.
+test('a target is redacted before it is cut, so no part of a token across the cut reaches the control plane', () => {
+  const sent: Unenveloped<FromRunner>[] = [];
+  const r = createRefusals((m) => { sent.push(m); }, { now: () => NOW });
+  const token = 'ghp_' + 'A1b2'.repeat(9);
+  r.add(3, 'toolu_1', 'hook', 'Bash', `${'a'.repeat(REFUSAL_TARGET_MAX - 10)} ${token}`);
+  const target = sent[0]?.type === 'refusal' ? sent[0].target : '';
+  assert.ok(!target.includes('ghp_') && target.length <= REFUSAL_TARGET_MAX, target.slice(-20));
+});

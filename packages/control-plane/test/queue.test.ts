@@ -4,7 +4,7 @@ import type { Sha, TaskSummary } from '@dulystaff/contract';
 import { REFUSAL_TARGET_MAX, REFUSALS_PER_STEP, noProgressKey, signIn, type Inbound } from '@dulystaff/contract/runner';
 import { createBus, type Bus, type BusEvent } from '../src/bus.ts';
 import { canonical, sha256hex } from '../src/canonical.ts';
-import { CHECK_RUNS, DAY_MS, DIFF_SEGMENT_MAX_CHARS, LOGIN_WARN_MS, PUSH_RERUNS, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX, UI_CHECK_FILES_MAX } from '../src/constants.ts';
+import { CHECK_RUNS, DAY_MS, DIFF_SEGMENT_MAX_CHARS, LOGIN_WARN_MS, PR_BODY_MAX_CHARS, PUSH_RERUNS, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX, UI_CHECK_FILES_MAX } from '../src/constants.ts';
 import { createControl, type Control } from '../src/control.ts';
 import { getState, tx, type Db } from '../src/db.ts';
 import { createDecisions, type ApprovalRow, type Decisions } from '../src/decisions.ts';
@@ -2066,6 +2066,29 @@ test('a step you stopped still gets the refusals its session sends after the sto
   await q.stop(t.id, 'Seen enough');
   q.events.refusal(coder, { at: at(), layer: 'deny_rule', tool: 'Read', target: '.env' });
   assert.deepEqual(refusalRows(t.id).map((r) => ledger.toView(r).what), ['Refused by a deny rule: Read .env']);
+});
+
+// The review of this wave (I4): the PR body quoted every receipt of the task, refusals too, on a public repo for everyone.
+test('the PR body leaves refusals out: one line per step counts them, and their targets stay in the ledger', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder();
+  for (let i = 0; i < REFUSALS_PER_STEP + 2; i++) q.events.refusal(coder, { at: at(), layer: 'deny_rule', tool: 'Read', target: `../../secret-${i}.txt` });
+  q.events.refusalsMore(coder, 7);
+  await finishCoder(t); await passReviews(t);
+  const pr = effects.calls.find((c) => c.kind === 'open_pr') as { body: string };
+  assert.doesNotMatch(pr.body, /secret-\d+|Refused by/);
+  assert.match(pr.body, new RegExp(`The coder \\(step ${coder}\\): ${REFUSALS_PER_STEP + 7} calls refused, listed in the ledger`));
+});
+
+test('a PR body stays under GitHub\'s limit: the oldest receipt lines go first, and a line says how many are in the ledger only', async () => {
+  const t = q.create(siteTask())!; await startCoder();
+  for (let i = 0; i < 400; i++) ledger.append({ task: t.id, kind: 'step', status: 'done', settles: null, body: { what: `A long step line ${i} ${'x'.repeat(300)}`,
+    whoDecided: 'A rule', decidedBy: 'rule', repo: R, agent: null, evidence: [], cost: null, undo: 'Nothing to undo', model: null, charter: null, base: null, head: null } });
+  await finishCoder(t); await passReviews(t);
+  const pr = effects.calls.find((c) => c.kind === 'open_pr') as { body: string };
+  assert.ok(pr.body.length <= PR_BODY_MAX_CHARS, `${pr.body.length} characters`);
+  assert.match(pr.body, /A long step line 399/, 'the newest stay');
+  assert.doesNotMatch(pr.body, /A long step line 0 /);
+  assert.match(pr.body, /\d+ earlier receipts are in the ledger only/);
 });
 
 test('while the record is broken, a refusal writes no entry: the record gets only the pause\'s own receipt and what you do', async () => {

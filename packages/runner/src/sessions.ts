@@ -7,7 +7,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { noProgressKey, REPORT_SCHEMAS, RUNNER_MESSAGE_MAX_BYTES, signIn, type Ack, type Outcome, type StartStep, type StopWhy } from '@dulystaff/contract/runner';
 import type { Clock } from './clock.ts';
 import type { RunnerConfig } from './config.ts';
@@ -331,14 +331,27 @@ export function parseResult(out: Buffer): { subtype: unknown; isError: boolean; 
 // The refusals in the session's transcripts, its subagents' included, each with the call it answers. sandbox: a tool result that holds the
 // note Claude Code adds when the sandbox refused something the command did. denied: an error result in the words Claude Code answers a deny
 // rule with ("Permission to use Read has been denied.", https://code.claude.com/docs/en/permissions). Both matches are plain text, so
-// output that prints them counts too. shortcut: a transcript over TRANSCRIPT_SCAN_MAX_BYTES is not read, with one log line; read its end if
+// output that prints them counts too. A result over Claude Code's inline limit is kept as a <persisted-output> preview, without the note
+// at the end of its stderr: then the line's toolUseResult, or the file the preview names inside the config folder, is read instead, and a
+// result neither holds is logged, never lost silently. Only the .jsonl transcripts are read: a saved output file is no transcript, and a
+// line in it must not name a call. shortcut: a transcript over TRANSCRIPT_SCAN_MAX_BYTES is not read, with one log line; read its end if
 // one shows up.
 const SANDBOX_NOTE = '<sandbox_violations>';
+const PERSISTED = '<persisted-output>';
+const SAVED_TO = /Full output saved to: ([^\n]+?)\s*(?:\n|$)/;
 const DENIED = /^Permission to [^\n]{1,400} has been denied\./;
 export function transcriptRefusals(configDir: string, sessionId: string, log: Log): { sandbox: Call[]; denied: Call[] } {
   const calls = new Map<string, Omit<Call, 'id'>>();
   const refused: string[] = []; const denied: string[] = [];
-  for (const file of transcripts(join(configDir, 'projects'), sessionId)) {
+  const projects = join(configDir, 'projects');
+  // A large result's whole output: the line's toolUseResult, or the file its preview names, which must be inside the config folder.
+  const whole = (line: Record<string, unknown>, preview: string): string | null => {
+    if (line['toolUseResult'] !== undefined) return JSON.stringify(line['toolUseResult']);
+    const named = SAVED_TO.exec(preview)?.[1];
+    if (named === undefined || !resolve(named).startsWith(`${projects}/`) || sizeOf(named) > TRANSCRIPT_SCAN_MAX_BYTES) return null;
+    try { return readFileSync(named, 'utf8'); } catch { return null; }
+  };
+  for (const file of transcripts(projects, sessionId).filter((f) => f.endsWith('.jsonl'))) {
     const size = sizeOf(file);
     if (size === 0) continue;
     if (size > TRANSCRIPT_SCAN_MAX_BYTES) { log.warn('a transcript is too large to read for refusals', { bytes: size }); continue; }
@@ -353,8 +366,14 @@ export function transcriptRefusals(configDir: string, sessionId: string, log: Lo
         if (!isMap(b)) continue;
         if (b['type'] === 'tool_use' && typeof b['id'] === 'string' && typeof b['name'] === 'string' && b['name'] !== '') calls.set(b['id'], { tool: b['name'], input: isMap(b['input']) ? b['input'] : {} });
         if (b['type'] !== 'tool_result' || typeof b['tool_use_id'] !== 'string') continue;
-        if (JSON.stringify(b['content'] ?? '').includes(SANDBOX_NOTE)) refused.push(b['tool_use_id']);
         const said = typeof b['content'] === 'string' ? b['content'] : Array.isArray(b['content']) && isMap(b['content'][0]) ? b['content'][0]['text'] : undefined;
+        const shown = JSON.stringify(b['content'] ?? '');
+        if (shown.includes(SANDBOX_NOTE)) refused.push(b['tool_use_id']);
+        else if (shown.includes(PERSISTED) && isMap(v)) {
+          const full = whole(v, typeof said === 'string' ? said : '');
+          if (full === null) log.warn('a large tool result could not be read for refusals', { toolUseId: b['tool_use_id'].slice(0, 64) });
+          else if (full.includes(SANDBOX_NOTE)) refused.push(b['tool_use_id']);
+        }
         if (b['is_error'] === true && typeof said === 'string' && DENIED.test(said)) denied.push(b['tool_use_id']);
       }
     }

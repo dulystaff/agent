@@ -352,9 +352,26 @@ test('the scan finds a token on a line a new commit adds, in every commit since 
   assert.deepEqual(await scanOf(b), [`Commit ${a.slice(0, 7)}: config.ts, line 2, holds a token or a key`]);
 });
 
+// The review of this wave (I1): git log -p shows no diff for a merge commit unless told to, so a token a merge adds went out unscanned.
+test('a token that a merge commit adds itself is a finding too', async () => {
+  const side = await commitOn(C1, { 'side.txt': 'side\n' }, 'Side');
+  await commitOn(C1, { 'main.txt': 'main\n' }, 'Main');
+  await git(['merge', '-q', '--no-ff', '--no-commit', side], { cwd: work, env: identity });
+  writeFileSync(join(work, 'merged.txt'), `${TOKEN}\n`); await git(['add', '-A'], { cwd: work });
+  await git(['commit', '-q', '-m', 'Merge the side'], { cwd: work, env: identity });
+  const m = await rev('HEAD');
+  assert.deepEqual(await scanOf(m), [`Commit ${m.slice(0, 7)}: merged.txt, line 1, holds a token or a key`]);
+});
+
+// The review of this wave (Minor 5): a file's name goes to GitHub too.
+test('a token in a changed file\'s name is a finding, which shows the name redacted', async () => {
+  const c = await commitOn(C1, { [`key-${TOKEN}.txt`]: 'plain\n' }, 'Add a file');
+  assert.deepEqual(await scanOf(c), [`Commit ${c.slice(0, 7)}: the name of key-[redacted].txt holds a token or a key`]);
+});
+
 test('a finding never shows a token in a file\'s name either: the card shows it', async () => {
   const c = await commitOn(C1, { [`${TOKEN}.txt`]: `${TOKEN}\n` }, 'Add a file');
-  assert.deepEqual(await scanOf(c), [`Commit ${c.slice(0, 7)}: [redacted].txt, line 1, holds a token or a key`]);
+  assert.deepEqual(await scanOf(c), [`Commit ${c.slice(0, 7)}: the name of [redacted].txt holds a token or a key`, `Commit ${c.slice(0, 7)}: [redacted].txt, line 1, holds a token or a key`]);
 });
 
 test('each secret shape is a finding: GitHub tokens, sk- keys, AWS access keys, private key blocks and JWTs', async () => {

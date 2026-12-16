@@ -234,15 +234,24 @@ export function createBundles(deps: { stateDir: string; inboundDir: string; outb
           const nl = rec.indexOf('\n');
           add(rec.slice(0, nl), 'its message holds', rec.slice(nl + 1));
         }
-        // A file's header runs from its diff line to its first hunk, so an added line that starts with ++ is never taken for one.
+        // A file's header runs from its diff line to its first hunk, so an added line that starts with ++ is never taken for one. A merge
+        // commit is diffed against its first parent, so what it adds itself, in a conflict's resolution say, is read too. Each changed file's
+        // name goes to GitHub as well, so it is scanned too.
         let sha = '', file = '', line = 0, header = false;
-        const diff = await git(['log', '-p', '--format=%x00%H', '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', range, '--'], local);
+        const diff = await git(['log', '-p', '--diff-merges=first-parent', '--format=%x00%H', '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', range, '--'], local);
         for (const l of diff.split('\n')) {
           if (l.startsWith('\0')) { sha = l.slice(1); header = false; continue; }
           if (l.startsWith('diff --git ')) { header = true; continue; }
           const hunk = /^@@ -\S+ \+(\d+)/.exec(l);
           if (hunk) { line = Number(hunk[1]); header = false; continue; }
-          if (header) { if (l.startsWith('+++ ')) file = redactAndCut(l.slice(4).replace(/^b\//, ''), FILE_NAME_SHOWN); continue; } // the card shows it
+          if (header) {
+            if (l.startsWith('+++ ') && l !== '+++ /dev/null') {
+              const name = l.slice(4).replace(/^b\//, '');
+              file = redactAndCut(name, FILE_NAME_SHOWN); // the card shows it
+              add(sha, `the name of ${file} holds`, name);
+            }
+            continue;
+          }
           if (l.startsWith('+')) add(sha, `${file}, line ${line++}, holds`, l.slice(1));
         }
       });

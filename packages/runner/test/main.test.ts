@@ -336,6 +336,8 @@ test('stop kills a running code check command at once, while it still waits for 
     assert.equal(await settles(stopping), false, 'the command is gone while the delete still runs');
   } finally { release(); }
   await stopping;
+  // The killed checks end on their own after the stop and delete their clones: wait for that, or the test's own cleanup races them.
+  await until(() => !readdirSync(join(cfg.workDir, 'task-1')).some((n) => n.startsWith('checks-30-')));
 });
 
 test('a start_step reaches the sessions: signed out at start, it is acked with that reason and starts nothing', async (t) => {

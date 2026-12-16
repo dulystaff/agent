@@ -394,19 +394,23 @@ test('a push whose new commits hold no finding goes out at once, with an empty l
   assert.equal(k.lastPushed.get(1), C2);
 });
 
-// Every refusal inside a session goes on the ledger (the owner's decision of 2026-12-16): checked line by line, then on its task's chain.
-test('a refusal and a refusals_more reach the queue on their task\'s chain, after its push; a refusal with a layer the protocol does not know is dropped', async (t) => {
-  const { fake, order, logged, refusals, ready } = await setup(t);
+// Every refusal inside a session goes on the ledger (the owner's decision of 2026-12-16): checked line by line, then delivered at once, as
+// usage, login and notice are. Behind a held push it would sit in memory, and a restart of the control plane would lose it (review, I3).
+test('a refusal and a refusals_more reach the queue at once, also while a push of their task waits on its card; a refusal with a layer the protocol does not know is dropped', async (t) => {
+  const { link, fake, k, order, logged, refusals, ready } = await setup(t);
   await ready();
   fake.write(`${JSON.stringify({ v: 1, type: 'refusal', id: 'r0', stepId: 9, at: T, layer: 'model', tool: 'Edit', target: 'a' })}\n`);
+  k.ask = true;
   fake.send(committed());
+  await until(() => order.includes('push_branch effect'), 'the card');
   fake.send({ type: 'refusal', stepId: 9, at: T, layer: 'sandbox', tool: 'Bash', target: 'curl' });
   fake.send({ type: 'refusals_more', stepId: 9, more: 4 });
-  fake.send({ type: 'refusal', stepId: 77, at: T, layer: 'hook', tool: 'Edit', target: 'a' }); // a step the control plane does not have
   await until(() => order.includes('events.refusalsMore'), 'the count');
-  assert.deepEqual(order.slice(1), ['take', 'push_branch effect', 'push', 'events.committed', 'events.refusal', 'events.refusalsMore']);
+  assert.deepEqual(order.slice(1), ['take', 'push_branch effect', 'events.refusal', 'events.refusalsMore'], 'before the held push goes out');
   assert.deepEqual(refusals, [[9, { at: T, layer: 'sandbox', tool: 'Bash', target: 'curl' }], [9, 4]]);
   assert.ok(logged.some((l) => l.includes('dropped a line') && l.includes('"reason":"field"')));
+  k.approvals.set(5, 77); await link.retryHeld();
+  assert.equal(count(order, 'events.refusal'), 1, 'delivered once');
 });
 
 test('a status reply does not wait for a cleanup\'s forget, and the link prunes nothing', async (t) => {

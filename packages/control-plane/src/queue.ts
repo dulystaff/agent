@@ -5,7 +5,7 @@ import { REFUSAL_TARGET_MAX, REFUSALS_PER_STEP, noProgressKey, signIn, type Inbo
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { runModel, type AgentHeader } from './charter.ts';
-import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, CHECK_RUNS, LOGIN_WARN_MS, PUSH_RERUNS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, SESSION_MAX_TURNS, STEPS,
+import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, CHECK_RUNS, LOGIN_WARN_MS, PR_BODY_MAX_CHARS, PUSH_RERUNS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, SESSION_MAX_TURNS, STEPS,
   TASK_TITLE_MAX, TOOL_NAME_MAX, UI_CHECK_FILES_MAX } from './constants.ts';
 import type { Control } from './control.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
@@ -182,8 +182,11 @@ export function createQueue(deps: QueueDeps): Queue {
   const working = db.prepare("SELECT * FROM tasks WHERE state = 'working' ORDER BY id");
   const answers = db.prepare(`SELECT a.choice, a.instruction, a.method, d.shows FROM approvals a JOIN decisions d ON d.id = a.decision
     WHERE d.task = ? AND d.kind = 'question' AND json_extract(d.action, '$.kind') IN ('question', 'directions') ORDER BY a.id`);
-  // The PR body's receipts: not the answers and approvals, so a Face ID approval of the PR itself does not change the body it approved.
-  const receiptsOf = db.prepare("SELECT seq, body FROM receipts WHERE task = ? AND kind <> 'decision' ORDER BY seq");
+  // The PR body's receipts: not the answers and approvals, so a Face ID approval of the PR itself does not change the body it approved, and
+  // not the refusals, which stay in the ledger: the body gets one count for each step (refusalCounts), never a target.
+  const receiptsOf = db.prepare("SELECT seq, body FROM receipts WHERE task = ? AND kind <> 'decision' AND json_extract(body, '$.data.refusal') IS NULL ORDER BY seq");
+  const refusalCounts = db.prepare(`SELECT s.id, s.step, COUNT(*) - COUNT(json_extract(r.body, '$.data.refusal.more')) + COALESCE(SUM(json_extract(r.body, '$.data.refusal.more')), 0) AS n
+    FROM receipts r JOIN steps s ON s.id = json_extract(r.body, '$.data.refusal.stepId') WHERE r.task = ? AND json_extract(r.body, '$.data.refusal') IS NOT NULL GROUP BY s.id ORDER BY s.id`);
 
   const taskRow = (id: number) => taskById.get(id) as unknown as TaskRow | undefined;
   const stepRow = (id: unknown) => (Number.isSafeInteger(id) ? stepById.get(id as number) as unknown as StepRow | undefined : undefined); // an ID from the runner may be anything
@@ -703,10 +706,7 @@ export function createQueue(deps: QueueDeps): Queue {
     }
     if (!posted.has('pr')) {
       const pr = taskRow(t.id)!.pr;
-      // The control plane's own lines; the receipts, which hold titles a model wrote, only inside a quote.
-      const body = [`Task #${t.id}${t.issue === null ? '' : ` for issue #${t.issue}`}. Made by the coder, judged by the code checks and the reviews below.`, '',
-        '## Evidence', ...signals.map((s) => `- ${s.step}: pass`), '', '## Receipts',
-        quote(receiptsOf.all(t.id).map((r) => `#${String(r['seq'])} ${(JSON.parse(String(r['body'])) as { what: string }).what}`).join('\n'))].join('\n');
+      const body = prBody(t, signals);
       const ctx = { taskId: t.id, what: pr === null ? `Open the PR for: ${t.title}` : `Update PR #${pr} for ${head.slice(0, 7)}`, undo: 'Not undone by a revert', head };
       const r = await post(t, pr === null ? { kind: 'open_pr', repo: t.repo, branch: t.branch!, base: BASE_BRANCH, title: t.title, body }
         : { kind: 'update_pr', repo: t.repo, pr, body }, ctx, pr === null ? 'open the PR' : 'update the PR', 'working');
@@ -725,6 +725,23 @@ export function createQueue(deps: QueueDeps): Queue {
       mark(s.step);
     }
     queue.toMerging(t.id);
+  }
+
+  // The PR body: the control plane's own lines, and the receipts, which hold titles a model wrote, only inside a quote. Each step's refusals
+  // are one count. Over PR_BODY_MAX_CHARS, the oldest receipt lines go first, and one line says how many are in the ledger only.
+  function prBody(t: TaskRow, signals: { step: StepName }[]): string {
+    const refused = refusalCounts.all(t.id).map((r) => `- ${LABEL[r['step'] as StepName]} (step ${String(r['id'])}): ${String(r['n'])} calls refused, listed in the ledger`);
+    let lines = receiptsOf.all(t.id).map((r) => `#${String(r['seq'])} ${(JSON.parse(String(r['body'])) as { what: string }).what}`);
+    let dropped = 0;
+    const build = () => [`Task #${t.id}${t.issue === null ? '' : ` for issue #${t.issue}`}. Made by the coder, judged by the code checks and the reviews below.`, '',
+      '## Evidence', ...signals.map((s) => `- ${s.step}: pass`), '', '## Receipts',
+      quote([...(dropped > 0 ? [`${dropped} earlier receipts are in the ledger only.`] : []), ...lines].join('\n')), ...(refused.length > 0 ? ['', '## Refusals', ...refused] : [])].join('\n');
+    let body = build();
+    while (body.length > PR_BODY_MAX_CHARS && lines.length > 0) {
+      const cut = Math.max(1, Math.ceil(lines.length * (body.length - PR_BODY_MAX_CHARS) / body.length)); // about the share that is over
+      lines = lines.slice(cut); dropped += cut; body = build();
+    }
+    return body;
   }
 
   // Every step marked running that the runner no longer runs starts again from its last pushed commit, not as an attempt (the runner
