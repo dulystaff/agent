@@ -63,7 +63,7 @@ function passes(command: string, dir: string, files: string[] = []): Promise<boo
 }
 
 // Runs a probe, a node:test file, straight with Node's TAP reporter (not under --test), so a file that does not load or holds no test prints
-// no summary. Null when it ran no test to its end, a minute at most; otherwise its counts, and how many of its failures were assertions.
+// no summary. Null when no test passed or failed within a minute; otherwise its failures, and how many of them were assertions.
 function probeRun(dir: string, file: string): Promise<{ failed: number; asserted: number } | null> {
   return new Promise((resolve) => {
     const out: Buffer[] = [];
@@ -74,8 +74,9 @@ function probeRun(dir: string, file: string): Promise<{ failed: number; asserted
     child.once('close', () => {
       const tap = Buffer.concat(out).toString('utf8');
       const count = (name: string): number => Number(new RegExp(`^# ${name} (\\d+)$`, 'm').exec(tap)?.[1] ?? 'none');
-      const tests = count('tests'), failed = count('fail');
-      resolve(!(tests >= 1) || Number.isNaN(failed) ? null : { failed, asserted: (tap.match(/^\s+code: 'ERR_ASSERTION'$/gm) ?? []).length });
+      // Skipped and todo tests are in `# tests` but never run to their end, so only a pass or a fail counts as a test that ran.
+      const passed = count('pass'), failed = count('fail');
+      resolve(!(passed + failed >= 1) ? null : { failed, asserted: (tap.match(/^\s+code: 'ERR_ASSERTION'$/gm) ?? []).length });
     });
   });
 }

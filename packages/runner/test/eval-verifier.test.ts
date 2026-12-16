@@ -76,6 +76,12 @@ test('a probe that does not load, holds no test, or fails other than on an asser
   assert.deepEqual(await caseProblems(bug, diffOf(bug), missingExport), [RAN_NONE]);
   assert.deepEqual(await caseProblems(bug, diffOf(bug), 'import { test } from \'node:test\';\nthis is not code\n'), [RAN_NONE]);
   assert.deepEqual(await caseProblems(clean, diffOf(clean), 'import { test } from \'node:test\';\n'), [RAN_NONE]);
+  // A test that is skipped, or marked todo, is counted among the tests but never runs to its end.
+  for (const mark of ['skip', 'todo']) {
+    const only = `import { test } from 'node:test';\ntest('p', { ${mark}: true }, () => {});\n`;
+    assert.deepEqual(await caseProblems(clean, diffOf(clean), only), [RAN_NONE], mark);
+    assert.deepEqual(await caseProblems(bug, diffOf(bug), only), [RAN_NONE], mark);
+  }
   const typeError = 'import { test } from \'node:test\';\ntest(\'p\', () => { (undefined as unknown as () => void)(); });\n';
   assert.deepEqual(await caseProblems(bug, diffOf(bug), typeError), ['The probe fails on the head, but not on an assertion, so it does not show the bug.']);
 });
