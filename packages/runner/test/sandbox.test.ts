@@ -1,6 +1,7 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -46,6 +47,15 @@ test('git in the sandbox writes only inside the folders it is given', macOS, asy
   await assert.rejects(git(['bundle', 'create', '-q', join(elsewhere, 'a.bundle'), 'main'], { cwd: dir, wrap: await sandbox([dir, out]) }), GitError);
   await assert.rejects(git(['init', '-q', join(elsewhere, 'repo')], { cwd: dir, wrap: await sandbox([dir]) }), GitError);
   assert.equal(existsSync(join(elsewhere, 'a.bundle')), false); assert.equal(existsSync(join(elsewhere, 'repo')), false);
+  // The runtime's own default write folders (sandbox-utils.js, SANDBOX_OWN_WRITE_PATHS and HOME_CONVENIENCE_WRITE_DIRS) are closed too.
+  const name = `ds-${randomBytes(6).toString('hex')}`;
+  for (const d of ['/tmp/claude', '/private/tmp/claude', join(home, '.npm', '_logs'), join(home, '.claude', 'debug')]) {
+    mkdirSync(d, { recursive: true });
+    try {
+      await assert.rejects(git(['bundle', 'create', '-q', join(d, `${name}.bundle`), 'main'], { cwd: dir, wrap: await sandbox([dir]) }), GitError, d);
+      await assert.rejects(git(['init', '-q', join(d, name)], { cwd: dir, wrap: await sandbox([dir]) }), GitError, d);
+    } finally { rmSync(join(d, `${name}.bundle`), { force: true }); rmSync(join(d, name), { recursive: true, force: true }); }
+  }
 });
 
 test('git in the sandbox reaches no network, not even this machine', macOS, async () => {

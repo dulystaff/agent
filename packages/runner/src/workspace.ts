@@ -10,6 +10,7 @@ import type { Sha, StepName } from '@dulystaff/contract';
 import type { Body, BundleRef, FromRunner, Inbound, RunChecks, StartStep } from '@dulystaff/contract/runner';
 import { git, GitError } from '@dulystaff/control-plane/src/git.ts';
 import type { RunnerConfig } from './config.ts';
+import { CLONE_GIT_TIMEOUT_MS } from './constants.ts';
 import type { Log } from './log.ts';
 import type { Sandbox } from './sandbox.ts';
 
@@ -20,10 +21,11 @@ export interface TaskState {
 }
 const FRESH: TaskState = { lastPushed: null, restarted: false, denials: 0, reported: null, hashes: null };
 
+// file: the hashed file that changed, or '.git' when git ran past CLONE_GIT_TIMEOUT_MS there, as on a pipe planted in .git.
 export class CloneChanged extends Error {
-  file: '.git/config' | '.git/info/attributes';
-  constructor(file: '.git/config' | '.git/info/attributes') {
-    super(`${file} changed since the runner wrote it, so no git runs in this clone`);
+  file: '.git/config' | '.git/info/attributes' | '.git';
+  constructor(file: '.git/config' | '.git/info/attributes' | '.git') {
+    super(`The clone's ${file} changed outside the runner, so no git runs in it`);
     this.name = 'CloneChanged'; this.file = file;
   }
 }
@@ -57,7 +59,8 @@ async function sha256(path: string): Promise<string> {
   return hash.digest('hex');
 }
 
-export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox): Workspace {
+// timeoutMs: smaller only in tests.
+export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, timeoutMs = CLONE_GIT_TIMEOUT_MS): Workspace {
   for (const d of [c.workDir, c.stateDir, c.outboundDir]) mkdirSync(d, { recursive: true });
   const taskDir = (taskId: number) => join(c.workDir, `task-${taskId}`);
   const taskClone = (taskId: number) => join(taskDir(taskId), 'repo');
@@ -89,12 +92,16 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox): Wo
     if (check) {
       const id = taskOf(dir); const was = id === null ? kept.get(dir) ?? null : taskState.read(id).hashes; const now = hashesOf(dir);
       const file = was === null || was.config !== now.config ? '.git/config' : was.attributes !== now.attributes ? '.git/info/attributes' : null;
-      if (file !== null) {
-        log.error('a clone changed outside git, so no git runs in it', { dir, file });
-        throw new CloneChanged(file);
-      }
+      if (file !== null) changed(dir, file);
     }
-    return git(args, { cwd: dir, env: { GIT_DIR: join(dir, '.git'), GIT_COMMON_DIR: join(dir, '.git') }, wrap });
+    return git(args, { cwd: dir, env: { GIT_DIR: join(dir, '.git'), GIT_COMMON_DIR: join(dir, '.git') }, wrap, timeoutMs }).catch((e: unknown) => {
+      if (e instanceof GitError && e.code === -1 && e.stderr.startsWith('no answer in')) changed(dir, '.git'); // git.ts killed it at the limit
+      throw e;
+    });
+  }
+  function changed(dir: string, file: CloneChanged['file']): never {
+    log.error('a clone changed outside git, so no git runs in it', { dir, file });
+    throw new CloneChanged(file);
   }
   const gitIn = (dir: string, args: string[]) => run(dir, args);
 

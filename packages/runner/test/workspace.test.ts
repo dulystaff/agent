@@ -199,11 +199,24 @@ test('a smudge filter planted in .git/config is caught before any git call runs 
   const marker = join(tempDir(), 'marker');
   const dir = await ws.prepare(coder()); const before = gitCallsIn(dir).length;
   appendFileSync(join(dir, '.git/config'), `[filter "x"]\n\tsmudge = touch ${marker}\n`); writeFileSync(join(dir, '.gitattributes'), '* filter=x\n');
+  rmSync(join(dir, 'src/a.ts')); // so a reset that ran would write a file, through the filter
   await assert.rejects(ws.prepare(coder()), (e: CloneChanged) => e instanceof CloneChanged && e.file === '.git/config');
   await assert.rejects(ws.newCommit(1, 9), CloneChanged);
   await assert.rejects(ws.gitIn(dir, ['status']), CloneChanged);
   assert.equal(existsSync(marker), false); assert.equal(gitCallsIn(dir).length, before);
   assert.ok(logged.some((l) => l.level === 'error' && l.fields['file'] === '.git/config'));
+});
+
+// git opens .git/packed-refs, HEAD and index with a blocking open(), so a pipe planted there would hold the runner's git for ever.
+test('git that hangs on a pipe planted in .git is killed at the time limit, and the clone counts as changed', { timeout: 60_000 }, async () => {
+  const quick = createWorkspace(config, log, unsandboxed, 1_000);
+  const dir = await quick.prepare(coder()); quick.pushed(1, C1);
+  rmSync(join(dir, '.git/packed-refs'), { force: true }); execFileSync('mkfifo', [join(dir, '.git/packed-refs')]);
+  const started = Date.now();
+  await assert.rejects(quick.prepare(coder()), (e: CloneChanged) => e instanceof CloneChanged && e.file === '.git');
+  await assert.rejects(quick.newCommit(1, 9), (e: CloneChanged) => e instanceof CloneChanged && e.file === '.git');
+  assert.ok(Date.now() - started < 10_000);
+  assert.ok(logged.some((l) => l.level === 'error' && l.fields['file'] === '.git'));
 });
 
 test('a .git/info/attributes the session made or changed is caught the same way', async () => {
