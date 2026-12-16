@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { REPORTED_PATH, type ReportedAction, type ReportedBatch, type Sha, type StepName } from '@dulystaff/contract';
 import { admin } from '../src/admin.ts';
 import { createBus } from '../src/bus.ts';
-import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, HEARTBEAT_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_FAIL_NOTICE_MS, POLL_MS,
+import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, BUNDLE_PRUNE_MS, CHARTER_REFRESH_MS, DAY_MS, HEARTBEAT_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_FAIL_NOTICE_MS, POLL_MS,
   REPOS_REFRESH_MS, SETTLE_SINCE_SLACK_MS, WATCH_POLL_MS } from '../src/constants.ts';
 import { HEARTBEAT_BRANCH } from '../src/heartbeat.ts';
 import { dbFile, getState, openDb, setState, type Db } from '../src/db.ts';
@@ -28,7 +28,7 @@ import { fakeClock, type FakeClock } from './helpers/clock.ts';
 import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD, writeAppFiles } from './helpers/config.ts';
 import { insertTask, question } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
-import { fakeRunner, serveFakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
+import { fakeRunner, serveFakeRunner, type FakeRunner, type SocketRunner } from './helpers/fake-runner.ts';
 import { fakeBundles } from './helpers/queue-deps.ts';
 import { bareRemote, charterRemote, commitFiles, identity, sshKeyPair, workClone } from './helpers/git-fixtures.ts';
 import { tempDir } from './helpers/tmp.ts';
@@ -1088,6 +1088,79 @@ test('after the runner restarts on its own, a step it no longer runs is queued a
     await until(() => stops().length === 2, 'the Pause, sent again');
     assert.deepEqual([stops(), stepStates()], [['pause', 'pause'], ['coder:interrupted', 'coder:queued']]);
   } finally { await cp?.stop(); await real.close(); }
+});
+
+// A task whose coder step runs on a runner behind the socket, with main's own runner link, its real effects and policy. Each push
+// of the fake bundles answers H1. Returns the runner's end and what it needs to send a commit of the step.
+async function coderOnSocket(o: { paused?: boolean } = {}): Promise<{ real: SocketRunner; stepId: number; taskId: number; commit(): void; pushed(): string[] }> {
+  const socket = join(tempDir('runner'), 'runner.sock');
+  const real = await serveFakeRunner(socket);
+  const { stepId, taskId } = peek((db) => {
+    if (o.paused) { setState(db, 'paused', true); setState(db, 'pause_reason', 'owner'); }
+    const id = insertTask(db, { repo: R, issue: 1, state: 'working' });
+    db.prepare('UPDATE tasks SET base = ?, branch = ? WHERE id = ?').run(sha('main'), `agent/task-${id}`, id);
+    return { taskId: id, stepId: Number(db.prepare("INSERT INTO steps (task, step, state, started_at, from_commit, result) VALUES (?, 'coder', 'running', ?, ?, ?)")
+      .run(id, '2026-12-10T13:00:00.000Z', sha('main'), JSON.stringify({ findings: [] })).lastInsertRowid) };
+  });
+  real.statusReply = { running: [stepId], signedIn: true };
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, runnerSocket: socket }));
+  await launch({ runner: undefined, publisher: undefined, bundles: { ...fakeBundles(), push: async () => H1 } });
+  return { real, stepId, taskId,
+    commit: () => real.send({ type: 'committed', stepId, taskId, commit: H1, bundle: { file: 'b.bundle', sha256: 'b'.repeat(64), size: 10 }, restarted: false }),
+    pushed: () => real.received.flatMap((m) => (m.type === 'pushed' ? [m.commit] : [])) };
+}
+const lastPushedOf = (stepId: number) => peek((db) => db.prepare('SELECT last_pushed FROM steps WHERE id = ?').get(stepId)?.['last_pushed']);
+
+test('wiring: under a Charter whose pushes are do, a commit from the runner is pushed at once, with its receipt, and the queue records it', async () => {
+  const c = await coderOnSocket();
+  try {
+    c.commit();
+    await until(() => c.pushed().length === 1, 'pushed');
+    assert.deepEqual([c.pushed(), lastPushedOf(c.stepId)], [[H1], H1]);
+    assert.ok(whats().includes(`Push ${H1.slice(0, 7)} to agent/task-${c.taskId}`));
+    assert.equal(peek((db) => db.prepare('SELECT count(*) n FROM decisions').get()!['n']), 0, 'no card');
+  } finally { await cp?.stop(); await c.real.close(); }
+});
+
+test('wiring: under a Charter whose pushes ask, a commit waits on one Face ID card, and goes out once it is approved, with no new message', async () => {
+  const rules = readFileSync(join(charterUrl.work, 'rules.yaml'), 'utf8');
+  await commitFiles(charterUrl.work, { 'rules.yaml': rules.replace('commit_in_own_worktree: do', 'commit_in_own_worktree: ask') }, { signWith: alexKey.file });
+  const c = await coderOnSocket();
+  try {
+    const card = () => peek((db) => db.prepare('SELECT id FROM decisions WHERE task = ?').all(c.taskId).map((r) => Number(r['id'])));
+    c.commit();
+    await until(() => card().length === 1, 'the card');
+    c.commit(); // the runner sends it again: still one card
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual([card().length, c.pushed()], [1, []]);
+    await signIn();
+    assert.equal((await faceId(card()[0]!)).status, 200);
+    await until(() => c.pushed().length === 1, 'the push, once approved');
+    assert.deepEqual([c.pushed(), lastPushedOf(c.stepId)], [[H1], H1]);
+  } finally { await cp?.stop(); await c.real.close(); }
+});
+
+test('a push held by a Pause goes out at Resume, with no new message from the runner', async () => {
+  const c = await coderOnSocket({ paused: true });
+  try {
+    await signIn(); // the task page needs a session
+    c.commit();
+    c.real.send({ type: 'progress', stepId: c.stepId, at: '2026-12-10T14:00:00.000Z', tool: 'Read', target: 'src/footer.ts' }); // after the commit, so once it shows, the commit was held
+    const shows = async () => ((await api('GET', `/api/tasks/${c.taskId}`)).json as { progress?: unknown[] }).progress?.length ?? 0;
+    for (let i = 0; i < 200 && (await shows()) === 0; i++) await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual([await shows(), c.pushed()], [1, []], 'held while paused');
+    assert.equal((await api('POST', '/api/resume')).status, 200);
+    await until(() => c.pushed().length === 1, 'the push at Resume');
+    assert.deepEqual([c.pushed(), lastPushedOf(c.stepId)], [[H1], H1]);
+  } finally { await cp?.stop(); await c.real.close(); }
+});
+
+test('the mirrors are pruned on their own timer, never in a runner message\'s handling', async () => {
+  let pruned = 0;
+  await launch({ bundles: { ...fakeBundles(), prune: async () => { pruned++; } } });
+  assert.equal(pruned, 0);
+  await sched.fire(BUNDLE_PRUNE_MS);
+  assert.equal(pruned, 1);
 });
 
 // ---- stopping

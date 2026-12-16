@@ -191,6 +191,7 @@ export const CODEX_READY = false;
 
 // The runner plan, Task 8: bundles
 export const BUNDLE_MAX_BYTES = 104_857_600; // proposed: the most bytes of an outbound bundle; a bigger one is refused before it is read
+export const BUNDLE_PRUNE_MS = 10 * 60_000; // proposed: how often the mirrors where a take failed are pruned, on a timer of their own
 export const BUNDLE_GIT_TIMEOUT_MS = 10 * 60_000; // proposed: a fetch or push of a bundle's repo is killed after this, so a hung one cannot hold that repo's queue
 
 // The runner plan, Task 9: the runner link

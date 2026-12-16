@@ -9,7 +9,8 @@ import { RUNNER_MESSAGE_MAX_BYTES, RUNNER_PROTOCOL, encodeRunnerLine, parseRunne
   from '@dulystaff/contract/runner';
 import { BundleRefused, type Bundles } from './bundles.ts';
 import { RUNNER_ACK_TIMEOUT_MS, RUNNER_RECONNECT_MS } from './constants.ts';
-import { GuardRefused } from './github.ts';
+import type { Decisions } from './decisions.ts';
+import { performApproved } from './effects.ts';
 import type { Log } from './log.ts';
 import type { BranchPublisher, Clock, Effects, Guard, RunnerEvents, RunnerPort } from './ports.ts';
 
@@ -17,7 +18,8 @@ type Status = { running: number[]; signedIn: boolean | null };
 type Committed = Extract<FromRunner, { type: 'committed' }>;
 export interface RunnerLinkDeps {
   socket: string; bundles: Bundles; effects(): Effects;
-  guard: Guard; // Bundles has no guard of its own: the link asks before every push
+  guard: Guard; // Bundles has no guard of its own: the link gives each push this one's github_write
+  decisions: Pick<Decisions, 'unusedApproval'>; // a push the Charter asks for goes out with its card's approval, as the queue's writes do
   tasks: {
     repoOf(taskId: number): string; baseOf(taskId: number): Sha;
     lastPushed(taskId: number): Sha | null; // the head of the task's branch on GitHub, as the control plane knows it
@@ -28,7 +30,8 @@ export interface RunnerLinkDeps {
   log: Log; clock: Clock;
   ackMs?: number; // RUNNER_ACK_TIMEOUT_MS; smaller only in tests
 }
-export type RunnerLink = RunnerPort & { attach(e: RunnerEvents): void; close(): Promise<void>; publisher: BranchPublisher };
+// retryHeld: each held push is tried again now, on its task's chain. Main calls it at Resume and when a card is answered.
+export type RunnerLink = RunnerPort & { attach(e: RunnerEvents): void; close(): Promise<void>; publisher: BranchPublisher; retryHeld(): void };
 
 const NOT_CONNECTED = 'The runner is not connected.';
 const NEWLINE = 0x0a;
@@ -43,7 +46,10 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
   let closing = false; let retry: NodeJS.Timeout | undefined;
   const waiting = new Map<string, { resolve(m: FromRunner): void; reject(e: Error): void; timer: NodeJS.Timeout }>(); // by message ID
   const chains = new Map<number, Promise<void>>(); // one per task: its messages reach the queue in order, after its pushes
-  const held = new Map<number, Committed>(); // a commit whose push a Pause held, tried again before its task's next message
+  // A commit whose push a Pause or a card held, tried again at retryHeld. One a Pause held is also tried before its task's next message;
+  // one waiting on a card is not, so a session's every progress line does not check its bundle again.
+  const held = new Map<number, { m: Committed; card: boolean }>();
+  const background = new Set<Promise<void>>(); // work close waits for, which no status reply waits for
   const pushing = new Map<number, Sha>(); // the commit take just accepted, while its push_branch effect runs
 
   const line = (m: Unenveloped<FromControlPlane>, id: string) => encodeRunnerLine({ v: RUNNER_PROTOCOL, id, ...m } as FromControlPlane);
@@ -89,14 +95,14 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
     if (commit === tasks.lastPushed(taskId)) { tell({ type: 'pushed', taskId, commit }); return; } // on GitHub already: the runner's pushed was lost
     const s = tasks.stepOf(stepId);
     if (s?.running !== true || s.step !== 'coder') { log.warn('runner link: a commit not of a running coder step is not pushed', { taskId, stepId, commit }); return; }
-    if (!deps.guard.allows('github_write')) { held.set(taskId, m); return; } // paused or locked down
+    if (!deps.guard.allows('github_write')) { held.set(taskId, { m, card: false }); return; } // paused or locked down
     const repo = tasks.repoOf(taskId);
     try { await bundles.take(taskId, repo, m.bundle, commit, tasks.baseOf(taskId), tasks.lastPushed(taskId)); } catch (e) {
       if (!(e instanceof BundleRefused)) log.warn('runner link: a bundle could not be checked, so it is not pushed', { taskId, stepId, commit, error: e });
       return; // a refusal is logged by bundles, with its reason
     }
     pushing.set(taskId, commit);
-    const r = await deps.effects().perform({ kind: 'push_branch', repo, ref: `refs/heads/agent/task-${taskId}`, force: false },
+    const r = await performApproved(deps.effects(), deps.decisions, { kind: 'push_branch', repo, ref: `refs/heads/agent/task-${taskId}`, force: false },
       { taskId, what: `Push ${commit.slice(0, 7)} to agent/task-${taskId}`, undo: 'Not undone by a revert', head: commit }) // head: what settling compares GitHub's branch with
       .finally(() => pushing.delete(taskId));
     if (r.status === 'done' && typeof r.data.sha === 'string') {
@@ -105,7 +111,7 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
       events!.committed(stepId, sha, m.restarted);
       return;
     }
-    if (r.status === 'held' || r.status === 'needs_approval') held.set(taskId, m);
+    if (r.status === 'held' || r.status === 'needs_approval') held.set(taskId, { m, card: r.status === 'needs_approval' });
     log.warn('runner link: a commit was not pushed', { taskId, stepId, commit, status: r.status });
   }
 
@@ -139,7 +145,7 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
     enqueue(s.taskId, async () => {
       if (m.type === 'committed') return push(m); // a newer commit: its bundle holds the held one's commits too
       const h = held.get(s.taskId);
-      if (h) await push(h);
+      if (h && !h.card) await push(h.m);
       safely(m.type, () => deliver(m));
     });
   }
@@ -186,6 +192,9 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
 
   return {
     attach(e) { const first = events === null; events = e; if (first) open(); },
+    retryHeld() {
+      for (const taskId of held.keys()) enqueue(taskId, async () => { const h = held.get(taskId); if (h) await push(h.m); });
+    },
     async startStep(m) { held.delete(m.taskId); await call({ type: 'start_step', ...m }); }, // a new step of the task: a held push is dropped
     async stopStep(stepId, why) { await call({ type: 'stop_step', stepId, why }); },
     async stopAll(why) { await call({ type: 'stop_all', why }); },
@@ -197,7 +206,11 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
     },
     async cleanup(taskId) {
       held.delete(taskId);
-      enqueue(taskId, () => bundles.forget(taskId)); // after the task's pushes; the queue does not wait for the prune
+      // After the task's pushes, but on no chain: a status reply never waits for it. The queue does not wait for it either.
+      const p = (chains.get(taskId) ?? Promise.resolve()).then(() => bundles.forget(taskId))
+        .catch((e: unknown) => { log.warn('runner link: a task\'s bundles could not be forgotten', { taskId, error: e }); })
+        .finally(() => background.delete(p));
+      background.add(p);
       await call({ type: 'cleanup', taskId });
     },
     publisher: {
@@ -209,14 +222,14 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
           if (head === null) throw new Error(`Task ${taskId} has nothing pushed`);
           return { head };
         }
-        if (!deps.guard.allows('github_write')) throw new GuardRefused('github_write'); // a Pause that landed while the bundle was checked
-        return { head: await bundles.push(taskId, tasks.repoOf(taskId), branch) };
+        // Asked in the mirror's queue just before git pushes: a Pause that lands while the bundle is checked, or while the push waits, holds it.
+        return { head: await bundles.push(taskId, tasks.repoOf(taskId), branch, () => deps.guard.allows('github_write')) };
       },
     },
     async close() {
       closing = true; clearTimeout(retry);
       sock?.destroy();
-      await Promise.allSettled([...chains.values()]);
+      await Promise.allSettled([...chains.values(), ...background]);
     },
   };
 }

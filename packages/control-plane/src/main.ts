@@ -29,7 +29,7 @@ import { createBus } from './bus.ts';
 import { createCharterLoader } from './charter.ts';
 import { hasIdentity, loadConfig } from './config.ts';
 import {
-  ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, BASE_BRANCH, BASE_READ_WAITS_MS, CHARTER_REFRESH_MS, DAY_MS, HEARTBEAT_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_MS,
+  ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, BASE_BRANCH, BASE_READ_WAITS_MS, BUNDLE_PRUNE_MS, CHARTER_REFRESH_MS, DAY_MS, HEARTBEAT_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_MS,
   REPOS_REFRESH_MS, WATCH_POLL_MS,
 } from './constants.ts';
 import { createControl, type Control } from './control.ts';
@@ -245,7 +245,7 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     // or a move it saw there. It connects once attach (below) gives it the queue, and on every connection recovers the steps and sends a Pause again.
     const taskQ = db.prepare('SELECT repo, base, head FROM tasks WHERE id = ?'); const stepQ = db.prepare('SELECT task, step, state FROM steps WHERE id = ?');
     const taskOf = (id: number) => { const t = taskQ.get(id); if (!t) throw new Error(`There is no task ${id}`); return t; };
-    const made = o.runner || config.runnerSocket === undefined ? null : createRunnerLink({ socket: config.runnerSocket, bundles, effects: () => sent, guard: control, log, clock,
+    const made = o.runner || config.runnerSocket === undefined ? null : createRunnerLink({ socket: config.runnerSocket, bundles, effects: () => sent, guard: control, decisions, log, clock,
       tasks: { repoOf: (id) => String(taskOf(id)['repo']), baseOf: (id) => String(taskOf(id)['base']), lastPushed: (id) => (taskOf(id)['head'] as Sha | null) ?? null,
         stepOf: (id) => { const r = stepQ.get(id); return r ? { taskId: Number(r['task']), step: r['step'] as StepName, running: r['state'] === 'running' } : null; } },
       connected: async (status) => { await queue.recover(status); await control.stopAgain(); } });
@@ -308,13 +308,14 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     let wasPaused = control.state().paused;
     bus.subscribe((e) => {
       if (e.name === 'receipt') copyDue = true;
-      if (e.name === 'decision') alertsDue = true;
+      if (e.name === 'decision') { alertsDue = true; made?.retryHeld(); } // a push waiting on its card goes out once the card is approved
       if (e.name !== 'state') return;
       const was = wasPaused;
       wasPaused = (e.data as AgentState).paused;
       if (!was || wasPaused) return;
       // Resumed. A new token or a new install never cleared token_revoked: this does, for every owner it names. Alerts go out at once.
       notices.clearKind('token_revoked');
+      made?.retryHeld(); // a push the Pause held goes out now, not at its task's next message
       // A token still refused pauses again at its next use, and raises the notice again. An App uninstalled from an owner (path A) is
       // forgotten: the Resume takes it as meant, so that owner's repos are lost with no new pause.
       for (const gone of github.rearm()) poller.drop(gone);
@@ -386,6 +387,7 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
 
     loop(ACTIVE_TICK_MS, 'control', () => { control.tick(); passkeys.sweep(); }); // also the first to find a database that closed
     loop(HEARTBEAT_MS, 'heartbeat', () => heartbeat.beat());
+    loop(BUNDLE_PRUNE_MS, 'bundle-prune', () => bundles.prune()); // local only: what refused bundles left in the mirrors
     loop(DAY_MS, 'terms', () => terms.run());
     loop(DAY_MS, 'ledger-check', async () => { await checkCopy(await control.checkRecord()); }); // one check of the whole chain a day
     // A broken chain starts nothing that writes: the copy keeps what it holds, and nothing settles or works.

@@ -12,6 +12,7 @@ import { REPORTED_REPO_PATTERN, type Sha } from '@dulystaff/contract';
 import type { BundleRef, Inbound } from '@dulystaff/contract/runner';
 import { BASE_BRANCH, BUNDLE_GIT_TIMEOUT_MS, BUNDLE_MAX_BYTES } from './constants.ts';
 import { git, GitError } from './git.ts';
+import { GuardRefused } from './github.ts';
 import type { Log } from './log.ts';
 
 export interface Bundles {
@@ -21,10 +22,13 @@ export interface Bundles {
   // Checks the runner's bundle `b` in the outbound folder. Throws BundleRefused, and logs the reason, when it fails a check. Each take
   // first drops what the one before it took, so push only ever pushes what the latest take accepted.
   take(taskId: number, repo: string, b: BundleRef, commit: Sha, base: Sha, lastPushed: Sha | null): Promise<void>;
-  push(taskId: number, repo: string, branch: string): Promise<Sha>; // the commit take accepted, to the task's branch; never forced
-  // The task's inbound folder and what was taken for it, then every object no ref holds is pruned from the mirrors: a refused bundle's
-  // too, so a runner that sends bad bundles cannot fill the disk.
-  forget(taskId: number): Promise<void>;
+  // The commit take accepted, to the task's branch; never forced. allowed: asked in the mirror's queue just before git pushes, so a Pause
+  // that lands while the push waits there holds it (GuardRefused), and nothing is pushed.
+  push(taskId: number, repo: string, branch: string, allowed?: () => boolean): Promise<Sha>;
+  forget(taskId: number): Promise<void>; // the task's inbound folder, and what was taken for it
+  // Every object no ref holds goes from each mirror where a take failed since its last prune, so a runner that sends bad bundles
+  // cannot fill the disk. Any other mirror runs no git.
+  prune(): Promise<void>;
 }
 export type RefusedReason = 'link' | 'too_large' | 'hash' | 'not_a_bundle' | 'corrupt' | 'refs' | 'tip' | 'not_from_base' | 'rewrite';
 export class BundleRefused extends Error {
@@ -163,7 +167,7 @@ export function createBundles(deps: { stateDir: string; inboundDir: string; outb
     if (lastPushed !== null && !(await descends(lastPushed))) refuse('rewrite', 'its commit does not descend from the last pushed one');
   }
 
-  // The objects of a refused bundle stay in the mirror, unreachable, until forget prunes them when the task ends.
+  const refused = new Set<string>(); // the mirrors where a take failed since their last prune: what it fetched may be left there, unreachable
   async function take(taskId: number, repo: string, b: BundleRef, commit: Sha, base: Sha, lastPushed: Sha | null): Promise<void> {
     const m = mirrorOf(repo);
     return serial(m, async () => {
@@ -175,13 +179,14 @@ export function createBundles(deps: { stateDir: string; inboundDir: string; outb
         await check(m, taskId, b, commit, base, lastPushed, copied);
         await git(['update-ref', taken(taskId), commit], { cwd: m });
       } catch (e) {
+        refused.add(m);
         if (e instanceof BundleRefused) log.warn('bundle refused', { taskId, repo, reason: e.reason, detail: e.message });
         throw e;
       } finally { rmSync(copied, { force: true }); }
     });
   }
 
-  async function push(taskId: number, repo: string, branch: string): Promise<Sha> {
+  async function push(taskId: number, repo: string, branch: string, allowed: () => boolean = () => true): Promise<Sha> {
     own(taskId, branch);
     const m = mirrorOf(repo); const url = remoteOf(repo);
     return serial(m, async () => {
@@ -189,7 +194,9 @@ export function createBundles(deps: { stateDir: string; inboundDir: string; outb
       const commit = await git(['rev-parse', '--verify', '--quiet', `${taken(taskId)}^{commit}`], { cwd: m }).then((s) => s.trim(), () => '');
       if (commit === '') throw new Error(`Task ${taskId} has no checked bundle to push`);
       // The SHA read above, not the ref, so what is pushed is what was checked. A branch that moved on GitHub refuses it: no force.
-      await git(['push', '--', url, `${commit}:refs/heads/${branch}`], await network(repo, m));
+      const net = await network(repo, m);
+      if (!allowed()) throw new GuardRefused('github_write');
+      await git(['push', '--', url, `${commit}:refs/heads/${branch}`], net);
       // What GitHub now holds, so the pushed commit stays in the mirror whatever the next take drops, and no prune removes it.
       await git(['update-ref', `refs/heads/${branch}`, commit], { cwd: m });
       log.info('bundle pushed', { taskId, repo, commit });
@@ -201,12 +208,18 @@ export function createBundles(deps: { stateDir: string; inboundDir: string; outb
     rmSync(join(inboundDir, `task-${taskId}`), { recursive: true, force: true });
     const mirrors = existsSync(repos) ? readdirSync(repos).flatMap((o) => readdirSync(join(repos, o)).map((r) => join(repos, o, r))) : [];
     for (const m of mirrors) {
-      await serial(m, async () => {
-        for (const r of [taken(taskId), `refs/heads/agent/task-${taskId}`]) await git(['update-ref', '-d', r], { cwd: m });
-        await git(['gc', '--quiet', '--prune=now'], { cwd: m, timeoutMs }); // in the mirror's queue: no fetch writes objects meanwhile
-      });
+      await serial(m, async () => { for (const r of [taken(taskId), `refs/heads/agent/task-${taskId}`]) await git(['update-ref', '-d', r], { cwd: m }); });
     }
   }
 
-  return { inbound, take, push, forget };
+  // Safe at any time: every live object is held by a ref (main, the base, each task's branch at its last push, each accepted bundle).
+  async function prune(): Promise<void> {
+    for (const m of [...refused]) {
+      refused.delete(m); // a take that fails while this runs marks it again
+      // In the mirror's queue: no fetch writes objects meanwhile. One that fails is tried again at the next prune.
+      await serial(m, () => git(['gc', '--quiet', '--prune=now'], { cwd: m, timeoutMs })).catch((e: unknown) => { refused.add(m); throw e; });
+    }
+  }
+
+  return { inbound, take, push, forget, prune };
 }

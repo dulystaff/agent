@@ -5,6 +5,7 @@ import type { Sha, StepName } from '@dulystaff/contract';
 import { RUNNER_MESSAGE_MAX_BYTES, type BundleRef, type StartStep } from '@dulystaff/contract/runner';
 import { BundleRefused } from '../src/bundles.ts';
 import { GuardRefused } from '../src/github.ts';
+import type { ApprovalRow } from '../src/decisions.ts';
 import type { Log } from '../src/log.ts';
 import type { Effect, EffectContext, Effects, RunnerEvents } from '../src/ports.ts';
 import { createRunnerLink, type RunnerLink } from '../src/runner-link.ts';
@@ -36,8 +37,10 @@ const deferred = () => { let release!: () => void; const done = new Promise<void
 type Status = { running: number[]; signedIn: boolean | null };
 interface Knobs {
   steps: Map<number, { taskId: number; step: StepName; running: boolean }>; lastPushed: Map<number, Sha>;
-  paused: boolean; refuse: boolean; duringTake: (() => void) | null;
+  paused: boolean; refuse: boolean; duringTake: (() => void) | null; ask: boolean;
   pushGate: { done: Promise<void>; release(): void } | null; // each push waits for it; released at the end, so a failed test does not hang close
+  forgetGate: { done: Promise<void>; release(): void } | null; // and each forget
+  approval: number | null; // the approval the fake decisions hold for the push's card
 }
 
 // A link to a fake runner on a socket of its own. Every call the link makes is written to `order`, in the order made: the bundle checks
@@ -46,8 +49,8 @@ async function setup(t: TestContext, o: { ackMs?: number; socket?: string; befor
   const dir = tempDir();
   const fake = await serveFakeRunner(join(dir, 'runner.sock'));
   o.before?.(fake);
-  const k: Knobs = { steps: new Map([[9, { taskId: 1, step: 'coder', running: true }]]), lastPushed: new Map([[1, C1]]), paused: false, refuse: false,
-    duringTake: null, pushGate: null };
+  const k: Knobs = { steps: new Map([[9, { taskId: 1, step: 'coder', running: true }]]), lastPushed: new Map([[1, C1]]), paused: false, refuse: false, ask: false,
+    duringTake: null, pushGate: null, forgetGate: null, approval: null };
   const order: string[] = []; const logged: string[] = []; const connectedCalls: Status[] = []; const effects: [Effect, EffectContext][] = []; const forgot: number[] = [];
   const committedArgs: unknown[][] = [];
   const keep = (level: string): Log['info'] => (msg, fields) => { logged.push(`${level} ${msg} ${JSON.stringify(fields ?? {})}`); };
@@ -56,6 +59,7 @@ async function setup(t: TestContext, o: { ackMs?: number; socket?: string; befor
   const fakeEffects: Effects = {
     async perform(e, ctx) {
       order.push('push_branch effect'); effects.push([e, ctx]);
+      if (k.ask && ctx.approvalId !== k.approval) return { status: 'needs_approval', rule: 'Rule: commit_in_own_worktree is ask in rules.yaml', decision: 5 }; // its card is 5
       try {
         const p = await link.publisher.publish(ctx.taskId!, e.kind === 'push_branch' ? e.ref.slice('refs/heads/'.length) : '');
         return { status: 'done', receipt: 1, data: { sha: p!.head } };
@@ -75,10 +79,16 @@ async function setup(t: TestContext, o: { ackMs?: number; socket?: string; befor
         if (k.refuse) throw new BundleRefused('rewrite', 'its commit does not descend from the last pushed one');
         void commit;
       },
-      async push(taskId) { order.push('push'); await k.pushGate?.done; k.lastPushed.set(taskId, C2); return C2; },
-      async forget(taskId) { forgot.push(taskId); },
+      async push(taskId, _repo, _branch, allowed) { // as Bundles does: it asks `allowed` in the mirror's queue, after its wait there
+        await k.pushGate?.done;
+        if (allowed && !allowed()) throw new GuardRefused('github_write');
+        order.push('push'); k.lastPushed.set(taskId, C2); return C2;
+      },
+      async forget(taskId) { await k.forgetGate?.done; forgot.push(taskId); },
+      async prune() { order.push('prune'); },
     },
     tasks: { repoOf: () => R, baseOf: () => BASE, lastPushed: (id) => k.lastPushed.get(id) ?? null, stepOf: (id) => k.steps.get(id) ?? null },
+    decisions: { unusedApproval: (id) => (id === 5 && k.approval !== null ? { id: k.approval } as ApprovalRow : null) },
     async connected(s) { order.push('connected'); connectedCalls.push(s); },
   });
   const events: RunnerEvents = {
@@ -93,7 +103,7 @@ async function setup(t: TestContext, o: { ackMs?: number; socket?: string; befor
     login: () => { order.push('events.login'); },
   };
   link.attach(events);
-  t.after(async () => { k.pushGate?.release(); await link.close(); await fake.close(); });
+  t.after(async () => { k.pushGate?.release(); k.forgetGate?.release(); await link.close(); await fake.close(); });
   const ready = () => until(() => connectedCalls.length > 0, 'the link to connect');
   return { link, fake, k, order, logged, connectedCalls, effects, forgot, committedArgs, ready };
 }
@@ -189,15 +199,15 @@ test('status() resolves only after the pushes of the committed messages that cam
   await ready();
   const gate = deferred(); k.pushGate = gate;
   fake.send(committed());
-  await until(() => order.includes('push'), 'the push to start');
+  await until(() => order.includes('push_branch effect'), 'the push to start');
   const status = link.status().then((s) => { order.push('status'); return s; });
   fake.send({ type: 'login', signedIn: false, until: null });
   await until(() => order.includes('events.login'), 'the login');
   await new Promise((r) => setTimeout(r, 100));
-  assert.deepEqual(order, ['connected', 'take', 'push_branch effect', 'push', 'events.login']);
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect', 'events.login']);
   gate.release();
   assert.deepEqual(await status, { running: [], signedIn: true });
-  assert.deepEqual(order.slice(-2), ['events.committed', 'status']);
+  assert.deepEqual(order.slice(-3), ['push', 'events.committed', 'status']);
 });
 
 test('on every connect, the status reply goes to connected(), after the pushes that came before it', async (t) => {
@@ -207,7 +217,7 @@ test('on every connect, the status reply goes to connected(), after the pushes t
     f.onConnect = () => f.send(committed()); // the runner sends its unpushed commit again on every new connection, before anything else
   } });
   k.pushGate = gate; k.lastPushed.set(1, C1);
-  await until(() => order.includes('push'), 'the push');
+  await until(() => order.includes('push_branch effect'), 'the push');
   await new Promise((r) => setTimeout(r, 100));
   assert.deepEqual(connectedCalls, [], 'the reply waits for the push');
   gate.release();
@@ -294,4 +304,60 @@ test('while the runner is not connected, every RunnerPort call rejects', async (
     () => link.cleanup(1)]) {
     await assert.rejects(call(), /not connected/);
   }
+});
+
+test('a Pause that lands while the push waits in the mirror\'s queue holds it: the link gives the push its guard', async (t) => {
+  const { fake, k, order, ready } = await setup(t);
+  await ready();
+  const gate = deferred(); k.pushGate = gate;
+  fake.send(committed()); fake.send(progress());
+  await until(() => order.includes('push_branch effect'), 'the push to wait');
+  k.paused = true; gate.release();
+  await until(() => order.includes('events.progress'), 'the next message');
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect', 'events.progress']);
+  assert.equal(fake.last('pushed'), undefined);
+});
+
+test('retryHeld sends a push the Pause held, with no new message from the runner', async (t) => {
+  const { link, fake, k, order, committedArgs, ready } = await setup(t);
+  await ready();
+  k.paused = true;
+  fake.send(committed()); fake.send(progress());
+  await until(() => order.includes('events.progress'), 'the held push');
+  link.retryHeld(); // still paused: it stays held
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(order, ['connected', 'events.progress']);
+  k.paused = false;
+  link.retryHeld(); // Resume
+  await until(() => order.includes('events.committed'), 'the push');
+  assert.deepEqual(order.slice(2), ['take', 'push_branch effect', 'push', 'events.committed']);
+  assert.deepEqual(committedArgs, [[9, C2, false]]);
+  await until(() => fake.last('pushed') !== undefined, 'pushed');
+});
+
+test('a push the Charter asks for waits on its card, and goes out with the approval once it is approved', async (t) => {
+  const { link, fake, k, order, effects, ready } = await setup(t);
+  await ready();
+  k.ask = true;
+  fake.send(committed()); fake.send(progress());
+  await until(() => order.includes('events.progress'), 'the card');
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect', 'events.progress']);
+  k.approval = 77; // approved with Face ID
+  link.retryHeld();
+  await until(() => order.includes('events.committed'), 'the push');
+  assert.deepEqual(order.slice(4), ['take', 'push_branch effect', 'push_branch effect', 'push', 'events.committed']);
+  assert.deepEqual(effects.map(([, ctx]) => ctx.approvalId), [undefined, undefined, 77]);
+});
+
+test('a status reply does not wait for a cleanup\'s forget, and the link prunes nothing', async (t) => {
+  const { link, k, order, forgot, ready } = await setup(t);
+  await ready();
+  const gate = deferred(); k.forgetGate = gate;
+  await link.cleanup(1);
+  const timedOut = new Promise((_, reject) => { setTimeout(() => reject(new Error('the status reply waited for the forget')), 1_000); });
+  assert.deepEqual(await Promise.race([link.status(), timedOut]), { running: [], signedIn: true });
+  assert.deepEqual(forgot, [], 'the forget still waits');
+  gate.release();
+  await until(() => forgot.length === 1, 'forget');
+  assert.equal(order.includes('prune'), false);
 });

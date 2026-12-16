@@ -9,6 +9,7 @@ import type { BundleRef } from '@dulystaff/contract/runner';
 import { BundleRefused, createBundles, type Bundles } from '../src/bundles.ts';
 import { BUNDLE_MAX_BYTES } from '../src/constants.ts';
 import { git } from '../src/git.ts';
+import { GuardRefused } from '../src/github.ts';
 import type { Log } from '../src/log.ts';
 import { bareRemote, identity, workClone } from './helpers/git-fixtures.ts';
 import { tempDir } from './helpers/tmp.ts';
@@ -254,15 +255,15 @@ test('after a push, the mirror\'s branch is at the pushed commit', async () => {
   assert.equal((await git(['rev-parse', 'refs/heads/agent/task-1'], { cwd: mirror() })).trim(), C2);
 });
 
-test('forget prunes what a refused bundle brought into the mirror, and keeps every commit another task pushed', async () => {
+test('prune removes what a refused bundle brought into the mirror, and keeps every commit another task pushed', async () => {
   const g = await good(); await bundles.take(1, R, g.b, C2, BASE, C1); await bundles.push(1, R, 'agent/task-1'); // task 1 pushed C2
   const amended = await make(() => ({ 'refs/heads/agent/task-1': AMENDED }), () => [BASE], () => AMENDED)();
   await assert.rejects(bundles.take(1, R, amended.b, AMENDED, BASE, C2), BundleRefused); // and its next take was refused: C2 is held by its branch alone
   const stray = await commitTree(`${C1}^{tree}`, [], `A stray first commit ${randomBytes(4).toString('hex')}`);
   const b = await bundle({ 'refs/heads/agent/task-2': stray }, []);
   await assert.rejects(bundles.take(2, R, b, stray, BASE, null), (e: unknown) => e instanceof BundleRefused && e.reason === 'not_from_base');
-  assert.deepEqual([await inMirror(stray), await inMirror(AMENDED)], [true, true], 'a refused bundle\'s objects are in the mirror until forget');
-  await bundles.forget(2);
+  assert.deepEqual([await inMirror(stray), await inMirror(AMENDED)], [true, true], 'a refused bundle\'s objects are in the mirror until the prune');
+  await bundles.prune();
   assert.deepEqual([await inMirror(stray), await inMirror(AMENDED), await inMirror(C2)], [false, false, true]);
   const three = await commitTree(`${C2}^{tree}`, [C2], `Three ${randomBytes(4).toString('hex')}`);
   const next = await bundle({ 'refs/heads/agent/task-1': three }, [C2]); // task 1's next bundle needs C2 in the mirror
@@ -276,4 +277,36 @@ test('a remote URL that holds a credential is refused before git runs', async ()
   await assert.rejects(leaky.inbound(1, R, BASE, 'agent/task-1'), /credential/);
   await assert.rejects(leaky.push(1, R, 'agent/task-1'), /credential/);
   assert.deepEqual(gitCalls(), []);
+});
+
+const gcs = () => calls().filter((c) => c.sub === 'gc').length;
+
+test('forget runs no gc, and prune runs gc only for a mirror that had a refused bundle since its last prune', async () => {
+  await bundles.prune(); resetCalls(); // whatever earlier tests left
+  const g = await good(); await bundles.take(1, R, g.b, C2, BASE, C1); await bundles.push(1, R, 'agent/task-1');
+  await bundles.forget(1); await bundles.prune();
+  assert.equal(gcs(), 0, 'no bundle was refused');
+  await bundles.inbound(1, R, BASE, 'agent/task-1');
+  const amended = await make(() => ({ 'refs/heads/agent/task-1': AMENDED }), () => [BASE], () => AMENDED)();
+  await assert.rejects(bundles.take(1, R, amended.b, AMENDED, BASE, C2), BundleRefused);
+  assert.equal(gcs(), 0, 'not while the bundle is checked');
+  await bundles.prune(); await bundles.prune();
+  assert.deepEqual([gcs(), await inMirror(AMENDED)], [1, false]);
+});
+
+test('a Pause that lands while a push waits in the mirror\'s queue stops it: the push is held, not done', async () => {
+  let release!: () => void; const gate = new Promise<void>((r) => { release = r; });
+  let holding = true, paused = false;
+  const slow = createBundles({ stateDir, inboundDir, outboundDir, remote: () => remote.url, auth: async () => { if (holding) await gate; return {}; },
+    log: { info() {}, warn() {}, error() {} } });
+  const g = await good(); await slow.take(1, R, g.b, C2, BASE, C1);
+  const busy = slow.inbound(1, R, BASE, 'agent/task-1'); // holds the mirror's queue while it waits for its credential
+  const push = slow.push(1, R, 'agent/task-1', () => !paused); // queued behind it
+  paused = true; holding = false; release(); // the Pause lands while the push waits
+  await busy;
+  await assert.rejects(push, GuardRefused);
+  assert.equal(await remoteHead('agent/task-1'), C1);
+  paused = false; // after Resume, the commit take accepted goes out
+  assert.equal(await slow.push(1, R, 'agent/task-1', () => !paused), C2);
+  assert.equal(await remoteHead('agent/task-1'), C2);
 });
