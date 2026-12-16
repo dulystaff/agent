@@ -1,7 +1,7 @@
 import type { Agent, AgentState, ChangeKind, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
   TaskSummary, TaskType } from '@dulystaff/contract';
 import { cut as cutTo } from '@dulystaff/contract';
-import { signIn, type Inbound, type Window } from '@dulystaff/contract/runner';
+import { noProgressKey, signIn, type Inbound, type Window } from '@dulystaff/contract/runner';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { runModel, type AgentHeader } from './charter.ts';
@@ -228,10 +228,12 @@ export function createQueue(deps: QueueDeps): Queue {
 
   // ---- ending a task
 
-  // Marks the task ended, its live steps stopped (so a late end from the runner is dropped), and closes its cards, approved ones included.
-  // Returns the steps that were running, for the runner.
+  // Marks the task ended, its live steps stopped (so a late end from the runner is dropped), and closes its cards, approved ones included,
+  // and its steps' no_progress notices. Returns the steps that were running, for the runner.
   function endTask(id: number, state: 'done' | 'stopped' | 'failed', reason: string | null, what: string, owner: boolean): number[] {
-    const running = stepsOf(id).filter((s) => s.state === 'running').map((s) => s.id);
+    const steps = stepsOf(id);
+    const running = steps.filter((s) => s.state === 'running').map((s) => s.id);
+    for (const s of steps) notices.clear('no_progress', noProgressKey(s.id));
     for (const r of db.prepare("UPDATE steps SET state = 'stopped', ended_at = ? WHERE task = ? AND state IN ('queued', 'running') RETURNING id").all(iso(), id)) {
       publishStep(Number(r['id'])); pausesAtStart.delete(Number(r['id']));
     }
@@ -778,9 +780,10 @@ export function createQueue(deps: QueueDeps): Queue {
       tx(db, () => {
         if (stepRow(stepId)?.state !== 'running' || typeof sessionId !== 'string') return;
         setStep(stepId, { session_id: cut(sessionId), ...(restarted === true ? { restarted: 1 } : {}) });
-        // The runner starts no new session while it cannot read its plan usage, so one that starts ends that notice, which only a reading
-        // would otherwise clear. A restart of a session that is already going says nothing about it.
-        if (restarted !== true) notices.clearKind('usage_unreadable');
+        // The runner starts no new session while it cannot read its plan usage, or while a settings file is not locked. So one that starts
+        // ends both notices: only a reading would clear the first otherwise, and nothing the second. A restart of a session that is already
+        // going says nothing about them.
+        if (restarted !== true) { notices.clearKind('usage_unreadable'); notices.clearKind('locks_broken'); }
       });
     },
     // The task is marked from the step that made the commit (its restarted, from stepStarted), never from committed's flag: the runner's is

@@ -2,8 +2,8 @@ import { dirname, resolve } from 'node:path';
 import { APP_DIR, STATE_DIR, type InstallDeps } from '../../src/install.ts';
 import { email } from './example.ts';
 
-// A pretend agent machine for the installer: a map of paths to text (a folder is '', a link is its target) with a mode and an owner for each,
-// the user records of dscl, the launchd jobs, and the few commands that change anything. It never touches this machine. Every run call is kept,
+// A pretend agent machine for the installer: a map of paths to text (a folder is '', a link is its target) with a mode, an owner and file flags
+// for each, the user records of dscl, the launchd jobs, and the few commands that change anything. It never touches this machine. Every run call is kept,
 // and the ones that change something are kept apart.
 export const USERS = '/Users'; // dscl's folder of user records; kept apart so the publish guard does not take a record path for a home folder
 export const CHECKOUT = '/work/agent';
@@ -37,7 +37,7 @@ interface Options {
   claudeVersion?: string; // what `claude --version` says (default 2.1.345)
   whichClaude?: string | null; // where the PATH finds claude (default CLAUDE); null: not there
 }
-const READ_ONLY = [/^dscl \. -(read|list) /, /^which /, / --version$/, /rev-parse HEAD$/, /status --porcelain$/, /^launchctl print /, /^id -[ug] /, /^find .* -type l -print0$/, /admin\.ts owner --state-dir=/];
+const READ_ONLY = [/^\/sbin\/pfctl (?:-a \S+ )?-s /, /^stat -f %Sf /, /^pgrep /, /^dscl \. -(read|list) /, /^which /, / --version$/, /rev-parse HEAD$/, /status --porcelain$/, /^launchctl print /, /^id -[ug] /, /^find .* -type l -print0$/, /admin\.ts owner --state-dir=/];
 
 export function machine(o: Options = {}) {
   const files = new Map<string, string>([
@@ -47,6 +47,8 @@ export function machine(o: Options = {}) {
   const links = new Map<string, string>();
   const dirs = new Set<string>(['/', '/usr', '/usr/local', '/usr/local/lib', '/Library', '/Library/LaunchDaemons', '/etc', '/var', '/var/root', CHECKOUT, `${CHECKOUT}/node_modules`, `${CHECKOUT}/packages/site/dist`]);
   const meta = new Map<string, Meta>();
+  const fileFlags = new Map<string, string>(); // a path's file flags, as stat's %Sf shows them; the installer sets only uchg, and none is '-'
+  const immutable = (p: string) => fileFlags.get(p) === 'uchg'; // what macOS refuses for it: a write, a rename, a delete, and a new name in a folder
   const link = (path: string, target: string) => { files.set(path, target); links.set(path, target); };
   link(`${CHECKOUT}/node_modules/.bin/tsc`, '../typescript/bin/tsc'); // a link inside the tree, as npm makes
   if (o.site !== false) files.set(`${CHECKOUT}/packages/site/dist/index.html`, '<!doctype html>');
@@ -60,6 +62,8 @@ export function machine(o: Options = {}) {
   const sudoUser = o.sudoUser === undefined ? null : o.sudoUser;
   let owner = o.ownerSet ?? null;
   const loaded = new Set<string>();
+  const pf = { enabled: false, anchors: new Map<string, string>() }; // pf's state: on or off, and the rules loaded in each anchor
+  const procs: { lives: number }[] = []; // dulywork's processes: each comes back after this many more kills, as one a parent starts again does
   const calls: string[][] = []; const events: string[] = []; const out: string[] = []; const waits: number[] = [];
   const writes: { path: string; mode: number; text: string; owner: { uid: number; gid: number } }[] = [];
   const cloudflared = o.cloudflared === undefined ? '2025.4.0' : o.cloudflared;
@@ -77,7 +81,7 @@ export function machine(o: Options = {}) {
   const first = (name: string) => (name === 'dulywork' ? 402 : 401); // the ID a user of ours has before dscl gives it one
   const uidOf = (name: string) => (name === 'root' ? 0 : records[name] ? Number(records[name].user.attrs['UniqueID'] ?? first(name)) : 501);
   const gidOf = (name: string) => (name === 'wheel' || name === 'root' ? 0 : records[name] ? Number(records[name].user.attrs['PrimaryGroupID'] ?? first(name)) : 20);
-  const remove = (root: string) => { for (const p of subtree(root)) { files.delete(p); dirs.delete(p); links.delete(p); meta.delete(p); } };
+  const remove = (root: string) => { for (const p of subtree(root)) { files.delete(p); dirs.delete(p); links.delete(p); meta.delete(p); fileFlags.delete(p); } };
   const copy = (from: string, to: string) => {
     for (const p of subtree(from)) {
       const q = to + p.slice(from.length);
@@ -85,6 +89,9 @@ export function machine(o: Options = {}) {
       if (files.has(p)) files.set(q, files.get(p)!);
       if (links.has(p)) links.set(q, links.get(p)!);
     }
+  };
+  const keep = (from: string, to: string) => { // a move keeps each path's mode, owner and flags
+    for (const p of subtree(from)) { const q = to + p.slice(from.length); if (meta.has(p)) meta.set(q, meta.get(p)!); if (fileFlags.has(p)) fileFlags.set(q, fileFlags.get(p)!); }
   };
   // Every link on the way is followed, the last one too: the first folder or file on the path that is a link is replaced by where it points.
   const realpath = (p: string): string | null => {
@@ -156,9 +163,29 @@ export function machine(o: Options = {}) {
     const mkdir = /^\/bin\/mkdir (\S+)$/.exec(line);
     if (mkdir) dirs.add(mkdir[1]!);
     const rm = /^\/bin\/rm (?:-rf )?(.+)$/.exec(line);
+    if (rm && rm[1]!.split(' ').some((p) => subtree(p).some(immutable))) return { code: 1, out: 'rm: Operation not permitted' };
     if (rm) for (const p of rm[1]!.split(' ')) remove(p);
-    const move = /^\/bin\/mv (\S+) (\S+)$/.exec(line);
-    if (move) { copy(move[1]!, move[2]!); remove(move[1]!); dirs.add(move[2]!); }
+    const move = /^\/bin\/mv (?:-h )?(\S+) (\S+)$/.exec(line);
+    if (move && immutable(move[1]!)) return { code: 1, out: `mv: rename ${move[1]} to ${move[2]}: Operation not permitted` };
+    if (move) { keep(move[1]!, move[2]!); copy(move[1]!, move[2]!); remove(move[1]!); dirs.add(move[2]!); }
+    const readFlags = /^\/usr\/bin\/stat -f %Sf (.+)$/.exec(line);
+    if (readFlags) return stat(readFlags[1]!, false) === null ? { code: 1, out: 'stat: No such file or directory' } : { code: 0, out: `${fileFlags.get(readFlags[1]!) ?? '-'}\n` };
+    // chflags follows a link at the path unless -h; -R takes a folder and everything in it, and follows no link.
+    const chflags = /^\/usr\/bin\/chflags (-h |-R )?(no)?uchg (.+)$/.exec(line);
+    if (chflags) {
+      const at = chflags[1] === undefined ? realpath(chflags[3]!) : chflags[3]!;
+      if (at === null || stat(at, false) === null) return { code: 1, out: 'chflags: No such file or directory' };
+      for (const p of chflags[1] === '-R ' ? subtree(at) : [at]) { if (chflags[2]) fileFlags.delete(p); else fileFlags.set(p, 'uchg'); }
+    }
+    // chmod -h -N takes any ACL off the path itself, a link too, and macOS refuses it on an immutable file.
+    const acl = /^\/bin\/chmod -h -N (.+)$/.exec(line);
+    if (acl && (stat(acl[1]!, false) === null || immutable(acl[1]!))) return { code: 1, out: `chmod: Failed to clear ACL on file ${acl[1]}: Operation not permitted` };
+    if (line === '/usr/bin/pgrep -U dulywork') return procs.length > 0 ? { code: 0, out: `${procs.map((_, i) => 600 + i).join('\n')}\n` } : { code: 1, out: '' };
+    if (line === '/usr/bin/pkill -KILL -U dulywork') {
+      if (procs.length === 0) return { code: 1, out: '' };
+      for (const p of procs) p.lives--;
+      procs.splice(0, procs.length, ...procs.filter((p) => p.lives >= 0));
+    }
     const ln = /^\/bin\/ln -sfn (\S+) (\S+)$/.exec(line);
     if (ln) link(ln[2]!, ln[1]!);
     const dir = /^\/usr\/bin\/install -d -m (\d+) -o (\S+) -g (\S+) (.+)$/.exec(line);
@@ -186,6 +213,17 @@ export function machine(o: Options = {}) {
       owner = { githubId: Number(flag('owner-github-id')), accessEmail: flag('owner-access-email'), name: flag('owner-name'), signingKey: files.get(flag('signing-key'))!.trim(), trustedCharter: flag('trusted-charter') };
       files.set(`${STATE_DIR}/control-plane.db`, '');
     }
+    // pfctl prints its ALTQ warnings on every call, as macOS's does. A rule set loads as its file's text.
+    const altq = 'No ALTQ support in kernel\nALTQ related functions disabled\n';
+    if (line === '/sbin/pfctl -s info') return { code: 0, out: `${altq}Status: ${pf.enabled ? 'Enabled' : 'Disabled'} for 0 days 00:00:01           Debug: Urgent\n` };
+    const pfShow = /^\/sbin\/pfctl -a (\S+) -s rules$/.exec(line);
+    if (pfShow) return { code: 0, out: `${altq}${pf.anchors.get(pfShow[1]!) ?? ''}` };
+    const pfLoad = /^\/sbin\/pfctl -E -a (\S+) -f (\S+)$/.exec(line);
+    if (pfLoad) {
+      const text = files.get(pfLoad[2]!);
+      if (text === undefined) return { code: 1, out: `pfctl: ${pfLoad[2]}: No such file or directory\n` };
+      pf.enabled = true; pf.anchors.set(pfLoad[1]!, text); return { code: 0, out: `${altq}pf enabled\nToken : 1\n` };
+    }
     const print = /^\/bin\/launchctl print system\/(\S+)$/.exec(line);
     if (print) return loaded.has(print[1]!) ? { code: 0, out: 'state = running\n' } : { code: 113, out: 'Could not find service\n' };
     const boot = /^\/bin\/launchctl bootstrap system (\S+)$/.exec(line);
@@ -194,6 +232,7 @@ export function machine(o: Options = {}) {
       if (state.bootstrapFailures > 0) { state.bootstrapFailures--; return { code: 5, out: 'Bootstrap failed: 5: Input/output error' }; }
       loaded.add(labelOf(boot[1]!));
     }
+    if (/^\/bin\/launchctl bootout user\/\d+$/.test(line)) return { code: 3, out: 'Boot-out failed: 3: No such process\n' }; // no user of ours has a launchd domain here
     const out_ = /^\/bin\/launchctl bootout system\/(\S+)$/.exec(line);
     if (out_) loaded.delete(out_[1]!);
     const kick = /^\/bin\/launchctl kickstart -k system\/(\S+)$/.exec(line);
@@ -210,9 +249,12 @@ export function machine(o: Options = {}) {
         return files.get(path) ?? (dirs.has(path) ? '' : null);
       },
       stat: (path, follow = false) => stat(path, follow),
-      write(path, text, mode, who = { uid: 0, gid: 0 }) { files.set(path, text); meta.set(path, { mode: 0o100000 | mode, uid: who.uid, gid: who.gid }); writes.push({ path, mode, text, owner: who }); events.push(`write: ${path}`); },
+      write(path, text, mode, who = { uid: 0, gid: 0 }) {
+        if (immutable(path) || immutable(dirname(path))) throw Object.assign(new Error(`EPERM: operation not permitted, rename '${path}'`), { code: 'EPERM' });
+        files.set(path, text); meta.set(path, { mode: 0o100000 | mode, uid: who.uid, gid: who.gid }); writes.push({ path, mode, text, owner: who }); events.push(`write: ${path}`); },
       realpath,
       readlink: (path) => links.get(path) ?? null,
+      list: (path) => (dirs.has(path) ? subtree(path).filter((p) => dirname(p) === path).map((p) => p.slice(path.length + 1)) : null),
     },
     fetch: (async (url: string | URL | Request) => {
       fetched.push(String(url));
@@ -228,7 +270,7 @@ export function machine(o: Options = {}) {
   for (const p of ['/usr/local/lib', '/usr/local', '/usr', '/']) if (!meta.has(p)) meta.set(p, { mode: 0o40755, uid: 0, gid: 0 });
   const isChange = (args: string[]) => !READ_ONLY.some((re) => re.test(unwrap(args).join(' ').replace(/^\/(usr\/bin|bin|usr\/sbin)\//, '')));
   return {
-    deps, files, links, dirs, meta, loaded, users, group, runnerUser, runnerGroup, calls, events, out, writes, fetched, waits,
+    deps, files, links, dirs, meta, fileFlags, loaded, pf, procs, users, group, runnerUser, runnerGroup, calls, events, out, writes, fetched, waits,
     get changes() { return calls.filter(isChange); },
     get owner() { return owner; },
     // What the machine did so far is forgotten, to look at what the next run does.

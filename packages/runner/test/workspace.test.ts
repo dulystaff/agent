@@ -148,6 +148,90 @@ test('a new commit makes a bundle of only the commits since the last pushed one,
   ws.pushed(1, C3); assert.equal(await ws.newCommit(1, 9), null);
 });
 
+// Durable commits: what a commit changed reaches the disk itself before newCommit gives it to the sessions, which send committed.
+test('committed is sent only after the files the commit changed, their folders, .git, the bundle, the outbound folder and the task\'s state are flushed', async () => {
+  const order: string[] = [];
+  const w = createWorkspace(config, log, unsandboxed, undefined, async (p) => { order.push(p); });
+  const dir = await w.prepare(coder()); w.pushed(1, C1);
+  const C2 = await commit(dir, 'Two');
+  order.length = 0;
+  const c = await w.newCommit(1, 9);
+  order.push('send committed');
+  const gitDir = join(dir, '.git');
+  const object = join(gitDir, 'objects', C2.slice(0, 2), C2.slice(2)); const ref = join(gitDir, 'refs/heads/agent/task-1');
+  for (const [file, folder] of [[object, dirname(object)], [ref, dirname(ref)]] as const) {
+    assert.ok(order.includes(file) && order.indexOf(file) < order.indexOf(folder), file);
+  }
+  const tail = order.slice(-6);
+  assert.match(tail[3]!, /\/state\/task-1\.json\.[0-9a-f]+\.new$/); // the state's new copy, before it is renamed into place
+  assert.deepEqual(tail, [gitDir, join(config.outboundDir, c!.bundle.file), config.outboundDir, tail[3], config.stateDir, 'send committed']);
+  assert.ok(!order.some((p) => p.startsWith(join(gitDir, 'npm-cache'))));
+});
+
+// A task's state file is replaced whole, and on the disk itself, by every write: a cut can never leave a copy whose data is not there.
+test('every state write goes to the disk: a new file, flushed, renamed into place, then the folder flushed, all off the event loop', async () => {
+  const file = join(config.stateDir, 'task-1.json');
+  const seen: [string, string][] = []; // each flush, and what the state file held then
+  const w = createWorkspace(config, log, unsandboxed, undefined, async (p) => {
+    seen.push([p === config.stateDir ? 'folder' : 'new copy', existsSync(file) ? readFileSync(file, 'utf8') : 'none']);
+    await new Promise((r) => setTimeout(r, 5));
+  });
+  const writing = w.taskState.update(1, { denials: 1 });
+  assert.equal(w.taskState.read(1).denials, 1); // read at once, before it is on disk
+  const second = w.taskState.update(1, { restarted: true });
+  assert.equal(await Promise.race([writing.then(() => 'written'), new Promise((r) => setImmediate(() => r('pending')))]), 'pending');
+  await writing; await second;
+  const both = readFileSync(file, 'utf8');
+  assert.deepEqual(JSON.parse(both), { lastPushed: null, restarted: true, denials: 1, reported: null, hashes: null });
+  assert.deepEqual(seen.slice(0, 2), [['new copy', 'none'], ['folder', both]]); // the first write already carried both updates
+  assert.deepEqual(readdirSync(config.stateDir), ['task-1.json']);
+  await w.pushed(1, C1);
+  assert.equal(seen.at(-2)![0], 'new copy'); assert.equal(seen.at(-1)![0], 'folder');
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).lastPushed, C1);
+});
+
+test('at start, a state write a cut left unfinished goes with one log line each, and the last good copy is kept', async () => {
+  const good = (o: object) => JSON.stringify({ lastPushed: C1, restarted: false, denials: 0, reported: null, hashes: null, ...o });
+  mkdirSync(config.stateDir, { recursive: true });
+  const put = (name: string, text: string) => writeFileSync(join(config.stateDir, name), text);
+  put('task-1.json', good({ denials: 1 })); put('task-1.json.aaaaaaaaaaaa.new', '{"lastPus'); // a new copy cut short: the old one stands
+  put('task-2.json', ''); put('task-2.json.bbbbbbbbbbbb.new', good({ denials: 2 })); // an empty file, from a write before this fix: the whole new copy takes its place
+  put('task-3.json', ''); // empty, and nothing better: the task's state starts afresh
+  put('task-4.json', good({ denials: 4 })); // untouched
+  const w = createWorkspace(config, log, unsandboxed);
+  assert.deepEqual([1, 2, 3, 4].map((id) => w.taskState.read(id).denials), [1, 2, 0, 4]);
+  assert.deepEqual(readdirSync(config.stateDir).sort(), ['task-1.json', 'task-2.json', 'task-4.json']);
+  assert.deepEqual(logged.map((l) => [l.level, l.msg, l.fields['taskId']]), [
+    ['warn', 'removed a write of a task\'s state that a cut left unfinished; the last good copy stays', 1],
+    ['warn', 'a task\'s state file could not be read; its last whole copy, left by a cut, takes its place', 2],
+    ['warn', 'a task\'s state file could not be read, and no whole copy is left; its state starts afresh', 3],
+  ]);
+});
+
+test('a flush that fails reports nothing, and the next look tries again', async () => {
+  let failing = true;
+  const w = createWorkspace(config, log, unsandboxed, undefined, async (p) => {
+    if (failing && p === config.outboundDir) throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+  });
+  const dir = await w.prepare(coder()); w.pushed(1, C1);
+  const C2 = await commit(dir, 'Two');
+  assert.equal(await w.newCommit(1, 9), null);
+  assert.equal(w.taskState.read(1).reported, null);
+  assert.deepEqual(logged.filter((l) => l.level === 'error').map((l) => [l.msg, l.fields]),
+    [['a commit could not be flushed to disk, so it is not reported yet', { taskId: 1, stepId: 9, commit: C2, code: 'EIO' }]]);
+  failing = false;
+  assert.equal((await w.newCommit(1, 9))?.commit, C2);
+  assert.equal(w.taskState.read(1).reported?.commit, C2);
+});
+
+test('the flush time is logged in milliseconds', async () => {
+  const dir = await ws.prepare(coder()); ws.pushed(1, C1);
+  const C2 = await commit(dir, 'Two');
+  await ws.newCommit(1, 9); // the real flush
+  const line = logged.find((l) => l.msg === 'commit flushed to disk');
+  assert.deepEqual(line && { ...line.fields, ms: typeof line.fields['ms'] }, { taskId: 1, stepId: 9, commit: C2, ms: 'number' });
+});
+
 test('before anything is pushed, a bundle holds the commits since the step\'s fromCommit', async () => {
   const dir = await ws.prepare(coder({ taskId: 2, inbound: IN2, fromCommit: BASE }));
   const C2 = await commit(dir, 'Two');
@@ -304,13 +388,15 @@ test('a commondir file planted in .git does not lead git to another config', asy
   assert.equal(existsSync(marker), false);
 });
 
-test('two updates of different fields of a task\'s state both survive', () => {
+test('two updates of different fields of a task\'s state both survive', async () => {
   assert.deepEqual(ws.taskState.read(1), { lastPushed: null, restarted: false, denials: 0, reported: null, hashes: null });
-  ws.taskState.update(1, { denials: 2 }); ws.taskState.update(1, { restarted: true });
+  const writes = [ws.taskState.update(1, { denials: 2 }), ws.taskState.update(1, { restarted: true })];
   const { denials, restarted } = ws.taskState.read(1);
   assert.deepEqual({ denials, restarted }, { denials: 2, restarted: true });
+  await Promise.all(writes);
   assert.deepEqual(createWorkspace(config, log, unsandboxed).taskState.read(1).denials, 2); // it is on disk
-  ws.taskState.update(12, {}); assert.deepEqual(ws.taskState.all(), [1, 12]);
+  const twelve = ws.taskState.update(12, {}); assert.deepEqual(ws.taskState.all(), [1, 12]); // listed before it is on disk
+  await twelve;
   assert.deepEqual(readdirSync(config.stateDir).sort(), ['task-1.json', 'task-12.json']); // no temporary file is left
 });
 

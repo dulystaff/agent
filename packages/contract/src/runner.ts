@@ -23,6 +23,39 @@ export const RUNNER_LOG_DIR = `${RUNNER_LOG_ROOT}/runner`; // this folder, hook/
 export const HOOK_LOG_DIR = `${RUNNER_LOG_ROOT}/hook`;
 export const USAGE_LOG_DIR = `${RUNNER_LOG_ROOT}/usage`;
 export const CLAUDE_CONFIG_DIR = '/Library/Application Support/dulystaff/claude'; // dulywork's Claude config folder (docs/design.md, "Processes and users")
+// The settings files Claude Code reads (spike S1, check 3): the config folder's, and in dulywork's home the ones a `claude` started without
+// CLAUDE_CONFIG_DIR reads. The installer locks them and the runner checks them before every session: each is root's, immutable and an
+// empty object, and ~/.claude is a folder of root's, immutable, holding only its settings.json.
+export const CONFIG_SETTINGS = `${CLAUDE_CONFIG_DIR}/settings.json`;
+export const HOME_CLAUDE = `${RUNNER_DIR}/.claude`;
+export const HOME_SETTINGS = `${HOME_CLAUDE}/settings.json`;
+export const HOME_CLAUDE_JSON = `${RUNNER_DIR}/.claude.json`;
+export const LOCKED_FILES = [CONFIG_SETTINGS, HOME_CLAUDE, HOME_SETTINGS, HOME_CLAUDE_JSON];
+// What a look finds at a locked path: its owner's name, its flags as stat's %Sf shows them, and its kind. A folder's text is its names,
+// sorted, one per line; a file's is null when it is too big to be {}. The runner looks before every session, the installer after it locks.
+export interface Seen { owner: string; flags: string; text: string | null; kind: 'file' | 'dir' }
+// Each problem in one sentence that names its path; none when every lock is in place. `c` holds the folder the runner would pass as
+// CLAUDE_CONFIG_DIR. `look` returns null for a path that is not there, and throws for one it cannot look at.
+export function lockProblems(c: { claude: { configDir: string } }, look: (path: string) => Seen | null): string[] {
+  const problems = c.claude.configDir === CLAUDE_CONFIG_DIR ? [] : [`The runner would pass CLAUDE_CONFIG_DIR=${c.claude.configDir}, not ${CLAUDE_CONFIG_DIR}.`];
+  for (const path of LOCKED_FILES) {
+    const why = lockProblem(path, look);
+    if (why !== null) problems.push(`${path} ${why}.`);
+  }
+  return problems;
+}
+function lockProblem(path: string, look: (path: string) => Seen | null): string | null {
+  let s: Seen | null;
+  try { s = look(path); } catch { return 'cannot be checked'; }
+  if (s === null) return 'is missing';
+  const dir = path === HOME_CLAUDE;
+  if (s.kind !== (dir ? 'dir' : 'file')) return dir ? 'is not a folder' : 'is not a file';
+  if (s.owner !== 'root') return "is not root's";
+  if (!s.flags.split(',').includes('uchg')) return 'is not immutable';
+  if (dir) return s.text === 'settings.json' ? null : 'holds something other than settings.json';
+  try { const v: unknown = JSON.parse(s.text ?? ''); return typeof v === 'object' && v !== null && !Array.isArray(v) && Object.keys(v).length === 0 ? null : 'is not an empty object'; }
+  catch { return 'is not an empty object'; }
+}
 // The command an administrator types on the machine to sign Claude in for the runner. `claude` is its path, where the installer knows it.
 // No login shell (sudo -i), which would source dotfiles in dulywork's home, a folder dulywork can write; dulywork has none anyway.
 export const signIn = (claude = 'claude'): string => `sudo -H -u ${RUNNER_USER} /usr/bin/env CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR}" ${claude} auth login`;
@@ -50,6 +83,7 @@ type Envelope<T extends string> = { v: typeof RUNNER_PROTOCOL; type: T; id: stri
 export type ReportKind = 'plan' | 'change' | 'verdict' | 'directions';
 // usage_unreadable: no session starts until a reading comes. usage_missing: sessions ran a long time with no reading, so budgets cannot hold.
 export type RunnerNoticeKind = 'wrong_login' | 'locks_broken' | 'no_progress' | 'usage_unreadable' | 'usage_missing';
+export const noProgressKey = (stepId: number): string => `step-${stepId}`; // a no_progress notice's key: the control plane clears it when the step's task ends
 export type StopWhy = 'stop' | 'pause' | 'lockdown' | 'token_revoked';
 export type Outcome = 'done' | 'question' | 'failed' | 'stopped' | 'over_budget' | 'refused' | 'denied';
 export interface BundleRef { file: string; sha256: string; size: number } // a file name, no slash: in <INBOUND_DIR>/task-<id>/ inbound, in the outbound folder outbound

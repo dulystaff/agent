@@ -11,7 +11,7 @@ export const USER = '_dulystaff'; // the control plane's user
 // The system tools by their full names: this runs as root, and a PATH an attacker can write to must not pick them.
 export const T = { dscl: '/usr/bin/dscl', sudo: '/usr/bin/sudo', install: '/usr/bin/install', chown: '/usr/sbin/chown', chmod: '/bin/chmod', mv: '/bin/mv', rm: '/bin/rm',
   mkdir: '/bin/mkdir', ln: '/bin/ln', cp: '/bin/cp', tar: '/usr/bin/tar', git: '/usr/bin/git', keygen: '/usr/bin/ssh-keygen', launchctl: '/bin/launchctl', which: '/usr/bin/which',
-  find: '/usr/bin/find', id: '/usr/bin/id' };
+  find: '/usr/bin/find', id: '/usr/bin/id', chflags: '/usr/bin/chflags', stat: '/usr/bin/stat', pkill: '/usr/bin/pkill', pgrep: '/usr/bin/pgrep', pfctl: '/sbin/pfctl' };
 
 // The command as that user, from the root folder: a folder the user cannot enter makes node fail at start, and the installer's own may be one.
 export const runAs = (user: string, ...cmd: string[]): string[] => [T.sudo, '-u', user, '/bin/sh', '-c', 'cd / && exec "$@"', 'sh', ...cmd];
@@ -31,10 +31,10 @@ const xml = (v: PlistValue): string => (typeof v === 'string' ? `<string>${esc(v
 // whenever it stops. cloudflared's job runs while its token file is there, so it does not fail again and again until the tunnel-token
 // command has made the file. Its environment is HOME and PATH, and nothing else.
 export const job = (label: string, args: string[], node: string, errFile: string, when: { RunAtLoad: boolean; KeepAlive: PlistValue; SessionCreate?: boolean },
-  as = { user: USER, home: STATE_DIR, cwd: STATE_DIR }): string => `<?xml version="1.0" encoding="UTF-8"?>
+  as: { user: string; group?: string; home: string; cwd: string } = { user: USER, home: STATE_DIR, cwd: STATE_DIR }): string => `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
-${xml({ Label: label, ProgramArguments: args, UserName: as.user, GroupName: as.user, WorkingDirectory: as.cwd, ...when,
+${xml({ Label: label, ProgramArguments: args, UserName: as.user, GroupName: as.group ?? as.user, WorkingDirectory: as.cwd, ...when,
   EnvironmentVariables: { HOME: as.home, PATH: `${dirname(node)}:/usr/bin:/bin:/usr/sbin:/sbin` }, StandardErrorPath: errFile })}
 </plist>
 `;

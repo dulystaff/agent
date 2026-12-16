@@ -14,18 +14,19 @@
 // name made with O_EXCL and O_NOFOLLOW, given its mode and owner through that descriptor, and renamed over the target, which replaces a link
 // and does not follow it. Nothing here runs chown or chmod on a path in such a folder.
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, fchmodSync, fchownSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
+import { closeSync, constants, fchmodSync, fchownSync, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync,
+  writeSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { parse, stringify } from 'yaml';
 import { REPORTED_CLIENT_ID_PATTERN, paths } from '@dulystaff/contract';
-import { RUNNER_LABEL, RUNNER_SOCKET, RUNNER_USER, signIn } from '@dulystaff/contract/runner';
+import { CLAUDE_CONFIG_DIR, LOCKED_FILES, RUNNER_LABEL, RUNNER_SOCKET, RUNNER_USER, lockProblems, signIn, type Seen } from '@dulystaff/contract/runner';
 import { COMMIT_ID, OWNER_EMAIL, OWNER_ID, PUBLIC_KEY, runCommand } from './admin.ts';
-import { BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_MS, CLAUDE_CODE_MIN, INSTALL_FAIL_CHARS, INSTALL_FETCH_TIMEOUT_MS, INSTALL_READ_MAX, LAUNCHD_LABELS, LOG_DIR, METRICS_ADDRESS,
-  MIN_CLOUDFLARED, SYSTEM_ID_END, SYSTEM_ID_FIRST, TUNNEL_TOKEN_PATTERN, UNKNOWN_UID, plistFile } from './constants.ts';
+import { BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_MS, CLAUDE_CODE_MIN, INSTALL_FAIL_CHARS, INSTALL_FETCH_TIMEOUT_MS, INSTALL_READ_MAX, KILL_PASSES, KILL_WAIT_MS, LAUNCHD_LABELS, LOG_DIR,
+  METRICS_ADDRESS, MIN_CLOUDFLARED, SYSTEM_ID_END, SYSTEM_ID_FIRST, TUNNEL_TOKEN_PATTERN, UNKNOWN_UID, plistFile } from './constants.ts';
 import { dbFile } from './db.ts';
 import { writableAbove } from './folders.ts';
-import { RUNNER_FILES, RUNNER_STATS, runnerSteps } from './install-runner.ts';
+import { PF_LABEL, RUNNER_FILES, RUNNER_STATS, firewallLoaded, runnerSteps } from './install-runner.ts';
 import { APP_DIR, STATE_DIR, T, USER, accountIds, asUser, job, makeUser, stepper } from './install-steps.ts';
 import { redact } from './log.ts';
 
@@ -48,10 +49,12 @@ export interface InstallOptions {
   ownerGithubId: string; ownerAccessEmail: string; signingKeyFile: string; trustedCharter: string; reportedAud?: string; reportedClientId?: string;
   noReported?: boolean; // a flag, not a value: it takes the reported section out of the config, and is not kept
 }
-// A command to run; a file to write (with that mode, for that owner, through a descriptor); words to show; or a look at a folder just copied,
-// which stops the install if a link in it leaves it. In `say`, {pub:<path>.pub} is replaced by that public key when the words are shown,
-// because the key does not exist until an earlier step has made it.
-export type Step = { run: string[] } | { file: string; mode: number; owner: string; text: string } | { say: string } | { noEscapingLinks: string };
+// A command to run; a file to write (with that mode, for that owner, through a descriptor); words to show; a look at a folder just copied,
+// which stops the install if a link in it leaves it; a look at the locked settings files, which stops it unless the runner would take
+// them; or the end of every process of a user's (endProcesses: its name; uid: its ID). In `say`, {pub:<path>.pub} is replaced by that public
+// key when the words are shown, because the key does not exist until an earlier step has made it.
+export type Step = { run: string[] } | { file: string; mode: number; owner: string; text: string } | { say: string } | { noEscapingLinks: string } | { checkLocks: true }
+  | { endProcesses: string; uid: number };
 
 export interface Stat { kind: 'file' | 'dir' | 'link' | 'other'; mode: number; uid: number; gid: number; size: number }
 // The user record, as dscl has it. A key that is not there is null: a run that stopped part way leaves a record with some of them.
@@ -60,7 +63,8 @@ export interface Account { exists: boolean; uid: number | null; gid: number | nu
 export interface Owner { githubId: number; accessEmail: string; name: string; signingKey: string | null; trustedCharter: string | null }
 // What the machine has: what installSteps needs to leave out the steps whose result is there. `files` maps each path the installer cares about
 // to its text (a link: where it points; a folder or a file too big to read: ''); `stats` holds the mode and owner of the paths that are there,
-// read with no look at their content. Neither holds a path that is not there.
+// read with no look at their content; `fileFlags` the file flags of the locked settings files that are there, as stat's %Sf shows them (uchg,
+// or - for none). None holds a path that is not there.
 export interface Have {
   checkout: string; commit: string; node: string; cloudflared: string;
   account: Account; groupGid: number | null; // null: no group record
@@ -70,8 +74,10 @@ export interface Have {
   hostKeys: string[]; // GitHub's published SSH host keys, read only when known_hosts is not there
   files: Record<string, string>;
   stats: Record<string, Stat>;
+  fileFlags: Record<string, string>;
   adminHome: { path: string; mode: number } | null; // the home folder of the administrator who ran the installer
   appDrift: boolean; // the copy of this commit that is installed holds another site build or other dependencies than the checkout
+  firewall: boolean; // pf is on, and the firewall rule is loaded (install-runner.ts)
   runner: { account: Account; groupGid: number | null; freeId: number; claude: string }; // dulywork, as _dulystaff above; claude: Claude Code's path
 }
 export interface InstallDeps {
@@ -82,6 +88,7 @@ export interface InstallDeps {
     write(path: string, text: string, mode: number, owner: { uid: number; gid: number }): void;
     realpath(path: string): string | null;
     readlink(path: string): string | null;
+    list(path: string): string[] | null; // a folder's names; not a folder: null
   };
   fetch: typeof fetch;
   out(line: string): void;
@@ -483,9 +490,12 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
   for (const p of [CONFIG, KNOWN_HOSTS, SIGNING_COPY, CURRENT, plistFile(CP), plistFile(CF), `${KEYS.ledger}.pub`, `${KEYS.charter}.pub`, ...RUNNER_FILES]) {
     const text = d.fs.read(p); if (text !== null) files[p] = text;
   }
+  const fileFlags: Record<string, string> = {}; // Node does not show them; stat, with no -L, reads the path's own
+  for (const p of LOCKED_FILES) if (stats[p] !== undefined) fileFlags[p] = (await d.run([T.stat, '-f', '%Sf', p])).out.trim();
   const loaded: string[] = [];
-  for (const label of [CP, CF, RUNNER_LABEL]) if ((await d.run([T.launchctl, 'print', `system/${label}`])).code === 0) loaded.push(label);
+  for (const label of [CP, CF, RUNNER_LABEL, PF_LABEL]) if ((await d.run([T.launchctl, 'print', `system/${label}`])).code === 0) loaded.push(label);
   const hostKeys = files[KNOWN_HOSTS] === undefined ? await githubHostKeys(d) : [];
+  const firewall = await firewallLoaded(d.run);
   // The same commit, built again: the copy is not made again, and a rebuilt site would not show. Said, not done.
   const appDrift = stats[app] !== undefined && (d.fs.read(`${app}/packages/site/dist/index.html`) !== d.fs.read(`${d.checkout}/packages/site/dist/index.html`, true)
     || d.fs.stat(`${app}/node_modules/.package-lock.json`)?.size !== d.fs.stat(`${d.checkout}/node_modules/.package-lock.json`, true)?.size);
@@ -510,7 +520,8 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
       }
     }
   }
-  const have: Have = { checkout: d.checkout, commit, node, cloudflared, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, adminHome, appDrift,
+  const have: Have = { checkout: d.checkout, commit, node, cloudflared, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, fileFlags, adminHome, appDrift,
+    firewall,
     runner: { ...runner, freeId: runnerFreeId, claude } };
   return { o, have, ignored };
 }
@@ -534,6 +545,28 @@ async function perform(s: Step, d: Perform, who: (name: string) => Promise<{ uid
     }
     return;
   }
+  if ('checkLocks' in s) { // the runner's own check, so its job starts again only on locks it will take
+    const seen = new Map<string, Seen | null | 'other'>();
+    for (const p of LOCKED_FILES) {
+      const st = d.fs.stat(p);
+      seen.set(p, st === null ? null : st.kind !== 'file' && st.kind !== 'dir' ? 'other' : { owner: st.uid === 0 ? 'root' : `uid ${st.uid}`,
+        flags: (await d.run([T.stat, '-f', '%Sf', p])).out.trim(), kind: st.kind, text: st.kind === 'dir' ? (d.fs.list(p) ?? []).sort().join('\n') : d.fs.read(p) });
+    }
+    const problems = lockProblems({ claude: { configDir: CLAUDE_CONFIG_DIR } }, (p) => { const v = seen.get(p) ?? null; if (v === 'other') throw new Error('not a file or a folder'); return v; });
+    if (problems.length > 0) throw new Error(`The settings files Claude Code reads are not all locked, so the runner is not started again. ${problems.join(' ')} Run this again.`);
+    return;
+  }
+  if ('endProcesses' in s) { // the user's own launchd domain first, which could start a process again; then pkill until pgrep finds none
+    await d.run([T.launchctl, 'bootout', `user/${s.uid}`]); // a domain that is not there, or any other failure here, is no error: the passes are the check
+    for (let pass = 0; ; pass++) {
+      const found = await d.run([T.pgrep, '-U', s.endProcesses]);
+      if (found.code === 1) return; // none runs
+      if (found.code !== 0) throw new Error(`${T.pgrep} -U ${s.endProcesses} failed (exit ${found.code}): ${found.out.trim().slice(-INSTALL_FAIL_CHARS)}`); // an error is no process
+      if (pass === KILL_PASSES) throw new Error(`${s.endProcesses} still has a process after ${KILL_PASSES} passes of pkill, so the settings files are not locked. Find what starts it again (ps -U ${s.endProcesses}) and stop it.`);
+      await d.run([T.pkill, '-KILL', '-U', s.endProcesses]); // its exit is not judged: the next pgrep is
+      await d.wait(KILL_WAIT_MS);
+    }
+  }
   const bootstrap = s.run[0] === T.launchctl && s.run[1] === 'bootstrap'; // a job just booted out may not be gone yet
   for (let tries = 1; ; tries++) {
     const r = await d.run(s.run);
@@ -552,7 +585,16 @@ export async function install(flags: Partial<InstallOptions>, d: InstallDeps): P
   }
   const steps = installSteps(o, have);
   const who = async (name: string) => (name === 'root' ? { uid: 0, gid: 0 } : name === RUNNER_USER ? accountIds(have.runner) : accountIds(have));
-  for (const s of steps) await perform(s, d, who);
+  // A step that fails between the runner's bootout and its bootstrap leaves the runner stopped, and the site does not say so.
+  const [stop, start] = [`${T.launchctl} bootout system/${RUNNER_LABEL}`, `${T.launchctl} bootstrap system ${plistFile(RUNNER_LABEL)}`];
+  let stopped = false;
+  for (const s of steps) {
+    try { await perform(s, d, who); } catch (e) {
+      if (stopped && e instanceof Error) e.message += " The runner's job is stopped; run the installer again once this is fixed.";
+      throw e;
+    }
+    if ('run' in s && [stop, start].includes(s.run.join(' '))) stopped = s.run.join(' ') === stop;
+  }
   if (steps.length === 0 && ignored.length === 0) d.out('Nothing to change: this machine already matches these options.');
 }
 
@@ -602,6 +644,7 @@ const realDeps = (): InstallDeps => ({
     read: readSmall, stat: statOf, write: writeFileSafe,
     realpath: (p) => { try { return realpathSync(p); } catch { return null; } },
     readlink: (p) => { try { return readlinkSync(p); } catch { return null; } },
+    list: (p) => { try { return readdirSync(p); } catch { return null; } },
   },
   fetch, out: (line) => { console.log(line); }, wait: (ms) => new Promise((done) => { setTimeout(done, ms); }),
   node: { path: process.execPath, version: process.versions.node },

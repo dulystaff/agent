@@ -110,6 +110,8 @@ test('the command line runs init, and a repeat exits 1 with the reason and no st
 const USERS = '/Users'; // kept apart so the publish guard does not take these made-up folders for a real home
 const TEAM = 'larch.cloudflareaccess.com';
 const CP_JOB = 'system/com.dulystaff.control-plane'; const CF_JOB = 'system/com.dulystaff.cloudflared'; const RUNNER_JOB = 'system/com.dulystaff.runner';
+const FIREWALL_JOB = 'system/com.dulystaff.firewall';
+const RAN = '\tlast exit code = 0\n'; // what launchctl print says of a job whose last run ended well: the firewall's, here
 const SETTINGS = '/Library/Application Support/ClaudeCode/managed-settings.json';
 const SETTINGS_TEXT = '{"allowManagedHooksOnly":true}\n';
 // The managed settings as the installer leaves them: root's, mode 0644.
@@ -134,7 +136,7 @@ async function ready() {
   const requests: { url: string; init?: RequestInit }[] = [];
   const deps: CheckDeps = {
     config: s.cfg,
-    run: async (args) => (args.slice(0, 4).join(' ') === '/usr/bin/dscl . -list /Users' ? { code: 0, out: dsclList(args[4]!) } : { code: 0, out: `${args.join(' ')}\n\tstate = running\n` }),
+    run: async (args) => (args.slice(0, 4).join(' ') === '/usr/bin/dscl . -list /Users' ? { code: 0, out: dsclList(args[4]!) } : { code: 0, out: `${args.join(' ')}\n\tstate = running\n${RAN}` }),
     fetch: (async (url: string, init?: RequestInit) => { requests.push({ url, init }); return login(); }) as typeof fetch,
     isSocket: () => true,
     homes: () => [homeOf('alex', 0o40700)],
@@ -161,7 +163,7 @@ test('check lists nothing as not ready when the machine is ready, and sends one 
   assert.deepEqual(notReady(lines), []);
   for (const part of ['The config loads', 'The owner is set', "The control plane's job is running", "cloudflared's job is running", "The runner's job is running", "The site's socket is there",
     'The tunnel is connected', 'Claude is signed in on the runner', 'The managed settings are in place', 'Cloudflare Access guards https://otto.example.com/', "Your Mac's reports are on",
-    'Otto has a GitHub identity', '2 passkeys']) assert.ok(lines.some((l) => l.line.includes(part)), part);
+    'Otto has a GitHub identity', '2 passkeys', "The firewall's job loaded the firewall rule"]) assert.ok(lines.some((l) => l.line.includes(part)), part);
   assert.equal(requests.length, 1);
   assert.equal(requests[0]!.url, 'https://otto.example.com/');
   assert.equal(requests[0]!.init?.redirect, 'manual');
@@ -187,7 +189,7 @@ test('check reads what the site does with a visit that has no login', async () =
 
 test('check names the job that is not loaded or not running, a socket that is missing and a tunnel that is down or unknown', async () => {
   const { fx, deps, db } = await ready();
-  deps.run = async (args) => (args.at(-1) === CF_JOB ? { code: 113, out: 'Could not find service' } : { code: 0, out: args.at(-1) === CP_JOB ? '\tstate = waiting\n' : '\tstate = running\n' });
+  deps.run = async (args) => (args.at(-1) === CF_JOB ? { code: 113, out: 'Could not find service' } : { code: 0, out: args.at(-1) === CP_JOB ? '\tstate = waiting\n' : `\tstate = running\n${RAN}` });
   deps.isSocket = () => false;
   const down = db(); setState(down, 'tunnel_connected', false); down.close();
   assert.deepEqual(notReady(await check(deps)), [
@@ -210,12 +212,12 @@ test("check names the runner's job, its login state and the managed settings' ha
   const out = db(); setState(out, 'claude_signed_in', false); out.close();
   assert.deepEqual(await line('signed out'), { ok: false,
     line: `Claude is signed out on the runner, so no session starts. Sign in again on the machine: sudo -H -u dulywork /usr/bin/env CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR}" claude auth login` });
-  deps.run = async (args) => (args.at(-1) === RUNNER_JOB ? { code: 113, out: 'Could not find service' } : { code: 0, out: '\tstate = running\n' });
+  deps.run = async (args) => (args.at(-1) === RUNNER_JOB ? { code: 113, out: 'Could not find service' } : { code: 0, out: `\tstate = running\n${RAN}` });
   deps.readFile = () => null;
   const lines = notReady(await check(deps));
   assert.ok(lines.includes("The runner's job is not loaded. Run the installer again."), lines.join('\n'));
   assert.ok(lines.includes(`The managed settings are not there: ${SETTINGS}. Run the installer again.`), lines.join('\n'));
-  deps.run = async (args) => ({ code: 0, out: args.at(-1) === RUNNER_JOB ? '\tstate = waiting\n' : '\tstate = running\n' });
+  deps.run = async (args) => ({ code: 0, out: args.at(-1) === RUNNER_JOB ? '\tstate = waiting\n' : `\tstate = running\n${RAN}` });
   assert.ok(notReady(await check(deps)).includes("The runner's job is loaded but not running (launchd says: waiting). Its errors are in /Library/Logs/Dulystaff/runner.err."));
   // the file as the installer writes it, root's and 0644: one that another user could change does not count as in place
   for (const f of [{ uid: 401, mode: 0o100644 }, { uid: 0, mode: 0o100666 }]) {
@@ -224,9 +226,27 @@ test("check names the runner's job, its login state and the managed settings' ha
   }
 });
 
+// The check runs as _dulystaff, and only root can read pf (/dev/pf is root's, 0600). So the firewall is judged by launchd's record of its
+// job's last run, which pfctl -E -f ends with 0 only once the rule is loaded and pf is on.
+test("check says whether the firewall's job loaded the rule and turned pf on when it last ran, from launchd's record, and asks nothing of pf", async () => {
+  const { deps } = await ready();
+  const runs: string[][] = [];
+  const job = (r: { code: number; out: string }) => { deps.run = async (args) => { runs.push(args); return args.at(-1) === FIREWALL_JOB ? r : { code: 0, out: `\tstate = running\n${RAN}` }; }; };
+  const line = async () => (await check(deps)).find((l) => l.line.includes('firewall'));
+  job({ code: 0, out: `\tstate = not running\n\truns = 1\n${RAN}` });
+  assert.deepEqual(await line(), { ok: true, line: "The firewall's job loaded the firewall rule and turned pf on when it last ran." });
+  assert.ok(runs.some((a) => a.join(' ') === `/bin/launchctl print ${FIREWALL_JOB}`) && !runs.some((a) => a.some((x) => x.includes('pfctl'))));
+  for (const exit of ['1', '(never exited)']) {
+    job({ code: 0, out: `\tstate = not running\n\tlast exit code = ${exit}\n` });
+    assert.deepEqual(await line(), { ok: false, line: `The firewall rule did not load when its job last ran (launchd says: last exit code ${exit}), so other machines may reach a port a code check opens. Its errors are in /Library/Logs/Dulystaff/firewall.err. Run the installer again.` });
+  }
+  job({ code: 113, out: 'Could not find service' });
+  assert.deepEqual(await line(), { ok: false, line: "The firewall's job is not loaded, so nothing loads the firewall rule at the next start. Run the installer again." });
+});
+
 test("check says when no owner is set, no passkey is made, or the Mac's reports are off, and what to run", async () => {
   const s = setup();
-  const deps: CheckDeps = { config: s.cfg, run: async () => ({ code: 0, out: 'state = running' }), fetch: (async () => login()) as typeof fetch, isSocket: () => true, homes: () => [],
+  const deps: CheckDeps = { config: s.cfg, run: async () => ({ code: 0, out: `state = running\n${RAN}` }), fetch: (async () => login()) as typeof fetch, isSocket: () => true, homes: () => [],
     readFile: managed };
   mkdirSync(s.fx.valid.stateDir); openDb(dbFile(s.fx.valid.stateDir)).close(); // the database is there, made by the control plane's first start, and nobody is set up in it
   assert.deepEqual(notReady(await check(deps)), [
@@ -309,7 +329,7 @@ const rmDb = (stateDir: string) => { for (const f of readdirSync(stateDir)) if (
 
 test('check opens the database read-only: a missing one says not set up and is not made, and a present one is left as it was', async () => {
   const s = setup();
-  const deps: CheckDeps = { config: s.cfg, run: async () => ({ code: 0, out: 'state = running' }), fetch: (async () => login()) as typeof fetch, isSocket: () => true, homes: () => [],
+  const deps: CheckDeps = { config: s.cfg, run: async () => ({ code: 0, out: `state = running\n${RAN}` }), fetch: (async () => login()) as typeof fetch, isSocket: () => true, homes: () => [],
     readFile: managed };
   assert.deepEqual(notReady(await check(deps)), ['The control plane is not set up yet: its database is not there. Run the installer.']);
   assert.equal(existsSync(s.fx.valid.stateDir), false, 'no state folder, no database');

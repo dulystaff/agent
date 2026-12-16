@@ -25,7 +25,8 @@ const NODE = STABLE_NODE; const CLOUDFLARED = '/opt/homebrew/bin/cloudflared';
 // A machine with nothing of ours on it: no user, no group, no folder, no owner.
 const NOBODY = { exists: false, uid: null, gid: null, shell: null, home: null, password: null, hidden: null, realName: null };
 const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: CLOUDFLARED, account: NOBODY, groupGid: null, freeId: 401, owner: null, loaded: [], hostKeys: HOST_KEYS,
-  files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, adminHome: null, appDrift: false, runner: { account: NOBODY, groupGid: null, freeId: 402, claude: CLAUDE } };
+  files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, fileFlags: {}, adminHome: null, appDrift: false, firewall: false,
+  runner: { account: NOBODY, groupGid: null, freeId: 402, claude: CLAUDE } };
 const CONFIG = `${STATE_DIR}/config.yaml`; const TOKEN_FILE = `${STATE_DIR}/tunnel-token`;
 const CP = 'com.dulystaff.control-plane'; const CF = 'com.dulystaff.cloudflared';
 const plistPath = (label: string) => `/Library/LaunchDaemons/${label}.plist`;
@@ -693,7 +694,7 @@ test("every plist passes the system's own check", { skip: process.platform !== '
 test('a run that stopped at any step is finished by the next, and the machine ends as a clean run leaves it', async () => {
   const clean = machine();
   await install(O, clean.deps);
-  const ends = (m: ReturnType<typeof machine>) => ({ files: [...m.files].sort(), dirs: [...m.dirs].sort(), modes: [...m.meta].sort(), loaded: [...m.loaded].sort(), owner: m.owner, user: m.users, group: m.group,
+  const ends = (m: ReturnType<typeof machine>) => ({ files: [...m.files].sort(), dirs: [...m.dirs].sort(), modes: [...m.meta].sort(), fileFlags: [...m.fileFlags].sort(), loaded: [...m.loaded].sort(), owner: m.owner, user: m.users, group: m.group,
     runnerUser: m.runnerUser, runnerGroup: m.runnerGroup });
   const total = clean.changes.length;
   assert.ok(total > 25, `a whole install has many changes to stop at (${total})`);
@@ -701,12 +702,13 @@ test('a run that stopped at any step is finished by the next, and the machine en
   for (let n = 1; n <= total; n++) {
     const m = machine({ failNth: n });
     const stopped = await install(O, m.deps).then(() => false, (e: Error) => { assert.match(e.message, /stopped here/); return true; });
-    if (stopped) stops++; else assert.match(clean.changes[n - 1]!.join(' '), /launchctl bootstrap/, 'only a bootstrap is tried again, and gets through');
+    // only a bootstrap is tried again, and gets through; and the bootout of dulywork's own launchd domain is not judged, as the pgrep after it is
+    if (stopped) stops++; else assert.match(clean.changes[n - 1]!.join(' '), /launchctl bootstrap |launchctl bootout user\/\d+$/, clean.changes[n - 1]!.join(' '));
     m.heal();
     await install(O, m.deps);
     assert.deepEqual(ends(m), ends(clean), `stopped at change ${n} of ${total}: ${clean.changes[n - 1]?.join(' ')}`);
   }
-  assert.equal(stops, total - 2, "every change but the two retried bootstraps, the control plane's and the runner's, stopped the run");
+  assert.equal(stops, total - 4, "every change but the three retried bootstraps, the control plane's, the firewall's and the runner's, and dulywork's domain bootout stopped the run");
 });
 
 test('a first run that stopped after the config was written is finished by the next, though the config cannot load yet', async () => {

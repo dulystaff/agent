@@ -45,7 +45,10 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
 
   const send = (m: Unenveloped<FromRunner>) => {
     const line = encode(m);
-    if (m.type === 'committed') { const { type: _, ...reported } = m; o.state.update(m.taskId, { reported }); }
+    if (m.type === 'committed') {
+      const { type: _, ...reported } = m;
+      if (o.state.read(m.taskId).reported?.commit !== m.commit) void o.state.update(m.taskId, { reported }); // the workspace has written it already
+    }
     if (current?.writable) { current.write(line); return; } // not writable: the other end has closed it, and its 'close' has not come yet
     outbox.push({ type: m.type, line, ...(m.type === 'committed' ? { commit: m.commit } : {}) });
     if (outbox.length > RUNNER_OUTBOX_MAX) { // the oldest progress line goes; nothing else is ever dropped, so with none left the outbox grows
@@ -64,7 +67,7 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
         write(sock, encodeRunnerLine({ v: RUNNER_PROTOCOL, type: 'status', id: randomUUID(), re: m.id, running, signedIn }));
         return;
       }
-      if (m.type === 'pushed' && o.state.read(m.taskId).reported?.commit === m.commit) o.state.update(m.taskId, { reported: null });
+      if (m.type === 'pushed' && o.state.read(m.taskId).reported?.commit === m.commit) void o.state.update(m.taskId, { reported: null });
       let ack: Ack;
       try { ack = await o.handle(m); } catch (e) {
         log.error('handle failed', { type: m.type, error: e instanceof Error ? e.name : 'unknown' }); // never its message: it may hold a command's arguments
@@ -81,8 +84,11 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
     current = sock;
     log.info('control plane connected');
     for (const taskId of o.state.all()) {
-      const r = o.state.read(taskId).reported;
-      if (r && !outbox.some((x) => x.commit === r.commit)) write(sock, encode({ type: 'committed', ...r }));
+      // Only a record on disk: one a cut could still lose was never safe to report. A newer one goes out live once its write ends. With
+      // none in memory, a pushed has named the one on disk, and only the record of that is still being written.
+      const r = o.state.onDisk(taskId).reported; const newest = o.state.read(taskId).reported;
+      if (newest !== null && newest.commit !== r?.commit) log.warn('a commit whose record is not on disk yet is not sent again', { taskId, commit: newest.commit });
+      if (r && newest !== null && !outbox.some((x) => x.commit === r.commit)) write(sock, encode({ type: 'committed', ...r }));
     }
     for (const x of outbox.splice(0)) write(sock, x.line);
 
@@ -124,6 +130,7 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
   let closing: Promise<void> | undefined;
   return {
     send,
-    close: () => (closing ??= new Promise<void>((resolve) => { current?.destroy(); server.close(() => resolve()); })), // closing the server removes the socket file
+    // Closing the server removes the socket file. Then the state writes still going end, so a runner that starts next reads them.
+    close: () => (closing ??= new Promise<void>((resolve) => { current?.destroy(); server.close(() => resolve()); }).then(() => o.state.settled())),
   };
 }

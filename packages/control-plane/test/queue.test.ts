@@ -1,7 +1,7 @@
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Sha, TaskSummary } from '@dulystaff/contract';
-import { signIn, type Inbound } from '@dulystaff/contract/runner';
+import { noProgressKey, signIn, type Inbound } from '@dulystaff/contract/runner';
 import { createBus, type Bus, type BusEvent } from '../src/bus.ts';
 import { canonical, sha256hex } from '../src/canonical.ts';
 import { CHECK_RUNS, DAY_MS, DIFF_SEGMENT_MAX_CHARS, LOGIN_WARN_MS, PUSH_RERUNS, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX, UI_CHECK_FILES_MAX } from '../src/constants.ts';
@@ -1823,6 +1823,25 @@ test('a notice from the runner is cut and kept as plain text, under its kind; an
   assert.match(notices.open()[2]!.text, /^Claude is signed out/);
 });
 
+test('a no_progress notice clears when its task ends, stopped, failed or merged, and not while the task goes on', async () => {
+  const stalled = (step: number) => q.events.notice('no_progress', noProgressKey(step), `Step ${step} made no progress.`);
+  const open = () => notices.open().filter((n) => n.kind === 'no_progress').map((n) => n.text);
+  stalled(999); // a step of no task here: no task's end clears it
+  const a = q.create(siteTask(1))!; stalled(await startCoder());
+  await q.tick();
+  assert.equal(open().length, 2, 'open while the task goes on');
+  await q.stop(a.id, null);
+  assert.deepEqual(open(), ['Step 999 made no progress.'], 'stopped');
+  const b = q.create(siteTask(2))!; stalled(await startCoder());
+  await q.fail(b.id, 'The test fails it.');
+  assert.deepEqual(open(), ['Step 999 made no progress.'], 'failed');
+  const c = q.create(siteTask(3))!; stalled(await startCoder());
+  await toMerging(c);
+  assert.equal(open().length, 2, 'open while the task waits to merge');
+  q.merged(c.id, 'Merged.');
+  assert.deepEqual(open(), ['Step 999 made no progress.'], 'merged');
+});
+
 test('a usage_unreadable notice from the runner is raised once and cleared by the next reading, and not by a reading that cannot be read', () => {
   const text = "The plan usage log can't be read, so new sessions wait.";
   q.events.notice('usage_unreadable', 'usage', text); q.events.notice('usage_unreadable', 'usage', text);
@@ -1843,6 +1862,17 @@ test('a session that starts clears a usage_unreadable notice, a restart of one d
   q.events.stepStarted(coder, 'session-2', true);
   assert.deepEqual(notices.open().map((n) => n.kind), ['usage_unreadable', 'no_progress']);
   q.events.stepStarted(coder, 'session-3', false); // the runner starts no session while usage cannot be read
+  assert.deepEqual(notices.open().map((n) => n.kind), ['no_progress']);
+});
+
+test('a locks_broken notice from the runner is raised once and cleared when a session starts again, not by a restart of one', async () => {
+  q.create(siteTask()); const coder = await startCoder();
+  const text = 'The settings files Claude Code reads are not all locked, so no session starts.';
+  q.events.notice('locks_broken', 'locks', text); q.events.notice('locks_broken', 'locks', text); q.events.notice('no_progress', 'task-1', 'x');
+  assert.deepEqual(notices.open().map((n) => n.kind), ['locks_broken', 'no_progress']);
+  q.events.stepStarted(coder, 'session-2', true);
+  assert.deepEqual(notices.open().map((n) => n.kind), ['locks_broken', 'no_progress']);
+  q.events.stepStarted(coder, 'session-3', false); // the runner starts no session while a lock is broken
   assert.deepEqual(notices.open().map((n) => n.kind), ['no_progress']);
 });
 
