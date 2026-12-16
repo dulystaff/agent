@@ -194,6 +194,8 @@ const piecesOf = (s: Scan): string[] => s.words.flatMap((w) => w.split(SEPARATOR
 
 // Every name and path the command holds, outside a git commit's message: each word split at spaces, shell characters, = and :.
 export const shellPieces = (command: string): string[] => piecesOf(scanOf(command));
+// The same words before the split, so a quoted path with a space in it is there whole too.
+export const shellWords = (command: string): string[] => scanOf(command).words;
 
 // A piece that is claude, or a path to it, in any case (APFS ignores case), or the versioned binary.
 export const runsClaude = (command: string): boolean =>

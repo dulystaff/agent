@@ -1,6 +1,6 @@
 # Setup
 
-The runner is built but has not run real work yet, and two of its parts wait for a spike ([design](design.md)), so no agent does work for you yet. Two installers are built: one for [the agent's machine](#the-installer-for-the-agents-machine), the runner included, and one for [your Mac's reports](#your-macs-reports), which put your own Claude Code sessions on the record. This page also lists what v0.1 will need, so you can tell whether it fits you. Costs and times are **estimates made on 2026-12-10**. Check current prices yourself.
+The runner is built but has not run real work yet. Two of its parts wait for a spike ([design](design.md)): the locked settings files and durable commits. The installer starts the runner all the same, and it runs real sessions without those two parts. Two installers are built: one for [the agent's machine](#the-installer-for-the-agents-machine), the runner included, and one for [your Mac's reports](#your-macs-reports), which put your own Claude Code sessions on the record. This page also lists what v0.1 will need, so you can tell whether it fits you. Costs and times are **estimates made on 2026-12-10**. Check current prices yourself.
 
 ## What you need
 

@@ -1,6 +1,6 @@
 # Contributing
 
-The control plane, the site it serves, the runner and the installer are built, but the runner has not run real work yet ([status](README.md)), so **it does no work for you yet**, and the most useful thing you can give is feedback on the design.
+The control plane, the site it serves, the runner and the installer are built, but the runner has not run real work yet ([status](README.md)), and the most useful thing you can give is feedback on the design.
 
 ## Feedback first
 

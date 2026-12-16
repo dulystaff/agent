@@ -26,18 +26,22 @@ export const RUNNER_FILES = [RUNNER_CONFIG_FILE, HOOK_CONFIG_FILE, MANAGED_SETTI
 // The tools the agent files list, and Agent for the subagent checks: the policy hook's KNOWN_TOOLS, which a runner test holds equal.
 const TOOLS = ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash', 'Agent'];
 // Read and Edit are denied here whatever the hook answers. A permission rule writes an absolute path as //path, and /var is a link to
-// /private/var, so the control plane's folder is named both ways. Task 25 adds the Claude config folder's and ~/.claude's.
-const DENIED = ['~/Library/Keychains/**', `/${CONTROL_PLANE_STATE_DIR}/**`, `//private${CONTROL_PLANE_STATE_DIR}/**`, `/${MANAGED_DIR}/**`, `/${RUNNER_LOG_ROOT}/**`];
+// /private/var, so a path under /var is named both ways: the control plane's folder, and ~/.claude and ~/.claude.json in dulywork's home.
+const both = (p: string) => [`/${p}`, `//private${p}`];
+const DENIED = ['~/Library/Keychains/**', `/${CLAUDE_CONFIG_DIR}/**`, '~/.claude/**', '~/.claude.json', ...both(`${RUNNER_DIR}/.claude/**`),
+  ...both(`${RUNNER_DIR}/.claude.json`), ...both(`${CONTROL_PLANE_STATE_DIR}/**`), `/${MANAGED_DIR}/**`, `/${RUNNER_LOG_ROOT}/**`];
 const TOKEN_VARS = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'];
-// The hook and the status line are command strings a shell reads, so the Node they name must be a path the shell takes as one word.
+// The hook and the status line are command strings a shell reads, so the Node they name must be a path the shell takes as one word. Each
+// runs without NODE_OPTIONS, so a settings file that sets it cannot load code into the hook or the status line, outside the sandbox.
 const PLAIN_PATH = /^\/[A-Za-z0-9._/+-]+$/;
+const NODE_RUN = '/usr/bin/env -u NODE_OPTIONS';
 const json = (v: unknown) => `${JSON.stringify(v, null, 2)}\n`;
 
 // Spike S1's baseline, row by row (spikes/S1.md, "The baseline settings"), with the runner's hook and status line. Not in it yet: the Claude
-// config folder in env and its deny rules (Task 25), and the SessionStart hook, which only showed the spike that hooks saw every session.
+// config folder in env (Task 25), and the SessionStart hook, which only showed the spike that hooks saw every session.
 // The sandbox allows no unix socket and no local binding, and names no socket, so nothing here opens the runner's policy socket to a session's shell.
 export function managedSettings(node: string): object {
-  const hook = [{ type: 'command', command: `${node} ${HOOK_ENTRY}`, timeout: HOOK_TIMEOUT_S, onFailure: 'block' }]; // a crash exits 134, not 2: block it too
+  const hook = [{ type: 'command', command: `${NODE_RUN} ${node} ${HOOK_ENTRY}`, timeout: HOOK_TIMEOUT_S, onFailure: 'block' }]; // a crash exits 134, not 2: block it too
   return {
     allowManagedHooksOnly: true, allowManagedPermissionRulesOnly: true, forceLoginMethod: 'claudeai', allowedProviders: ['anthropic'],
     requiredMinimumVersion: CLAUDE_CODE_MIN, disableSkillShellExecution: true,
@@ -54,7 +58,7 @@ export function managedSettings(node: string): object {
       credentials: { envVars: TOKEN_VARS.map((name) => ({ name, mode: 'deny' })) },
     },
     hooks: { PreToolUse: [{ matcher: '*', hooks: hook }], PreSkillShellCommand: [{ matcher: '*', hooks: hook }] },
-    statusLine: { type: 'command', command: `${node} ${RUNNER_SRC}/statusline.ts ${USAGE_LOG}` },
+    statusLine: { type: 'command', command: `${NODE_RUN} ${node} ${RUNNER_SRC}/statusline.ts ${USAGE_LOG}` },
   };
 }
 

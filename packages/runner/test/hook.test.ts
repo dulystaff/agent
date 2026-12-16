@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
+import { CLAUDE_CONFIG_DIR, RUNNER_CONFIG_FILE } from '@dulystaff/contract/runner';
 import { CLONE_ENV, answer, readHookConfig, runHook, type HookIO, type PolicyQuestion } from '../src/hook.ts';
 import { tempDir } from './helpers.ts';
 
@@ -219,6 +220,34 @@ test('a leading ~ or ~/ is the session user\'s home, as Claude Code reads it; ~u
   assert.equal(await asHome({ tool_input: { file_path: '~/notes.md' } }), null, 'a Read outside the clone, not in the work folder');
   for (const c of ['cat ~/work/task-9/repo/secret', 'cat ~dulywork/x', 'ls ~'])
     assert.equal(await asHome({ tool_name: 'Bash', tool_input: { command: c } }), 'names a path outside its clone', c);
+});
+
+test('a Read, Grep or Glob of a path the sandbox closes to shell commands is denied, a search from above one too, and a shell command that names one', async () => {
+  const env = { [CLONE_ENV]: clone, HOME: join(root, 'home') }; // a home beside the work folder, not above it
+  const home = env.HOME;
+  for (const d of [join(home, '.claude'), join(home, '.config', 'gh')]) mkdirSync(d, { recursive: true });
+  symlinkSync(join(home, '.claude'), join(clone, 'dot-claude'));
+  const asked = async (over: Record<string, unknown>) => (await hook({ stdin: call(over), env })).asked[0]!.staticDeny;
+  const grep = (path: string) => ({ tool_name: 'Grep', tool_input: { pattern: 'token', path } });
+  const glob = (pattern: string, path?: string) => ({ tool_name: 'Glob', tool_input: path === undefined ? { pattern } : { pattern, path } });
+  for (const [over, p] of [[{ tool_input: { file_path: '~/.claude/.credentials.json' } }, '~/.claude/.credentials.json'],
+    [{ tool_input: { file_path: join(home, '.claude', 'settings.json') } }, join(home, '.claude', 'settings.json')],
+    [{ tool_input: { file_path: `${CLAUDE_CONFIG_DIR}/.credentials.json` } }, `${CLAUDE_CONFIG_DIR}/.credentials.json`],
+    [{ tool_input: { file_path: `${CLAUDE_CONFIG_DIR.toUpperCase()}/.credentials.json` } }, `${CLAUDE_CONFIG_DIR.toUpperCase()}/.credentials.json`],
+    [{ tool_input: { file_path: RUNNER_CONFIG_FILE } }, RUNNER_CONFIG_FILE], [{ tool_input: { file_path: '~/.env' } }, '~/.env'],
+    [{ tool_input: { file_path: '~/.git-credentials' } }, '~/.git-credentials'], [{ tool_input: { file_path: '~/.config/gh/hosts.yml' } }, '~/.config/gh/hosts.yml'],
+    [{ tool_input: { file_path: 'dot-claude/.credentials.json' } }, 'dot-claude/.credentials.json'], // through a link in the clone
+    [grep('~/.claude'), '~/.claude'], [grep('~/.config'), '~/.config'], [grep('/Library'), '/Library'], [grep('dot-claude'), 'dot-claude'],
+    [glob('~/.claude/**'), '~/.claude/**'], [glob('**/*.json', '/Library/Application Support'), '/Library/Application Support'],
+    [glob('/Library/*/dulystaff/claude/*'), '/Library/*/dulystaff/claude/*']] as const)
+    assert.equal(await asked(over), `closed to sessions: ${p}`, p);
+  for (const c of ['cat ~/.claude/.credentials.json', `cat "${CLAUDE_CONFIG_DIR}/.credentials.json"`, 'grep -r token /Library', `cat '${RUNNER_CONFIG_FILE}'`])
+    assert.equal(await asked({ tool_name: 'Bash', tool_input: { command: c } }), 'names a closed path', c);
+  // Other reads outside the clone stay allowed.
+  for (const over of [{ tool_input: { file_path: '~/notes.md' } }, { tool_input: { file_path: '/etc/hosts' } }, grep('/usr/share'), glob('**/*.h', '/usr/include')])
+    assert.equal(await asked(over), null, JSON.stringify(over));
+  const r = await hook({ stdin: call({ tool_input: { file_path: '~/.claude/.credentials.json' } }), env, ask: says('{"decision":"allow"}') });
+  assert.deepEqual([r.code, r.out], [2, ''], 'the policy socket cannot lift it');
 });
 
 test('a Grep with no path searches from cwd, and is denied from the work folder, another clone or above them', async () => {

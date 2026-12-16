@@ -42,20 +42,24 @@ const runnerConfigOf = (steps: Step[]) => JSON.parse(fileAt(steps, RUNNER_CONFIG
 const steps = runnerSteps(O, HAVE0);
 const have = HAVE0;
 
-test('the managed settings are S1\'s baseline, row by row, apart from the config folder\'s env value and deny rules, which Task 25 adds', () => {
+test('the managed settings are S1\'s baseline, row by row, apart from the config folder\'s env value, which Task 25 adds', () => {
   const m = managedSettings(NODE) as any;
   assert.deepEqual(pick(m, ['allowManagedHooksOnly', 'allowManagedPermissionRulesOnly', 'forceLoginMethod', 'allowedProviders', 'requiredMinimumVersion', 'disableSkillShellExecution']),
     { allowManagedHooksOnly: true, allowManagedPermissionRulesOnly: true, forceLoginMethod: 'claudeai', allowedProviders: ['anthropic'], requiredMinimumVersion: '2.1.345', disableSkillShellExecution: true });
   assert.deepEqual(m.env, { CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', DISABLE_UPDATES: '1' });
   assert.equal(m.permissions.disableBypassPermissionsMode, 'disable'); assert.equal(m.permissions.blockReadsOutsideWorkingDirectories, true);
   assert.deepEqual(m.sandbox.network.allowedDomains, SANDBOX_ALLOWED_DOMAINS); assert.equal(m.sandbox.allowManagedExcludedCommandsOnly, true);
-  assert.deepEqual(m.hooks.PreToolUse[0].hooks[0], { type: 'command', command: `${NODE} ${HOOK}`, timeout: 10, onFailure: 'block' });
+  // NODE_OPTIONS is taken out of the environment Claude Code gives the hook and the status line, so no settings file can load code into them.
+  assert.deepEqual(m.hooks.PreToolUse[0].hooks[0], { type: 'command', command: `/usr/bin/env -u NODE_OPTIONS ${NODE} ${HOOK}`, timeout: 10, onFailure: 'block' });
   assert.deepEqual(m.hooks.PreSkillShellCommand[0].hooks[0].onFailure, 'block');
   // the rest of the baseline's rows
   assert.deepEqual(m.permissions.allow, ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash', 'Agent']);
   for (const rule of ['Read(~/Library/Keychains/**)', 'Edit(~/Library/Keychains/**)', `Read(/${STATE_DIR}/**)`, `Edit(//private${STATE_DIR}/**)`, `Read(/${MANAGED_DIR}/**)`,
     `Edit(/${LOG_DIR}/**)`, 'WebFetch', 'WebSearch']) assert.ok(m.permissions.deny.includes(rule), rule);
-  assert.ok(!m.permissions.deny.some((r: string) => r.includes(CLAUDE_CONFIG_DIR) || r.includes('~/.claude')), "the config folder's rules are Task 25's");
+  // The Claude login and the user settings files: the config folder, and ~/.claude and ~/.claude.json in the home, also by its real path.
+  for (const p of [`/${CLAUDE_CONFIG_DIR}/**`, '~/.claude/**', '~/.claude.json', `/${RUNNER_DIR}/.claude/**`, `//private${RUNNER_DIR}/.claude/**`,
+    `/${RUNNER_DIR}/.claude.json`, `//private${RUNNER_DIR}/.claude.json`])
+    for (const tool of ['Read', 'Edit']) assert.ok(m.permissions.deny.includes(`${tool}(${p})`), `${tool}(${p})`);
   assert.deepEqual(pick(m.sandbox, ['enabled', 'failIfUnavailable', 'allowUnsandboxedCommands', 'enableWeakerNestedSandbox', 'enableWeakerNetworkIsolation', 'allowAppleEvents']),
     { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, enableWeakerNestedSandbox: false, enableWeakerNetworkIsolation: false, allowAppleEvents: false });
   assert.equal(m.sandbox.excludedCommands, undefined, 'no command leaves the sandbox');
@@ -78,7 +82,7 @@ test('the status line is the runner\'s own command in the app copy, with the usa
   const m = managedSettings(NODE) as any;
   const usageLog = runnerConfigOf(steps)['usageLog'];
   assert.equal(usageLog, `${USAGE_LOG_DIR}/usage.log`);
-  assert.deepEqual(m.statusLine, { type: 'command', command: `${NODE} ${APP_DIR}/current/packages/runner/src/statusline.ts ${usageLog}` });
+  assert.deepEqual(m.statusLine, { type: 'command', command: `/usr/bin/env -u NODE_OPTIONS ${NODE} ${APP_DIR}/current/packages/runner/src/statusline.ts ${usageLog}` });
 });
 
 test('the managed files are root\'s, 0644, and managed-mcp.json lists no server', () => {
