@@ -1,0 +1,259 @@
+// Sessions (docs/design.md, "Sessions"): one headless `claude -p` per step, from the fixed flag list, in the step's clone, with the
+// clean environment and the prompt on standard input. Each runs in a process group of its own, so a stop reaches its children too.
+// From what a session prints the runner reads only the result's structured_output, result, is_error and subtype, and sends the report
+// on as text. Restarts happen only here, while the runner runs: after the runner restarts, a task's next step starts a fresh session.
+import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { REPORT_SCHEMAS, RUNNER_MESSAGE_MAX_BYTES, type Ack, type Outcome, type StartStep, type StopWhy } from '@dulystaff/contract/runner';
+import type { Clock } from './clock.ts';
+import type { RunnerConfig } from './config.ts';
+import { COMMIT_POLL_MS, NO_PROGRESS_MS, PROGRESS_SAMPLE_MS, SESSION_OUTPUT_MAX_BYTES, STOP_GRACE_MS } from './constants.ts';
+import type { Link } from './link.ts';
+import type { Log } from './log.ts';
+import type { PolicyRegistry } from './policy.ts';
+import { cleanEnv, repoSettingsRefusal, startArgs, type LoginProblem } from './start.ts';
+import { CloneChanged, type Workspace } from './workspace.ts';
+
+export interface Sample { transcriptBytes: number; childCpuMs: number }
+export interface SessionsDeps {
+  config: RunnerConfig; workspace: Workspace; policy: PolicyRegistry; send: Link['send'];
+  login(): Promise<LoginProblem>; // the login watch's check, so a start or a failed session that finds a change sends it
+  sample(pid: number, sessionId: string): Promise<Sample>; clock: Clock; log: Log;
+}
+export interface Sessions {
+  start(m: StartStep): Promise<Ack>;
+  stop(stepId: number, why: StopWhy | 'denied' | 'over_budget'): Promise<void>; // resolves once the step's step_ended is sent
+  stopAll(why: StopWhy): Promise<void>;
+  running(): number[];
+}
+
+const OK: Ack = { ok: true, reason: null };
+// What a restarted session reads on standard input: --resume gives it its transcript, the step's prompt included.
+export const RESUME_PROMPT = 'The runner restarted this session after it was interrupted. Go on with the same work from where it stopped, and end with your report.';
+const WRONG_LOGIN = 'Claude is signed in with a method other than a Claude plan (claude.ai), so no session starts. Sign in with your plan on the machine: sudo -iu dulywork claude auth login';
+
+type End = [Outcome, string]; // the outcome and the report
+interface Run {
+  m: StartStep; sessionId: string; dir: string; startedAt: number;
+  stopping: { end: End; restart: boolean } | null; // why the runner stops it; restart: a stall, which a restart may follow
+  changed: boolean; // the clone changed outside the runner: no git runs there again
+  kill: (() => void) | null; // stops the running session's process group
+  lastCommit: string | null; polling: Promise<void> | null;
+  ended: PromiseWithResolvers<void>;
+}
+
+export function createSessions(deps: SessionsDeps): Sessions {
+  const { config, workspace, policy, send, clock, log } = deps;
+  const runs = new Map<number, Run>();
+  const changedText = (file: string) => `${file} changed outside the runner. No git runs in this task's clone again.`;
+
+  // The first reason to stop wins, but a stop that allows no restart wins over a stall that does: a Stop then ends the step.
+  const halt = (run: Run, end: End, restart = false) => {
+    if (run.stopping === null || (run.stopping.restart && !restart)) run.stopping = { end, restart };
+    run.kill?.();
+  };
+  const stop: Sessions['stop'] = async (stepId, why) => {
+    const run = runs.get(stepId);
+    if (run === undefined) return;
+    halt(run, [why === 'denied' || why === 'over_budget' ? why : 'stopped', '']);
+    await run.ended.promise;
+  };
+  policy.onLimit((stepId) => { void stop(stepId, 'denied'); });
+
+  // Sends the clone's new commit, if there is one. A changed clone stops the session, whatever else stops it, and its step ends refused.
+  function poll(run: Run): Promise<void> {
+    if (run.changed) return Promise.resolve();
+    run.polling ??= (async () => {
+      try {
+        const c = await workspace.newCommit(run.m.taskId, run.m.stepId);
+        if (c === null) return;
+        run.lastCommit = c.commit;
+        send({ type: 'committed', stepId: run.m.stepId, taskId: run.m.taskId, ...c, restarted: workspace.taskState.read(run.m.taskId).restarted });
+      } catch (e) {
+        if (!(e instanceof CloneChanged)) { log.warn('could not look for a new commit', { stepId: run.m.stepId, error: e instanceof Error ? e.name : 'unknown' }); return; }
+        run.changed = true; run.stopping = { end: ['refused', changedText(e.file)], restart: false }; run.kill?.();
+      }
+    })().finally(() => { run.polling = null; });
+    return run.polling;
+  }
+
+  // One claude process, from spawn to exit, watched for progress and the step's time budget. Resolves with what it printed, or null when
+  // it did not start or printed too much.
+  function session(run: Run, resume: boolean): Promise<Buffer | null> {
+    const { m } = run;
+    const args = startArgs({ model: m.model, effort: m.effort, tools: m.tools, maxTurns: m.maxTurns, schema: REPORT_SCHEMAS[m.reportKind], sessionId: run.sessionId, resume });
+    const child = spawn(config.claude.bin, args, { cwd: run.dir, env: cleanEnv(config, run.dir), detached: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    return new Promise((resolve) => {
+      const out: Buffer[] = []; let size = 0;
+      child.once('error', (e: NodeJS.ErrnoException) => { log.error('a session did not start', { stepId: m.stepId, code: e.code ?? 'unknown' }); resolve(null); });
+      child.once('close', () => resolve(size > SESSION_OUTPUT_MAX_BYTES ? null : Buffer.concat(out)));
+      child.stdout.on('data', (b: Buffer) => { size += b.length; if (size <= SESSION_OUTPUT_MAX_BYTES) out.push(b); });
+      child.stdin.on('error', () => {}); // a session that exits before it reads its prompt
+      child.stdin.end(resume ? RESUME_PROMPT : m.prompt);
+      const pid = child.pid;
+      if (pid === undefined) return;
+      send({ type: 'step_started', stepId: m.stepId, sessionId: run.sessionId, restarted: resume });
+
+      const group = (signal: NodeJS.Signals) => { try { process.kill(-pid, signal); } catch { /* the group is gone */ } };
+      let cancelKill = () => {};
+      run.kill = () => { run.kill = null; group('SIGTERM'); cancelKill = clock.after(STOP_GRACE_MS, () => group('SIGKILL')); };
+      // No progress counts from the start: a session that never writes its transcript is as stuck as one that stopped writing it.
+      let seen: Sample = { transcriptBytes: 0, childCpuMs: 0 }; let progressAt = clock.now(); let sampling = false;
+      const stopSampling = clock.every(PROGRESS_SAMPLE_MS, async () => {
+        if (sampling || run.stopping !== null) return;
+        const now = clock.now();
+        if (now - run.startedAt >= m.budget.maxMinutes * 60_000) return halt(run, ['over_budget', `The session ran past its time budget of ${m.budget.maxMinutes} minutes.`]);
+        sampling = true;
+        try {
+          const s = await deps.sample(pid, run.sessionId);
+          if (s.transcriptBytes !== seen.transcriptBytes || s.childCpuMs !== seen.childCpuMs) { seen = s; progressAt = now; }
+          else if (now - progressAt >= NO_PROGRESS_MS && run.stopping === null) {
+            const minutes = NO_PROGRESS_MS / 60_000;
+            send({ type: 'notice', kind: 'no_progress', key: `step-${m.stepId}`, text: `The ${m.step} session of task #${m.taskId} made no progress for ${minutes} minutes, so the runner stopped it.` });
+            halt(run, ['over_budget', `The session made no progress for ${minutes} minutes.`], true);
+          }
+        } catch (e) {
+          log.warn('could not sample a session', { stepId: m.stepId, error: e instanceof Error ? e.name : 'unknown' });
+        } finally { sampling = false; }
+      });
+      child.once('exit', () => { stopSampling(); cancelKill(); run.kill = null; group('SIGKILL'); }); // whatever it left running goes with it
+    });
+  }
+
+  // How the step ends once its session has exited, or 'restart'. A session that fails while signed out ends stopped, so the step waits
+  // for the sign-in and uses up no attempt; one that stalled or exited with no result is restarted once per task, when the step allows it.
+  async function outcome(run: Run, out: Buffer | null): Promise<End | 'restart'> {
+    const canRestart = () => { try { return run.m.restartSessions && !workspace.taskState.read(run.m.taskId).restarted; } catch { return false; } };
+    if (run.stopping?.restart === true && canRestart()) { run.stopping = null; return 'restart'; }
+    if (run.stopping !== null) return run.stopping.end;
+    const r = out === null ? null : parseResult(out);
+    if (r !== null && r.subtype === 'error_max_turns') return ['over_budget', r.report];
+    if (r !== null && !r.isError) return ['done', r.report];
+    if ((await deps.login().catch(() => null)) === 'signed_out') return ['stopped', r?.report ?? ''];
+    if (r === null && canRestart()) return 'restart';
+    return ['failed', r?.report ?? ''];
+  }
+
+  // The step after its ack: the clone, the checks, the session and any restart. Throws only for a failure before the session.
+  async function steps(run: Run): Promise<End> {
+    const { m } = run;
+    try { policy.register(run.sessionId, { stepId: m.stepId, taskId: m.taskId, table: m.policy }); }
+    catch { return ['refused', 'The policy table of this step does not match its hash.']; }
+    run.dir = await workspace.prepare(m);
+    const refusal = repoSettingsRefusal(run.dir);
+    if (refusal !== null) return ['refused', refusal.setting === null ? `${refusal.file} cannot be read as settings` : `${refusal.file} names ${refusal.setting}, a setting that runs a command`];
+    const inTaskClone = run.dir === join(config.workDir, `task-${m.taskId}`, 'repo'); // a review's throwaway clone is never bundled
+    const stopPolling = inTaskClone ? clock.every(COMMIT_POLL_MS, () => poll(run)) : () => {};
+    try {
+      for (let resume = false; ; resume = true) {
+        if (run.stopping !== null) return run.stopping.end; // stopped while its clone was made, or before a restart
+        const out = await session(run, resume);
+        if (inTaskClone) { await run.polling; await poll(run); } // one last look, after the exit
+        const end = await outcome(run, out);
+        if (end !== 'restart') return end;
+        workspace.taskState.update(m.taskId, { restarted: true });
+        log.info('session restarted', { stepId: m.stepId, taskId: m.taskId });
+      }
+    } finally { stopPolling(); }
+  }
+
+  // Never rejects: whatever happens, the step ends with one step_ended, and its stop and its clone go with it.
+  async function begin(run: Run): Promise<void> {
+    let end: End;
+    try { end = await steps(run); } catch (e) {
+      if (e instanceof CloneChanged) end = ['refused', changedText(e.file)];
+      else { log.error('a step failed before its session', { stepId: run.m.stepId, error: e instanceof Error ? e.name : 'unknown' }); end = ['failed', '']; }
+    }
+    try {
+      policy.unregister(run.sessionId);
+      await workspace.drop(run.m.stepId);
+    } catch (e) { log.error('could not clear a step', { stepId: run.m.stepId, error: e instanceof Error ? e.name : 'unknown' }); }
+    runs.delete(run.m.stepId);
+    try {
+      send({ type: 'step_ended', stepId: run.m.stepId, outcome: end[0], report: fit(end[1]), lastCommit: run.lastCommit, planShare: null });
+      log.info('step ended', { stepId: run.m.stepId, taskId: run.m.taskId, outcome: end[0] });
+    } finally { run.ended.resolve(); }
+  }
+
+  return {
+    // Answers once the login is checked; the clone and the session come after the ack. A step that already runs starts nothing new.
+    async start(m) {
+      if (runs.has(m.stepId)) return OK;
+      const problem = await deps.login();
+      if (problem === 'wrong_login') send({ type: 'notice', kind: 'wrong_login', key: 'login', text: WRONG_LOGIN });
+      if (problem !== null) return { ok: false, reason: problem === 'unknown' ? null : problem }; // unknown: not done, so the queue tries again
+      if (runs.has(m.stepId)) return OK;
+      const run: Run = { m, sessionId: randomUUID(), dir: '', startedAt: clock.now(), stopping: null, changed: false, kill: null, lastCommit: null, polling: null,
+        ended: Promise.withResolvers<void>() };
+      runs.set(m.stepId, run);
+      setImmediate(() => { void begin(run); }); // after the ack has gone out
+      return OK;
+    },
+    stop,
+    stopAll: async (why) => { await Promise.all([...runs.keys()].map((id) => stop(id, why))); },
+    running: () => [...runs.keys()],
+  };
+}
+
+// The fields of claude's result the runner reads, and nothing else. The report is the structured output as JSON, or the result's text.
+function parseResult(out: Buffer): { subtype: unknown; isError: boolean; report: string } | null {
+  let v: unknown;
+  try { v = JSON.parse(out.toString('utf8')); } catch { return null; }
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
+  const r = v as Record<string, unknown>;
+  const report = r['structured_output'] !== undefined ? JSON.stringify(r['structured_output']) : typeof r['result'] === 'string' ? r['result'] : '';
+  return { subtype: r['subtype'], isError: r['is_error'] === true, report };
+}
+
+// The report as one message can carry it. A real one is a few kilobytes; one too long is cut, so its step_ended still goes out.
+function fit(report: string): string {
+  const room = RUNNER_MESSAGE_MAX_BYTES - 4_096; // the other fields of step_ended
+  let r = report;
+  while (Buffer.byteLength(JSON.stringify(r)) > room) r = r.slice(0, Math.floor(r.length * 0.9));
+  return r;
+}
+
+// The real sample: the bytes of the session's transcripts in the config folder, its subagents' included, and the CPU time of all the
+// session's descendants from ps. A child's output goes to Claude Code, which the runner cannot read, so its CPU time stands in for it.
+export function sampler(configDir: string): SessionsDeps['sample'] {
+  const projects = join(configDir, 'projects');
+  return async (pid, sessionId) => ({ transcriptBytes: transcriptBytes(projects, sessionId), childCpuMs: await childCpuMs(pid) });
+}
+
+const entries = (dir: string, recursive = false) => { try { return readdirSync(dir, { withFileTypes: true, recursive }); } catch { return []; } };
+const sizeOf = (file: string) => { try { return statSync(file).size; } catch { return 0; } };
+// Claude Code keeps <projects>/<folder>/<session>.jsonl, and its subagents' transcripts under <projects>/<folder>/<session>/.
+function transcriptBytes(projects: string, sessionId: string): number {
+  let total = 0;
+  for (const p of entries(projects)) {
+    if (!p.isDirectory()) continue;
+    total += sizeOf(join(projects, p.name, `${sessionId}.jsonl`));
+    for (const f of entries(join(projects, p.name, sessionId), true)) if (f.isFile()) total += sizeOf(join(f.parentPath, f.name));
+  }
+  return total;
+}
+
+async function childCpuMs(pid: number): Promise<number> {
+  const out = await new Promise<string>((resolve, reject) => {
+    execFile('/bin/ps', ['-A', '-o', 'pid=,ppid=,time='], { maxBuffer: 16_777_216 }, (e, stdout) => { if (e) reject(e); else resolve(stdout); });
+  });
+  const children = new Map<number, { pid: number; ms: number }[]>();
+  for (const line of out.split('\n')) {
+    const [p, parent, time] = line.trim().split(/\s+/);
+    const ms = cpuMs(time ?? '');
+    if (ms === null) continue;
+    const list = children.get(Number(parent)) ?? [];
+    list.push({ pid: Number(p), ms });
+    children.set(Number(parent), list);
+  }
+  let total = 0;
+  for (const queue = [pid]; queue.length > 0;) for (const c of children.get(queue.pop()!) ?? []) { total += c.ms; queue.push(c.pid); }
+  return total;
+}
+// ps's CPU time, [[dd-]hh:]mm:ss[.ss] (macOS prints the fraction, Linux does not), in milliseconds.
+function cpuMs(t: string): number | null {
+  const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$/.exec(t);
+  return m ? Math.round((((Number(m[1] ?? 0) * 24 + Number(m[2] ?? 0)) * 60 + Number(m[3])) * 60 + Number(m[4])) * 1000) : null;
+}

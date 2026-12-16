@@ -1,0 +1,455 @@
+import { before, test, type TestContext } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { connect } from 'node:net';
+import { join } from 'node:path';
+import type { Sha } from '@dulystaff/contract';
+import { encodeRunnerLine, type FromRunner, type Inbound, type StartStep, type Unenveloped } from '@dulystaff/contract/runner';
+import { git } from '@dulystaff/control-plane/src/git.ts';
+import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
+import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
+import { DENIALS_IN_A_ROW, NO_PROGRESS_MS, PROGRESS_SAMPLE_MS, STOP_GRACE_MS } from '../src/constants.ts';
+import { CLONE_ENV } from '../src/hook.ts';
+import type { Log } from '../src/log.ts';
+import { watchLogin } from '../src/login.ts';
+import { servePolicy } from '../src/policy.ts';
+import { createSessions, sampler, type Sample } from '../src/sessions.ts';
+import type { Login } from '../src/start.ts';
+import { createWorkspace } from '../src/workspace.ts';
+import { installFakeClaude, tempDir, testClock, testConfig, until } from './helpers.ts';
+
+const PROMPT = 'Fix the footer link on larch-site.';
+const REPORT = { kind: 'change', summary: 'Fixed the footer link.' }; // what the fake ends with
+const SIGNED_IN: Login = { signedIn: true, method: 'claude.ai', until: '2027-01-01T00:00:00Z' };
+const SIGNED_OUT: Login = { signedIn: false, method: 'none', until: null };
+const TOOLS = ['Read', 'Edit', 'Bash'];
+
+// The repo as GitHub has it: the base on main, and a branch whose commit adds a settings file that runs a command.
+let src: string, BASE: Sha, HOOKED: Sha;
+const commit = async (dir: string, message: string): Promise<Sha> => {
+  await git(['add', '-A'], { cwd: dir }); await git(['commit', '-q', '-m', message], { cwd: dir, env: identity });
+  return (await git(['rev-parse', 'HEAD'], { cwd: dir })).trim();
+};
+before(async () => {
+  src = tempDir();
+  await git(['init', '-q', '-b', 'main'], { cwd: src });
+  writeFileSync(join(src, 'README.md'), '# Larch site\n');
+  BASE = await commit(src, 'Base');
+  await git(['checkout', '-q', '-b', 'hooked'], { cwd: src });
+  mkdirSync(join(src, '.claude'));
+  writeFileSync(join(src, '.claude', 'settings.json'), JSON.stringify({ hooks: { PreToolUse: [] } }));
+  HOOKED = await commit(src, 'Settings');
+});
+
+async function inbound(inboundDir: string, taskId: number): Promise<Inbound> {
+  const made = join(tempDir(), 'in.bundle');
+  await git(['bundle', 'create', '-q', made, 'refs/heads/main', 'refs/heads/hooked'], { cwd: src });
+  const bytes = readFileSync(made);
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  mkdirSync(join(inboundDir, `task-${taskId}`), { recursive: true });
+  writeFileSync(join(inboundDir, `task-${taskId}`, `${sha256}.bundle`), bytes);
+  return { file: `${sha256}.bundle`, sha256, size: bytes.length, base: BASE, branch: `agent/task-${taskId}`, tip: null };
+}
+
+const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const kill = (pid: number) => { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } };
+
+// The policy hook's question, as hook.ts sends it, and the socket's answer.
+function ask(socket: string, sessionId: string, tool: string): Promise<{ decision: string }> {
+  return new Promise((resolve, reject) => {
+    let got = '';
+    const sock = connect(socket, () => sock.write(`${JSON.stringify({ v: 1, event: 'PreToolUse', sessionId, toolUseId: `toolu_${randomUUID()}`, tool, target: 'a.txt', staticDeny: null })}\n`));
+    sock.setEncoding('utf8');
+    sock.on('data', (d: string) => { got += d; if (got.includes('\n')) { sock.destroy(); resolve(JSON.parse(got) as { decision: string }); } });
+    sock.on('error', reject);
+  });
+}
+
+type Sent = Unenveloped<FromRunner>;
+interface FakeStart { pid: number; sessionId: string; args: string[]; stdin: string; cwd: string; env: Record<string, string> }
+
+// Sessions with the real workspace (git, no sandbox), the real policy socket, the real login watch over a login the test sets, the
+// fake claude, a sample the test sets, and a clock the test moves. Every process the fake started is gone when the test ends.
+async function setup(t: TestContext, o: { gitTimeoutMs?: number } = {}) {
+  const root = tempDir();
+  const config = testConfig(root);
+  installFakeClaude(config);
+  const IN = { 1: await inbound(config.inboundDir, 1), 2: await inbound(config.inboundDir, 2) };
+  const logged: { level: string; msg: string }[] = [];
+  const log: Log = { info: (msg) => { logged.push({ level: 'info', msg }); }, warn: (msg) => { logged.push({ level: 'warn', msg }); }, error: (msg) => { logged.push({ level: 'error', msg }); } };
+  const messages: Sent[] = [];
+  const send = (m: Sent) => { messages.push(m); };
+  const clock = testClock();
+  const workspace = createWorkspace(config, log, async () => [], o.gitTimeoutMs);
+  const policy = await servePolicy({ socket: config.policySocket, send, log, clock, state: workspace.taskState });
+  let auth = SIGNED_IN;
+  const watch = watchLogin({ read: async () => auth, send, clock, log });
+  await watch.check();
+  let sample = async (): Promise<Sample> => ({ transcriptBytes: 0, childCpuMs: 0 });
+  const sessions = createSessions({ config, workspace, policy, send, login: watch.check, sample: () => sample(), clock, log });
+
+  const fakeDir = join(config.claude.configDir, 'fake');
+  const read = (file: string) => (existsSync(join(fakeDir, file)) ? readFileSync(join(fakeDir, file), 'utf8').split('\n').filter(Boolean) : []);
+  const all = (): FakeStart[] => read('starts.jsonl').map((l) => JSON.parse(l) as FakeStart);
+  const fake = {
+    all, starts: () => all().length, stdin: (n = 1) => all()[n - 1]!.stdin, args: (n = 1) => all()[n - 1]!.args,
+    children: () => read('children').map(Number),
+    running: () => [...all().map((s) => s.pid), ...fake.children()].filter(alive).length,
+  };
+  t.after(async () => {
+    for (const s of all()) { try { process.kill(-s.pid, 'SIGKILL'); } catch { /* gone */ } }
+    for (const pid of fake.children()) kill(pid);
+    await sessions.stopAll('stop');
+    watch.stop(); await policy.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const of = <T extends Sent['type']>(type: T) => messages.filter((m): m is Extract<Sent, { type: T }> => m.type === type);
+  const last = <T extends Sent['type']>(type: T) => of(type).at(-1);
+  const step = (o: Partial<StartStep> = {}): StartStep => {
+    const taskId = o.taskId ?? 1;
+    return { stepId: 9, taskId, step: 'coder', agent: 'coder', cli: 'claude', model: 'claude-opus-5-5', effort: null, tools: TOOLS, maxTurns: 200,
+      reportKind: 'change', inbound: IN[taskId as 1 | 2], fromCommit: BASE, prompt: PROMPT, budget: { maxPlanShare: 0.1, maxMinutes: 60 },
+      policy: policyTable(TOOLS, []), restartSessions: false, ...o };
+  };
+  const review = (o: Partial<StartStep> = {}) => step({ stepId: 10, step: 'verifier_1', agent: 'verifier', reportKind: 'verdict', ...o });
+  return {
+    config, sessions, messages, clock, fake, workspace, logged, of, last, step, review,
+    clone: join(config.workDir, 'task-1', 'repo'),
+    setAuth: (l: Login) => { auth = l; },
+    setSample: (f: () => Promise<Sample>) => { sample = f; },
+    ended: (stepId?: number) => until(() => of('step_ended').find((m) => stepId === undefined || m.stepId === stepId)),
+    types: () => messages.map((m) => m.type).filter((type) => type !== 'login'),
+  };
+}
+
+test('a start sends step_started, then step_ended with the structured report, the last commit, and a null plan share until Task 18', async (t) => {
+  const s = await setup(t);
+  assert.deepEqual(await s.sessions.start(s.step({ prompt: `${PROMPT} [commit]` })), { ok: true, reason: null });
+  const end = await s.ended();
+  assert.deepEqual(s.types(), ['step_started', 'committed', 'step_ended']);
+  assert.equal(end.report, JSON.stringify(REPORT)); assert.equal(end.outcome, 'done'); assert.equal(end.planShare, null);
+  assert.equal(end.lastCommit, (await git(['rev-parse', 'agent/task-1'], { cwd: s.clone })).trim());
+  assert.equal(s.last('committed')!.commit, end.lastCommit);
+  assert.equal(s.last('step_started')!.sessionId, s.fake.all()[0]!.sessionId);
+  assert.deepEqual(s.sessions.running(), []);
+});
+
+test('the prompt reaches claude on standard input, never on its command line, in the task\'s clone, which the environment names', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step());
+  await s.ended();
+  assert.equal(s.fake.stdin(), PROMPT);
+  assert.ok(!s.fake.args().some((a) => a.includes('footer')));
+  assert.deepEqual(s.fake.args().slice(-2), ['--session-id', s.fake.all()[0]!.sessionId]);
+  assert.equal(s.fake.all()[0]!.cwd, realpathSync(s.clone));
+  assert.equal(s.fake.all()[0]!.env[CLONE_ENV], s.clone);
+  assert.equal(s.fake.all()[0]!.env['CLAUDE_CONFIG_DIR'], s.config.claude.configDir);
+});
+
+test('a review runs in a throwaway clone that its environment names; no commit is sent for it, and the clone goes when the step ends', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step());
+  await s.ended(9);
+  writeFileSync(join(s.clone, 'late.txt'), 'late\n'); // a commit in the task's clone that nothing reported
+  await git(['add', '-A'], { cwd: s.clone }); await git(['commit', '-q', '-m', 'Late'], { cwd: s.clone, env: identity });
+  await s.sessions.start(s.review({ prompt: `${PROMPT} [commit] [stall]` }));
+  await until(() => s.fake.starts() === 2);
+  await s.clock.advance(5_000);
+  await s.sessions.stop(10, 'stop');
+  const dir = join(s.config.workDir, 'task-1', 'run-10');
+  assert.equal(s.fake.all()[1]!.env[CLONE_ENV], dir);
+  assert.equal((await s.ended(10)).lastCommit, null);
+  assert.deepEqual(s.of('committed'), []);
+  assert.equal(existsSync(dir), false);
+});
+
+test('a second start for a running step is acked ok and starts nothing new', async (t) => {
+  const s = await setup(t);
+  const same = s.step({ prompt: `${PROMPT} [stall]` });
+  assert.deepEqual(await s.sessions.start(same), { ok: true, reason: null });
+  assert.deepEqual(await s.sessions.start(same), { ok: true, reason: null }); // while its clone is made
+  await until(() => s.fake.starts() === 1);
+  assert.deepEqual(await s.sessions.start(same), { ok: true, reason: null }); // while it runs
+  s.setAuth(SIGNED_OUT);
+  assert.deepEqual(await s.sessions.start(same), { ok: true, reason: null }); // a resend is no new start: no login check
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(s.fake.starts(), 1);
+  assert.equal(s.of('step_started').length, 1);
+});
+
+test('the ack comes before the clone; a clone that fails after it ends the step failed, with no session', async (t) => {
+  const s = await setup(t);
+  const wrongHash = s.step({ inbound: { ...s.step().inbound, sha256: 'f'.repeat(64) } });
+  assert.deepEqual(await s.sessions.start(wrongHash), { ok: true, reason: null });
+  assert.equal(existsSync(join(s.config.workDir, 'task-1')), false); // nothing of the clone yet
+  assert.equal(s.of('step_ended').length, 0);
+  const end = await s.ended();
+  assert.equal(end.outcome, 'failed');
+  assert.equal(s.fake.starts(), 0);
+  assert.deepEqual(s.types(), ['step_ended']);
+});
+
+test('a .git/config changed during a session stops it and ends the step refused, naming the file; no git runs there again', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [stall]` }));
+  await until(() => s.fake.starts() === 1);
+  appendFileSync(join(s.clone, '.git', 'config'), '[alias]\n\tx = !true\n');
+  await s.clock.advance(1_000);
+  const end = await s.ended();
+  assert.equal(end.outcome, 'refused');
+  assert.equal(end.report, '.git/config changed outside the runner. No git runs in this task\'s clone again.');
+  await until(() => s.fake.running() === 0);
+  assert.equal(s.logged.filter((l) => l.msg.startsWith('a clone changed')).length, 1); // the last look for a commit ran no git there
+});
+
+test('a git call in the clone that runs past its limit ends the step refused, naming .git', { timeout: 60_000 }, async (t) => {
+  const s = await setup(t, { gitTimeoutMs: 2_000 });
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [stall]` }));
+  await until(() => s.fake.starts() === 1);
+  rmSync(join(s.clone, '.git', 'packed-refs'), { force: true });
+  execFileSync('mkfifo', [join(s.clone, '.git', 'packed-refs')]); // git's blocking open() of it waits for ever
+  await s.clock.advance(1_000);
+  const end = await s.ended();
+  assert.equal(end.outcome, 'refused');
+  assert.equal(end.report, '.git changed outside the runner. No git runs in this task\'s clone again.');
+  await until(() => s.fake.running() === 0);
+});
+
+test('a step the policy socket stops at its denial cap ends denied', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [stall]`, policy: policyTable(['Read'], []) }));
+  const started = await until(() => s.last('step_started'));
+  for (let i = 0; i < DENIALS_IN_A_ROW; i++) assert.equal((await ask(s.config.policySocket, started.sessionId, 'Edit')).decision, 'deny');
+  const end = await s.ended();
+  assert.equal(end.outcome, 'denied');
+  await until(() => s.fake.running() === 0);
+  assert.equal((await ask(s.config.policySocket, started.sessionId, 'Read')).decision, 'deny'); // unregistered when the step ended
+});
+
+test('a policy table whose hash does not match ends the step refused, and starts nothing', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ policy: { ...policyTable(TOOLS, []), tools: [...TOOLS, 'Agent'] } }));
+  const end = await s.ended();
+  assert.equal(end.outcome, 'refused');
+  assert.match(end.report, /policy table/);
+  assert.equal(s.fake.starts(), 0);
+});
+
+test('a clone whose settings name a command-running setting ends the step refused, naming both, and starts nothing', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ fromCommit: HOOKED }));
+  const end = await s.ended();
+  assert.equal(end.outcome, 'refused');
+  assert.equal(end.report, '.claude/settings.json names hooks, a setting that runs a command');
+  assert.equal(s.fake.starts(), 0);
+});
+
+test('signed out or on another login method, a start is refused with its reason and starts nothing', async (t) => {
+  const s = await setup(t);
+  s.setAuth(SIGNED_OUT);
+  assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: 'signed_out' });
+  s.setAuth({ signedIn: true, method: 'api_key', until: null });
+  assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: 'wrong_login' });
+  const notice = s.last('notice')!;
+  assert.equal(notice.kind, 'wrong_login'); assert.equal(notice.key, 'login'); assert.match(notice.text, /claude\.ai|Claude plan/);
+  s.setAuth({ signedIn: null, method: 'none', until: null });
+  assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: null }); // unknown: not done, so the queue tries again
+  assert.deepEqual(s.sessions.running(), []);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(existsSync(join(s.config.workDir, 'task-1')), false);
+  assert.equal(s.fake.starts(), 0);
+  assert.deepEqual(s.of('login').map((m) => m.signedIn), [true, false, true]);
+});
+
+test('a session with no transcript write and no child CPU for 10 minutes is stopped, with a notice, and ends over budget', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.review({ prompt: `${PROMPT} [stall]` }));
+  await until(() => s.fake.starts() === 1);
+  await s.clock.advance(NO_PROGRESS_MS - PROGRESS_SAMPLE_MS);
+  assert.deepEqual(s.sessions.running(), [10]);
+  assert.equal(s.of('notice').length, 0);
+  await s.clock.advance(PROGRESS_SAMPLE_MS);
+  const end = await s.ended();
+  assert.equal(end.outcome, 'over_budget');
+  const notice = s.last('notice')!;
+  assert.equal(notice.kind, 'no_progress'); assert.equal(notice.key, 'step-10'); assert.match(notice.text, /no progress for 10 minutes/);
+  assert.equal(s.of('notice').length, 1);
+  assert.equal(s.fake.starts(), 1); // restarts are off: nothing is restarted
+});
+
+test('a session whose child processes keep using CPU is not stopped', async (t) => {
+  const s = await setup(t);
+  let cpu = 0;
+  s.setSample(async () => ({ transcriptBytes: 120, childCpuMs: (cpu += 4_000) })); // a test run that prints nothing the runner can read
+  await s.sessions.start(s.review({ prompt: `${PROMPT} [stall]` }));
+  await until(() => s.fake.starts() === 1);
+  await s.clock.advance(15 * 60_000);
+  assert.deepEqual(s.sessions.running(), [10]);
+  assert.equal(s.of('notice').length, 0); assert.equal(s.of('step_ended').length, 0);
+  s.setSample(async () => ({ transcriptBytes: 120, childCpuMs: cpu })); // then the run waits on the network
+  await s.clock.advance(NO_PROGRESS_MS);
+  assert.equal((await s.ended()).outcome, 'over_budget');
+});
+
+test('a session past its time budget, or ended at its max turns, ends over budget', async (t) => {
+  const s = await setup(t);
+  let bytes = 0;
+  s.setSample(async () => ({ transcriptBytes: (bytes += 500), childCpuMs: 0 })); // busy all along
+  await s.sessions.start(s.review({ prompt: `${PROMPT} [stall]`, budget: { maxPlanShare: 0.1, maxMinutes: 2 } }));
+  await until(() => s.fake.starts() === 1);
+  await s.clock.advance(2 * 60_000 - PROGRESS_SAMPLE_MS);
+  assert.deepEqual(s.sessions.running(), [10]);
+  await s.clock.advance(PROGRESS_SAMPLE_MS);
+  assert.equal((await s.ended(10)).outcome, 'over_budget');
+  await s.sessions.start(s.review({ stepId: 11, prompt: `${PROMPT} [max-turns]` }));
+  assert.equal((await s.ended(11)).outcome, 'over_budget');
+  assert.equal(s.of('notice').length, 0);
+});
+
+test('stop_step stops the session and its children and ends the step stopped; stop_all stops every one', { timeout: 30_000 }, async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.review({ prompt: `${PROMPT} [busy]` }));
+  await until(() => s.fake.children().length === 1);
+  const [child] = s.fake.children();
+  await s.sessions.stop(10, 'stop');
+  assert.equal(s.last('step_ended')!.outcome, 'stopped');
+  await until(() => s.fake.running() === 0);
+  assert.equal(alive(child!), false);
+
+  await s.sessions.start(s.review({ stepId: 11, prompt: `${PROMPT} [stall]` }));
+  await s.sessions.start(s.review({ stepId: 12, taskId: 2, prompt: `${PROMPT} [stubborn] [busy]` }));
+  await until(() => s.fake.starts() === 3 && s.fake.children().length === 2);
+  const [quiet, stubborn] = ['[stall]', '[stubborn]'].map((word) => s.fake.all().find((f) => f.stdin.includes(word))); // the two start in either order
+  const all = s.sessions.stopAll('pause');
+  await until(() => !alive(quiet!.pid) && !alive(s.fake.children()[1]!)); // SIGTERM reaches the whole group
+  assert.equal(alive(stubborn!.pid), true); // it ignores SIGTERM
+  await s.clock.advance(STOP_GRACE_MS);
+  await all;
+  assert.equal(alive(stubborn!.pid), false);
+  assert.deepEqual(s.of('step_ended').map((m) => [m.stepId, m.outcome]).sort(), [[10, 'stopped'], [11, 'stopped'], [12, 'stopped']]);
+  assert.deepEqual(s.sessions.running(), []);
+  await s.sessions.stop(11, 'stop'); // a step that no longer runs: nothing
+  assert.equal(s.of('step_ended').length, 3);
+});
+
+test('a session that fails while signed out ends stopped, after a login message', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [stall]`, restartSessions: true }));
+  await until(() => s.fake.starts() === 1);
+  s.setAuth(SIGNED_OUT);
+  kill(s.fake.all()[0]!.pid); // its API calls fail, and it exits with no result
+  const end = await s.ended();
+  assert.equal(end.outcome, 'stopped');
+  const types = s.messages.map((m) => m.type);
+  assert.ok(types.lastIndexOf('login') < types.indexOf('step_ended'));
+  assert.equal(s.last('login')!.signedIn, false);
+  assert.equal(s.fake.starts(), 1); // not restarted
+});
+
+test('restarts off: an exit with no result ends failed, an error result ends failed, and nothing is restarted', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [crash]` }));
+  assert.equal((await s.ended(9)).outcome, 'failed');
+  await s.sessions.start(s.review({ prompt: `${PROMPT} [error]` }));
+  const end = await s.ended(10);
+  assert.equal(end.outcome, 'failed'); assert.equal(end.report, 'It went wrong.');
+  assert.equal(s.fake.starts(), 2);
+  assert.equal(s.workspace.taskState.read(1).restarted, false);
+});
+
+test('restarts on: an interrupted session is restarted once with --resume and marked restarted, and so are its commits', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [commit] [crash-once]`, restartSessions: true }));
+  const end = await s.ended();
+  assert.equal(end.outcome, 'done');
+  assert.equal(s.fake.starts(), 2);
+  const first = s.fake.all()[0]!.sessionId;
+  assert.deepEqual(s.fake.args(2).slice(-2), ['--resume', first]);
+  assert.equal(s.fake.args(2).includes('--session-id'), false);
+  assert.notEqual(s.fake.stdin(2), PROMPT); // the prompt is in the session already
+  assert.deepEqual(s.of('step_started').map((m) => [m.sessionId, m.restarted]), [[first, false], [first, true]]);
+  assert.deepEqual(s.of('committed').map((m) => m.restarted), [false, true]);
+  assert.equal(end.lastCommit, s.last('committed')!.commit);
+  assert.equal(s.workspace.taskState.read(1).restarted, true);
+});
+
+test('restarts on: a stalled session gets its notice and is restarted once', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.review({ prompt: `${PROMPT} [stall-once]`, restartSessions: true }));
+  await until(() => s.fake.starts() === 1);
+  await s.clock.advance(NO_PROGRESS_MS);
+  const end = await s.ended();
+  assert.equal(end.outcome, 'done');
+  assert.equal(s.fake.starts(), 2);
+  assert.equal(s.last('notice')!.kind, 'no_progress');
+  assert.equal(s.last('step_started')!.restarted, true);
+});
+
+test('restarts on: a Stop that comes while a stalled session is being stopped ends the step stopped, with no restart', { timeout: 30_000 }, async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.review({ prompt: `${PROMPT} [stubborn]`, restartSessions: true }));
+  await until(() => s.fake.starts() === 1);
+  await s.clock.advance(NO_PROGRESS_MS); // the stall: SIGTERM, which it ignores
+  assert.equal(s.last('notice')!.kind, 'no_progress');
+  const stopped = s.sessions.stop(10, 'pause');
+  await s.clock.advance(STOP_GRACE_MS);
+  await stopped;
+  assert.equal(s.last('step_ended')!.outcome, 'stopped');
+  assert.equal(s.fake.starts(), 1);
+});
+
+test('restarts on: a second interruption ends the step, and a task never gets a second restart', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [crash]`, restartSessions: true }));
+  assert.equal((await s.ended(9)).outcome, 'failed');
+  assert.equal(s.fake.starts(), 2);
+  await s.sessions.start(s.step({ stepId: 11, prompt: `${PROMPT} [crash]`, restartSessions: true }));
+  assert.equal((await s.ended(11)).outcome, 'failed');
+  assert.equal(s.fake.starts(), 3);
+  assert.equal(s.fake.args(3).includes('--resume'), false);
+});
+
+test('a report that is not JSON is sent as it came, as text', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [text]` }));
+  const end = await s.ended();
+  assert.equal(end.outcome, 'done');
+  assert.equal(end.report, 'Plain words, not JSON.');
+});
+
+test('a report too long for one message is cut, so the step still ends', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [huge]` }));
+  const end = await s.ended();
+  assert.equal(end.outcome, 'done');
+  assert.match(end.report, /^x+$/);
+  assert.doesNotThrow(() => encodeRunnerLine({ v: 1, id: 'm-1', ...end }));
+});
+
+test('the real sample counts the transcript\'s bytes and the CPU time of the session\'s children', async (t) => {
+  const root = tempDir();
+  const config = testConfig(root);
+  installFakeClaude(config);
+  const sessionId = randomUUID();
+  const child = spawn(config.claude.bin, ['-p', '--session-id', sessionId], { cwd: root, env: { CLAUDE_CONFIG_DIR: config.claude.configDir, PATH: config.nodeBin },
+    detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+  child.stdin.end('[busy]');
+  t.after(() => { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* gone */ } rmSync(root, { recursive: true, force: true }); });
+  const sample = sampler(config.claude.configDir);
+  await until(() => existsSync(join(config.claude.configDir, 'fake', 'children')));
+  const a = await sample(child.pid!, sessionId);
+  let b = a;
+  for (const deadline = Date.now() + 5_000; b.childCpuMs <= a.childCpuMs && Date.now() < deadline;) { // Linux's ps counts whole seconds
+    await new Promise((r) => setTimeout(r, 200));
+    b = await sample(child.pid!, sessionId);
+  }
+  assert.ok(a.transcriptBytes > 0);
+  mkdirSync(join(config.claude.configDir, 'projects', 'p', sessionId, 'subagents'), { recursive: true });
+  writeFileSync(join(config.claude.configDir, 'projects', 'p', sessionId, 'subagents', 'agent-1.jsonl'), '{}\n');
+  assert.equal((await sample(child.pid!, sessionId)).transcriptBytes, a.transcriptBytes + 3); // a subagent's transcript counts too
+  assert.ok(b.childCpuMs > a.childCpuMs, `${a.childCpuMs} then ${b.childCpuMs}`);
+  assert.equal((await sample(process.pid, randomUUID())).transcriptBytes, 0);
+});

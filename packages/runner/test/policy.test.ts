@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import type { PolicyTable, Unenveloped, FromRunner } from '@dulystaff/contract/runner';
+import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
 import { DENIALS_IN_A_ROW, DENIALS_PER_TASK, POLICY_LINE_MAX_CHARS } from '../src/constants.ts';
 import { CLONE_ENV, runHook, type PolicyQuestion } from '../src/hook.ts';
 import { createLog } from '../src/log.ts';
@@ -13,8 +14,7 @@ import { createWorkspace } from '../src/workspace.ts';
 import { tempDir, testConfig } from './helpers.ts';
 
 const NOW = Date.parse('2026-12-15T10:00:00.000Z');
-const HASH = 'a'.repeat(64);
-const table = (tools: string[], allowOnce: string[] = []): PolicyTable => ({ tools, allowOnce, hash: HASH });
+const table = (tools: string[], allowOnce: string[] = []): PolicyTable => policyTable(tools, allowOnce); // the table as the control plane sends it
 const CODER = table(['Read', 'Bash', 'Agent']); // no Edit: an Edit is a denial that needs no unknown tool
 const pick = <T extends object, K extends keyof T>(o: T, keys: K[]): Pick<T, K> => Object.fromEntries(keys.map((k) => [k, o[k]])) as Pick<T, K>;
 
@@ -64,6 +64,29 @@ test('a call from a session the runner did not start is denied', async (t) => {
   policy.unregister('s-1');
   assert.deepEqual(await ask(), { decision: 'deny', reason: 'This session was not started by the runner.' });
   assert.deepEqual(sent.filter((m) => m.type !== 'progress'), []);
+});
+
+test('a table whose hash does not match its content is refused, and its session is not registered', async (t) => {
+  const { ask, policy } = await setup(t);
+  for (const bad of [{ ...table(['Read']), hash: 'a'.repeat(64) }, { ...table(['Read']), tools: ['Read', 'Bash'] }, { ...table(['Read']), allowOnce: ['Bash'] }])
+    assert.throws(() => policy.register('s-1', { stepId: 3, taskId: 7, table: bad }), /does not match its hash/);
+  assert.deepEqual(await ask(), { decision: 'deny', reason: 'This session was not started by the runner.' });
+  assert.doesNotThrow(() => policy.register('s-1', { stepId: 3, taskId: 7, table: table(['Read', 'Edit'], ['NotebookEdit']) }));
+});
+
+test('a denial whose task state cannot be read or written ends the step: the caps never turn off', async (t) => {
+  const { ask, policy, limits, state } = await setup(t);
+  policy.register('s-1', { stepId: 3, taskId: 7, table: CODER });
+  const read = state.read;
+  state.read = () => { throw new SyntaxError('Unexpected end of JSON input'); }; // a state file cut short
+  assert.equal((await ask({ tool: 'Edit' })).decision, 'deny');
+  assert.deepEqual(limits, [3]);
+  assert.deepEqual(await ask(), { decision: 'deny', reason: 'This step has reached its limit of denied calls and is ending.' });
+  state.read = read;
+  policy.register('s-2', { stepId: 4, taskId: 8, table: CODER });
+  state.update = () => { throw new Error('EACCES'); };
+  assert.equal((await ask({ sessionId: 's-2', tool: 'Edit' })).decision, 'deny');
+  assert.deepEqual(limits, [3, 4]);
 });
 
 test('a call from a session the runner did not start counts as no denial and ends no step', async (t) => {

@@ -1,16 +1,60 @@
 // The runner's start order. Later tasks add their parts here, in the order they need.
-import { join } from 'node:path';
+import { mkdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import type { Ack, FromControlPlane } from '@dulystaff/contract/runner';
+import { systemClock as clock } from './clock.ts';
 import { loadConfig } from './config.ts';
 import { serveLink } from './link.ts';
 import { createLog } from './log.ts';
+import { readClaudeLogin, watchLogin, type LoginWatch } from './login.ts';
+import { servePolicy } from './policy.ts';
+import { createSandbox } from './sandbox.ts';
+import { createSessions, sampler, type Sessions } from './sessions.ts';
+import { createWorkspace, type Workspace } from './workspace.ts';
+
+const OK: Ack = { ok: true, reason: null };
+const NOT_DONE: Ack = { ok: false, reason: null }; // the control plane's queue tries the message again
 
 export async function start(configFile: string): Promise<{ stop(): Promise<void> }> {
   const config = loadConfig(configFile);
   const log = createLog(join(config.logDir, 'runner.log'));
-  // No sessions yet: nothing is done, so each message is acked as not done and the control plane's queue tries again.
-  const link = await serveLink({ socket: config.socket, log, handle: async () => ({ ok: false, reason: null }), status: () => ({ running: [], signedIn: null }) });
+  // The runner works from its run/ folder, which holds no clone: the sandbox runtime's own write denies apply under the working folder.
+  const runDir = dirname(config.policySocket);
+  mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  process.chdir(runDir);
+
+  let ready: { sessions: Sessions; workspace: Workspace; watch: LoginWatch } | null = null; // null while the parts below start
+  // Each handler returns quickly: a stop is acked once it is sent, and its step_ended follows the session's exit.
+  async function handle(m: FromControlPlane): Promise<Ack> {
+    if (ready === null) return NOT_DONE;
+    const { sessions, workspace } = ready;
+    switch (m.type) {
+      case 'start_step': return sessions.start(m);
+      case 'stop_step': void sessions.stop(m.stepId, m.why); return OK;
+      case 'stop_all': void sessions.stopAll(m.why); return OK;
+      case 'pushed': workspace.pushed(m.taskId, m.commit); return OK;
+      case 'cleanup': await workspace.cleanup(m.taskId); return OK;
+      default: return NOT_DONE; // run_checks: the code checks come with Task 17
+    }
+  }
+  const link = await serveLink({ socket: config.socket, log, handle,
+    status: () => ({ running: ready?.sessions.running() ?? [], signedIn: ready?.watch.signedIn() ?? null }) });
+
+  const workspace = createWorkspace(config, log, createSandbox(config));
+  const policy = await servePolicy({ socket: config.policySocket, send: link.send, log, clock, state: workspace.taskState });
+  const watch = watchLogin({ read: readClaudeLogin(config), send: link.send, clock, log });
+  await watch.check(); // its login waits in the outbox until the control plane connects
+  const sessions = createSessions({ config, workspace, policy, send: link.send, login: watch.check, sample: sampler(config.claude.configDir), clock, log });
+  ready = { sessions, workspace, watch };
   log.info('runner started');
-  return { stop: () => link.close() };
+  return {
+    async stop() {
+      watch.stop();
+      await sessions.stopAll('stop'); // no session outlives the runner: after a restart a task starts a fresh one
+      await policy.close();
+      await link.close();
+    },
+  };
 }
 
 if (import.meta.main) {

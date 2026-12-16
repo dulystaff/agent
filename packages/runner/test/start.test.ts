@@ -1,9 +1,11 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { homedir, userInfo } from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { userInfo } from 'node:os';
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { CLONE_ENV } from '../src/hook.ts';
 import { COMMAND_KEYS, assertFixedFlags, cleanEnv, loginProblem, readLogin, repoSettingsRefusal, startArgs, type SessionSpec } from '../src/start.ts';
 import { tempDir, testConfig } from './helpers.ts';
 
@@ -24,16 +26,18 @@ const dirWith = (file: string, content: unknown): string => {
 
 test('sessions get no token variables, whatever the runner\'s own environment holds', () => {
   const key = canary(), gh = canary();
-  const before = { a: process.env.ANTHROPIC_API_KEY, g: process.env.GH_TOKEN };
-  process.env.ANTHROPIC_API_KEY = key; process.env.GH_TOKEN = gh;
+  const home = `/tmp/${canary()}`;
+  const before = { a: process.env.ANTHROPIC_API_KEY, g: process.env.GH_TOKEN, h: process.env.HOME };
+  process.env.ANTHROPIC_API_KEY = key; process.env.GH_TOKEN = gh; process.env.HOME = home;
   try {
     const env = cleanEnv(cfg, '/w');
-    assert.deepEqual(Object.keys(env).sort(), ['CLAUDE_CODE_SUBPROCESS_ENV_SCRUB', 'CLAUDE_CONFIG_DIR', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0',
+    assert.deepEqual(Object.keys(env).sort(), ['CLAUDE_CODE_SUBPROCESS_ENV_SCRUB', 'CLAUDE_CONFIG_DIR', CLONE_ENV, 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0',
       'GIT_CONFIG_KEY_1', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_VALUE_1', 'HOME', 'PATH', 'USER', 'npm_config_cache']);
-    assert.ok(!Object.values(env).some((v) => v.includes(key) || v.includes(gh)));
+    assert.ok(!Object.values(env).some((v) => v.includes(key) || v.includes(gh) || v.includes(home))); // HOME is the user's, from the user database
   } finally {
     if (before.a === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = before.a;
     if (before.g === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = before.g;
+    if (before.h === undefined) delete process.env.HOME; else process.env.HOME = before.h;
   }
 });
 
@@ -41,9 +45,9 @@ test('PATH holds the claude folder, then the installer\'s Node folder, then the 
   assert.equal(cleanEnv(cfg, '/w').PATH, `${dirname(cfg.claude.bin)}:${cfg.nodeBin}:/usr/bin:/bin:/usr/sbin:/sbin`);
 });
 
-test('the other variables: the config folder, the scrub, git\'s flush, the npm cache inside the clone\'s .git, and the runner\'s own home and user', () => {
+test('the other variables: the clone, the config folder, the scrub, git\'s flush, the npm cache inside the clone\'s .git, and the runner\'s own home and user', () => {
   assert.deepEqual(cleanEnv(cfg, '/w/task-1/repo'), {
-    HOME: homedir(), USER: userInfo().username, PATH: cleanEnv(cfg, '/w').PATH, CLAUDE_CONFIG_DIR: cfg.claude.configDir, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
+    [CLONE_ENV]: '/w/task-1/repo', HOME: userInfo().homedir, USER: userInfo().username, PATH: cleanEnv(cfg, '/w').PATH, CLAUDE_CONFIG_DIR: cfg.claude.configDir, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.fsync', GIT_CONFIG_VALUE_0: 'all', GIT_CONFIG_KEY_1: 'core.fsyncMethod', GIT_CONFIG_VALUE_1: 'fsync',
     npm_config_cache: '/w/task-1/repo/.git/npm-cache',
   });
@@ -125,6 +129,12 @@ test('a settings file over the size limit is refused unread', () => {
   assert.deepEqual(repoSettingsRefusal(dirWith('.claude/settings.json', JSON.stringify({ a: 'x'.repeat(1_048_577) }))), { file: '.claude/settings.json', setting: null });
 });
 
+test('a pipe in place of a settings file is refused at once, not waited on', () => {
+  const d = dirWith('.claude/settings.json', {});
+  execFileSync('mkfifo', [join(d, '.claude', 'settings.local.json')]); // no writer ever opens it: a blocking read would wait for ever
+  assert.deepEqual(repoSettingsRefusal(d), { file: '.claude/settings.local.json', setting: null });
+});
+
 const fakeRun = (code: number, out: string) => {
   const calls: { args: string[]; env: Record<string, string> }[] = [];
   return { calls, run: async (args: string[], env: Record<string, string>) => { calls.push({ args, env }); return { code, out }; } };
@@ -144,8 +154,16 @@ test('the login check runs `claude auth status` with the environment it is given
   assert.deepEqual(await readLogin(fakeRun(0, '{"loggedIn":true,"authMethod":"claude.ai"}').run, env), { signedIn: true, method: 'claude.ai', until: null });
 });
 
-test('output that is not a login answer, or an exit code other than 0, counts as signed out', async () => {
-  for (const [code, out] of [[0, ''], [0, 'not json'], [0, '[]'], [0, '{"loggedIn":"yes"}'], [1, '{"loggedIn":true,"authMethod":"claude.ai"}'], [2, 'crash']] as const) {
+test('output that is not JSON is unknown, not signed out', async () => {
+  for (const [code, out] of [[0, ''], [0, 'not json'], [2, 'crash'], [1, '{"loggedIn":']] as const) {
+    const l = await readLogin(fakeRun(code, out).run, env);
+    assert.deepEqual(l, { signedIn: null, method: 'none', until: null }, `${code} ${out}`);
+    assert.equal(loginProblem(l), 'unknown', `${code} ${out}`);
+  }
+});
+
+test('JSON that is not a login answer, or an exit code other than 0, counts as signed out', async () => {
+  for (const [code, out] of [[0, '[]'], [0, 'null'], [0, '{"loggedIn":"yes"}'], [1, '{"loggedIn":true,"authMethod":"claude.ai"}']] as const) {
     const l = await readLogin(fakeRun(code, out).run, env);
     assert.equal(l.signedIn, false, `${code} ${out}`);
     assert.equal(loginProblem(l), 'signed_out', `${code} ${out}`);

@@ -1,13 +1,16 @@
-import { lstatSync, readFileSync } from 'node:fs';
-import { homedir, userInfo } from 'node:os';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
+import { userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { RunnerConfig } from './config.ts';
+import { CLONE_ENV } from './hook.ts';
 
 // The one environment a session or `claude auth status` gets: nothing is copied from the runner's own, so no token variable gets in.
-// The auth mode is the API-key seam: only `plan` exists, which adds nothing. The API-key mode will add its key here.
+// HOME and USER come from the user database, not the runner's HOME. `dir` is the session's clone, which the policy hook reads from
+// CLONE_ENV. The auth mode is the API-key seam: only `plan` exists, which adds nothing. The API-key mode will add its key here.
 export function cleanEnv(c: RunnerConfig, dir: string): Record<string, string> {
+  const user = userInfo();
   return {
-    HOME: homedir(), USER: userInfo().username,
+    [CLONE_ENV]: dir, HOME: user.homedir, USER: user.username,
     PATH: [dirname(c.claude.bin), c.nodeBin, '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':'), // the installer's Node folder, so `npm` and `node` run
     CLAUDE_CONFIG_DIR: c.claude.configDir, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.fsync', GIT_CONFIG_VALUE_0: 'all', GIT_CONFIG_KEY_1: 'core.fsyncMethod', GIT_CONFIG_VALUE_1: 'fsync',
@@ -57,15 +60,21 @@ const SETTINGS_MAX_BYTES = 1_048_576; // a real settings file is far smaller; a 
 
 type Settings = Record<string, unknown> | 'none' | 'unreadable';
 
+// Opened once, and checked on what was opened: O_NOFOLLOW refuses a link, and O_NONBLOCK opens a pipe without waiting for a writer, so
+// nothing swapped in after a check can hang the runner.
 function readSettings(path: string): Settings {
-  try {
-    const st = lstatSync(path); // lstat: a link is refused, not followed
-    if (!st.isFile() || st.size > SETTINGS_MAX_BYTES) return 'unreadable';
-    const v: unknown = JSON.parse(readFileSync(path, 'utf8'));
-    return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : 'unreadable';
-  } catch (e) {
+  let fd: number;
+  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch (e) {
     return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'none' : 'unreadable';
   }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > SETTINGS_MAX_BYTES) return 'unreadable';
+    const v: unknown = JSON.parse(readFileSync(fd, 'utf8'));
+    return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : 'unreadable';
+  } catch {
+    return 'unreadable';
+  } finally { closeSync(fd); }
 }
 
 // Reads a clone's two repo settings files. A file that names a command-running setting, or cannot be read as a JSON object, refuses the task;
@@ -87,15 +96,17 @@ export function repoSettingsRefusal(dir: string): { file: string; setting: strin
   return null;
 }
 
-export interface Login { signedIn: boolean; method: string; until: string | null }
+// signedIn null: unknown, because `claude auth status` printed something that is not JSON.
+export interface Login { signedIn: boolean | null; method: string; until: string | null }
 
 // Runs `claude auth status` through `run` (the caller's spawn, with the clean environment) and keeps only `loggedIn`, `authMethod` and `loginExpiresAt`:
 // the account's email and the rest are never copied. `configDirectory` is not checked: S1 found it does not say which folder was read.
-// Output that is not a login answer counts as signed out, and says nothing of what it held.
+// Output that is not JSON is unknown, never signed out: a Claude Code that changed its answer cannot be fixed by signing in. JSON that is
+// not a login answer counts as signed out. Neither says anything of what it held.
 export async function readLogin(run: (args: string[], env: Record<string, string>) => Promise<{ code: number; out: string }>, env: Record<string, string>): Promise<Login> {
   const { code, out } = await run(['auth', 'status'], env);
-  let parsed: unknown = null;
-  try { parsed = JSON.parse(out); } catch { /* not JSON: signed out */ }
+  let parsed: unknown;
+  try { parsed = JSON.parse(out); } catch { return { signedIn: null, method: 'none', until: null }; }
   const m = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
   return {
     signedIn: code === 0 && m['loggedIn'] === true,
@@ -104,4 +115,6 @@ export async function readLogin(run: (args: string[], env: Record<string, string
   };
 }
 
-export const loginProblem = (l: Login): 'signed_out' | 'wrong_login' | null => (!l.signedIn ? 'signed_out' : l.method !== 'claude.ai' ? 'wrong_login' : null);
+export type LoginProblem = 'signed_out' | 'wrong_login' | 'unknown' | null;
+export const loginProblem = (l: Login): LoginProblem =>
+  (l.signedIn === null ? 'unknown' : !l.signedIn ? 'signed_out' : l.method !== 'claude.ai' ? 'wrong_login' : null);

@@ -2,25 +2,26 @@
 // one answer per line, {"decision":"allow"} or {"decision":"deny","reason":"..."}. The hook asks even when it will deny anyway, so every
 // denial of a registered session is counted here. It decides from the table of the step the session runs (start_step's policy), and
 // the hook's own staticDeny stands, apart from the one an allowance lifts. The control plane checks every effect again itself.
+import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { dirname } from 'node:path';
 import type { PolicyTable } from '@dulystaff/contract/runner';
+import type { Clock } from './clock.ts';
 import { DENIALS_IN_A_ROW, DENIALS_PER_TASK, POLICY_LINE_MAX_CHARS } from './constants.ts';
 import type { PolicyQuestion } from './hook.ts';
 import type { Link } from './link.ts';
 import type { Log } from './log.ts';
 
-export interface Clock { now(): number }
-
 export interface PolicyOptions {
-  socket: string; send: Link['send']; log: Log; clock: Clock;
+  socket: string; send: Link['send']; log: Log; clock: Pick<Clock, 'now'>;
   // The task's denial count, kept where the workspace keeps the task's state (main passes its taskState).
   state: { read(taskId: number): { denials: number }; update(taskId: number, patch: { denials: number }): void };
 }
 
 export interface PolicyRegistry {
-  // A session runs one step with the table its start_step carried. A restarted session of the same step is registered again.
+  // A session runs one step with the table its start_step carried. A restarted session of the same step is registered again. Throws,
+  // registering nothing, when the table's hash does not match its content.
   register(sessionId: string, s: { stepId: number; taskId: number; table: PolicyTable }): void;
   unregister(sessionId: string): void;
   // Called once for a step, when it reaches a denial cap: Sessions ends it as denied (Task 13). From then on every call of that session is denied.
@@ -34,6 +35,10 @@ const NOT_STARTED = 'This session was not started by the runner.';
 const ENDING = 'This step has reached its limit of denied calls and is ending.';
 const NOT_UNDERSTOOD = 'The policy did not understand the question.';
 const KEYS = ['v', 'event', 'sessionId', 'toolUseId', 'tool', 'target', 'staticDeny'];
+
+// The hash the control plane gives a table: SHA-256 of the canonical JSON of tools and allowOnce, keys sorted and no spaces. For two lists
+// of strings that is exactly what JSON.stringify writes here.
+const tableHash = (t: PolicyTable): string => createHash('sha256').update(JSON.stringify({ allowOnce: t.allowOnce, tools: t.tools })).digest('hex');
 
 type Answer = { decision: 'allow' } | { decision: 'deny'; reason: string };
 const ALLOW: Answer = { decision: 'allow' };
@@ -75,11 +80,18 @@ export async function servePolicy(o: PolicyOptions): Promise<PolicyRegistry> {
 
   // A denial of a registered session. At a cap the step ends, and the task's count starts again: a denied step is followed only by the
   // owner's Stop (the task ends) or "Try more" (a new step that gets the full cap again), so the reset needs no field in start_step.
+  // A task state that cannot be read or written ends the step too: the caps never turn off.
   function denied(s: Session, why: string): Answer {
-    const total = o.state.read(s.taskId).denials + 1;
     s.inRow += 1;
-    const cap = s.inRow >= DENIALS_IN_A_ROW ? 'in_a_row' : total >= DENIALS_PER_TASK ? 'per_task' : null;
-    o.state.update(s.taskId, { denials: cap === null ? total : 0 });
+    let cap: 'in_a_row' | 'per_task' | 'no_state' | null;
+    try {
+      const total = o.state.read(s.taskId).denials + 1;
+      cap = s.inRow >= DENIALS_IN_A_ROW ? 'in_a_row' : total >= DENIALS_PER_TASK ? 'per_task' : null;
+      o.state.update(s.taskId, { denials: cap === null ? total : 0 });
+    } catch (e) {
+      log.error('cannot count a denial', { taskId: s.taskId, error: e instanceof Error ? e.name : 'unknown' });
+      cap = 'no_state';
+    }
     if (cap !== null) {
       s.limited = true;
       log.info('denial cap reached', { stepId: s.stepId, taskId: s.taskId, cap });
@@ -155,7 +167,10 @@ export async function servePolicy(o: PolicyOptions): Promise<PolicyRegistry> {
 
   let closing: Promise<void> | undefined;
   return {
-    register: (sessionId, s) => { sessions.set(sessionId, { ...s, inRow: 0, limited: false }); },
+    register: (sessionId, s) => {
+      if (s.table.hash !== tableHash(s.table)) throw new Error('The step\'s policy table does not match its hash');
+      sessions.set(sessionId, { ...s, inRow: 0, limited: false });
+    },
     unregister: (sessionId) => { sessions.delete(sessionId); },
     onLimit: (f) => { listeners.push(f); },
     close: () => (closing ??= new Promise<void>((resolve) => { for (const c of connections) c.destroy(); server.close(() => resolve()); })), // closing the server removes the socket file
