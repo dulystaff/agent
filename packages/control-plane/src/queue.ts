@@ -138,7 +138,7 @@ const DIFF_UNREADABLE = 'Could not read the whole diff from GitHub, so the code 
 const PLAN_TOOLS = ['Read', 'Grep', 'Glob'];
 // The model, effort and tools of a session, from its agent's header. The plan and the designer's directions run on the planning model, the
 // plan with read tools only; each verifier run takes its own run's model and effort (runModel keeps a Codex run on Claude until S10 passes).
-function sessionOf(step: StepName, a: AgentHeader): Pick<StartStep, 'cli' | 'model' | 'effort' | 'tools'> {
+export function sessionOf(step: StepName, a: AgentHeader): Pick<StartStep, 'cli' | 'model' | 'effort' | 'tools'> {
   const run = step === 'verifier_1' ? 0 : step === 'verifier_2' ? 1 : null;
   const { cli, model } = run === null ? { cli: 'claude' as const, model: step === 'plan' || step === 'designer_directions' ? a.planningModel ?? a.model : a.model } : runModel(a, run);
   return { cli, model, effort: run === null ? null : a.runs?.[run]?.effort ?? null, tools: [...(step === 'plan' ? PLAN_TOOLS : a.tools)] };

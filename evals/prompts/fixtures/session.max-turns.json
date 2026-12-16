@@ -1,0 +1,9 @@
+{
+  "type": "result",
+  "subtype": "error_max_turns",
+  "is_error": true,
+  "duration_ms": 190000,
+  "num_turns": 21,
+  "session_id": "0b6f7a3e-2c41-4d58-9e0a-5a1d7c9b3f10",
+  "total_cost_usd": 0.9
+}

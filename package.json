@@ -6,7 +6,8 @@
   "engines": { "node": ">=26.14.0" },
   "scripts": {
     "test": "npm test --workspaces --if-present",
-    "typecheck": "npm run typecheck --workspaces --if-present"
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "eval:prompts": "node evals/prompts/run.ts"
   },
   "devDependencies": {
     "@types/node": "26.6.12",

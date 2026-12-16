@@ -249,7 +249,7 @@ async function isSession(pid: number, sessionId: string): Promise<boolean> {
 }
 
 // The fields of claude's result the runner reads, and nothing else. The report is the structured output as JSON, or the result's text.
-function parseResult(out: Buffer): { subtype: unknown; isError: boolean; report: string } | null {
+export function parseResult(out: Buffer): { subtype: unknown; isError: boolean; report: string } | null {
   let v: unknown;
   try { v = JSON.parse(out.toString('utf8')); } catch { return null; }
   if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;

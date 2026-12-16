@@ -7,7 +7,7 @@ import { CLONE_ENV } from './hook.ts';
 // The one environment a session or `claude auth status` gets: nothing is copied from the runner's own, so no token variable gets in.
 // HOME and USER come from the user database, not the runner's HOME. `dir` is the session's clone, which the policy hook reads from
 // CLONE_ENV. The auth mode is the API-key seam: only `plan` exists, which adds nothing. The API-key mode will add its key here.
-export function cleanEnv(c: RunnerConfig, dir: string): Record<string, string> {
+export function cleanEnv(c: Pick<RunnerConfig, 'claude' | 'nodeBin'>, dir: string): Record<string, string> {
   const user = userInfo();
   return {
     [CLONE_ENV]: dir, HOME: user.homedir, USER: user.username,
