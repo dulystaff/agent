@@ -1,6 +1,6 @@
 # Setup
 
-The runner is built but has not run real work yet. One of its parts waits for a spike ([design](design.md)): durable commits after a power cut. The installer starts the runner all the same, and it runs real sessions without it. Two installers are built: one for [the agent's machine](#the-installer-for-the-agents-machine), the runner included, and one for [your Mac's reports](#your-macs-reports), which put your own Claude Code sessions on the record. This page also lists what v0.1 will need, so you can tell whether it fits you. Costs and times are **estimates made on 2026-12-10**. Check current prices yourself.
+The runner is built but has not run real work yet. One of its parts is not built yet ([design](design.md)): durable commits after a power cut. The spike check it waited for has passed. The installer starts the runner all the same, and it runs real sessions without it. Two installers are built: one for [the agent's machine](#the-installer-for-the-agents-machine), the runner included, and one for [your Mac's reports](#your-macs-reports), which put your own Claude Code sessions on the record. This page also lists what v0.1 will need, so you can tell whether it fits you. Costs and times are **estimates made on 2026-12-10**. Check current prices yourself.
 
 ## What you need
 
