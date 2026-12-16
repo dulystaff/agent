@@ -28,7 +28,7 @@ import { fakeClock, type FakeClock } from './helpers/clock.ts';
 import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD, writeAppFiles } from './helpers/config.ts';
 import { insertTask, question } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
-import { fakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
+import { fakeRunner, serveFakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
 import { fakeBundles } from './helpers/queue-deps.ts';
 import { bareRemote, charterRemote, commitFiles, identity, sshKeyPair, workClone } from './helpers/git-fixtures.ts';
 import { tempDir } from './helpers/tmp.ts';
@@ -1066,6 +1066,28 @@ test('with no runner, steps wait and a notice says so', async () => {
   await until(() => /"paused":true/.test(stream.text()), 'the pause on the stream');
   assert.doesNotMatch(stream.text(), /event: step\ndata: [^\n]*"state":"running"/, 'it is never marked running and then queued again');
   stream.close();
+});
+
+test('after the runner restarts on its own, a step it no longer runs is queued again, and a Pause goes out again', async () => {
+  const socket = join(tempDir('runner'), 'runner.sock');
+  const real = await serveFakeRunner(socket); // the runner's end of the socket: main makes the runner link from the config
+  try {
+    const stepId = peek((db) => {
+      setState(db, 'paused', true); setState(db, 'pause_reason', 'owner'); // paused before the restart: the runner knows nothing of it
+      const id = insertTask(db, { repo: R, issue: null, state: 'working' });
+      return Number(db.prepare("INSERT INTO steps (task, step, state, started_at, result) VALUES (?, 'coder', 'running', '2026-12-10T13:00:00.000Z', ?)")
+        .run(id, JSON.stringify({ findings: [] })).lastInsertRowid);
+    });
+    real.statusReply = { running: [stepId], signedIn: true };
+    writeFileSync(cfgFile, JSON.stringify({ ...cfg, runnerSocket: socket }));
+    await launch({ runner: undefined, publisher: undefined });
+    const stops = () => real.received.filter((m) => m.type === 'stop_all').map((m) => (m.type === 'stop_all' ? m.why : null));
+    await until(() => stops().length === 1, 'the Pause, sent on the first connection');
+    assert.deepEqual([stops(), stepStates()], [['pause'], ['coder:running']], 'the runner still runs the step');
+    await real.restart({ running: [], signedIn: true }); // the runner restarted alone: the step is gone with it
+    await until(() => stops().length === 2, 'the Pause, sent again');
+    assert.deepEqual([stops(), stepStates()], [['pause', 'pause'], ['coder:interrupted', 'coder:queued']]);
+  } finally { await cp?.stop(); await real.close(); }
 });
 
 // ---- stopping

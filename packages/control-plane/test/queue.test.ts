@@ -863,6 +863,16 @@ test('after a restart, a step the runner still runs is left running', async () =
   assert.equal(runner.started.length, before); assert.equal(stepRow(coder).state, 'running');
 });
 
+test('after a reconnect, steps the runner still runs stay running: recover uses the status reply it is given, and asks the runner nothing', async () => {
+  q.create(siteTask()); const coder = await startCoder();
+  runner.status = async () => { throw new Error('recover asked the runner'); };
+  await q.recover({ running: [coder], signedIn: true });
+  assert.equal(stepRow(coder).state, 'running');
+  await q.recover({ running: [], signedIn: false }); // the runner restarted alone: the step is lost, and Claude is signed out
+  assert.deepEqual([stepRow(coder).state, control.state().claudeSignedIn], ['interrupted', false]);
+  assert.deepEqual(live(Number(stepRow(coder)['task'])).map((s) => [s.step, s.state]), [['coder', 'queued']]);
+});
+
 // ---- login and the hook
 
 test('signed out: one notice and nothing starts; signing in clears it', async () => {
@@ -872,6 +882,14 @@ test('signed out: one notice and nothing starts; signing in clears it', async ()
   assert.equal(control.state().claudeSignedIn, false);
   runner.login(true); assert.equal(notices.open().length, 0);
   await q.tick(); assert.equal(runner.started.length, 1);
+});
+
+test('a sign-in from the runner clears an open wrong_login notice', () => {
+  q.events.notice('wrong_login', 'claude', 'Claude is signed in with an API key, so no session starts.');
+  q.events.login(false, null);
+  assert.deepEqual(notices.open().map((n) => n.kind).sort(), ['claude_signed_out', 'wrong_login']);
+  q.events.login(true, null);
+  assert.deepEqual(notices.open(), []);
 });
 
 test('a login that ends within 7 days raises one notice', () => {

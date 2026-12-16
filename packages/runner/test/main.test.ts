@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { start } from '../src/main.ts';
 import { connectPeer, tempDir, testConfig, writeConfig } from './helpers.ts';
@@ -33,6 +33,22 @@ test('until later tasks add sessions, every control-plane message is acked as no
     cp.send({ v: 1, type: 'cleanup', id: 'c1', taskId: 1 });
     const ack = await cp.next();
     assert.deepEqual(ack.type === 'ack' && [ack.re, ack.ok, ack.reason], ['c1', false, null]);
+    await runner.stop();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a start sends every commit the control plane has not confirmed, from the tasks\' state on disk, before its first status answer', async () => {
+  const root = tempDir();
+  try {
+    const cfg = testConfig(root);
+    mkdirSync(cfg.logDir, { recursive: true }); mkdirSync(cfg.stateDir, { recursive: true });
+    const reported = { stepId: 9, taskId: 1, commit: '2'.repeat(40), bundle: { file: 'b.bundle', sha256: 'b'.repeat(64), size: 10 }, restarted: false };
+    writeFileSync(join(cfg.stateDir, 'task-1.json'), JSON.stringify({ reported })); // what the runner left when it stopped
+    const runner = await start(writeConfig(root));
+    const cp = await connectPeer(cfg.socket);
+    cp.send({ v: 1, type: 'status', id: 's1' });
+    const [first, second] = await cp.take(2);
+    assert.deepEqual([first?.type === 'committed' && first.commit, second?.type], ['2'.repeat(40), 'status']);
     await runner.stop();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

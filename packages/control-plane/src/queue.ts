@@ -43,7 +43,9 @@ export interface Queue {
   create(t: NewTask): TaskSummary | null;
   stop(id: number, reason: string | null): Promise<TaskSummary>;
   tick(): Promise<void>;
-  recover(): Promise<void>;
+  // Steps marked running that the runner no longer runs start again. status: the runner's reply on a new connection, which the runner
+  // link passes; without one it asks the runner.
+  recover(status?: { running: number[]; signedIn: boolean | null }): Promise<void>;
   events: RunnerEvents;
   toMerging(taskId: number): void;
   ciFailed(taskId: number, head: Sha, failing: string[]): void;
@@ -777,6 +779,7 @@ export function createQueue(deps: QueueDeps): Queue {
       if (typeof v !== 'boolean') return;
       tx(db, () => {
         signedIn(v);
+        if (v) notices.clearKind('wrong_login'); // signed in again, with a login the runner accepts
         const ends = typeof until === 'string' ? Date.parse(until) : Number.NaN;
         if (v && ends - clock.now() < LOGIN_WARN_MS)
           notices.raise('claude_login_expiring', 'claude', `The Claude login ends on ${new Date(ends).toISOString().slice(0, 10)}. Sign in again on the machine before then: sudo -iu dulywork claude auth login`);
@@ -818,8 +821,8 @@ export function createQueue(deps: QueueDeps): Queue {
       ticking ??= doTick().finally(() => { ticking = null; }); // one tick at a time: a call during a tick shares it
       return ticking;
     },
-    async recover() {
-      const status = await runner.status();
+    async recover(given) {
+      const status = given ?? await runner.status();
       tx(db, () => {
         if (typeof status?.signedIn === 'boolean') signedIn(status.signedIn);
         requeueLost(status);

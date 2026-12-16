@@ -193,5 +193,9 @@ export const CODEX_READY = false;
 export const BUNDLE_MAX_BYTES = 104_857_600; // proposed: the most bytes of an outbound bundle; a bigger one is refused before it is read
 export const BUNDLE_GIT_TIMEOUT_MS = 10 * 60_000; // proposed: a fetch or push of a bundle's repo is killed after this, so a hung one cannot hold that repo's queue
 
+// The runner plan, Task 9: the runner link
+export const RUNNER_RECONNECT_MS = 5_000; // proposed: after a connection to the runner fails, the link tries again this much later
+export const RUNNER_ACK_TIMEOUT_MS = 10_000; // proposed: a message to the runner with no ack in this long fails, and so does a status with no reply
+
 // The runner plan, Task 6: what start_step carries
 export const SESSION_MAX_TURNS = 200; // proposed: the most turns of one session, passed to Claude Code as --max-turns

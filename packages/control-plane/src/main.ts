@@ -51,6 +51,7 @@ import type { BranchPublisher, Clock, Effects, RunnerEvents, RunnerPort } from '
 import { createQueue, NoBase, paceNow, type Queue, type QueueSettings } from './queue.ts';
 import { changeOf, readRepoFile } from './repo-file.ts';
 import { createReported } from './reported.ts';
+import { createRunnerLink } from './runner-link.ts';
 import { close, createSiteServer, listenOnSocket } from './server.ts';
 import { createSessions } from './sessions.ts';
 import { createStepUp } from './stepup.ts';
@@ -58,8 +59,10 @@ import { createTermsWatch } from './terms.ts';
 import { createWatch } from './watch.ts';
 
 export interface StartOptions {
-  runner?: RunnerPort & { attach(events: RunnerEvents): void; close?(): Promise<void> }; // the runner link; without one, a runner that starts nothing
-  publisher?: BranchPublisher; // the runner link's push from a verified bundle
+  // In place of the runner link, for tests. Without one, main makes the link to the config's runnerSocket; with no runnerSocket either, a
+  // runner that starts nothing.
+  runner?: RunnerPort & { attach(events: RunnerEvents): void; close?(): Promise<void> };
+  publisher?: BranchPublisher; // in place of the runner link's push from a verified bundle
   bundles?: Bundles; // the inbound and outbound bundles; without one, main makes its own, in the folders of the contract
   clock?: Clock;
   fetch?: typeof fetch; // for Cloudflare Access's certs and the terms pages
@@ -134,7 +137,8 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
   const clock = o.clock ?? { now: Date.now };
   const every = o.every ?? interval;
   const exit = o.exit ?? ((code: number) => process.exit(code));
-  const runner = o.runner ?? nullRunner;
+  let runner = o.runner ?? nullRunner; // the runner link once it is made, below
+  const hasRunner = o.runner !== undefined || config.runnerSocket !== undefined;
   mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
   chmodSync(config.stateDir, 0o700); // a folder made before keeps its mode: it holds the database and the log, for this user alone
   const db = openDb(dbFile(config.stateDir));
@@ -211,7 +215,7 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       startStep: (m) => runner.startStep(m), runChecks: (m) => runner.runChecks(m), stopAll: (why) => runner.stopAll(why), status: () => runner.status(),
       stopStep: (id, why) => logged('stop a step', id, runner.stopStep(id, why)), cleanup: (id) => logged('clean up a task', id, runner.cleanup(id)),
     };
-    control = createControl({ db, decisions, ledger, notices, bus, clock, log, agentName: config.agentName, ownerName: config.ownerName, runner: o.runner ? link : null,
+    control = createControl({ db, decisions, ledger, notices, bus, clock, log, agentName: config.agentName, ownerName: config.ownerName, runner: hasRunner ? link : null,
       pace: () => paceNow(getState(db, 'plan_usage'), settings().weeklyShare, clock.now()), sessionsRunning: () => queue.running().length,
       sessionCap: () => settings().maxSessions });
     const charter = createCharterLoader({ db, config, decisions, notices, ledger, guard: control, log });
@@ -234,17 +238,26 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       if (!isSha(head)) throw new Error(`GitHub gave no head for ${BASE_BRANCH} of ${repo}`);
       return head;
     };
+    // The runner's bundles: a bare mirror of each repo in the control plane's state folder, fetched and pushed as Otto, in the contract's folders.
+    const bundles = o.bundles ?? createBundles({ stateDir: config.stateDir, inboundDir: INBOUND_DIR, outboundDir: OUTBOUND_DIR, remote: (repo) => `https://github.com/${repo}.git`,
+      auth: (repo) => github.gitAuth(repo), log });
+    // The runner link. lastPushed is the task's head: the last commit on its branch on GitHub that the control plane knows, its own push
+    // or a move it saw there. It connects once attach (below) gives it the queue, and on every connection recovers the steps and sends a Pause again.
+    const taskQ = db.prepare('SELECT repo, base, head FROM tasks WHERE id = ?'); const stepQ = db.prepare('SELECT task, step, state FROM steps WHERE id = ?');
+    const taskOf = (id: number) => { const t = taskQ.get(id); if (!t) throw new Error(`There is no task ${id}`); return t; };
+    const made = o.runner || config.runnerSocket === undefined ? null : createRunnerLink({ socket: config.runnerSocket, bundles, effects: () => sent, guard: control, log, clock,
+      tasks: { repoOf: (id) => String(taskOf(id)['repo']), baseOf: (id) => String(taskOf(id)['base']), lastPushed: (id) => (taskOf(id)['head'] as Sha | null) ?? null,
+        stepOf: (id) => { const r = stepQ.get(id); return r ? { taskId: Number(r['task']), step: r['step'] as StepName, running: r['state'] === 'running' } : null; } },
+      connected: async (status) => { await queue.recover(status); await control.stopAgain(); } });
+    if (made) runner = made;
     const effects = createEffects({ db, gh: github, ledger, decisions, guard: control, notices, clock, config, charter: () => charter.current(),
-      publisher: o.publisher ?? nullPublisher });
+      publisher: o.publisher ?? made?.publisher ?? nullPublisher });
     // A check run GitHub took means the App works again. The third argument goes through, as effects needs it.
     const sent: Effects = { async perform(e, ctx, onIntended) {
       const r = await effects.perform(e, ctx, onIntended);
       if (e.kind === 'check_run' && r.status === 'done' && !github.appSuspended()) notices.clear('check_runs_stopped', 'app'); // and no installation is still suspended
       return r;
     } };
-    // The runner's bundles: a bare mirror of each repo in the control plane's state folder, fetched and pushed as Otto, in the contract's folders.
-    const bundles = o.bundles ?? createBundles({ stateDir: config.stateDir, inboundDir: INBOUND_DIR, outboundDir: OUTBOUND_DIR, remote: (repo) => `https://github.com/${repo}.git`,
-      auth: (repo) => github.gitAuth(repo), log });
     queue = createQueue({ db, bus, ledger, decisions, control, notices, effects: sent, runner: link, publisher: effects.publisher, settings, clock, agentName: config.agentName, ownerName: config.ownerName,
       charterCommit: () => charter.current()?.commit ?? null, log,
       inbound: (taskId, repo, base, branch) => bundles.inbound(taskId, repo, base, branch), changeOf: (repo, base, head, rf, refactor) => changeOf(github, repo, base, head, rf, refactor),
@@ -288,7 +301,7 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       events[k]!(...a);
       if (ready && !control.recordBroken()) void run('queue-event', () => queue.tick());
     }])) as unknown as RunnerEvents);
-    if (o.runner) notices.clear('runner_missing', 'runner'); else notices.raise('runner_missing', 'runner', RUNNER_MISSING);
+    if (hasRunner) notices.clear('runner_missing', 'runner'); else notices.raise('runner_missing', 'runner', RUNNER_MISSING);
     if (identity) notices.clear('github_missing', 'github');
     else notices.raise('github_missing', 'github', NO_IDENTITY(config.agentName), `${config.origin}${paths.githubApp}`);
 
@@ -358,10 +371,11 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       const r = await effects.settleUnfinished();
       if (ready || stopping || r.pending !== r.waiting) return;
       await loadCharter();
-      await queue.recover();
+      // A runner link not connected yet recovers the steps on its connection instead, so the work on GitHub does not wait for the runner.
+      await queue.recover().catch((e: unknown) => { if (dead()) throw e; log.warn('main: the runner did not answer at start', { error: e }); });
       ready = true;
       // 8. The work. Without a runner nothing can start, so the queue waits, and so does a question's default, as while the process is down.
-      if (o.runner) loop(ACTIVE_TICK_MS, 'queue', unlessBroken(() => queue.tick()));
+      if (hasRunner) loop(ACTIVE_TICK_MS, 'queue', unlessBroken(() => queue.tick()));
       loop(POLL_MS, 'poll', unlessBroken(() => poller.pollOnce()));
       loop(POLL_MS, 'alerts', unlessBroken(() => alerts.reconcile()));
       loop(ALERTS_DEBOUNCE_MS, 'alerts-due', unlessBroken(async () => { if (alertsDue) { alertsDue = false; await alerts.reconcile(); } }));

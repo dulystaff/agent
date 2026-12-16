@@ -7,6 +7,7 @@ import { RUNNER_MESSAGE_MAX_BYTES, RUNNER_PROTOCOL, encodeRunnerLine, parseRunne
   from '@dulystaff/contract/runner';
 import { RUNNER_OUTBOX_MAX } from './constants.ts';
 import type { Log } from './log.ts';
+import type { Workspace } from './workspace.ts';
 
 // send adds the version and an ID, and throws for a message over RUNNER_MESSAGE_MAX_BYTES: the caller cuts what it sends (a report) first.
 export interface Link { send(m: Unenveloped<FromRunner>): void; close(): Promise<void> }
@@ -19,6 +20,10 @@ export interface LinkOptions {
   // resent message.
   handle(m: FromControlPlane): Promise<Ack>;
   status(): { running: number[]; signedIn: boolean | null };
+  // Each task's state file. The link keeps there the newest `committed` it sent for each task (`reported`) until a `pushed` names its
+  // commit, and on every new connection, before anything else, sends it again: a commit the control plane may never have seen is never
+  // lost, also across a restart of the runner (docs/design.md, "Durable commits").
+  state: Workspace['taskState'];
 }
 
 const NEWLINE = 0x0a;
@@ -33,13 +38,16 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
 
   let current: Socket | null = null;
   // What was sent while no control plane was connected. It is empty whenever one is, because a new connection takes it.
-  const outbox: { type: string; line: string }[] = [];
+  // commit: a `committed` message's, so a commit still waiting here is not sent again from the task's state.
+  const outbox: { type: string; line: string; commit?: string }[] = [];
   const write = (sock: Socket, line: string) => { if (sock.writable) sock.write(line); };
+  const encode = (m: Unenveloped<FromRunner>) => encodeRunnerLine({ v: RUNNER_PROTOCOL, id: randomUUID(), ...m } as FromRunner);
 
   const send = (m: Unenveloped<FromRunner>) => {
-    const line = encodeRunnerLine({ v: RUNNER_PROTOCOL, id: randomUUID(), ...m } as FromRunner);
+    const line = encode(m);
+    if (m.type === 'committed') { const { type: _, ...reported } = m; o.state.update(m.taskId, { reported }); }
     if (current?.writable) { current.write(line); return; } // not writable: the other end has closed it, and its 'close' has not come yet
-    outbox.push({ type: m.type, line });
+    outbox.push({ type: m.type, line, ...(m.type === 'committed' ? { commit: m.commit } : {}) });
     if (outbox.length > RUNNER_OUTBOX_MAX) { // the oldest progress line goes; nothing else is ever dropped, so with none left the outbox grows
       const i = outbox.findIndex((x) => x.type === 'progress');
       if (i !== -1) outbox.splice(i, 1);
@@ -56,6 +64,7 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
         write(sock, encodeRunnerLine({ v: RUNNER_PROTOCOL, type: 'status', id: randomUUID(), re: m.id, running, signedIn }));
         return;
       }
+      if (m.type === 'pushed' && o.state.read(m.taskId).reported?.commit === m.commit) o.state.update(m.taskId, { reported: null });
       let ack: Ack;
       try { ack = await o.handle(m); } catch (e) {
         log.error('handle failed', { type: m.type, error: e instanceof Error ? e.name : 'unknown' }); // never its message: it may hold a command's arguments
@@ -71,6 +80,10 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
     current?.destroy(); // the newest connection wins
     current = sock;
     log.info('control plane connected');
+    for (const taskId of o.state.all()) {
+      const r = o.state.read(taskId).reported;
+      if (r && !outbox.some((x) => x.commit === r.commit)) write(sock, encode({ type: 'committed', ...r }));
+    }
     for (const x of outbox.splice(0)) write(sock, x.line);
 
     let pending = EMPTY; // the start of a line whose newline has not come

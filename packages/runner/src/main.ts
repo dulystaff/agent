@@ -3,12 +3,17 @@ import { join } from 'node:path';
 import { loadConfig } from './config.ts';
 import { serveLink } from './link.ts';
 import { createLog } from './log.ts';
+import { createSandbox } from './sandbox.ts';
+import { createWorkspace } from './workspace.ts';
 
 export async function start(configFile: string): Promise<{ stop(): Promise<void> }> {
   const config = loadConfig(configFile);
   const log = createLog(join(config.logDir, 'runner.log'));
-  // No sessions yet: nothing is done, so each message is acked as not done and the control plane's queue tries again.
-  const link = await serveLink({ socket: config.socket, log, handle: async () => ({ ok: false, reason: null }), status: () => ({ running: [], signedIn: null }) });
+  const workspace = createWorkspace(config, log, createSandbox(config));
+  // No sessions yet: nothing is done, so each message is acked as not done and the control plane's queue tries again. The tasks' state
+  // is on disk, so the first connection after a start gets every commit the control plane has not confirmed, as every connection does.
+  const link = await serveLink({ socket: config.socket, log, state: workspace.taskState, handle: async () => ({ ok: false, reason: null }),
+    status: () => ({ running: [], signedIn: null }) });
   log.info('runner started');
   return { stop: () => link.close() };
 }
