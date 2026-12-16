@@ -10,7 +10,7 @@ import { RUNNER_MESSAGE_MAX_BYTES, RUNNER_PROTOCOL, encodeRunnerLine, parseRunne
 import { BundleRefused, type Bundles } from './bundles.ts';
 import { RUNNER_ACK_TIMEOUT_MS, RUNNER_RECONNECT_MS } from './constants.ts';
 import type { Decisions } from './decisions.ts';
-import { performApproved, scanText } from './effects.ts';
+import { performApproved, scanCommitText } from './effects.ts';
 import type { Log } from './log.ts';
 import type { BranchPublisher, Clock, Effects, Guard, RunnerEvents, RunnerPort } from './ports.ts';
 
@@ -113,8 +113,8 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
       if (!(e instanceof BundleRefused)) log.warn('runner link: a bundle could not be checked, so it is not pushed', { taskId, stepId, commit, error: e });
       return; // a refusal is logged by bundles, with its reason
     }
-    // Each new commit's message and added lines, scanned as outgoing text is: a finding holds the push on a Face ID card (effects.ts).
-    const findings = await bundles.scan(taskId, repo, last ?? base, scanText);
+    // Each new commit's message and added lines, scanned for a secret's shape: a finding holds the push on a Face ID card (effects.ts).
+    const findings = await bundles.scan(taskId, repo, last ?? base, scanCommitText);
     pushing.set(taskId, commit);
     const r = await performApproved(deps.effects(), deps.decisions, { kind: 'push_branch', repo, ref: `refs/heads/agent/task-${taskId}`, force: false },
       { taskId, what: `Push ${commit.slice(0, 7)} to agent/task-${taskId}`, undo: 'Not undone by a revert', head: commit, findings }) // head: the commit its card and settling are bound to

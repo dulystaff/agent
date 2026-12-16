@@ -6,7 +6,7 @@
 // macOS). The control plane's timers and both clocks are moved by hand. No real network, no real `claude`.
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { connect } from 'node:net';
 import { join } from 'node:path';
@@ -22,7 +22,7 @@ import { accessSigner } from '@dulystaff/control-plane/test/helpers/access.ts';
 import { ORIGIN, RP_ID, softAuthenticator, tokenOf } from '@dulystaff/control-plane/test/helpers/authenticator.ts';
 import { fakeClock } from '@dulystaff/control-plane/test/helpers/clock.ts';
 import { ALEX_EMAIL } from '@dulystaff/control-plane/test/helpers/config.ts';
-import { startFakeGitHub, type FakeGitHub } from '@dulystaff/control-plane/test/helpers/fake-github.ts';
+import { ACTIONS_APP_ID, startFakeGitHub, type FakeGitHub } from '@dulystaff/control-plane/test/helpers/fake-github.ts';
 import { bareRemote, charterRemote, commitFiles, sshKeyPair, workClone } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
 import { tempDir } from '@dulystaff/control-plane/test/helpers/tmp.ts'; // under /tmp, for the sockets, and removed when the process exits
 import { COMMIT_POLL_MS, LOGIN_POLL_MS } from '../src/constants.ts';
@@ -109,7 +109,7 @@ async function world(t: TestContext, o: { files?: Record<string, string>; sandbo
   const clock = fakeClock(); // a Thursday afternoon: no merge waits for Monday
   const sched = scheduler();
   const fake = await startFakeGitHub({ clock });
-  fake.addRepo(R, { installation: 7, requiredChecks: [{ context: 'test' }] });
+  fake.addRepo(R, { installation: 7, requiredChecks: [{ context: 'test', appId: ACTIONS_APP_ID }] }); // bound to GitHub Actions, as setup.md asks
   fake.addRepo(LEDGER, { private: true }); // where the alert issues go
   const repo = await gitHubRepo(fake, o.files ?? {});
   const signer = await accessSigner();
@@ -446,12 +446,16 @@ function askHook(socket: string, sessionId: string): Promise<string> {
 test('every refusal inside a session is a receipt: the hook\'s, a deny rule\'s and the sandbox\'s go through the link to the ledger, each under its step', async (t) => {
   const w = await world(t);
   w.script('plan', { asks: '[deny-rule] [sandbox]', report: PLAN });
-  w.script('change', { asks: '[stall]' });
+  w.script('change', { asks: '[stall] [deny-transcript]' }); // stopped below, so it leaves no result: its deny rule's refusal is in its transcript
   await w.signIn();
   await w.label();
   const coder = await w.drive(() => w.starts('change')[0], 'the coder');
   assert.match(await askHook(w.rcfg.policySocket, coder.args[coder.args.indexOf('--session-id') + 1]!), /"decision":"deny"/);
   await w.drive(() => w.whats().some((x) => x.startsWith('Refused by the policy hook')), 'the hook\'s refusal');
+  const projects = join(w.rcfg.claude.configDir, 'projects');
+  await until(() => readdirSync(projects, { recursive: true, encoding: 'utf8' }).some((f) => f.endsWith('.jsonl') && readFileSync(join(projects, f), 'utf8').includes('has been denied')));
+  assert.equal((await w.api('POST', '/api/tasks/1/stop', { reason: 'Seen enough' })).status, 200);
+  await w.drive(() => w.whats().filter((x) => x === 'Refused by a deny rule: Read .env').length === 2, 'the stopped coder\'s deny-rule refusal');
   const detail = (await w.api('GET', '/api/tasks/1')).json as TaskDetail;
   const stepOf = (name: StepName) => detail.steps.find((s) => s.step === name)!.id;
   assert.deepEqual(detail.receipts.filter((r) => r.refusal !== null).reverse().map((r) => [r.refusal!.stepId, r.what, r.whoDecided]), [
@@ -459,6 +463,7 @@ test('every refusal inside a session is a receipt: the hook\'s, a deny rule\'s a
     [stepOf('plan'), 'Refused by the sandbox: Bash curl', 'A rule: the sandbox'],
     [stepOf('plan'), 'Refused by the sandbox: Bash curl', 'A rule: the sandbox'],
     [stepOf('coder'), 'Refused by the policy hook: Bash git', 'A rule: the policy hook'],
+    [stepOf('coder'), 'Refused by a deny rule: Read .env', 'A rule: a deny rule in the managed settings'],
   ]);
 });
 
@@ -472,7 +477,7 @@ test('a commit whose message holds a token is held before its push, on a Face ID
     .waiting.find((c) => c.kind === 'unknown_action'), 'the card');
   const made = await w.cloneHead();
   assert.equal(card.head, made, 'bound to the commit');
-  assert.deepEqual(card.risk, [`Commit ${made!.slice(0, 7)}: its message holds a token, a key or an email address`]);
+  assert.deepEqual(card.risk, [`Commit ${made!.slice(0, 7)}: its message holds a token or a key`]);
   await w.idle(300);
   assert.equal(await w.repo.head(`refs/heads/${BRANCH}`), null, 'nothing is pushed while the card waits');
   assert.equal(await w.approve(card.id), 200);

@@ -5,7 +5,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { FromControlPlane, Inbound } from '@dulystaff/contract/runner';
+import { git } from '@dulystaff/control-plane/src/git.ts';
 import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
+import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
 import type { RunnerConfig } from '../src/config.ts';
 import { start } from '../src/main.ts';
 import { PUSH_WAIT_MS } from '../src/constants.ts';
@@ -302,6 +304,38 @@ test('stop waits for a cleanup whose delete still runs, so the delete is not cut
   } finally { release(); }
   await stopping;
   assert.equal(existsSync(join(cfg.workDir, 'task-3')), false);
+});
+
+// The leftovers review (Minor 1): stop() ends the code checks' commands before it waits for a long delete, so a delete never keeps them alive.
+test('stop kills a running code check command at once, while it still waits for a cleanup\'s delete', async (t) => {
+  const { cfg, runner } = await started(t, () => {}, { sandbox: async () => [] }); // the stand-in sandbox: the command runs as it is
+  const src = tempDir();
+  await git(['init', '-q', '-b', 'main'], { cwd: src });
+  writeFileSync(join(src, 'a.txt'), 'a\n'); await git(['add', '-A'], { cwd: src }); await git(['commit', '-q', '-m', 'Base'], { cwd: src, env: identity });
+  const base = (await git(['rev-parse', 'HEAD'], { cwd: src })).trim();
+  writeFileSync(join(src, 'a.txt'), 'b\n'); await git(['commit', '-q', '-am', 'Head'], { cwd: src, env: identity });
+  const head = (await git(['rev-parse', 'HEAD'], { cwd: src })).trim();
+  const made = join(tempDir(), 'in.bundle'); await git(['bundle', 'create', '-q', made, 'refs/heads/main'], { cwd: src });
+  const bytes = readFileSync(made); const sha256 = createHash('sha256').update(bytes).digest('hex');
+  mkdirSync(join(cfg.inboundDir, 'task-1'), { recursive: true }); writeFileSync(join(cfg.inboundDir, 'task-1', `${sha256}.bundle`), bytes);
+  mkdirSync(join(cfg.workDir, 'task-3', 'repo'), { recursive: true });
+  const cp = await connectPeer(cfg.socket);
+  await cp.next(); // login
+  cp.send({ v: 1, type: 'run_checks', id: 'r1', stepId: 30, taskId: 1, base, head, kind: 'refactor', tests: [],
+    inbound: { file: `${sha256}.bundle`, sha256, size: bytes.length, base, branch: 'agent/task-1', tip: null }, repo: { install: null, test: 'sleep 60', newTests: null, docsBuild: null } });
+  const records = join(cfg.stateDir, 'sessions');
+  const pid = await until(() => (existsSync(records) ? readdirSync(records).map(Number).find((n) => n > 0) : undefined));
+  assert.equal(alive(pid), true, 'the check command runs');
+  const { held, release } = holdDeletes(t);
+  cp.send({ v: 1, type: 'cleanup', id: 'c3', taskId: 3 });
+  let stopping: Promise<void> | undefined;
+  try { // released whatever fails here: a held delete would hold runner.stop() for ever
+    await until(() => held.includes(join(cfg.workDir, 'task-3')));
+    stopping = runner.stop();
+    await until(() => !alive(pid), 3_000);
+    assert.equal(await settles(stopping), false, 'the command is gone while the delete still runs');
+  } finally { release(); }
+  await stopping;
 });
 
 test('a start_step reaches the sessions: signed out at start, it is acked with that reason and starts nothing', async (t) => {

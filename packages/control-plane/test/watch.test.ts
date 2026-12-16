@@ -21,7 +21,7 @@ import { createWatch, type Watch } from '../src/watch.ts';
 import { fakeClock, runActive, type FakeClock } from './helpers/clock.ts';
 import { appConfig, configFixture } from './helpers/config.ts';
 import { approveFaceId, insertTask, tempDb } from './helpers/db.ts';
-import { startFakeGitHub, type FakeFile, type FakeGitHub } from './helpers/fake-github.ts';
+import { ACTIONS_APP_ID, startFakeGitHub, type FakeFile, type FakeGitHub } from './helpers/fake-github.ts';
 import { fakePublisher, fakeRunner } from './helpers/fake-runner.ts';
 import { changeOf as oneTestChanged, exampleAgent, inboundOf } from './helpers/queue-deps.ts';
 
@@ -53,7 +53,7 @@ let diffs: Map<string, FakeFile[]>; // a head's changed files
 beforeEach(async () => {
   clock = fakeClock(); diffs = new Map();
   fake = await startFakeGitHub({ clock });
-  fake.addRepo(R, { installation: 7, requiredChecks: [{ context: 'test' }] });
+  fake.addRepo(R, { installation: 7, requiredChecks: [{ context: 'test', appId: ACTIONS_APP_ID }] }); // bound to GitHub Actions, as setup.md asks
   fake.route('GET', '/repos/:o/:r/contents/*path', (req) => ({ status: 200,
     body: { type: 'file', path: req.params['path'], encoding: 'base64', content: Buffer.from(REPO_FILE).toString('base64') } }));
   fake.route('GET', '/repos/:o/:r/git/trees/:sha', (req) => ({ status: 200, body: { sha: req.params['sha'], truncated: false, tree: [] } }));
@@ -217,6 +217,7 @@ test('a failing check GitHub will not run again, or a failing commit status, rev
   const rerun = ledger.rowsAfter(0).find((r) => r.body.includes('once more, before any revert'))!;
   assert.equal(db.prepare('SELECT status FROM receipts WHERE settles = ?').get(rerun.seq)!['status'], 'failed');
   const asked = reruns(); await revertMergesClean(); await merged(10);
+  fake.state.repos[R]!.protection.checks = [{ context: 'test', app_id: null }]; // a status meets only a check bound to no App
   fake.commitStatus(R, mainSha(), 'test', 'failure'); await watch.tick(); // a status has no run to run again
   assert.deepEqual([asked, revertCalls()], [[], [9, 10]]);
 });

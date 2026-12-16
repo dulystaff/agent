@@ -508,6 +508,14 @@ test('a merge read back counts only at its own head and by Otto: a hand merge af
   assert.deepEqual([statusOf(byHand), statusOf(moved)], ['unknown', 'unknown']);
 });
 
+test('path B with a fine-grained token: a check run whose answer was lost is read back with the check-run App\'s token, which GitHub lets read it', async () => {
+  fake.fineGrained('alex');
+  const k = crashing('during'); void k.fx.perform(checkRun(), ctx()); await k.reached; const seq = lastIntended();
+  assert.deepEqual(await fx.settleUnfinished(), { settled: 1, pending: 0, waiting: 0 });
+  assert.equal(statusOf(seq), 'done');
+  assert.deepEqual([...new Set(fake.calls.filter((c) => c.method === 'GET' && c.path.includes('/check-runs')).map((c) => c.credential))], ['installation']);
+});
+
 test('a post someone else wrote with the marker in it, or a check run another App made with the external_id, does not count', async () => {
   void crashing('before').fx.perform(comment(), ctx()); const seq = lastIntended();
   void crashing('before').fx.perform(checkRun(), ctx()); const run = lastIntended();
@@ -800,13 +808,13 @@ test('a push the Charter asks for is bound to the commit it pushes: an approval 
 test('a push whose commits hold a finding waits on a Face ID card that shows each finding, and once you release it, it pushes that commit with the findings on the record', async () => {
   const X = 'e'.repeat(40);
   const push: Effect = { kind: 'push_branch', repo: R, ref: 'refs/heads/agent/task-1', force: false };
-  const findings = [`Commit ${X.slice(0, 7)}: its message holds a token, a key or an email address`, `Commit ${X.slice(0, 7)}: src/config.ts, line 3, holds a local path`];
+  const findings = [`Commit ${X.slice(0, 7)}: its message holds a token or a key`, `Commit ${X.slice(0, 7)}: src/config.ts, line 3, holds a token or a key`];
   const held = await performApproved(fx, decisions, push, ctx(tasks.pr, { head: X, findings }));
   assert.equal(held.status, 'needs_approval');
   assert.deepEqual(publisher.calls, [], 'nothing is pushed');
   const card = decisions.openCards().find((c) => c.id === (held as { decision: number }).decision)!;
   assert.deepEqual([card.kind, card.proof, card.head, card.risk], ['unknown_action', 'face_id', X, findings]);
-  assert.equal(card.why, 'Rule: a commit bound for GitHub that holds a token, a key, an email address or a local path asks first');
+  assert.equal(card.why, 'Rule: a commit bound for GitHub that holds a token or a key asks first');
   approveFaceId(decisions, card.id);
   publisher.head = X;
   assert.equal((await performApproved(fx, decisions, push, ctx(tasks.pr, { head: X, findings }))).status, 'done');

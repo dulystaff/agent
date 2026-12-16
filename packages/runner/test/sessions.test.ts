@@ -160,6 +160,19 @@ test('a deny rule\'s refusal, from the result, and the sandbox\'s, from the tran
   assert.ok(s.of('refusal').every((r) => r.at === new Date(s.clock.now()).toISOString()));
 });
 
+// A session the runner stops leaves no result, so its deny-rule refusals are read from its transcript, as the sandbox's are.
+test('a session stopped before its result still sends its deny-rule refusal, read from the transcript, before step_ended', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [deny-transcript] [stall]` }));
+  const projects = join(s.config.claude.configDir, 'projects');
+  await until(() => existsSync(projects) && readdirSync(projects, { recursive: true, encoding: 'utf8' }).some((f) => f.endsWith('.jsonl')
+    && readFileSync(join(projects, f), 'utf8').includes('has been denied'))); // the session has written it, and now stalls
+  await s.sessions.stop(9, 'stop');
+  await s.ended();
+  assert.deepEqual(s.of('refusal').map((r) => [r.layer, r.tool, r.target]), [['deny_rule', 'Read', '.env']]);
+  assert.deepEqual(s.types().slice(-2), ['refusal', 'step_ended']);
+});
+
 test('past the cap a step\'s refusals are counted, and one refusals_more says how many, before step_ended', async (t) => {
   const s = await setup(t);
   await s.sessions.start(s.step({ prompt: `${PROMPT} [sandbox-many]` }));

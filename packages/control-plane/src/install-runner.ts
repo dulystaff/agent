@@ -150,7 +150,8 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   const homeMade = home?.kind === 'dir' && home.uid === 0 && locked(HOME_SETTINGS); // the installer's own ~/.claude, flagged or not yet
   if (home !== undefined && !homeMade) throw new Error(`${HOME_CLAUDE} is there and is not the folder the installer locks, so Claude Code could read a settings file dulywork can change. Nothing was changed. Move it out of the home, then run this again.`);
   const loaded = have.loaded.includes(RUNNER_LABEL);
-  let running = loaded;
+  const app = `${APP_DIR}/${have.commit}`;
+  let running = loaded && have.files[`${APP_DIR}/current`] === app; // on an upgrade, installSteps booted it out before current moved
   if (!locked(CONFIG_SETTINGS) || !locked(HOME_CLAUDE_JSON) || !homeMade || !uchg(HOME_CLAUDE) || LOCKED_FILES.some(acl)) {
     if (running) { run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`); running = false; }
     // Whether the job was loaded or not: a run that stopped after the bootout, or a sign-in, can leave a process of dulywork's.
@@ -193,7 +194,6 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
 
   // A daemon, as S1 check 7 found starts signed-in sessions after the FileVault unlock with no login of dulywork. It starts in run/, a
   // folder that holds no clone, since the sandbox runtime closes some writes under the working folder.
-  const app = `${APP_DIR}/${have.commit}`;
   const plist = job(RUNNER_LABEL, [have.node, `${RUNNER_SRC}/main.ts`, RUNNER_CONFIG_FILE], have.node, RUNNER_ERR,
     { RunAtLoad: true, KeepAlive: true, SessionCreate: true }, { user: R, home: RUNNER_DIR, cwd: RUNNER_RUN_DIR });
   const path = plistFile(RUNNER_LABEL);
@@ -201,7 +201,7 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   if (running && plistNew) run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`);
   file(path, 0o644, 'root', plist);
   if (!running || plistNew) run(T.launchctl, 'bootstrap', 'system', path);
-  else if (have.files[RUNNER_CONFIG_FILE] !== config || have.files[`${APP_DIR}/current`] !== app) run(T.launchctl, 'kickstart', '-k', `system/${RUNNER_LABEL}`); // it read its config at start
+  else if (have.files[RUNNER_CONFIG_FILE] !== config) run(T.launchctl, 'kickstart', '-k', `system/${RUNNER_LABEL}`); // it read its config at start
   if (!loaded) say(`The runner is installed and started. Sign Claude in for it once, on this machine: ${signIn(have.runner.claude)}`);
   return steps;
 }

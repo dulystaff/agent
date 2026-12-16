@@ -67,6 +67,7 @@ export interface Owner { githubId: number; accessEmail: string; name: string; si
 // or - for none); `acls` those of them that have an ACL. None holds a path that is not there.
 export interface Have {
   checkout: string; commit: string; node: string; cloudflared: string;
+  cloudflaredSha256: string; // the binary's, which its job names: a new binary at the same path is a new job, so launchd starts it again
   account: Account; groupGid: number | null; // null: no group record
   freeId: number; // the user and group ID to make _dulystaff with, when it has neither
   owner: Owner | null;
@@ -315,6 +316,8 @@ export function installSteps(o: InstallOptions, have: Have): Step[] {
   } else if (have.appDrift) {
     say(`This commit is already installed, so its site build and dependencies were left as they are. If you rebuilt the site or installed the dependencies again, commit the change, or stop the control plane and remove ${app}, and run this again.`);
   }
+  // On an upgrade the runner stops before current moves, so it never runs on with the new code half in place; runnerSteps starts it again.
+  if (have.files[CURRENT] !== app && have.loaded.includes(RUNNER_LABEL)) run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`);
   if (have.files[CURRENT] !== app) run(T.ln, '-sfn', app, CURRENT);
   folder(STATE_DIR, '0700', USER, USER, uid, gid);
   // The jobs' errors: files that _dulystaff can write in a folder that only root can, so it cannot swap one for a link.
@@ -348,7 +351,7 @@ export function installSteps(o: InstallOptions, have: Have): Step[] {
   const cpPlist = job(CP, [have.node, `${CURRENT}/packages/control-plane/src/main.ts`, CONFIG], have.node, LOGS.cp, { RunAtLoad: true, KeepAlive: true });
   // --no-autoupdate: the pinned cloudflared never replaces itself, so it changes only with a run of the installer.
   const cfPlist = job(CF, [have.cloudflared, 'tunnel', '--no-autoupdate', '--metrics', METRICS_ADDRESS, 'run', '--token-file', TOKEN_FILE], have.node, LOGS.cf,
-    { RunAtLoad: false, KeepAlive: { PathState: { [TOKEN_FILE]: true } } });
+    { RunAtLoad: false, KeepAlive: { PathState: { [TOKEN_FILE]: true } } }, undefined, { DULYSTAFF_CLOUDFLARED_SHA256: have.cloudflaredSha256 });
   const cpLoaded = have.loaded.includes(CP);
   const cpPlistNew = have.files[plistFile(CP)] !== cpPlist;
   const cfReload = have.loaded.includes(CF) && have.files[plistFile(CF)] !== cfPlist;
@@ -432,6 +435,8 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
   if (!cloudflared.startsWith('/')) throw new Error(`cloudflared is not installed, or not on the PATH of this command. Install cloudflared ${MIN_CLOUDFLARED} or newer.`);
   const seen = /version (\d+(?:\.\d+)+)/.exec((await d.run([cloudflared, '--version'])).out)?.[1];
   if (!seen || !atLeast(seen, MIN_CLOUDFLARED)) throw new Error(`cloudflared ${seen ?? '(version unknown)'} is older than ${MIN_CLOUDFLARED}, the first with --token-file. Install a newer one.`);
+  const cloudflaredSha256 = /^([0-9a-f]{64})\s/.exec((await d.run([T.shasum, '-a', '256', cloudflared])).out)?.[1];
+  if (!cloudflaredSha256) throw new Error(`cannot read the SHA-256 of ${cloudflared}`);
   const claude = await claudeCode(d, node);
   if (d.fs.read(`${d.checkout}/packages/site/dist/index.html`, true) === null) throw new Error('The site is not built. Build it first: npm run -w @dulystaff/site build');
   if (d.fs.read(`${d.checkout}/node_modules`, true) === null) throw new Error('The dependencies are not installed. Install them first: npm ci --ignore-scripts');
@@ -542,7 +547,7 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
       }
     }
   }
-  const have: Have = { checkout: d.checkout, commit, node, cloudflared, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, fileFlags, acls, adminHome, appDrift,
+  const have: Have = { checkout: d.checkout, commit, node, cloudflared, cloudflaredSha256, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, fileFlags, acls, adminHome, appDrift,
     firewall, firewallRan,
     runner: { ...runner, freeId: runnerFreeId, claude } };
   return { o, have, ignored };

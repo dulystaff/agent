@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { APP_DIR, STATE_DIR, type InstallDeps } from '../../src/install.ts';
 import { email } from './example.ts';
@@ -40,7 +41,7 @@ interface Options {
   claudeVersion?: string; // what `claude --version` says (default 2.1.345)
   whichClaude?: string | null; // where the PATH finds claude (default CLAUDE); null: not there
 }
-const READ_ONLY = [/^\/sbin\/pfctl (?:-a \S+ )?-s /, /^stat -f %Sf /, /^ls -lde /, /^pgrep /, /^dscl \. -(read|list) /, /^which /, / --version$/, /rev-parse HEAD$/, /status --porcelain$/, /^launchctl print /, /^id -[ug] /, /^find .* -type l -print0$/, /admin\.ts owner --state-dir=/];
+const READ_ONLY = [/^shasum -a 256 /, /^\/sbin\/pfctl (?:-a \S+ )?-s /, /^stat -f %Sf /, /^ls -lde /, /^pgrep /, /^dscl \. -(read|list) /, /^which /, / --version$/, /rev-parse HEAD$/, /status --porcelain$/, /^launchctl print /, /^id -[ug] /, /^find .* -type l -print0$/, /admin\.ts owner --state-dir=/];
 
 export function machine(o: Options = {}) {
   const files = new Map<string, string>([
@@ -77,6 +78,7 @@ export function machine(o: Options = {}) {
   if (sudoUser !== null) { dirs.add(`${USERS}/${sudoUser}`); meta.set(`${USERS}/${sudoUser}`, { mode: o.adminHomeMode ?? 0o40755, uid: o.adminHomeOwner ?? 501, gid: 20 }); }
   files.set('/etc/hosts', 'a hosts file'); // somewhere outside any copy that does exist
   files.set('/etc/pf.conf', MAC_PF_CONF);
+  if (cloudflared !== null) files.set('/opt/homebrew/bin/cloudflared', `cloudflared ${cloudflared}, the binary`);
   if (o.privateKeysWithoutPub || o.emptyPubs) for (const k of ['ledger', 'charter']) files.set(`${STATE_DIR}/${k}-deploy-key`, PRIVATE_BODY);
   if (o.emptyPubs) for (const k of ['ledger', 'charter']) files.set(`${STATE_DIR}/${k}-deploy-key.pub`, '');
 
@@ -151,6 +153,9 @@ export function machine(o: Options = {}) {
     if (line === '/usr/bin/which claude') return o.whichClaude === null ? { code: 1, out: '' } : { code: 0, out: `${o.whichClaude ?? CLAUDE}\n` };
     if (/^\/\S*\/claude --version$/.test(line)) return { code: 0, out: `${o.claudeVersion ?? '2.1.345'} (Claude Code)\n` };
     if (line === '/usr/bin/which node') return o.whichNode === null ? { code: 1, out: '' } : { code: 0, out: `${o.whichNode ?? STABLE_NODE}\n` };
+    const shasum = /^\/usr\/bin\/shasum -a 256 (\S+)$/.exec(line);
+    if (shasum) { const text = files.get(shasum[1]!); return text === undefined ? { code: 1, out: `shasum: ${shasum[1]}: No such file or directory\n` }
+      : { code: 0, out: `${createHash('sha256').update(text).digest('hex')}  ${shasum[1]}\n` }; }
     if (line === '/opt/homebrew/bin/cloudflared --version') return { code: 0, out: `cloudflared version ${cloudflared} (built 2025-04-03-1111 UTC)\n` };
     if (/^\/\S*\/node --version$/.test(line)) return { code: 0, out: `v${o.nodeVersion ?? '26.14.0'}\n` };
     if (line === `/usr/bin/git -C ${CHECKOUT} rev-parse HEAD`) return { code: 0, out: `${state.head}\n` };

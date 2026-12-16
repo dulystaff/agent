@@ -22,7 +22,7 @@ const O: InstallOptions = {
 const NODE = STABLE_NODE; const HOOK = HOOK_ENTRY;
 const NOBODY = { exists: false, uid: null, gid: null, shell: null, home: null, password: null, hidden: null, realName: null };
 // A machine with nothing of ours on it, as install.test.ts has it.
-const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: '/opt/homebrew/bin/cloudflared', account: NOBODY, groupGid: null, freeId: 401, owner: null,
+const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: '/opt/homebrew/bin/cloudflared', cloudflaredSha256: 'f'.repeat(64), account: NOBODY, groupGid: null, freeId: 401, owner: null,
   loaded: [], hostKeys: HOST_KEYS, files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n`, '/etc/pf.conf': MAC_PF_CONF }, stats: {}, fileFlags: {}, acls: [], adminHome: null, appDrift: false, firewall: false,
   firewallRan: false, runner: { account: NOBODY, groupGid: null, freeId: 402, claude: CLAUDE } };
 const SETTINGS = `${MANAGED_DIR}/managed-settings.json`; const MCP = `${MANAGED_DIR}/managed-mcp.json`;
@@ -347,7 +347,9 @@ test('a Node at a path the shell would split stops the install before any change
   }
 });
 
-test('a second run from the same commit changes nothing; a run from a new commit points current at it and restarts both jobs', async () => {
+// Spike S7's rewrite: the old runner kept running while current pointed at the new code. On an upgrade it is booted out first, and
+// started again only at the end, as before.
+test('a second run from the same commit changes nothing; a run from a new commit stops the runner before current points at it, and restarts both jobs', async () => {
   const m = machine();
   await install(O, m.deps);
   assert.ok(m.loaded.has(RUNNER_LABEL) && m.loaded.has(CP));
@@ -361,8 +363,10 @@ test('a second run from the same commit changes nothing; a run from a new commit
   const cmds = m.changes.map((c) => c.join(' '));
   assert.ok(cmds.includes(`/bin/ln -sfn ${APP_DIR}/${next} ${APP_DIR}/current`));
   assert.ok(cmds.includes(`/bin/launchctl kickstart -k system/${CP}`));
-  assert.ok(cmds.includes(`/bin/launchctl kickstart -k system/${RUNNER_LABEL}`));
-  assert.ok(cmds.indexOf(`/bin/ln -sfn ${APP_DIR}/${next} ${APP_DIR}/current`) < cmds.indexOf(`/bin/launchctl kickstart -k system/${RUNNER_LABEL}`), 'restarted once current points at the new commit');
+  const [out, link, back] = [`/bin/launchctl bootout system/${RUNNER_LABEL}`, `/bin/ln -sfn ${APP_DIR}/${next} ${APP_DIR}/current`, `/bin/launchctl bootstrap system ${PLIST}`];
+  assert.deepEqual(cmds.filter((c) => c.includes(RUNNER_LABEL)), [out, back], 'stopped, then started again, never restarted on the new code while it runs');
+  assert.ok(cmds.indexOf(out) < cmds.indexOf(link) && cmds.indexOf(link) < cmds.indexOf(back), 'stopped before current moves, started once it points at the new commit');
+  assert.ok(m.loaded.has(RUNNER_LABEL));
   assert.deepEqual(m.writes, [], 'the settings, the configs and the plists are the same');
   assert.ok(!cmds.some((c) => c.includes('dscl')), 'the users are left alone');
 });
@@ -479,8 +483,8 @@ test('on a machine without the firewall rule, a run from a new commit loads it b
   m.forget(); m.head('d'.repeat(40));
   await install(O, m.deps);
   const cmds = m.changes.map((c) => c.join(' '));
-  const kick = cmds.indexOf(`/bin/launchctl kickstart -k system/${RUNNER_LABEL}`);
-  assert.ok(cmds.indexOf(PF_LOAD) >= 0 && kick > cmds.indexOf(PF_LOAD), 'the rule is loaded, then the runner restarts');
+  const again = cmds.indexOf(`/bin/launchctl bootstrap system ${PLIST}`);
+  assert.ok(cmds.indexOf(PF_LOAD) >= 0 && again > cmds.indexOf(PF_LOAD), 'the rule is loaded, then the runner starts again');
   assert.deepEqual([m.pf.enabled, m.pf.anchors.get(PF_ANCHOR), m.loaded.has(PF_LABEL)], [true, PF_RULES, true]);
 });
 
@@ -645,10 +649,13 @@ test('a lock set before the installer took ACLs off is set again: each lock lose
   await install(O, m.deps);
   m.forget();
   for (const p of LOCKED_FILES) m.acls.add(p);
+  m.procs.push({ lives: 0 }); // a process of dulywork's, left by a sign-in: it is killed before any ACL comes off
   await install(O, m.deps);
   assert.deepEqual([...m.acls], []);
   for (const p of LOCKED_FILES) assert.equal(m.fileFlags.get(p), 'uchg', p);
   const cmds = m.changes.map((c) => c.join(' '));
+  const killed = cmds.indexOf(KILL); const firstClear = cmds.findIndex((c) => c.startsWith('/bin/chmod -h -N '));
+  assert.ok(killed >= 0 && firstClear > killed, 'dulywork has no process left when the first ACL comes off');
   for (const p of [HOME_CLAUDE, HOME_SETTINGS]) {
     assert.deepEqual(cmds.filter((c) => c.endsWith(` ${p}`)), [`/usr/bin/chflags -h nouchg ${p}`, `/bin/chmod -h -N ${p}`, `/usr/bin/chflags -h uchg ${p}`], p);
   }

@@ -8,7 +8,7 @@ import type { Sha } from '@dulystaff/contract';
 import type { BundleRef } from '@dulystaff/contract/runner';
 import { BundleRefused, createBundles, PushRefused, type Bundles } from '../src/bundles.ts';
 import { BUNDLE_MAX_BYTES } from '../src/constants.ts';
-import { scanText } from '../src/effects.ts';
+import { scanCommitText } from '../src/effects.ts';
 import { git } from '../src/git.ts';
 import { GuardRefused } from '../src/github.ts';
 import type { Log } from '../src/log.ts';
@@ -322,8 +322,8 @@ test('ahead gives the branch\'s head on GitHub when it is past the last pushed c
   await assert.rejects(bundles.ahead(1, R, 'agent/task-2', C1), /works on agent\/task-1/); // only the task's own branch
 });
 
-// ---- the scan before a push (the owner's decision of 2026-12-16): each new commit's message and the lines it adds, with the outbound
-// scan's patterns. A finding says where, never what: the site shows it on the card.
+// ---- the scan before a push (the owner's decisions of 2026-12-16): each new commit's message and the lines it adds, for real secret
+// shapes only. A finding says where, never what: the site shows it on the card.
 const TOKEN = 'ghp_' + 'A1b2'.repeat(9);
 // A commit on `parent`, made in the work clone with `files` written.
 async function commitOn(parent: Sha, files: Record<string, string>, message: string): Promise<Sha> {
@@ -336,25 +336,40 @@ async function commitOn(parent: Sha, files: Record<string, string>, message: str
 async function scanOf(commit: Sha, since: Sha = C1): Promise<string[]> {
   const b = await bundle({ 'refs/heads/agent/task-1': commit }, [since]);
   await bundles.take(1, R, b, commit, BASE, since);
-  return bundles.scan(1, R, since, scanText);
+  return bundles.scan(1, R, since, scanCommitText);
 }
 
 test('the scan finds a token in a new commit\'s message, and says where without saying what', async () => {
   const c = await commitOn(C1, { 'site.txt': 'three\n' }, `Use the deploy token ${TOKEN}`);
   const found = await scanOf(c);
-  assert.deepEqual(found, [`Commit ${c.slice(0, 7)}: its message holds a token, a key or an email address`]);
+  assert.deepEqual(found, [`Commit ${c.slice(0, 7)}: its message holds a token or a key`]);
   assert.ok(!found.join('\n').includes(TOKEN));
 });
 
 test('the scan finds a token on a line a new commit adds, in every commit since the last push, also one a later commit takes out', async () => {
   const a = await commitOn(C1, { 'config.ts': `const a = 1;\nexport const t = '${TOKEN}';\n` }, 'Add the config');
   const b = await commitOn(a, { 'config.ts': 'const a = 1;\n' }, 'Take the line out again');
-  assert.deepEqual(await scanOf(b), [`Commit ${a.slice(0, 7)}: config.ts, line 2, holds a token, a key or an email address`]);
+  assert.deepEqual(await scanOf(b), [`Commit ${a.slice(0, 7)}: config.ts, line 2, holds a token or a key`]);
 });
 
 test('a finding never shows a token in a file\'s name either: the card shows it', async () => {
   const c = await commitOn(C1, { [`${TOKEN}.txt`]: `${TOKEN}\n` }, 'Add a file');
-  assert.deepEqual(await scanOf(c), [`Commit ${c.slice(0, 7)}: [redacted].txt, line 1, holds a token, a key or an email address`]);
+  assert.deepEqual(await scanOf(c), [`Commit ${c.slice(0, 7)}: [redacted].txt, line 1, holds a token or a key`]);
+});
+
+test('each secret shape is a finding: GitHub tokens, sk- keys, AWS access keys, private key blocks and JWTs', async () => {
+  const jwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiIxIn0', 'c2lnbmF0dXJl'].join('.');
+  const shapes = [...['ghp', 'gho', 'ghu', 'ghs', 'ghr'].map((p) => `${p}_${'A1b2'.repeat(9)}`), `github_pat_${'11AAAAAA0abc_'.repeat(5)}`,
+    `sk-ant-${'a1B2c3D4e5'.repeat(3)}`, `AKIA${'ABCD1234EFGH5678'}`, `-----BEGIN ${'OPENSSH'} PRIVATE KEY-----`, jwt];
+  const c = await commitOn(C1, { 'shapes.txt': `${shapes.join('\n')}\n` }, 'Shapes');
+  assert.deepEqual(await scanOf(c), shapes.map((_, i) => `Commit ${c.slice(0, 7)}: shapes.txt, line ${i + 1}, holds a token or a key`)); // ten: the most a card lists
+});
+
+test('a named value, an email address and a local path are no finding in a commit: only secret shapes are', async () => {
+  const lines = ['const password = req.body.password;', 'token: string;', `author: ${['alex', 'example.com'].join('@')}`, `const dir = "${['', 'Users', 'alex', 'work'].join('/')}";`,
+    'export API_KEY=$FROM_THE_VAULT'];
+  const c = await commitOn(C1, { 'plain.ts': `${lines.join('\n')}\n` }, `Plain\n\nReported by ${['alex', 'example.com'].join('@')}`);
+  assert.deepEqual(await scanOf(c), []);
 });
 
 test('a clean commit has no finding, a co-author line with a no-reply address is not one, and planted attributes run nothing', async () => {

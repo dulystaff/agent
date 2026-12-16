@@ -41,7 +41,8 @@ export interface AppSetup {
 const GITHUB = 'https://github.com'; // shortcut: github.com only; build these from the API's own URLs when GitHub Enterprise is supported
 const CODE = /^[A-Za-z0-9_-]{1,100}$/; // GitHub's code is hex: nothing that could change the path it goes into
 const CONVERSION = '/app-manifests/{code}/conversions'; // how errors, and so the log, name the call: never with the code
-const PERMISSIONS: Record<string, string> = { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }; // no administration, no workflows
+// No administration, no workflows. statuses (Commit statuses, read): the merge gate reads a private repo's commit statuses on every judgement.
+const PERMISSIONS: Record<string, string> = { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', statuses: 'read', metadata: 'read' };
 const LEVEL: Record<string, number> = { read: 1, write: 2, admin: 3 };
 // Never more than the form asked: each permission GitHub gave is one the manifest names, at its level or lower. GitHub gives every App
 // metadata read. Fewer permissions, or a lower level, is less; no list at all is refused, as GitHub always sends one. No events at all:

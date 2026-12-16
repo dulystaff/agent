@@ -369,7 +369,7 @@ test('a push the Charter asks for waits on its card, and goes out with the appro
 test('each push\'s new commits are scanned after the bundle checks; a finding goes with the push and holds it on its card, and the release pushes that exact commit', async (t) => {
   const { link, fake, k, order, effects, scans, ready } = await setup(t);
   await ready();
-  k.findings = [`Commit ${C2.slice(0, 7)}: its message holds a token, a key or an email address`];
+  k.findings = [`Commit ${C2.slice(0, 7)}: its message holds a token or a key`];
   fake.send(committed()); fake.send(progress());
   await until(() => order.includes('push_branch effect'), 'the card');
   await new Promise((r) => setTimeout(r, 50));

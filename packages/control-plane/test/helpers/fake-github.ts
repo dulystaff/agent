@@ -140,6 +140,8 @@ export interface FakeGitHub {
   // A code GitHub's manifest flow would send back, good for one conversion, and the App's webhook and client secrets that answer holds.
   manifestCode(): { code: string; secrets: string[] };
   oneApp: boolean; // path A: the App is Otto too, so its installation tokens also take Otto's routes (see above)
+  // The owner's token is fine-grained: GitHub then refuses it the check-run reads, which take only an App's tokens (and a classic token).
+  fineGrained(owner: string): void;
   failNext(method: string, pathPrefix: string, status: number | 'network', body?: unknown, headers?: Record<string, string>): void;
   revertConflicts: boolean; // true: revertPullRequest answers with a conflict error
   route(method: string, pattern: string, handler: FakeHandler): void;
@@ -187,6 +189,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   interface TokenInfo { credential: 'otto' | 'installation' | 'actions'; owner: string | null; installation: number | null; valid: boolean; expiresAt: number }
   const tokens = new Map<string, TokenInfo>();
   const currentOtto = new Map<string, string>(); // lowercase owner → token
+  const fineGrained = new Set<string>(); // lowercase owners whose token is fine-grained
   const ends = new Map<string, string>(); // lowercase owner → ISO end date
   const issueOtto = (owner: string): string => {
     const old = currentOtto.get(lower(owner)); if (old) tokens.get(old)!.valid = false;
@@ -323,7 +326,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     const [webhookSecret, clientSecret] = m.secrets;
     return { status: 201, body: { id: appId, slug: appSlug, node_id: `A_${appId}`, name: appSlug, owner: { login: state.app.owner, id: state.app.ownerId ?? accountId(state.app.owner), type: 'User' },
       html_url: `https://github.com/apps/${appSlug}`, client_id: `Iv1.${appId}`, client_secret: clientSecret, webhook_secret: webhookSecret, pem: appKey().privatePem,
-      permissions: { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' }, events: [] } }; // the manifest's, as asked
+      permissions: { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', statuses: 'read', metadata: 'read' }, events: [] } }; // the manifest's, as asked
   });
   add('GET', '/installation/repositories', 'installation', (req) => {
     const list = Object.values(state.repos).filter((r) => r.installation === req.installation);
@@ -420,7 +423,11 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
     return { status: 202, body: { message: 'Updating pull request branch.', url: web(r, `pull/${p.number}`) } };
   });
 
-  add('GET', '/repos/:o/:r/commits/:ref/check-runs', 'otto', (req) => {
+  // GitHub's permissions for it: an App's installation token with Checks read, or a classic token; never a fine-grained one
+  // (https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference).
+  add('GET', '/repos/:o/:r/commits/:ref/check-runs', undefined, (req) => {
+    if (req.credential === 'otto' && fineGrained.has(lower(req.owner ?? ''))) fail(403, 'Resource not accessible by personal access token');
+    if (req.credential !== 'otto' && req.credential !== 'installation') fail(403, 'Resource not accessible');
     const r = repoFor(req); const sha = branchSha(r, req.params['ref']!);
     let list = r.checkRuns.filter((c) => c.head === sha);
     if (req.query['check_name']) list = list.filter((c) => c.name === req.query['check_name']);
@@ -608,6 +615,7 @@ export async function startFakeGitHub(opts: { clock?: { now(): number } } = {}):
   const fake: FakeGitHub = {
     url: url(), appId, appKeyFile: keyFile, appSlug,
     ottoToken: (owner) => currentOtto.get(lower(owner)) ?? issueOtto(owner),
+    fineGrained: (owner) => { fineGrained.add(lower(owner)); },
     issueOttoToken: issueOtto,
     setTokenEnd: (owner, at) => { if (at === null) ends.delete(lower(owner)); else ends.set(lower(owner), at); },
     actionsToken: (token) => { tokens.set(token, { credential: 'actions', owner: null, installation: null, valid: true, expiresAt: Infinity }); },

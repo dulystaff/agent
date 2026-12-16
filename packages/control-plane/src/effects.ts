@@ -6,7 +6,7 @@
 //   4. is settled by a done, failed or unknown receipt. With no clear answer (no connection, a 5xx, a crash) GitHub is read back. What GitHub
 //      does not show yet stays open, and holds the same action, until SETTLE_SINCE_SLACK_MS has passed; only then has it failed.
 // So nothing is done twice. It writes no log: a body may hold text from outside.
-import { redact, type Sha } from '@dulystaff/contract';
+import { hasSecretShape, redact, type Sha } from '@dulystaff/contract';
 import { PushRefused } from './bundles.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import type { Charter, Weekday } from './charter.ts';
@@ -71,17 +71,19 @@ const letter = (ref: string, hex: string | undefined, dec: string | undefined) =
 export const neutralize = (text: string): string => text.replace(LETTER_REF, letter).replace(COMMENT, '')
   .replace(AT, `@${ZWSP}`).replace(CLOSING, (k) => `${k[0]}${ZWSP}${k.slice(1)}`);
 
-// The scan before a text goes to GitHub (docs/design.md, "Modules": the GitHub client), and before a push, of its new commits' messages and
-// added lines (bundles.ts, scan). A hit asks for Face ID; it never blocks. The token patterns are the contract's redact, the same list the log
-// and your Mac's reports use, which also takes email addresses. A local path is a home folder on macOS or Linux, which names a user and a
-// machine. An address GitHub or Anthropic gives out as a no-reply one names no inbox, and Claude Code puts one in the co-author line of
-// each commit it makes, so it is no hit. shortcut: no internal IDs, as the design names none; add them here.
+// The scan before a text goes to GitHub (docs/design.md, "Modules": the GitHub client). A hit asks for Face ID; it never blocks. The token
+// patterns are the contract's redact, the same list the log and your Mac's reports use, which also takes email addresses. A local path is a
+// home folder on macOS or Linux, which names a user and a machine. An address GitHub or Anthropic gives out as a no-reply one names no
+// inbox, so it is no hit. shortcut: no internal IDs, as the design names none; add them here.
 const LOCAL_PATH = /(?<![\w.~-])\/(?:Users|home)\/[^\s/]+/;
 const NO_REPLY = /(?<![\w.%+-])(?:[\w.+-]+@users\.noreply\.github\.com|noreply@(?:github|anthropic)\.com)\b/gi;
-export function scanText(text: string): string[] {
+function scanText(text: string): string[] {
   const t = text.replace(NO_REPLY, '');
   return [...(redact(t) !== t ? ['a token, a key or an email address'] : []), ...(LOCAL_PATH.test(t) ? ['a local path'] : [])];
 }
+// The commit scan's narrower match (the owner's decision of 2026-12-16): a real secret's shape only, the contract's SECRET_SHAPES. Code
+// names tokens and passwords all the time, and holds email addresses, so the outbound text scan's wider patterns would hold most pushes.
+export const scanCommitText = (text: string): string[] => (hasSecretShape(text) ? ['a token or a key'] : []);
 const TEXT_FIELDS = ['title', 'body', 'summary'];
 function scanned(e: Effect): string[] {
   const hits = new Set(Object.entries(e).filter(([k, v]) => TEXT_FIELDS.includes(k) && typeof v === 'string').flatMap(([, v]) => scanText(v as string)));
@@ -214,7 +216,7 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
     const hits = checked.level === 'never' || e.repo.toLowerCase() === config.ledgerRepo.fullName.toLowerCase() ? [] : scanned(e);
     const found = checked.level === 'never' ? [] : ctx.findings ?? [];
     const whys = [...(checked.level === 'ask' ? [checked.rule] : []), ...(hits.length ? [`Rule: text bound for GitHub that holds ${hits.join(', or ')} asks first`] : []),
-      ...(found.length ? ['Rule: a commit bound for GitHub that holds a token, a key, an email address or a local path asks first'] : [])];
+      ...(found.length ? ['Rule: a commit bound for GitHub that holds a token or a key asks first'] : [])];
     const a: PolicyAnswer = hits.length === 0 && found.length === 0 ? checked : { level: 'ask', rule: whys.join('; '), nearest: null };
     if (a.level === 'never') return refuse(e, ctx, c, a);
     // The head the card shows and its approval binds. A push binds the commit it pushes, so an approval never covers a later commit.
@@ -281,11 +283,11 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
 
   // The pages of a list until a match. Null: none, or `stop` saw an item past the window (lists read newest first). 'cut': more than
   // SETTLE_MAX_PAGES pages, so it cannot tell.
-  async function find(path: string, repo: string, match: (x: Item) => boolean, o: { items?: (d: unknown) => unknown; stop?: (x: Item) => boolean } = {}): Promise<Item | null | 'cut'> {
+  async function find(path: string, repo: string, match: (x: Item) => boolean, o: { items?: (d: unknown) => unknown; stop?: (x: Item) => boolean; as?: 'app' } = {}): Promise<Item | null | 'cut'> {
     let next: string | null = `${path}&per_page=${GITHUB_PAGE_SIZE}`;
     for (let n = 0; next !== null; n++) {
       if (n === SETTLE_MAX_PAGES) return 'cut';
-      const r: { data: unknown; next: string | null } = await gh.request('GET', next, { repo });
+      const r: { data: unknown; next: string | null } = await gh.request('GET', next, { repo, ...(o.as ? { as: o.as } : {}) });
       const list = o.items ? o.items(r.data) : r.data;
       const page = Array.isArray(list) ? (list as Item[]) : [];
       const hit = page.find(match);
@@ -309,8 +311,8 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
       case 'comment': return found(await find(`/repos/${r}/issues/${e.issue}/comments?since=${since}`, r, ours));
       case 'open_pr': return found(await find(`/repos/${r}/pulls?state=all&head=${encodeURIComponent(`${r.split('/')[0]}:${e.branch}`)}`, r, ours));
       case 'revert': return found(await find(`/repos/${r}/pulls?state=all&sort=created&direction=desc`, r, ours, { stop: (x) => Date.parse(String(x.created_at)) < sinceMs }));
-      case 'check_run': return found(await find(`/repos/${r}/commits/${e.head}/check-runs?check_name=${encodeURIComponent(e.name)}&filter=all`, r, // read with Otto's token
-        (x) => x.external_id === String(row.seq) && config.github.app !== null && x.app?.id === config.github.app.appId, { items: (d) => (d as { check_runs?: unknown } | null)?.check_runs }));
+      case 'check_run': return found(await find(`/repos/${r}/commits/${e.head}/check-runs?check_name=${encodeURIComponent(e.name)}&filter=all`, r, // read with the App's token, as it was made
+        (x) => x.external_id === String(row.seq) && config.github.app !== null && x.app?.id === config.github.app.appId, { items: (d) => (d as { check_runs?: unknown } | null)?.check_runs, as: 'app' }));
       case 'update_pr': { const p = await get<Item>(`/repos/${r}/pulls/${e.pr}`, r); return marked(p.body) ? found(p) : null; }
       case 'close_issue': { const i = await get<Item>(`/repos/${r}/issues/${e.issue}`, r); return i.state === 'closed' ? found(i) : null; }
       case 'merge': {

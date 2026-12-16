@@ -838,13 +838,14 @@ export function createQueue(deps: QueueDeps): Queue {
     },
     stepEnded: (e) => tx(db, () => stepEnded(e)),
     checksEnded: (e) => tx(db, () => checksEnded(e)),
-    // Every refusal inside a session is a receipt (the owner's decision of 2026-12-16), of a running step only: the runner sends a step's
-    // refusals before its end. steps.refusals counts the receipts, so a runner past its own cap writes no more than REFUSALS_PER_STEP and
-    // one summary. The target is the runner's text: redacted and cut again here. While the record is broken, none is written (requeueLost).
+    // Every refusal inside a session is a receipt (the owner's decision of 2026-12-16), of a step that has started, in whatever state it is
+    // now: a step you stopped sends its last refusals after the queue has ended it. steps.refusals counts the receipts, so a runner past its
+    // own cap writes no more than REFUSALS_PER_STEP and one summary. The target is the runner's text: redacted and cut again here. While the
+    // record is broken, none is written (requeueLost).
     refusal(stepId, r) {
       tx(db, () => {
         const s = stepRow(stepId);
-        if (s?.state !== 'running' || control.recordBroken() || s.refusals >= REFUSALS_PER_STEP || typeof r?.layer !== 'string' || !Object.hasOwn(REFUSED_BY, r.layer) || typeof r.tool !== 'string'
+        if (!s?.started_at || control.recordBroken() || s.refusals >= REFUSALS_PER_STEP || typeof r?.layer !== 'string' || !Object.hasOwn(REFUSED_BY, r.layer) || typeof r.tool !== 'string'
           || !TOOL_NAME.test(r.tool) || typeof r.target !== 'string' || typeof r.at !== 'string' || !ISO_TIME.test(r.at) || Number.isNaN(Date.parse(r.at))) return;
         const target = redactAndCut(r.target, REFUSAL_TARGET_MAX);
         countRefusal.run(s.refusals + 1, s.id);
@@ -855,7 +856,7 @@ export function createQueue(deps: QueueDeps): Queue {
     refusalsMore(stepId, more) {
       tx(db, () => {
         const s = stepRow(stepId);
-        if (s?.state !== 'running' || control.recordBroken() || s.refusals > REFUSALS_PER_STEP || !Number.isSafeInteger(more) || more < 1) return;
+        if (!s?.started_at || control.recordBroken() || s.refusals > REFUSALS_PER_STEP || !Number.isSafeInteger(more) || more < 1) return;
         countRefusal.run(REFUSALS_PER_STEP + 1, s.id); // the summary is the last one
         entry(s.task, `Refused ${more} more calls in this step, not listed one by one`, { rule: `A rule: at most ${REFUSALS_PER_STEP} refusals of one step are listed`,
           agent: AGENT[s.step], restarted: s.restarted === 1, data: { refusal: { stepId: s.id, more } } });

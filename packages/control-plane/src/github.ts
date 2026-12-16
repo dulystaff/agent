@@ -6,7 +6,7 @@
 //   cuts it off everywhere.
 //   Path B: Otto's token, one per owner (an organization's fine-grained token, a personal account's classic token), for every read and
 //   write; and a check-run App, for check runs and for finding its own installations. A fine-grained token cannot call the Checks API,
-//   which is why the App stays.
+//   which is why the App stays: it makes the check runs, and on both paths it reads them (`as: 'app'` on a check-run read).
 // Nothing here logs a token or a JWT, and an error names the route, never the header. The guard is asked before every HTTP request
 // (not once per operation), so a lock down stops a refresh half way, a retry and the next page alike.
 import { createPrivateKey, sign } from 'node:crypto';
@@ -102,6 +102,9 @@ export interface GitHubDeps {
 export const API_VERSION = '2022-11-28';
 // Both are matched on the path as it resolves. A lookup path is plain segments only: no %, which a server could decode into a / or a dot.
 const CHECK_RUN_PATH = /^\/repos\/([^/]+\/[^/]+)\/check-runs$/;
+// A read of check runs: a commit's list, or one run. GitHub takes only an App's tokens (or a classic token) there, never a fine-grained one
+// (https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference), so the check-run App reads them.
+const CHECK_READ_PATH = /^\/repos\/([^/]+\/[^/]+)\/(?:commits\/[^/]+\/check-runs|check-runs\/\d+)$/;
 const APP_LOOKUP_PATH = /^\/(?:app|installation)(?:\/[\w.-]+)*\/?$/;
 // Only a document that clearly starts as a query, and has no word "mutation" anywhere in it, is a read. Anything else is a write.
 const GRAPHQL_READ = /^[ \t\r\n]*(?:query\b|\{)/;
@@ -487,7 +490,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     if (at === null || !APP_LOOKUP_PATH.test(at)) throw new WrongCredential(`the check-run App may not call GET ${path.split('?')[0]}`);
     return path;
   };
-  // The next page of a list Otto's token reads. GitHub names a repo's own next page by the repo's id (/repositories/{id}/...), a path
+  // The next page of a list Otto's token, or the check-run App, reads. GitHub names a repo's own next page by the repo's id (/repositories/{id}/...), a path
   // whose owner only a lookup could tell, so that URL is never called: the next page is the path asked for (`at`, resolved) asked again,
   // with the link's paging query in place of its own. A link to any other path is refused.
   function ottoNext(verb: string, route: string, at: string, path: string, link: string): string {
@@ -509,7 +512,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     if (!path.startsWith('/')) throw new WrongCredential(`GitHub ${verb} ${route}: a path starts with /`); // base + path must stay on GitHub's host
     const at = resolve(path);
     if (at === null) throw new WrongCredential(`GitHub ${verb} ${route}: the path leaves the API`);
-    const checkRepo = verb === 'POST' ? CHECK_RUN_PATH.exec(at)?.[1] : undefined;
+    const checkRepo = verb === 'POST' ? CHECK_RUN_PATH.exec(at)?.[1] : verb === 'GET' ? CHECK_READ_PATH.exec(at)?.[1] : undefined;
     if (as === 'app' && !checkRepo && !(verb === 'GET' && APP_LOOKUP_PATH.test(at))) throw new WrongCredential(`the check-run App may not call ${verb} ${route}`);
     if (as === 'app' && checkRepo && checkRepo.toLowerCase() !== o.repo?.toLowerCase()) throw new WrongCredential(`a check run for ${o.repo ?? 'no repo'} may not go to ${route}`);
     const write = o.write ?? (verb !== 'GET' && verb !== 'HEAD');
@@ -553,7 +556,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
       throw new GitHubError(verb, path, r.status, r.data);
     }
     const etag = r.headers.get('etag'); const link = nextOf(r.headers);
-    const next = link !== null && as === 'otto' ? ottoNext(verb, route, at, path, link) : link;
+    const next = link !== null && (as === 'otto' || checkRepo !== undefined) ? ottoNext(verb, route, at, path, link) : link; // a check-run read pages as Otto's do
     if (o.etag && verb === 'GET' && etag) { // the copy kept is not the one returned, so a caller cannot change what the next 304 returns
       etags.delete(key); etags.set(key, { etag, data: structuredClone(r.data), next });
       if (etags.size > GITHUB_ETAG_CACHE_MAX) etags.delete(etags.keys().next().value!);

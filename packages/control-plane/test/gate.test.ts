@@ -7,7 +7,7 @@ import type { Sha } from '@dulystaff/contract';
 import { createBus } from '../src/bus.ts';
 import { parseCharter, type Charter } from '../src/charter.ts';
 import { loadConfig, type Config } from '../src/config.ts';
-import { DESIGNER_PENDING_NOTICE_MS, SETTLE_SINCE_SLACK_MS, UPDATE_BRANCH_WAIT_MS } from '../src/constants.ts';
+import { CHECK_SILENT_NOTICE_MS, DESIGNER_PENDING_NOTICE_MS, SETTLE_SINCE_SLACK_MS, UPDATE_BRANCH_WAIT_MS } from '../src/constants.ts';
 import { createControl, type Control } from '../src/control.ts';
 import type { Db } from '../src/db.ts';
 import { createDecisions, type Decisions } from '../src/decisions.ts';
@@ -54,7 +54,7 @@ let diffs: Map<string, { files: FakeFile[]; base: string }>; // a PR head's file
 beforeEach(async () => {
   clock = fakeClock(); charter = doCharter; diffs = new Map();
   fake = await startFakeGitHub({ clock });
-  fake.addRepo(R, { installation: 7, requiredChecks: [{ context: 'test' }] });
+  fake.addRepo(R, { installation: 7, requiredChecks: [{ context: 'test', appId: ACTIONS_APP_ID }] }); // bound to GitHub Actions, as setup.md asks
   // Any commit has the repo file and an empty tree. A PR's diff is the one set for its head; set against an older main, it is behind by one.
   fake.route('GET', '/repos/:o/:r/contents/*path', (req) => ({ status: 200,
     body: { type: 'file', path: req.params['path'], encoding: 'base64', content: Buffer.from(REPO_FILE).toString('base64') } }));
@@ -207,7 +207,7 @@ test('only required checks count as CI', async () => {
   assert.equal((await gate.ci(R, H1)).result, 'pass');
   fake.checkRun(R, H2, 'test', 'failure'); fake.checkRun(R, H2, 'lint-optional', 'success');
   const failed = fake.state.repos[R]!.checkRuns.find((c) => c.head === H2 && c.name === 'test')!.id;
-  assert.deepEqual(await gate.ci(R, H2), { result: 'fail', failing: ['test'], runs: [{ id: failed, name: 'test' }] }); // the run the watch may run once more
+  assert.deepEqual(await gate.ci(R, H2), { result: 'fail', failing: ['test'], runs: [{ id: failed, name: 'test' }], waiting: [], silent: [] }); // the run the watch may run once more
 });
 
 test('a required name posted by another app, or by the check-run App, is not CI', async () => {
@@ -218,6 +218,7 @@ test('a required name posted by another app, or by the check-run App, is not CI'
 });
 
 test('the newest run of a check counts, success, neutral and skipped pass, and a commit status meets a required check', async () => {
+  fake.state.repos[R]!.protection.checks = [{ context: 'test', app_id: null }]; // a status names no App: it meets only a check bound to none
   fake.checkRun(R, H1, 'test', 'failure'); fake.checkRun(R, H1, 'test', 'success'); // run again, and passed
   assert.equal((await gate.ci(R, H1)).result, 'pass');
   for (const c of ['neutral', 'skipped']) { const h = sha(c); fake.checkRun(R, h, 'test', c); assert.equal((await gate.ci(R, h)).result, 'pass', c); }
@@ -229,7 +230,7 @@ test('the newest run of a check counts, success, neutral and skipped pass, and a
 
 test('required checks come from branch protection and from rulesets', async () => {
   fake.state.repos[R]!.rules = [{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'e2e', integration_id: ACTIONS_APP_ID }] } }];
-  assert.deepEqual(await gate.requiredChecks(R, 'main'), [{ context: 'test', appId: null }, { context: 'e2e', appId: ACTIONS_APP_ID }]);
+  assert.deepEqual(await gate.requiredChecks(R, 'main'), [{ context: 'test', appId: ACTIONS_APP_ID }, { context: 'e2e', appId: ACTIONS_APP_ID }]);
   fake.checkRun(R, H1, 'test', 'success'); assert.equal((await gate.ci(R, H1)).result, 'pending', 'e2e has not run');
   fake.checkRun(R, H1, 'e2e', 'success'); assert.equal((await gate.ci(R, H1)).result, 'pass');
 });
@@ -237,11 +238,11 @@ test('required checks come from branch protection and from rulesets', async () =
 test('a repo with no required check fails CI, and the task stops with a notice', async () => {
   fake.state.repos[R]!.protection.checks = [];
   fake.checkRun(R, H1, 'test', 'success');
-  assert.deepEqual(await gate.ci(R, H1), { result: 'fail', failing: [], runs: null });
+  assert.deepEqual(await gate.ci(R, H1), { result: 'fail', failing: [], runs: null, waiting: [], silent: [] });
   const t = readyToMerge(9); await gate.tick(R);
   assert.equal(mergeCalls(), 0); assert.equal(taskRow(t)['state'], 'failed');
   assert.deepEqual(noticeKinds(), ['no_required_checks']);
-  fake.state.repos[R]!.protection.checks = [{ context: 'test', app_id: null }]; // a check is required now
+  fake.state.repos[R]!.protection.checks = [{ context: 'test', app_id: ACTIONS_APP_ID }]; // a check is required now
   readyToMerge(10); await gate.tick(R);
   assert.deepEqual(noticeKinds(), []); assert.equal(mergeCalls(), 1);
 });
@@ -306,6 +307,69 @@ test('a required check that names the check-run App raises one notice, since it 
   assert.deepEqual(noticeKinds(), ['required_check_unpassable']); assert.equal(mergeCalls(), 0);
   fake.state.repos[R]!.protection.checks.pop(); await gate.tick(R);
   assert.deepEqual(noticeKinds(), []); assert.equal(mergeCalls(), 1);
+});
+
+// ---- the owner's decisions of 2026-12-16 (spike S6's review found both gaps)
+
+const openNotice = (kind: string) => notices.open().filter((n) => n.kind === kind).map((n) => n.text);
+
+test('a required check that names no GitHub App raises one notice that names it and says to bind it; bound, the notice goes', async () => {
+  fake.state.repos[R]!.protection.checks = [{ context: 'test', app_id: null }, { context: 'lint', app_id: ACTIONS_APP_ID }];
+  fake.checkRun(R, H1, 'lint', 'success');
+  readyToMerge(9); await gate.tick(R); await gate.tick(R);
+  assert.deepEqual(openNotice('required_check_unbound'), [`The required check test on main of ${R} names no GitHub App, so a check run of that name from any App, or a commit status, counts for it. Bind it to the App that runs it, in the branch protection or the ruleset.`]);
+  assert.equal(mergeCalls(), 1, 'a notice, not a stop');
+  fake.state.repos[R]!.protection.checks[0]!.app_id = ACTIONS_APP_ID; readyToMerge(10); await gate.tick(R);
+  assert.deepEqual(openNotice('required_check_unbound'), []);
+});
+
+test('a required check with no signal for CHECK_SILENT_NOTICE_MS of active time raises a notice that names it; it goes when the check reports', async () => {
+  fake.state.repos[R]!.protection.checks.push({ context: 'e2e', app_id: ACTIONS_APP_ID });
+  const t = readyToMerge(9); // test passed; e2e never ran
+  await gate.tick(R); runActive(clock, control, CHECK_SILENT_NOTICE_MS - 60_000); await gate.tick(R);
+  assert.deepEqual(openNotice('check_silent'), [], 'not before the time');
+  runActive(clock, control, 60_000); await gate.tick(R);
+  assert.deepEqual(openNotice('check_silent'), [`PR #9 in ${R} waits on the required check e2e at ${H1.slice(0, 7)}, which has not reported for 60 minutes. Check that it runs on pull requests, or stop the task.`]);
+  const ci = (await gate.evidence(t)).items.find((i) => i.name === 'ci')!;
+  assert.deepEqual([ci.result, ci.detail], ['pending', `waiting on e2e at ${H1.slice(0, 7)}`], 'the task page names the waiting check');
+  fake.checkRun(R, H1, 'e2e', null); await gate.tick(R);
+  assert.deepEqual(openNotice('check_silent'), [], 'a run that has started is a signal');
+});
+
+test('the silent-check notice goes when its task leaves merging, and its wait starts again on a new head', async () => {
+  fake.state.repos[R]!.protection.checks.push({ context: 'e2e', app_id: ACTIONS_APP_ID });
+  const t = readyToMerge(9);
+  await gate.tick(R); runActive(clock, control, CHECK_SILENT_NOTICE_MS / 2);
+  fake.setHead(R, 9, H2); db.prepare('UPDATE tasks SET head = ? WHERE id = ?').run(H2, t); passes(t, H2); // judged again on H2
+  await gate.tick(R); runActive(clock, control, CHECK_SILENT_NOTICE_MS / 2 + 60_000); await gate.tick(R);
+  assert.deepEqual(openNotice('check_silent'), [], 'H2 has waited only half as long');
+  runActive(clock, control, CHECK_SILENT_NOTICE_MS / 2); await gate.tick(R);
+  assert.equal(openNotice('check_silent').length, 1);
+  await q.stop(t, 'Changed my mind'); await pollOnce();
+  assert.deepEqual(openNotice('check_silent'), []);
+});
+
+test('GitHub refusing the read of commit statuses (403) raises a notice that names the permission, and a read that works clears it', async () => {
+  let refuse = true;
+  fake.route('GET', '/repos/:o/:r/commits/:ref/status', (req) => (refuse ? { status: 403, body: { message: 'Resource not accessible by integration' } }
+    : { status: 200, body: { state: 'pending', sha: req.params['ref'], total_count: 0, statuses: [] } }));
+  readyToMerge(9);
+  await assert.rejects(gate.tick(R));
+  assert.deepEqual(openNotice('statuses_unreadable'), [`GitHub refused the agent the commit statuses of ${R} (HTTP 403), so the merge gate cannot judge CI there and nothing merges. Give the agent's GitHub identity the permission Commit statuses: read; an App made earlier asks you to approve it in its installation settings.`]);
+  assert.equal(mergeCalls(), 0);
+  refuse = false; await gate.tick(R);
+  assert.deepEqual([openNotice('statuses_unreadable'), mergeCalls()], [[], 1]);
+});
+
+// GitHub lets no fine-grained token read check runs, only an App's tokens (https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference).
+// So on path B the gate reads them with the check-run App's installation token, and the commit statuses with Otto's token.
+test('path B with a fine-grained token: the gate reads check runs with the check-run App\'s token, statuses with Otto\'s, and merges', async () => {
+  fake.fineGrained('alex');
+  readyToMerge(9); await gate.tick(R);
+  assert.equal(mergeCalls(), 1);
+  const reads = (part: string) => fake.calls.filter((c) => c.method === 'GET' && c.path.split('?')[0]!.endsWith(part)).map((c) => c.credential);
+  assert.deepEqual([...new Set(reads('/check-runs'))], ['installation']);
+  assert.deepEqual([...new Set(reads('/status'))], ['otto']);
 });
 
 test('the task gets its kind from the diff', async () => {

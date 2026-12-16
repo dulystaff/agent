@@ -276,4 +276,4 @@ export interface OwnSessionView {
   id: string; device: string; folder: string; repo: string | null; startedAt: Iso; lastAt: Iso; state: 'working' | 'idle' | 'quiet'; subagents: OwnSubagent[];
 }
 
-export { REDACTED, cut, redact, redactAndCut } from './redact.ts';
+export { REDACTED, SECRET_SHAPES, cut, hasSecretShape, redact, redactAndCut } from './redact.ts';

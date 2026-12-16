@@ -200,12 +200,14 @@ export function createSessions(deps: SessionsDeps): Sessions {
   }
 
   // The refusals Claude Code makes itself, which never reach the hook: a deny rule's, listed in the result, and the sandbox's, noted in the
-  // tool results of the transcripts. Each names what the call named, as the hook does. Never throws.
+  // tool results of the transcripts. A session the runner stopped (Stop, Pause, no progress, a budget) leaves no result, so then the deny
+  // rule's come from the transcripts too. Each names what the call named, as the hook does. Never throws.
   function noteRefusals(run: Run, out: Buffer | null): void {
     try {
       const add = (layer: 'deny_rule' | 'sandbox', c: Call) => policy.refusals.add(run.m.stepId, c.id, layer, c.tool, targetOf(c.tool, c.input, run.dir));
-      for (const c of (out === null ? null : parseResult(out))?.denials ?? []) add('deny_rule', c);
-      for (const c of sandboxRefusals(config.claude.configDir, run.sessionId, log)) add('sandbox', c);
+      const seen = transcriptRefusals(config.claude.configDir, run.sessionId, log);
+      for (const c of (out === null ? null : parseResult(out))?.denials ?? seen.denied) add('deny_rule', c);
+      for (const c of seen.sandbox) add('sandbox', c);
     } catch (e) { log.error('could not read a session\'s refusals', { stepId: run.m.stepId, error: e instanceof Error ? e.name : 'unknown' }); }
   }
 
@@ -326,13 +328,16 @@ export function parseResult(out: Buffer): { subtype: unknown; isError: boolean; 
   return { subtype: r['subtype'], isError: r['is_error'] === true, report, denials };
 }
 
-// The sandbox's refusals: each tool result in the session's transcripts, its subagents' included, that holds the note Claude Code adds when
-// the sandbox refused something the command did, with the call it answers. The match is plain text, so output that prints the note is
-// counted too. shortcut: a transcript over TRANSCRIPT_SCAN_MAX_BYTES is not read, with one log line; read its end if one shows up.
+// The refusals in the session's transcripts, its subagents' included, each with the call it answers. sandbox: a tool result that holds the
+// note Claude Code adds when the sandbox refused something the command did. denied: an error result in the words Claude Code answers a deny
+// rule with ("Permission to use Read has been denied.", https://code.claude.com/docs/en/permissions). Both matches are plain text, so
+// output that prints them counts too. shortcut: a transcript over TRANSCRIPT_SCAN_MAX_BYTES is not read, with one log line; read its end if
+// one shows up.
 const SANDBOX_NOTE = '<sandbox_violations>';
-export function sandboxRefusals(configDir: string, sessionId: string, log: Log): Call[] {
+const DENIED = /^Permission to [^\n]{1,400} has been denied\./;
+export function transcriptRefusals(configDir: string, sessionId: string, log: Log): { sandbox: Call[]; denied: Call[] } {
   const calls = new Map<string, Omit<Call, 'id'>>();
-  const refused: string[] = [];
+  const refused: string[] = []; const denied: string[] = [];
   for (const file of transcripts(join(configDir, 'projects'), sessionId)) {
     const size = sizeOf(file);
     if (size === 0) continue;
@@ -347,11 +352,15 @@ export function sandboxRefusals(configDir: string, sessionId: string, log: Log):
       for (const b of Array.isArray(content) ? content : []) {
         if (!isMap(b)) continue;
         if (b['type'] === 'tool_use' && typeof b['id'] === 'string' && typeof b['name'] === 'string' && b['name'] !== '') calls.set(b['id'], { tool: b['name'], input: isMap(b['input']) ? b['input'] : {} });
-        if (b['type'] === 'tool_result' && typeof b['tool_use_id'] === 'string' && JSON.stringify(b['content'] ?? '').includes(SANDBOX_NOTE)) refused.push(b['tool_use_id']);
+        if (b['type'] !== 'tool_result' || typeof b['tool_use_id'] !== 'string') continue;
+        if (JSON.stringify(b['content'] ?? '').includes(SANDBOX_NOTE)) refused.push(b['tool_use_id']);
+        const said = typeof b['content'] === 'string' ? b['content'] : Array.isArray(b['content']) && isMap(b['content'][0]) ? b['content'][0]['text'] : undefined;
+        if (b['is_error'] === true && typeof said === 'string' && DENIED.test(said)) denied.push(b['tool_use_id']);
       }
     }
   }
-  return refused.map((id) => ({ id, ...(calls.get(id) ?? { tool: 'Bash', input: {} }) })); // only shell commands run in the sandbox
+  const of = (id: string, tool: string) => ({ id, ...(calls.get(id) ?? { tool, input: {} }) });
+  return { sandbox: refused.map((id) => of(id, 'Bash')), denied: denied.flatMap((id) => (calls.has(id) ? [of(id, '')] : [])) }; // only shell commands run in the sandbox
 }
 
 // The report as one message can carry it. A real one is a few kilobytes; one too long is cut, so its step_ended still goes out.

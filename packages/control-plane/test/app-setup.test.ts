@@ -41,7 +41,9 @@ const conversions = () => fake.calls.filter((c) => c.path.startsWith('/app-manif
 const logged = () => (existsSync(logFile) ? readFileSync(logFile, 'utf8') : '');
 const there = (p: string) => { try { lstatSync(p); return true; } catch { return false; } };
 const stateFiles = () => readdirSync(config.stateDir).sort();
-const PERMISSIONS = { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', metadata: 'read' };
+// statuses: Commit statuses, read: the merge gate reads a private repo's commit statuses on every judgement, which GitHub refuses without it
+// (https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps#repository-permissions-for-commit-statuses).
+const PERMISSIONS = { contents: 'write', pull_requests: 'write', issues: 'write', checks: 'write', statuses: 'read', metadata: 'read' };
 const MADE = 'The App is made. Install it on the repos Otto may work on.';
 const SAVING = 'The App is being saved on the machine. Reload this page in a minute.';
 // The fake's App as GitHub's conversion answers it, with one field changed or taken out.
@@ -61,7 +63,7 @@ beforeEach(async () => {
 });
 afterEach(() => fake.close());
 
-test('the form holds the manifest for this origin, with no administration and no workflow permission', () => {
+test('the form holds the manifest for this origin, with Commit statuses read, no administration and no workflow permission', () => {
   const f = setup.form(null);
   assert.equal(f.action, 'https://github.com/settings/apps/new');
   // The whole manifest, so nothing else can creep in: no administration, no workflows, no webhook, not public.

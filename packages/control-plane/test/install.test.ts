@@ -24,7 +24,7 @@ const O: InstallOptions = {
 const NODE = STABLE_NODE; const CLOUDFLARED = '/opt/homebrew/bin/cloudflared';
 // A machine with nothing of ours on it: no user, no group, no folder, no owner.
 const NOBODY = { exists: false, uid: null, gid: null, shell: null, home: null, password: null, hidden: null, realName: null };
-const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: CLOUDFLARED, account: NOBODY, groupGid: null, freeId: 401, owner: null, loaded: [], hostKeys: HOST_KEYS,
+const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: CLOUDFLARED, cloudflaredSha256: 'f'.repeat(64), account: NOBODY, groupGid: null, freeId: 401, owner: null, loaded: [], hostKeys: HOST_KEYS,
   files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n`, '/etc/pf.conf': MAC_PF_CONF }, stats: {}, fileFlags: {}, acls: [], adminHome: null, appDrift: false, firewall: false, firewallRan: false,
   runner: { account: NOBODY, groupGid: null, freeId: 402, claude: CLAUDE } };
 const CONFIG = `${STATE_DIR}/config.yaml`; const TOKEN_FILE = `${STATE_DIR}/tunnel-token`;
@@ -608,6 +608,23 @@ test("cloudflared's job starts when its token file is there and not before, and 
   assert.deepEqual(cmds.filter((c) => c.includes('launchctl')), [`/bin/launchctl bootout system/${CF}`, `/bin/launchctl bootstrap system ${plistPath(CF)}`]);
   assert.ok(m.writes.some((w) => w.path === plistPath(CF)));
   assert.ok(cmds.indexOf(`/bin/launchctl bootout system/${CF}`) < cmds.indexOf(`/bin/launchctl bootstrap system ${plistPath(CF)}`));
+});
+
+// Spike S7's rewrite: a new cloudflared at the same path left the plist as it was, so the old process kept running and the run said
+// "Nothing to change". The job now names the binary's SHA-256, so a new binary is a new job, and launchd starts it again.
+test("a new cloudflared binary at the same path starts cloudflared's job again; the same binary changes nothing", async () => {
+  const m = machine();
+  await install(O, m.deps);
+  await tunnelToken(async () => ['eyJh', 'IjoiY2Fu'.repeat(12), 'YXJ5'].join(''), m.deps);
+  m.forget();
+  m.files.set(CLOUDFLARED, 'cloudflared, a newer build'); // brew upgrade cloudflared
+  await install(O, m.deps);
+  const cmds = m.changes.map((c) => c.join(' '));
+  assert.deepEqual(cmds.filter((c) => c.includes('launchctl')), [`/bin/launchctl bootout system/${CF}`, `/bin/launchctl bootstrap system ${plistPath(CF)}`]);
+  assert.ok(m.loaded.has(CF));
+  m.forget();
+  await install(O, m.deps);
+  assert.deepEqual(m.changes, [], 'the same binary: nothing to change');
 });
 
 test('the Node in the jobs is the one on the PATH, which survives an upgrade, and not one under a home folder', async () => {

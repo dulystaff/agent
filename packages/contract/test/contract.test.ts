@@ -7,7 +7,7 @@ import {
   EVENT_NAMES, GITHUB_APP_SETUP_MS, OWN_SESSION_GONE_MS, OWN_SESSION_QUIET_MS, REDACTED, REPORTED_BATCH_MAX, REPORTED_BODY_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_COUNT_MAX,
   REPORTED_DEVICE_MAX, REPORTED_DEVICE_PATTERN, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_FOLDER_PATTERN, REPORTED_ID_PATTERN,
   REPORTED_KINDS, REPORTED_PATH, REPORTED_REPO_PATTERN, REPORTED_SESSION_PATTERN, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, REPORTED_TIME_PATTERN, ROUTES,
-  SITE_CSP, STATUS, CONTROL_CHARS, LOOPBACK_HOSTS, REPORTED_CLIENT_ID_PATTERN, cut, homePath, isReportedCount, isReportedTime, paths, redact, redactAndCut,
+  SITE_CSP, STATUS, CONTROL_CHARS, LOOPBACK_HOSTS, REPORTED_CLIENT_ID_PATTERN, cut, hasSecretShape, homePath, isReportedCount, isReportedTime, paths, redact, redactAndCut,
 } from '@dulystaff/contract';
 import type {
   Agent, AgentState, Api, AppSetupChallenge, AppSetupRequest, DecisionCard, ErrorCode, Iso, LedgerQuery, OwnSessionView, ReceiptView, ReportedBatch, ReportedItem, ReportedKind,
@@ -174,6 +174,15 @@ test('the site policy is the one in the site plan, directive by directive, so no
 // checked in packages/control-plane/test/log.test.ts, in the one table of hostile inputs.
 const part = (...p: string[]) => p.join(''); // canaries from parts: no token-shaped string in the source
 const at = '@'; // from parts too, so no address sits in the source
+// The commit scan's narrower match (the owner's decision of 2026-12-16): a real secret's shape, never a name next to a value or an address.
+test('hasSecretShape finds GitHub tokens, sk- keys, AWS access keys, private key blocks and JWTs, nothing else, and keeps no state between calls', () => {
+  const shapes = [...['ghp', 'gho', 'ghu', 'ghs', 'ghr'].map((p) => `${p}_${'A1b2'.repeat(9)}`), `github_pat_${'11AAAAAA0abc_'.repeat(5)}`, `sk-ant-${'a1B2c3D4e5'.repeat(3)}`,
+    'AKIA' + 'ABCD1234EFGH5678', `-----BEGIN ${'RSA'} PRIVATE KEY-----`, ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiIxIn0', 'c2lnbmF0dXJl'].join('.')];
+  for (const s of shapes) for (let i = 0; i < 2; i++) assert.equal(hasSecretShape(`x = "${s}"`), true, `${s} (call ${i + 1})`);
+  for (const s of ['password = hunter22', 'token: string', `alex${'@'}example.com`, ['', 'Users', 'alex', 'work'].join('/'), 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz', 'sk-learn-upgrade'])
+    assert.equal(hasSecretShape(s), false, s);
+});
+
 test('redact removes every known kind of token, and keeps the words around it', () => {
   const canaries = [part('gh', 'p_', 'a'.repeat(36)), part('github', '_pat_', 'b'.repeat(40)), part('sk', '-ant-', 'c'.repeat(30)), part('sk', '-', 'd'.repeat(40)),
     part('sk', '-proj-', 'D'.repeat(40)), part('AK', 'IA', 'E'.repeat(16)), part('AS', 'IA', 'E'.repeat(16)), part('xo', 'xb-', 'f'.repeat(20)),

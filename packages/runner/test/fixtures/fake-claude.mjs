@@ -8,7 +8,8 @@
 // wait, [stubborn-child] start a child that ignores SIGTERM and wait, [max-turns] end at its turn limit, [error] end with an error,
 // [text] end with a report that is not JSON, [huge] end with a report
 // over a message's size, [deny-rule] end with a Read of .env in its result's permission_denials, as a deny rule refuses one, [sandbox]
-// write a Bash call of curl that the sandbox refused into its transcript, and one more into a subagent's, [sandbox-many] write 25 of those.
+// write a Bash call of curl that the sandbox refused into its transcript, and one more into a subagent's, [sandbox-many] write 25 of those,
+// [deny-transcript] write a Read of .env that a deny rule refused into its transcript, as one a session that is killed leaves no result for.
 // With none of these it ends with a structured report. A resumed session (--resume) does what its first prompt asked.
 // A test may script each report kind, the one its --json-schema asks for, in <CLAUDE_CONFIG_DIR>/fake/<kind>.json: { "asks": "[commit]",
 // "report": {...} }. Its asks count as if the prompt held them, and it ends with its report as the structured report. A list of these
@@ -61,6 +62,9 @@ if (asks('sandbox')) {
   appendFileSync(join(project, sessionId, 'subagents', 'agent-1.jsonl'), refusedCall(`toolu_sub_${process.pid}`));
 }
 if (asks('sandbox-many')) for (let i = 0; i < 25; i++) appendFileSync(join(project, `${sessionId}.jsonl`), refusedCall(`toolu_many_${i}`));
+if (asks('deny-transcript')) appendFileSync(join(project, `${sessionId}.jsonl`),
+  `${JSON.stringify({ type: 'assistant', sessionId, message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_dt_1', name: 'Read', input: { file_path: '.env' } }] } })}\n`
+  + `${JSON.stringify({ type: 'user', sessionId, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_dt_1', is_error: true, content: 'Permission to use Read has been denied.' }] } })}\n`);
 
 if (asks('commit') || asks('commit-token') || (asks('commit-on-resume') && resumed)) {
   const name = `work-${process.pid}.txt`;

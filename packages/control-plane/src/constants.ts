@@ -131,6 +131,7 @@ export const SETTLE_MAX_PAGES = 10; // proposed: settling reads at most this man
 // Task 19: the merge gate
 export const UPDATE_BRANCH_WAIT_MS = 10 * 60_000; // proposed: after GitHub took an update of a PR's branch, the gate waits this long for the head to move before it asks again
 export const DESIGNER_PENDING_NOTICE_MS = 2 * 3_600_000; // proposed: active time a designer review may stay pending on a head that passed everything else before a notice
+export const CHECK_SILENT_NOTICE_MS = 60 * 60_000; // proposed: active time a required check may show no run and no status on a PR's head before a notice names it
 
 // Task 21: alerts
 export const ALERT_COMMENT_MIN_MS = 10 * 60_000; // proposed: an alert issue gets at most one comment this often, after its first comment

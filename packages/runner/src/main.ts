@@ -94,10 +94,10 @@ export async function start(configFile: string, o: { clock?: Clock; sandbox?: Sa
       await sessions.shutdown();
       await policy.close();
       await link.close();
-      await Promise.all(cleanups); // once no cleanup can come: a delete is not cut short
       // The check commands too, once the link is closed, so no failing line from a killed one reaches the control plane: it finds them
-      // gone from the next status, and runs them again.
+      // gone from the next status, and runs them again. Before the deletes are waited for, so a long delete keeps none of them alive.
       inSandbox.stop();
+      await Promise.all(cleanups); // once no cleanup can come: a delete is not cut short
     },
   };
 }
