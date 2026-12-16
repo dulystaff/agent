@@ -10,7 +10,7 @@ import { CLAUDE_CONFIG_DIR, CONTROL_PLANE_STATE_DIR, HOOK_CONFIG_FILE, HOOK_ENTR
   SHARE_DIR, USAGE_LOG_DIR, signIn } from '@dulystaff/contract/runner';
 import { CLAUDE_CODE_MIN, HOOK_TIMEOUT_S, LOG_DIR, MANAGED_DIR, MANAGED_SETTINGS_FILE, plistFile } from './constants.ts';
 import { APP_DIR, T, USER, accountIds, job, makeUser, runAs, stepper } from './install-steps.ts';
-import type { Have, InstallOptions, Step } from './install.ts';
+import type { Have, InstallDeps, InstallOptions, Step } from './install.ts';
 
 const MANAGED_MCP_FILE = `${MANAGED_DIR}/managed-mcp.json`;
 export const MANAGED_MCP = { mcpServers: {} }; // with this file, Claude Code loads only the MCP servers it names: none
@@ -18,10 +18,33 @@ const SHARED_DIR = dirname(HOOK_CONFIG_FILE); // root's: the hook's config, the 
 const USAGE_LOG = `${USAGE_LOG_DIR}/usage.log`;
 const RUNNER_ERR = `${LOG_DIR}/runner.err`;
 const RUNNER_SRC = dirname(HOOK_ENTRY); // the runner's files in the root-owned copy of the commit in use
+
+// The firewall rule. The owner's decision of 2026-12-16: a code check may listen on any address (the sandbox runtime cannot limit a listen
+// to loopback), so other machines reach no port here but SSH and DHCP answers. macOS's /etc/pf.conf loads at every start, turns pf on for nobody, and keeps an
+// anchor point, com.apple/*, for the anchors of whoever uses pf. The rule goes in one under it, so the installer leaves /etc/pf.conf as it is.
+export const PF_ANCHOR = 'com.apple/dulystaff';
+export const PF_FILE = '/etc/pf.anchors/com.dulystaff';
+export const PF_LABEL = 'com.dulystaff.firewall'; // the job that loads the rule and turns pf on (-E) at every start
+export const PF_RULES = `# Dulystaff: other machines reach no port on this one but SSH and DHCP answers. A code check may listen on any address (docs/security.md).
+# Loaded into the anchor ${PF_ANCHOR} by the installer, and at every start by the launchd job ${PF_LABEL}.
+pass out proto { tcp, udp } all flags any keep state
+pass in quick on ! lo0 proto tcp to any port 22 flags any keep state
+pass in quick on ! lo0 proto udp from any port 67 to any port 68
+pass in quick on ! lo0 proto udp from any port 547 to any port 546
+block in quick on ! lo0 proto { tcp, udp } all
+`;
+const PF_LOAD = [T.pfctl, '-E', '-a', PF_ANCHOR, '-f', PF_FILE];
+// What inspect reads, as root: pf is on, and the anchor holds the rule's block line as pfctl prints it back.
+// shortcut: it looks for the block line only, not every rule; compare the whole set if pfctl's print-back proves stable across macOS versions.
+export async function firewallLoaded(run: InstallDeps['run']): Promise<boolean> {
+  const [info, rules] = [await run([T.pfctl, '-s', 'info']), await run([T.pfctl, '-a', PF_ANCHOR, '-s', 'rules'])];
+  return /^Status: Enabled/m.test(info.out) && /^block .*\bin quick on ! lo0\b/m.test(rules.out);
+}
+
 // What inspect reads for these steps: the folders' modes and owners, and the files' text.
 export const RUNNER_STATS = [RUNNER_DIR, RUNNER_STATE_DIR, RUNNER_WORK_DIR, RUNNER_RUN_DIR, SHARE_DIR, OUTBOUND_DIR, INBOUND_DIR, RUNNER_LOG_DIR, HOOK_LOG_DIR,
   USAGE_LOG_DIR, RUNNER_ERR, MANAGED_DIR, SHARED_DIR, CLAUDE_CONFIG_DIR];
-export const RUNNER_FILES = [RUNNER_CONFIG_FILE, HOOK_CONFIG_FILE, MANAGED_SETTINGS_FILE, MANAGED_MCP_FILE, plistFile(RUNNER_LABEL)];
+export const RUNNER_FILES = [RUNNER_CONFIG_FILE, HOOK_CONFIG_FILE, MANAGED_SETTINGS_FILE, MANAGED_MCP_FILE, plistFile(RUNNER_LABEL), PF_FILE, plistFile(PF_LABEL)];
 
 // The tools the agent files list, and Agent for the subagent checks: the policy hook's KNOWN_TOOLS, which a runner test holds equal.
 const TOOLS = ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash', 'Agent'];
@@ -101,6 +124,13 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   file(HOOK_CONFIG_FILE, 0o644, 'root', HOOK_CONFIG_TEXT);
   file(MANAGED_SETTINGS_FILE, 0o644, 'root', json(managedSettings(have.node)));
   file(MANAGED_MCP_FILE, 0o644, 'root', json(MANAGED_MCP));
+
+  // The firewall rule, loaded now, before the runner starts any check. Its job, root's, loads it again at every start; launchd reads the plist
+  // then, so it is not bootstrapped now. pfctl -E holds a reference to pf, so another program's -X with its own reference leaves pf on.
+  file(PF_FILE, 0o644, 'root', PF_RULES);
+  file(plistFile(PF_LABEL), 0o644, 'root', job(PF_LABEL, PF_LOAD, have.node, `${LOG_DIR}/firewall.err`, { RunAtLoad: true, KeepAlive: false },
+    { user: 'root', group: 'wheel', home: '/var/root', cwd: '/' }));
+  if (!have.firewall || have.files[PF_FILE] !== PF_RULES) run(...PF_LOAD);
 
   // A daemon, as S1 check 7 found starts signed-in sessions after the FileVault unlock with no login of dulywork. It starts in run/, a
   // folder that holds no clone, since the sandbox runtime closes some writes under the working folder.

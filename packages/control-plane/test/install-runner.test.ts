@@ -1,11 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dirname } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { CLAUDE_CONFIG_DIR, HOOK_CONFIG_FILE, HOOK_ENTRY, HOOK_LOG_DIR, INBOUND_DIR, OUTBOUND_DIR, POLICY_SOCKET, RUNNER_CONFIG_FILE, RUNNER_DIR, RUNNER_LABEL,
   RUNNER_LOG_DIR, RUNNER_RUN_DIR, RUNNER_SOCKET, RUNNER_STATE_DIR, RUNNER_WORK_DIR, SANDBOX_ALLOWED_DOMAINS, SANDBOX_DENY_READ, SHARE_DIR, USAGE_LOG_DIR,
   signIn } from '@dulystaff/contract/runner';
-import { LOG_DIR, MANAGED_DIR } from '../src/constants.ts';
-import { MANAGED_MCP, managedSettings, runnerSteps } from '../src/install-runner.ts';
+import { LOG_DIR, MANAGED_DIR, plistFile } from '../src/constants.ts';
+import { MANAGED_MCP, PF_ANCHOR, PF_FILE, PF_LABEL, PF_RULES, managedSettings, runnerSteps } from '../src/install-runner.ts';
 import { APP_DIR, STATE_DIR, install, type Have, type InstallOptions, type Step } from '../src/install.ts';
 import { ALEX_EMAIL } from './helpers/config.ts';
 import { CHECKOUT, CLAUDE, COMMIT, HOST_KEYS, PUB, SIGNING_FILE, STABLE_NODE, USERS, machine } from './helpers/machine.ts';
@@ -20,7 +22,7 @@ const NODE = STABLE_NODE; const HOOK = HOOK_ENTRY;
 const NOBODY = { exists: false, uid: null, gid: null, shell: null, home: null, password: null, hidden: null, realName: null };
 // A machine with nothing of ours on it, as install.test.ts has it.
 const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: '/opt/homebrew/bin/cloudflared', account: NOBODY, groupGid: null, freeId: 401, owner: null,
-  loaded: [], hostKeys: HOST_KEYS, files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, adminHome: null, appDrift: false,
+  loaded: [], hostKeys: HOST_KEYS, files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, adminHome: null, appDrift: false, firewall: false,
   runner: { account: NOBODY, groupGid: null, freeId: 402, claude: CLAUDE } };
 const SETTINGS = `${MANAGED_DIR}/managed-settings.json`; const MCP = `${MANAGED_DIR}/managed-mcp.json`;
 const PLIST = `/Library/LaunchDaemons/${RUNNER_LABEL}.plist`;
@@ -264,4 +266,65 @@ test('a first install says how to sign Claude in as dulywork, with the config fo
   m.forget();
   await install(O, m.deps);
   assert.ok(!m.out.some((l) => l.includes('auth login')));
+});
+
+// ---- the firewall rule. The owner's decision of 2026-12-16: a code check may listen on any address, so no other machine reaches a port
+// on the agent's machine but SSH.
+
+const PF_LOAD = `/sbin/pfctl -E -a ${PF_ANCHOR} -f ${PF_FILE}`;
+
+test('the firewall rule blocks TCP and UDP from other machines on every interface but loopback, and lets in SSH, DHCP answers and replies', () => {
+  assert.deepEqual(PF_RULES.split('\n').filter((l) => l !== '' && !l.startsWith('#')), [
+    'pass out proto { tcp, udp } all flags any keep state', // what this machine sends keeps state, so the replies come back in
+    'pass in quick on ! lo0 proto tcp to any port 22 flags any keep state', // flags any: an SSH session open when pf turns on goes on
+    'pass in quick on ! lo0 proto udp from any port 67 to any port 68', // DHCP, so the machine keeps its address
+    'pass in quick on ! lo0 proto udp from any port 547 to any port 546', // and DHCPv6
+    'block in quick on ! lo0 proto { tcp, udp } all',
+  ]);
+  assert.equal(PF_ANCHOR, 'com.apple/dulystaff', "under macOS's own anchor point in /etc/pf.conf, which the installer leaves as it is");
+});
+
+test('pf reads the firewall rule as written', { skip: process.platform !== 'darwin' }, () => {
+  const f = join(mkdtempSync('/tmp/ds-'), 'rules'); writeFileSync(f, PF_RULES);
+  // -n: parse only, which needs no root and loads nothing
+  const out = execFileSync('/sbin/pfctl', ['-n', '-v', '-a', PF_ANCHOR, '-f', f], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  for (const rule of ['pass in quick on ! lo0 proto tcp from any to any port = 22 flags any keep state', 'block drop in quick on ! lo0 proto tcp all',
+    'block drop in quick on ! lo0 proto udp all']) assert.ok(out.split('\n').includes(rule), rule);
+});
+
+test("the installer writes the firewall rule, root's, loads it and turns pf on before the runner starts, and a job of root's loads it at every start", async () => {
+  const m = machine();
+  await install(O, m.deps);
+  const w = m.writes.find((x) => x.path === PF_FILE);
+  assert.deepEqual([w?.mode, w?.owner.uid, w?.text], [0o644, 0, PF_RULES]);
+  assert.deepEqual(m.changes.map((c) => c.join(' ')).filter((c) => c.includes('pfctl')), [PF_LOAD]);
+  assert.deepEqual([m.pf.enabled, m.pf.anchors.get(PF_ANCHOR)], [true, PF_RULES]);
+  const at = (needle: string) => m.events.findIndex((e) => e.includes(needle));
+  assert.ok(at(PF_LOAD) >= 0 && at(PF_LOAD) < at(`bootstrap system ${PLIST}`), 'the rule is loaded before the runner starts');
+  const job = m.writes.find((x) => x.path === plistFile(PF_LABEL));
+  assert.deepEqual([job?.mode, job?.owner.uid], [0o644, 0]);
+  const p = parsePlist(job!.text) as Record<string, unknown>;
+  assert.deepEqual(pick(p, ['Label', 'ProgramArguments', 'RunAtLoad', 'KeepAlive', 'UserName', 'GroupName']),
+    { Label: PF_LABEL, ProgramArguments: PF_LOAD.split(' '), RunAtLoad: true, KeepAlive: false, UserName: 'root', GroupName: 'wheel' });
+  assert.ok(!m.changes.some((c) => c.join(' ').includes(PF_LABEL)), 'launchd reads it at the next start: the rule is loaded now by the installer itself');
+  assert.ok(!m.writes.some((x) => x.path === '/etc/pf.conf'), "macOS's own pf.conf is left as it is");
+});
+
+test('a run with the firewall rule missing, changed or not loaded, or pf off, puts it back and changes nothing else', async () => {
+  const m = machine();
+  await install(O, m.deps);
+  for (const [what, spoil, rewrites] of [
+    ['the file missing', () => { m.files.delete(PF_FILE); }, [PF_FILE]],
+    ['the file changed', () => { m.files.set(PF_FILE, 'pass in all\n'); }, [PF_FILE]],
+    ['the anchor not loaded', () => { m.pf.anchors.delete(PF_ANCHOR); }, []],
+    ['the anchor loaded with other rules', () => { m.pf.anchors.set(PF_ANCHOR, 'pass in all\n'); }, []],
+    ['pf off', () => { m.pf.enabled = false; }, []],
+    ['the job missing', () => { m.files.delete(plistFile(PF_LABEL)); }, [plistFile(PF_LABEL)]],
+  ] as const) {
+    spoil(); m.forget();
+    await install(O, m.deps);
+    assert.deepEqual(m.writes.map((x) => x.path), rewrites, what);
+    assert.deepEqual(m.changes.map((c) => c.join(' ')), what === 'the job missing' ? [] : [PF_LOAD], what);
+    assert.deepEqual([m.pf.enabled, m.pf.anchors.get(PF_ANCHOR), m.files.get(PF_FILE)], [true, PF_RULES, PF_RULES], what);
+  }
 });

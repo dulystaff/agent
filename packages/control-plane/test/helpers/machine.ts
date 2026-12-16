@@ -37,7 +37,7 @@ interface Options {
   claudeVersion?: string; // what `claude --version` says (default 2.1.345)
   whichClaude?: string | null; // where the PATH finds claude (default CLAUDE); null: not there
 }
-const READ_ONLY = [/^dscl \. -(read|list) /, /^which /, / --version$/, /rev-parse HEAD$/, /status --porcelain$/, /^launchctl print /, /^id -[ug] /, /^find .* -type l -print0$/, /admin\.ts owner --state-dir=/];
+const READ_ONLY = [/^\/sbin\/pfctl (?:-a \S+ )?-s /, /^dscl \. -(read|list) /, /^which /, / --version$/, /rev-parse HEAD$/, /status --porcelain$/, /^launchctl print /, /^id -[ug] /, /^find .* -type l -print0$/, /admin\.ts owner --state-dir=/];
 
 export function machine(o: Options = {}) {
   const files = new Map<string, string>([
@@ -60,6 +60,7 @@ export function machine(o: Options = {}) {
   const sudoUser = o.sudoUser === undefined ? null : o.sudoUser;
   let owner = o.ownerSet ?? null;
   const loaded = new Set<string>();
+  const pf = { enabled: false, anchors: new Map<string, string>() }; // pf's state: on or off, and the rules loaded in each anchor
   const calls: string[][] = []; const events: string[] = []; const out: string[] = []; const waits: number[] = [];
   const writes: { path: string; mode: number; text: string; owner: { uid: number; gid: number } }[] = [];
   const cloudflared = o.cloudflared === undefined ? '2025.4.0' : o.cloudflared;
@@ -186,6 +187,17 @@ export function machine(o: Options = {}) {
       owner = { githubId: Number(flag('owner-github-id')), accessEmail: flag('owner-access-email'), name: flag('owner-name'), signingKey: files.get(flag('signing-key'))!.trim(), trustedCharter: flag('trusted-charter') };
       files.set(`${STATE_DIR}/control-plane.db`, '');
     }
+    // pfctl prints its ALTQ warnings on every call, as macOS's does. A rule set loads as its file's text.
+    const altq = 'No ALTQ support in kernel\nALTQ related functions disabled\n';
+    if (line === '/sbin/pfctl -s info') return { code: 0, out: `${altq}Status: ${pf.enabled ? 'Enabled' : 'Disabled'} for 0 days 00:00:01           Debug: Urgent\n` };
+    const pfShow = /^\/sbin\/pfctl -a (\S+) -s rules$/.exec(line);
+    if (pfShow) return { code: 0, out: `${altq}${pf.anchors.get(pfShow[1]!) ?? ''}` };
+    const pfLoad = /^\/sbin\/pfctl -E -a (\S+) -f (\S+)$/.exec(line);
+    if (pfLoad) {
+      const text = files.get(pfLoad[2]!);
+      if (text === undefined) return { code: 1, out: `pfctl: ${pfLoad[2]}: No such file or directory\n` };
+      pf.enabled = true; pf.anchors.set(pfLoad[1]!, text); return { code: 0, out: `${altq}pf enabled\nToken : 1\n` };
+    }
     const print = /^\/bin\/launchctl print system\/(\S+)$/.exec(line);
     if (print) return loaded.has(print[1]!) ? { code: 0, out: 'state = running\n' } : { code: 113, out: 'Could not find service\n' };
     const boot = /^\/bin\/launchctl bootstrap system (\S+)$/.exec(line);
@@ -228,7 +240,7 @@ export function machine(o: Options = {}) {
   for (const p of ['/usr/local/lib', '/usr/local', '/usr', '/']) if (!meta.has(p)) meta.set(p, { mode: 0o40755, uid: 0, gid: 0 });
   const isChange = (args: string[]) => !READ_ONLY.some((re) => re.test(unwrap(args).join(' ').replace(/^\/(usr\/bin|bin|usr\/sbin)\//, '')));
   return {
-    deps, files, links, dirs, meta, loaded, users, group, runnerUser, runnerGroup, calls, events, out, writes, fetched, waits,
+    deps, files, links, dirs, meta, loaded, pf, users, group, runnerUser, runnerGroup, calls, events, out, writes, fetched, waits,
     get changes() { return calls.filter(isChange); },
     get owner() { return owner; },
     // What the machine did so far is forgotten, to look at what the next run does.

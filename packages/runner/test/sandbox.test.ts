@@ -207,8 +207,8 @@ test('a check command, and no git call, gets the allowed hosts, under an id of i
   } finally { SandboxManager.registerCommandNetworkLists = register; SandboxManager.unregisterCommandNetworkLists = unregister; }
 });
 
-// The owner's decision of 2026-12-16: a check command may listen on and connect to local TCP ports, and use unix sockets inside its own
-// clone, so a repo's tests can start a local server. Perl, because it is in /usr/bin and has both kinds of socket.
+// The owner's decision of 2026-12-16: a check command may listen on any port, connect to ports on localhost, and use unix sockets inside
+// its own clone, so a repo's tests can start a local server. Perl, because it is in /usr/bin and has both kinds of socket.
 const perl = '/usr/bin/perl -e "$1" "$2" "$3"';
 const LISTEN_TCP = 'use IO::Socket::INET; my $l = IO::Socket::INET->new(Listen => 1, LocalAddr => "localhost", LocalPort => 0, Proto => "tcp") or die "listen: $!\\n";'
   + ' my $c = IO::Socket::INET->new(PeerAddr => "localhost", PeerPort => $l->sockport, Proto => "tcp") or die "connect: $!\\n";'

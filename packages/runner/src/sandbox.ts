@@ -20,8 +20,10 @@ import { CHECK_OUTPUT_MAX_BYTES } from './constants.ts';
 // does. The program and its arguments reach the sandboxed shell as its positional parameters and run with `exec "$0" "$@"`, so no shell
 // ever reads them as code. `network`: an id of at least 16 random bytes. The program's connections present it, and SANDBOX_ALLOWED_DOMAINS
 // are open to them, and to nothing else, until the caller unregisters it once the program has ended (createInSandbox does both).
-// `local`: a code check's clone. The program may also listen on and connect to local TCP ports, and use unix sockets inside that folder.
-// That is the owner's decision of 2026-12-16, for the code checks only: the runner's own git never gets it (docs/security.md).
+// `local`: a code check's clone. The program may also listen on any port, on any of the machine's addresses (the runtime cannot limit a
+// listen to loopback), connect to any port on localhost, and use unix sockets inside that folder. The installer's firewall rule keeps other
+// machines out (install-runner.ts in the control plane). That is the owner's decision of 2026-12-16, for the code checks only: the runner's
+// own git never gets it (docs/security.md).
 export type Sandbox = (writable: string[], network?: string, local?: string) => Promise<string[]>;
 
 // What the runtime makes writable in every call unless denied (sandbox-utils.js at 0.0.83: SANDBOX_OWN_WRITE_PATHS and
@@ -62,7 +64,7 @@ export function createSandbox(c: RunnerConfig): Sandbox {
 }
 
 // Runs a code check's `command` with /bin/sh in `dir`, in the sandbox: it writes only in `dir`, and reaches only SANDBOX_ALLOWED_DOMAINS,
-// local TCP ports and unix sockets inside `dir`.
+// ports on localhost and unix sockets inside `dir`. It may listen on any port (Sandbox, above).
 // `args` are the shell's positional parameters ("$@"), so no shell reads them as code. The environment is `env`, and TMPDIR, TMP and TEMP
 // name a temp folder made afresh for each run inside the clone's .git, where git never lists it. Past `timeoutMs` the command and
 // everything it started are killed; when it ends, so is what it left running. `out`: stdout and stderr together, their last

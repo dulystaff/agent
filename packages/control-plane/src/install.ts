@@ -25,7 +25,7 @@ import { BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_MS, CLAUDE_CODE_MIN, INSTALL_FAIL_CHARS
   MIN_CLOUDFLARED, SYSTEM_ID_END, SYSTEM_ID_FIRST, TUNNEL_TOKEN_PATTERN, UNKNOWN_UID, plistFile } from './constants.ts';
 import { dbFile } from './db.ts';
 import { writableAbove } from './folders.ts';
-import { RUNNER_FILES, RUNNER_STATS, runnerSteps } from './install-runner.ts';
+import { RUNNER_FILES, RUNNER_STATS, firewallLoaded, runnerSteps } from './install-runner.ts';
 import { APP_DIR, STATE_DIR, T, USER, accountIds, asUser, job, makeUser, stepper } from './install-steps.ts';
 import { redact } from './log.ts';
 
@@ -72,6 +72,7 @@ export interface Have {
   stats: Record<string, Stat>;
   adminHome: { path: string; mode: number } | null; // the home folder of the administrator who ran the installer
   appDrift: boolean; // the copy of this commit that is installed holds another site build or other dependencies than the checkout
+  firewall: boolean; // pf is on, and the firewall rule is loaded (install-runner.ts)
   runner: { account: Account; groupGid: number | null; freeId: number; claude: string }; // dulywork, as _dulystaff above; claude: Claude Code's path
 }
 export interface InstallDeps {
@@ -486,6 +487,7 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
   const loaded: string[] = [];
   for (const label of [CP, CF, RUNNER_LABEL]) if ((await d.run([T.launchctl, 'print', `system/${label}`])).code === 0) loaded.push(label);
   const hostKeys = files[KNOWN_HOSTS] === undefined ? await githubHostKeys(d) : [];
+  const firewall = await firewallLoaded(d.run);
   // The same commit, built again: the copy is not made again, and a rebuilt site would not show. Said, not done.
   const appDrift = stats[app] !== undefined && (d.fs.read(`${app}/packages/site/dist/index.html`) !== d.fs.read(`${d.checkout}/packages/site/dist/index.html`, true)
     || d.fs.stat(`${app}/node_modules/.package-lock.json`)?.size !== d.fs.stat(`${d.checkout}/node_modules/.package-lock.json`, true)?.size);
@@ -510,7 +512,7 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
       }
     }
   }
-  const have: Have = { checkout: d.checkout, commit, node, cloudflared, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, adminHome, appDrift,
+  const have: Have = { checkout: d.checkout, commit, node, cloudflared, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, adminHome, appDrift, firewall,
     runner: { ...runner, freeId: runnerFreeId, claude } };
   return { o, have, ignored };
 }
