@@ -198,6 +198,10 @@ An agent is a file in the Charter: a header that code enforces (name, descriptio
 
 Outside, there is one identity: Otto on GitHub ([below](#its-identity-on-github)). Each PR description and each receipt records which agent did the work.
 
+### The designer's screenshots
+
+Planned, not built. The [plan](plans/2026-12-16-designer-screenshots.md) holds the details, the options weighed and what is left for you to decide. For a pull request that changes UI files, code will take screenshots of the repo's local preview on the base commit and on the head, at a phone and a desktop size. A repo will name its preview command and the pages to capture in `.dulystaff/repo.yaml`, read from the base commit. The capture will be a step of its own beside the verifier runs: the preview and a pinned headless browser will each run inside the code checks' sandbox, which may listen on ports and connect to localhost ([the code checks](#the-runner-protocol)). The designer will review each changed pair, and you will see the same pairs on the site, on the task's page and on the approval sheet. A spike on the test machine comes first. Until this is built, the Designer row above holds.
+
 ## Its identity on GitHub
 
 Otto works on GitHub in one of two ways. Path A, a GitHub App, is the default: setup offers it first. Path B, a machine user account, stays as the other choice. The control plane supports both and is tested against a fake GitHub; spike S6 tries the loop on the real one. The trade-offs sit side by side:
