@@ -1,5 +1,5 @@
 import { lstatSync, readFileSync, statSync, type Stats } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { parse } from 'yaml';
 import { LOOPBACK_HOSTS } from '@dulystaff/contract';
 import { METRICS_ADDRESS } from './constants.ts';
@@ -33,6 +33,7 @@ export interface Config {
   knownHostsFile: string;
   cloudflaredMetrics: string;
   termsPages: string[];
+  runnerSocket?: string; // the runner's socket, RUNNER_SOCKET on the machine; left out, no runner link is made and no step starts
 }
 
 const DEFAULT_API_URL = 'https://api.github.com';
@@ -171,6 +172,9 @@ export function loadConfig(file: string): Config {
   // cloudflared serves its metrics on this machine only: plain http to a loopback name, never a page from elsewhere that could say "connected".
   const metrics = new URL(config.cloudflaredMetrics);
   if (metrics.protocol !== 'http:' || !LOOPBACK_HOSTS.includes(metrics.hostname)) problems.push('cloudflaredMetrics must be an http URL on this machine: localhost or a loopback address');
+  const runnerSocket = raw['runnerSocket'];
+  if (typeof runnerSocket === 'string' && isAbsolute(runnerSocket)) config.runnerSocket = runnerSocket;
+  else if (runnerSocket !== undefined) problems.push('runnerSocket must be an absolute path, or left out');
   const pages = raw['termsPages'];
   if (pages !== undefined) {
     if (Array.isArray(pages) && pages.every((p) => typeof p === 'string' && URL.canParse(p))) config.termsPages = pages as string[];

@@ -7,13 +7,16 @@ import { RUNNER_MESSAGE_MAX_BYTES, encodeRunnerLine, type Ack, type FromControlP
 import { RUNNER_OUTBOX_MAX } from '../src/constants.ts';
 import { serveLink } from '../src/link.ts';
 import { createLog } from '../src/log.ts';
-import { connectPeer, tempDir } from './helpers.ts';
+import { createWorkspace } from '../src/workspace.ts';
+import { connectPeer, tempDir, testConfig } from './helpers.ts';
 
 type Handle = (m: FromControlPlane) => Promise<Ack>;
 const OK: Ack = { ok: true, reason: null };
 const T = '2026-12-15T10:00:00.000Z';
 const cleanup = (id: string, taskId = 7): FromControlPlane => ({ v: 1, type: 'cleanup', id, taskId });
 const progress = (i: number) => ({ type: 'progress', stepId: 1, at: T, tool: 'Read', target: String(i) }) as const;
+// Each task's state file, in the folder a runner's workspace keeps it in. A second call on the same folder is a runner that restarted.
+const stateIn = (dir: string) => createWorkspace(testConfig(dir), createLog(null), async () => []).taskState;
 
 // A link on a socket in a folder of its own, and the log it writes to. Removed when the test ends.
 async function setup(t: TestContext, o: { handle?: Handle; status?: () => { running: number[]; signedIn: boolean | null } } = {}) {
@@ -22,7 +25,7 @@ async function setup(t: TestContext, o: { handle?: Handle; status?: () => { runn
   const logFile = join(dir, 'runner.log');
   const handled: FromControlPlane[] = [];
   const link = await serveLink({
-    socket, log: createLog(logFile),
+    socket, log: createLog(logFile), state: stateIn(dir),
     handle: o.handle ?? (async (m) => { handled.push(m); return OK; }),
     status: o.status ?? (() => ({ running: [4], signedIn: true })),
   });
@@ -40,7 +43,7 @@ test('a folder that is there already is set to 0750 too', async (t) => {
   const dir = tempDir();
   const socket = join(dir, 'share', 'runner.sock');
   mkdirSync(dirname(socket), { mode: 0o700 });
-  const link = await serveLink({ socket, log: createLog(null), handle: async () => OK, status: () => ({ running: [], signedIn: null }) });
+  const link = await serveLink({ socket, log: createLog(null), state: stateIn(dir), handle: async () => OK, status: () => ({ running: [], signedIn: null }) });
   t.after(async () => { await link.close(); rmSync(dir, { recursive: true, force: true }); });
   assert.equal(statSync(dirname(socket)).mode & 0o777, 0o750);
 });
@@ -220,7 +223,7 @@ test('a socket file left by a runner that was killed does not stop the next star
   mkdirSync(dirname(socket));
   spawnSync(process.execPath, ['-e', `require('node:net').createServer().listen(${JSON.stringify(socket)}, () => process.kill(process.pid, 'SIGKILL'))`]);
   assert.equal(existsSync(socket), true);
-  const link = await serveLink({ socket, log: createLog(null), handle: async () => OK, status: () => ({ running: [], signedIn: null }) });
+  const link = await serveLink({ socket, log: createLog(null), state: stateIn(dir), handle: async () => OK, status: () => ({ running: [], signedIn: null }) });
   t.after(() => link.close());
   const cp = await connectPeer(socket);
   cp.send(cleanup('c1'));
@@ -233,4 +236,58 @@ test('close ends the connection and removes the socket', async (t) => {
   await link.close();
   await cp.closed;
   assert.equal(existsSync(socket), false);
+});
+
+// ---- unpushed commits, sent again on every new connection (docs/design.md, "Durable commits")
+
+const C1 = '1'.repeat(40), C2 = '2'.repeat(40), C3 = '3'.repeat(40);
+const committed = (taskId: number, commit: string) => ({ type: 'committed', stepId: 9, taskId, commit,
+  bundle: { file: `task-${taskId}-${commit}.bundle`, sha256: 'b'.repeat(64), size: 10 }, restarted: false }) as const;
+const statusLine = (id: string) => encodeRunnerLine({ v: 1, type: 'status', id });
+const pushed = (id: string, taskId: number, commit: string): FromControlPlane => ({ v: 1, type: 'pushed', id, taskId, commit });
+const shown = (m: { type: string; taskId?: number; commit?: string }) => (m.type === 'committed' ? `${m.taskId}:${m.commit}` : m.type);
+
+test('on every new connection, the newest commit of each task with no pushed is sent again before the status answer', async (t) => {
+  const { socket, link } = await setup(t);
+  link.send(committed(1, C1)); link.send(committed(1, C2)); link.send(committed(2, C3));
+  const first = await connectPeer(socket);
+  assert.deepEqual((await first.take(3)).map(shown), [`1:${C1}`, `1:${C2}`, `2:${C3}`], 'each goes out once, from the outbox');
+  assert.equal(await first.nothingFor(200), true);
+  const cp = await connectPeer(socket); // a new connection: nothing was pushed, so the newest commit of each task goes out again
+  cp.write(statusLine('s1'));
+  assert.deepEqual((await cp.take(3)).map(shown), [`1:${C2}`, `2:${C3}`, 'status']);
+});
+
+test('a commit a pushed has named is not sent again, and one still in the outbox goes out once', async (t) => {
+  const { socket, link } = await setup(t);
+  link.send(committed(1, C1)); link.send(committed(1, C2)); link.send(committed(2, C3));
+  const first = await connectPeer(socket);
+  await first.take(3);
+  first.send(pushed('p1', 1, C1)); // an older commit of task 1: its newest, C2, is still not pushed
+  first.send(pushed('p2', 2, C3));
+  await first.take(2);
+  const cp = await connectPeer(socket);
+  cp.write(statusLine('s1'));
+  assert.deepEqual((await cp.take(2)).map(shown), [`1:${C2}`, 'status']);
+  cp.send(pushed('p3', 1, C2));
+  await cp.next();
+  const last = await connectPeer(socket);
+  last.write(statusLine('s2'));
+  assert.deepEqual((await last.take(1)).map(shown), ['status']);
+  assert.equal(await last.nothingFor(200), true);
+});
+
+test('after a runner restart, its first connection sends the unpushed commit again, from the task\'s state', async (t) => {
+  const dir = tempDir();
+  const socket = join(dir, 'share', 'runner.sock');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const options = () => ({ socket, log: createLog(null), state: stateIn(dir), handle: async () => OK, status: () => ({ running: [9], signedIn: true }) });
+  const before = await serveLink(options());
+  before.send(committed(1, C2)); // no control plane connected: it waits in the outbox, which the restart loses
+  await before.close();
+  const after = await serveLink(options());
+  t.after(() => after.close());
+  const cp = await connectPeer(socket);
+  cp.write(statusLine('s1'));
+  assert.deepEqual((await cp.take(2)).map(shown), [`1:${C2}`, 'status']);
 });

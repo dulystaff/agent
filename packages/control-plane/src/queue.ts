@@ -5,7 +5,7 @@ import type { Inbound, Window } from '@dulystaff/contract/runner';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { runModel, type AgentHeader } from './charter.ts';
-import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, LOGIN_WARN_MS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, SESSION_MAX_TURNS, STEPS,
+import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, CHECK_RUNS, LOGIN_WARN_MS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, SESSION_MAX_TURNS, STEPS,
   TASK_TITLE_MAX, TOOL_NAME_MAX, UI_CHECK_FILES_MAX } from './constants.ts';
 import type { Control } from './control.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
@@ -43,7 +43,9 @@ export interface Queue {
   create(t: NewTask): TaskSummary | null;
   stop(id: number, reason: string | null): Promise<TaskSummary>;
   tick(): Promise<void>;
-  recover(): Promise<void>;
+  // Steps marked running that the runner no longer runs start again. status: the runner's reply on a new connection, which the runner
+  // link passes; without one it asks the runner.
+  recover(status?: { running: number[]; signedIn: boolean | null }): Promise<void>;
   events: RunnerEvents;
   toMerging(taskId: number): void;
   ciFailed(taskId: number, head: Sha, failing: string[]): void;
@@ -438,6 +440,25 @@ export function createQueue(deps: QueueDeps): Queue {
       && Array.isArray(e.files) && e.files.every((f) => typeof f === 'string') && typeof e.testsWeakened === 'boolean';
     // A mark of pre-existing is kept only on a line that can have it (open point 10). A line that is old or a flag does not fail the code checks.
     const checks = valid ? e.checks.map((c) => { const name = cut(c.name); return { name, pass: c.pass, preExisting: c.preExisting && OLD_FAILURES.has(name), detail: cut(c.detail) }; }) : [];
+    const minutes = (clock.now() - Date.parse(s.started_at!)) / 60_000;
+    // A failing setup line is the runner's fault, not the code's: the checks run again on the next tick, with no coder attempt, at most
+    // CHECK_RUNS times, and one notice says so. A setup failure after that fails the task. The words are fixed: the runner's are data.
+    if (checks.some((c) => c.name === 'setup' && !c.pass)) {
+      const tries = given.tries ?? 1;
+      const last = tries > CHECK_RUNS;
+      setStep(s.id, { state: last ? 'failed' : 'interrupted', ended_at: iso(), minutes, result: JSON.stringify({ ...given, checks } satisfies StepResult) });
+      if (last) {
+        notices.clear('checks_setup', `task-${t.id}`);
+        const running = failTask(t, `The runner could not set up the code checks in ${tries} tries.`);
+        afterCommit(db, () => { letGo(t.id, running).catch(() => {}); }); // a cleanup that fails leaves only a worktree
+        return;
+      }
+      notices.raise('checks_setup', `task-${t.id}`, `The runner could not set up the code checks of task ${t.id}, so they run again.`);
+      entry(t.id, `${LABEL.code_checks} could not be set up, and start again`, { agent: 'code_checks' });
+      queueStep(t, 'code_checks', s.head, [], s.head, { tries: tries + 1 });
+      return;
+    }
+    notices.clear('checks_setup', `task-${t.id}`);
     const fails = (c: CheckResult) => !c.pass && !c.preExisting && !FLAG_CHECKS.has(c.name);
     const pass = valid && checks.length > 0 && !checks.some(fails);
     // The repo-file matcher in wide mode, dot files included. More files than UI_CHECK_FILES_MAX, or a path too long to check, counts
@@ -449,7 +470,7 @@ export function createQueue(deps: QueueDeps): Queue {
       && e.files.every((f) => pathOk(f) && !pathTooLong(f) && matches(f, given.docsPaths ?? []));
     const failures = !valid ? ['The code checks sent a result that could not be read.'] : checks.length === 0 ? ['No code check ran.']
       : checks.filter(fails).map((c) => `code_checks: ${c.name}: ${c.detail}`);
-    setStep(s.id, { state: pass ? 'done' : 'failed', ended_at: iso(), minutes: (clock.now() - Date.parse(s.started_at!)) / 60_000,
+    setStep(s.id, { state: pass ? 'done' : 'failed', ended_at: iso(), minutes,
       result: JSON.stringify({ ...given, checks, testsWeakened: valid && (e.testsWeakened || checks.some((c) => !c.pass && FLAG_CHECKS.has(c.name))), files: valid ? e.files : [], ui, docs, ...(pass ? {} : { failures }) } satisfies StepResult) });
     entry(t.id, `${LABEL.code_checks} ended: ${pass ? 'pass' : 'fail'}`, { agent: 'code_checks' });
     if (!pass) return again(t, 'coder', s.head, failures, { fixHead: s.head! });
@@ -777,6 +798,7 @@ export function createQueue(deps: QueueDeps): Queue {
       if (typeof v !== 'boolean') return;
       tx(db, () => {
         signedIn(v);
+        if (v) notices.clearKind('wrong_login'); // signed in again, with a login the runner accepts
         const ends = typeof until === 'string' ? Date.parse(until) : Number.NaN;
         if (v && ends - clock.now() < LOGIN_WARN_MS)
           notices.raise('claude_login_expiring', 'claude', `The Claude login ends on ${new Date(ends).toISOString().slice(0, 10)}. Sign in again on the machine before then: sudo -iu dulywork claude auth login`);
@@ -818,8 +840,8 @@ export function createQueue(deps: QueueDeps): Queue {
       ticking ??= doTick().finally(() => { ticking = null; }); // one tick at a time: a call during a tick shares it
       return ticking;
     },
-    async recover() {
-      const status = await runner.status();
+    async recover(given) {
+      const status = given ?? await runner.status();
       tx(db, () => {
         if (typeof status?.signedIn === 'boolean') signedIn(status.signedIn);
         requeueLost(status);

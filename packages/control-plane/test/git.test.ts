@@ -191,3 +191,13 @@ test('a fetch may still use a forcing refspec', async () => {
   const work = await workClone(remote.url);
   await git(['fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main'], { cwd: work });
 });
+
+// The test setup (helpers/no-network.ts, loaded first by the test script) refuses both, so no test reaches a real host. The address is
+// in a range kept for documentation: without the setup, nothing answers there and the calls fail another way, after their time limit.
+const DOC_HOST = ['192', '0', '2', '1'].join('.');
+test('the test setup refuses a git call or a fetch to a host other than this machine, before anything is sent', async () => {
+  await assert.rejects(git(['ls-remote', '--', `https://${DOC_HOST}/alex/larch-site.git`], { cwd: tempDir(), timeoutMs: 3_000 }), /reach no host but this machine/);
+  await assert.rejects(fetch(`https://${DOC_HOST}/`, { signal: AbortSignal.timeout(3_000) }), /reach no host but this machine/);
+  const { refused } = await import('./helpers/no-network.ts');
+  assert.deepEqual(refused.splice(-2), [`a git call to ${DOC_HOST}`, `a request to ${DOC_HOST}`]); // meant: the file must not fail for them
+});

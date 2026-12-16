@@ -40,6 +40,12 @@ test('the tunnel metrics URL must be plain http on this machine: cloudflared ser
   }
 });
 
+test('runnerSocket is optional, and when set it is an absolute path', () => {
+  assert.equal(loadConfig(write(valid)).runnerSocket, undefined, 'none: no runner link');
+  assert.equal(loadConfig(write({ ...valid, runnerSocket: '/var/db/dulystaff-share/runner.sock' })).runnerSocket, '/var/db/dulystaff-share/runner.sock');
+  for (const bad of ['runner.sock', '', 7]) assert.throws(() => loadConfig(write({ ...valid, runnerSocket: bad })), /runnerSocket must be an absolute path/, String(bad));
+});
+
 test('a missing field is named', () => assert.throws(() => loadConfig(write(without('github.app.appId'))), /github\.app\.appId/));
 
 test('every missing field is named in one error', () => {

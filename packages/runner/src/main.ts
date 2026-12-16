@@ -2,15 +2,16 @@
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Ack, FromControlPlane } from '@dulystaff/contract/runner';
+import { checksRunner } from './checks.ts';
 import { systemClock as clock } from './clock.ts';
 import { loadConfig } from './config.ts';
-import { serveLink } from './link.ts';
+import { serveLink, type Link } from './link.ts';
 import { createLog } from './log.ts';
 import { readClaudeLogin, watchLogin, type LoginWatch } from './login.ts';
 import { servePolicy } from './policy.ts';
-import { createSandbox } from './sandbox.ts';
+import { createInSandbox, createSandbox } from './sandbox.ts';
 import { createSessions, endOrphans, sampler, type Sessions } from './sessions.ts';
-import { createWorkspace, type Workspace } from './workspace.ts';
+import { createWorkspace } from './workspace.ts';
 
 const OK: Ack = { ok: true, reason: null };
 const NOT_DONE: Ack = { ok: false, reason: null }; // the control plane's queue tries the message again
@@ -24,12 +25,16 @@ export async function start(configFile: string): Promise<{ stop(): Promise<void>
   process.chdir(runDir);
   await endOrphans(config, clock, log); // before the link serves: no step starts while a session from before a crash still runs
 
-  let ready: { sessions: Sessions; workspace: Workspace; watch: LoginWatch } | null = null; // null while the parts below start
+  const sandbox = createSandbox(config);
+  const workspace = createWorkspace(config, log, sandbox);
+  const checks = checksRunner({ workspace, run: createInSandbox(sandbox), config, log, send: (m) => { link.send(m); } }); // no check starts before the link is up
+  let ready: { sessions: Sessions; watch: LoginWatch } | null = null; // null while the parts below start
   // Each handler returns quickly: a stop is acked once it is sent, and its step_ended follows the session's exit; a cleanup is acked
-  // once its delete has started.
+  // once its delete has started; run_checks once its checks have started.
   async function handle(m: FromControlPlane): Promise<Ack> {
+    if (m.type === 'run_checks') { void checks.start(m); return OK; }
     if (ready === null) return NOT_DONE;
-    const { sessions, workspace } = ready;
+    const { sessions } = ready;
     switch (m.type) {
       case 'start_step': return sessions.start(m);
       case 'stop_step': void sessions.stop(m.stepId, m.why); return OK;
@@ -38,18 +43,19 @@ export async function start(configFile: string): Promise<{ stop(): Promise<void>
       case 'cleanup': // acked at once: a large clone's delete would hold every later message on the link
         workspace.cleanup(m.taskId).catch((e: unknown) => log.error('cleanup failed', { taskId: m.taskId, error: e instanceof Error ? e.name : 'unknown' }));
         return OK;
-      default: return NOT_DONE; // run_checks: the code checks come with Task 17
+      default: return NOT_DONE;
     }
   }
-  const link = await serveLink({ socket: config.socket, log, handle,
-    status: () => ({ running: ready?.sessions.running() ?? [], signedIn: ready?.watch.signedIn() ?? null }) });
+  // The tasks' state is on disk, so the first connection after a start gets every commit the control plane has not confirmed, as every
+  // connection does.
+  const link: Link = await serveLink({ socket: config.socket, log, state: workspace.taskState, handle,
+    status: () => ({ running: [...(ready?.sessions.running() ?? []), ...checks.running()], signedIn: ready?.watch.signedIn() ?? null }) });
 
-  const workspace = createWorkspace(config, log, createSandbox(config));
   const policy = await servePolicy({ socket: config.policySocket, send: link.send, log, clock, state: workspace.taskState });
   const watch = watchLogin({ read: readClaudeLogin(config), send: link.send, clock, log });
   await watch.check(); // its login waits in the outbox until the control plane connects
   const sessions = createSessions({ config, workspace, policy, send: link.send, login: watch.check, sample: sampler(config.claude.configDir), clock, log });
-  ready = { sessions, workspace, watch };
+  ready = { sessions, watch };
   log.info('runner started');
   return {
     async stop() {

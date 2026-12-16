@@ -6,18 +6,21 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, 
 import { dirname, join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
 import type { BundleRef } from '@dulystaff/contract/runner';
-import { BundleRefused, createBundles, type Bundles } from '../src/bundles.ts';
+import { BundleRefused, createBundles, PushRefused, type Bundles } from '../src/bundles.ts';
 import { BUNDLE_MAX_BYTES } from '../src/constants.ts';
 import { git } from '../src/git.ts';
+import { GuardRefused } from '../src/github.ts';
 import type { Log } from '../src/log.ts';
 import { bareRemote, identity, workClone } from './helpers/git-fixtures.ts';
 import { tempDir } from './helpers/tmp.ts';
 
 // Every git call this file makes goes through a shim first on PATH, which records its arguments and the credential git got in its
 // environment, then runs the real git. git.ts passes git only PATH from this process, so the shim sees exactly what git sees.
-const shimDir = tempDir(); const callsFile = join(tempDir(), 'calls');
+// A word written to hangFile makes every git call with that word among its arguments hang instead, as git on a crafted pack would.
+const shimDir = tempDir(); const callsFile = join(tempDir(), 'calls'); const hangFile = join(tempDir(), 'hang');
 const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
-writeFileSync(join(shimDir, 'git'), `#!/bin/sh\nprintf '%s\\0' "$@" "key=\${GIT_CONFIG_KEY_0-}" "value=\${GIT_CONFIG_VALUE_0-}" "" >> '${callsFile}'\nexec '${realGit}' "$@"\n`);
+writeFileSync(join(shimDir, 'git'), `#!/bin/sh\nprintf '%s\\0' "$@" "key=\${GIT_CONFIG_KEY_0-}" "value=\${GIT_CONFIG_VALUE_0-}" "" >> '${callsFile}'\n`
+  + `h=$(cat '${hangFile}' 2>/dev/null); if [ -n "$h" ]; then for a in "$@"; do if [ "$a" = "$h" ]; then exec sleep 30; fi; done; fi\nexec '${realGit}' "$@"\n`);
 chmodSync(join(shimDir, 'git'), 0o755);
 process.env['PATH'] = `${shimDir}:${process.env['PATH'] ?? ''}`;
 interface Call { args: string[]; key: string; value: string; sub: string }
@@ -176,7 +179,7 @@ test('a push GitHub refuses, because the branch moved there, is not forced: it f
   await git(['push', '-q', 'origin', `${AMENDED}:refs/heads/someone-else`], { cwd: work });
   await git(['update-ref', 'refs/heads/agent/task-1', AMENDED], { cwd: remote.dir });
   const g = await good(); await bundles.take(1, R, g.b, C2, BASE, C1);
-  await assert.rejects(bundles.push(1, R, 'agent/task-1'));
+  await assert.rejects(bundles.push(1, R, 'agent/task-1'), PushRefused); // GitHub refused it: effects fails it at once, with nothing to settle
   assert.equal(await remoteHead('agent/task-1'), AMENDED);
 });
 
@@ -225,4 +228,95 @@ test('forget removes the task\'s inbound folder and what was taken, so nothing i
   await assert.rejects(bundles.push(1, R, 'agent/task-1'));
   assert.equal(await remoteHead('agent/task-1'), C1);
   await bundles.inbound(1, R, BASE, 'agent/task-1'); // and the task can start again
+});
+
+const mirror = () => join(stateDir, 'repos', 'alex', 'larch-site.git');
+const inMirror = (sha: Sha) => git(['cat-file', '-e', `${sha}^{commit}`], { cwd: mirror() }).then(() => true, () => false);
+
+test('a git call on the runner\'s bundle that hangs is killed at the time limit, and nothing is pushed', async () => {
+  const quick = createBundles({ stateDir, inboundDir, outboundDir, remote: () => remote.url, auth: async () => ({}), log: { info() {}, warn() {}, error() {} }, timeoutMs: 500 });
+  try {
+    for (const word of ['verify', 'list-heads', 'fetch', 'merge-base']) {
+      const fresh = await commitTree(`${C2}^{tree}`, [C1], `Two, hung on ${word} ${randomBytes(4).toString('hex')}`); // new to the mirror, so git reads the pack
+      const b = await bundle({ 'refs/heads/agent/task-1': fresh }, [C1]);
+      writeFileSync(hangFile, word);
+      const began = Date.now();
+      await assert.rejects(quick.take(1, R, b, fresh, BASE, C1), word);
+      assert.ok(Date.now() - began < 5_000, `${word} was killed at the limit`);
+      writeFileSync(hangFile, '');
+      await assert.rejects(quick.push(1, R, 'agent/task-1'), word); // nothing was taken
+      assert.equal(await remoteHead('agent/task-1'), C1);
+    }
+  } finally { writeFileSync(hangFile, ''); }
+});
+
+test('after a push, the mirror\'s branch is at the pushed commit', async () => {
+  const g = await good(); await bundles.take(1, R, g.b, C2, BASE, C1); await bundles.push(1, R, 'agent/task-1');
+  assert.equal((await git(['rev-parse', 'refs/heads/agent/task-1'], { cwd: mirror() })).trim(), C2);
+});
+
+test('prune removes what a refused bundle brought into the mirror, and keeps every commit another task pushed', async () => {
+  const g = await good(); await bundles.take(1, R, g.b, C2, BASE, C1); await bundles.push(1, R, 'agent/task-1'); // task 1 pushed C2
+  const amended = await make(() => ({ 'refs/heads/agent/task-1': AMENDED }), () => [BASE], () => AMENDED)();
+  await assert.rejects(bundles.take(1, R, amended.b, AMENDED, BASE, C2), BundleRefused); // and its next take was refused: C2 is held by its branch alone
+  const stray = await commitTree(`${C1}^{tree}`, [], `A stray first commit ${randomBytes(4).toString('hex')}`);
+  const b = await bundle({ 'refs/heads/agent/task-2': stray }, []);
+  await assert.rejects(bundles.take(2, R, b, stray, BASE, null), (e: unknown) => e instanceof BundleRefused && e.reason === 'not_from_base');
+  assert.deepEqual([await inMirror(stray), await inMirror(AMENDED)], [true, true], 'a refused bundle\'s objects are in the mirror until the prune');
+  await bundles.prune();
+  assert.deepEqual([await inMirror(stray), await inMirror(AMENDED), await inMirror(C2)], [false, false, true]);
+  const three = await commitTree(`${C2}^{tree}`, [C2], `Three ${randomBytes(4).toString('hex')}`);
+  const next = await bundle({ 'refs/heads/agent/task-1': three }, [C2]); // task 1's next bundle needs C2 in the mirror
+  await bundles.take(1, R, next, three, BASE, C2); assert.equal(await bundles.push(1, R, 'agent/task-1'), three);
+});
+
+test('a remote URL that holds a credential is refused before git runs', async () => {
+  const leaky = createBundles({ stateDir: tempDir(), inboundDir: tempDir(), outboundDir, remote: (repo) => `https://x-access-token:canary@localhost:9/${repo}.git`, // nothing listens there, so no git call could reach a network
+    auth: async () => ({}), log: { info() {}, warn() {}, error() {} } });
+  resetCalls();
+  await assert.rejects(leaky.inbound(1, R, BASE, 'agent/task-1'), /credential/);
+  await assert.rejects(leaky.push(1, R, 'agent/task-1'), /credential/);
+  assert.deepEqual(gitCalls(), []);
+});
+
+const gcs = () => calls().filter((c) => c.sub === 'gc').length;
+
+test('forget runs no gc, and prune runs gc only for a mirror that had a refused bundle since its last prune', async () => {
+  await bundles.prune(); resetCalls(); // whatever earlier tests left
+  const g = await good(); await bundles.take(1, R, g.b, C2, BASE, C1); await bundles.push(1, R, 'agent/task-1');
+  await bundles.forget(1); await bundles.prune();
+  assert.equal(gcs(), 0, 'no bundle was refused');
+  await bundles.inbound(1, R, BASE, 'agent/task-1');
+  const amended = await make(() => ({ 'refs/heads/agent/task-1': AMENDED }), () => [BASE], () => AMENDED)();
+  await assert.rejects(bundles.take(1, R, amended.b, AMENDED, BASE, C2), BundleRefused);
+  assert.equal(gcs(), 0, 'not while the bundle is checked');
+  await bundles.prune(); await bundles.prune();
+  assert.deepEqual([gcs(), await inMirror(AMENDED)], [1, false]);
+});
+
+test('a Pause that lands while a push waits in the mirror\'s queue stops it: the push is held, not done', async () => {
+  let release!: () => void; const gate = new Promise<void>((r) => { release = r; });
+  let holding = true, paused = false;
+  const slow = createBundles({ stateDir, inboundDir, outboundDir, remote: () => remote.url, auth: async () => { if (holding) await gate; return {}; },
+    log: { info() {}, warn() {}, error() {} } });
+  const g = await good(); await slow.take(1, R, g.b, C2, BASE, C1);
+  const busy = slow.inbound(1, R, BASE, 'agent/task-1'); // holds the mirror's queue while it waits for its credential
+  const push = slow.push(1, R, 'agent/task-1', () => !paused); // queued behind it
+  paused = true; holding = false; release(); // the Pause lands while the push waits
+  await busy;
+  await assert.rejects(push, GuardRefused);
+  assert.equal(await remoteHead('agent/task-1'), C1);
+  paused = false; // after Resume, the commit take accepted goes out
+  assert.equal(await slow.push(1, R, 'agent/task-1', () => !paused), C2);
+  assert.equal(await remoteHead('agent/task-1'), C2);
+});
+
+test('ahead gives the branch\'s head on GitHub when it is past the last pushed commit and descends from it, so a lost push can be adopted', async () => {
+  assert.equal(await bundles.ahead(1, R, 'agent/task-1', C1), null, 'GitHub is where the control plane left it');
+  await git(['push', '-q', 'origin', `${C2}:refs/heads/agent/task-1`], { cwd: work }); // a push whose answer the control plane lost
+  assert.equal(await bundles.ahead(1, R, 'agent/task-1', C1), C2);
+  await git(['push', '-q', 'origin', `${AMENDED}:refs/heads/someone-else`], { cwd: work });
+  await git(['update-ref', 'refs/heads/agent/task-1', AMENDED], { cwd: remote.dir }); // rewritten by someone else: never adopted
+  assert.equal(await bundles.ahead(1, R, 'agent/task-1', C1), null);
+  await assert.rejects(bundles.ahead(1, R, 'agent/task-2', C1), /works on agent\/task-1/); // only the task's own branch
 });

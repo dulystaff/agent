@@ -99,6 +99,25 @@ test('pause stops every session and writes a receipt', async () => {
   assert.deepEqual([c.state().paused, c.state().pauseReason, c.state().lockedDown], [true, 'owner', false]);
 });
 
+test('stopAgain sends stop_all again while paused or locked down, with the reason the pause gave, writes nothing, and does nothing while running', async () => {
+  await c.stopAgain();
+  assert.deepEqual(runner.calls, [], 'running: nothing to stop');
+  await c.pause('token_revoked'); runner.calls = [];
+  const n = entries();
+  await c.stopAgain();
+  assert.deepEqual([runner.calls, entries()], [[['stopAll', 'token_revoked']], n]);
+  await c.lockDown(); runner.calls = [];
+  await c.stopAgain();
+  assert.deepEqual(runner.calls, [['stopAll', 'lockdown']]);
+  approveFaceId(decisions, c.openRelease()); await c.resume(); await c.pause('owner'); runner.calls = [];
+  runner.fail = true;
+  await c.stopAgain(); // a runner that does not confirm raises the notice, as a pause does, and never throws
+  assert.deepEqual(notices.open().map((x) => x.kind), ['runner_stop_unconfirmed']);
+  runner.fail = false;
+  await c.stopAgain();
+  assert.deepEqual([runner.calls, notices.open()], [[['stopAll', 'pause'], ['stopAll', 'pause']], []]);
+});
+
 test('a revoked token pauses with its reason, writes a receipt from a rule, and nothing resumes by itself', async () => {
   await c.pause('token_revoked');
   assert.deepEqual(runner.calls, [['stopAll', 'token_revoked']]);

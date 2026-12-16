@@ -29,6 +29,9 @@ export interface Control extends Guard {
   pause(by: 'ledger_broken', from: number, cause: Broken): Promise<void>;
   lockDown(): Promise<void>;
   resume(): Promise<void>; // a tap, no Face ID. It first checks the entries written since the last check, and a break there pauses for it
+  // While paused or locked down, sends stop_all again with the reason the pause gave: a runner that restarted alone, or connected again,
+  // knows nothing of the Pause. Otherwise nothing. Writes no receipt; a runner that does not confirm raises its notice, as a pause does.
+  stopAgain(): Promise<void>;
   // The whole chain, at start and daily; a break pauses for it. A chain broken in this process answers so unchecked; after a copy pause the
   // chain is still checked, as a break outranks the copy, and a good one still answers broken.
   checkRecord(): Promise<{ ok: true } | { ok: false; seq: number }>;
@@ -169,6 +172,9 @@ export function createControl(deps: ControlDeps): Control {
         publishState();
       });
       await toldRunner('owner'); // locked down: it stops for the lock down
+    },
+    async stopAgain() {
+      if (level() > 0) await toldRunner(getState<Reason>(db, 'pause_reason') ?? 'owner');
     },
     async resume() {
       if (level() === 1) { // only the entries since the last check: the whole chain is checked at start and daily

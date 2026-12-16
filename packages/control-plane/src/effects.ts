@@ -7,6 +7,7 @@
 //      does not show yet stays open, and holds the same action, until SETTLE_SINCE_SLACK_MS has passed; only then has it failed.
 // So nothing is done twice. It writes no log: a body may hold text from outside.
 import { redact, type Sha } from '@dulystaff/contract';
+import { PushRefused } from './bundles.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import type { Charter, Weekday } from './charter.ts';
 import type { Config } from './config.ts';
@@ -128,7 +129,8 @@ const pick = (d: unknown): Data => {
 };
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 // Errors that come before anything is sent, or GitHub's own refusal: the write did not happen.
-const notSent = (e: unknown) => e instanceof TokenRevoked || e instanceof NoToken || e instanceof WrongCredential || (e instanceof GitHubError && e.status > 0 && e.status < 500);
+const notSent = (e: unknown) => e instanceof TokenRevoked || e instanceof NoToken || e instanceof WrongCredential || e instanceof PushRefused
+  || (e instanceof GitHubError && e.status > 0 && e.status < 500);
 // A read that may work later: the receipt stays open. Any other read error settles unknown, so it cannot block for good. Errors that hit
 // every read (paused or locked down, a revoked token, no connection, a rate limit) stop settling; a 5xx is one request's, and it goes on.
 const everywhere = (e: unknown) => e instanceof GuardRefused || e instanceof TokenRevoked
@@ -205,7 +207,8 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
     const why = `Rule: text bound for GitHub that holds ${hits.join(', or ')} asks first`;
     const a: PolicyAnswer = hits.length === 0 ? checked : { level: 'ask', rule: checked.level === 'ask' ? `${checked.rule}; ${why}` : why, nearest: null };
     if (a.level === 'never') return refuse(e, ctx, c, a);
-    const head = AT_HEAD.has(e.kind) ? t?.head ?? null : e.kind === 'merge' ? e.sha : null; // the head the card shows and its approval binds
+    // The head the card shows and its approval binds. A push binds the commit it pushes, so an approval never covers a later commit.
+    const head = e.kind === 'push_branch' ? ctx.head ?? t?.head ?? null : AT_HEAD.has(e.kind) ? t?.head ?? null : e.kind === 'merge' ? e.sha : null;
     const action = AT_HEAD.has(e.kind) ? { ...e, head } : e;
     const hash = sha256hex(canonical(action));
     if (openQ.get(ctx.taskId, hash)) return settling(); // the same action is on its way, or GitHub does not show it yet
