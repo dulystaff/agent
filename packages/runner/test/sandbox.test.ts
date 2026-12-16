@@ -1,11 +1,12 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { createServer as createNetServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { SANDBOX_ALLOWED_DOMAINS } from '@dulystaff/contract/runner';
 import { git, GitError } from '@dulystaff/control-plane/src/git.ts';
@@ -20,6 +21,7 @@ const home = tempDir(); process.env['HOME'] = home;
 const config = testConfig(tempDir());
 const sandbox = createSandbox(config);
 after(() => SandboxManager.reset());
+const exec = promisify(execFile);
 
 async function clone(): Promise<string> {
   const dir = tempDir();
@@ -103,6 +105,13 @@ test('a check command gets its arguments as its own parameters, never as shell t
   for (const id of ids) assert.match(id ?? '', /^[A-Za-z0-9_-]{22}$/); // 16 random bytes: the runtime asks for at least 128 bits
 });
 
+test('a check command, and no git call, may use local ports and unix sockets inside its own clone', async () => {
+  const dir = tempDir(); const local: (string | undefined)[] = [];
+  const run = createInSandbox(async (_writable, _network, clone) => { local.push(clone); return []; }, tempDir());
+  await run('true', dir, { env: PATH, timeoutMs: 10_000, args: [] });
+  assert.deepEqual(local, [dir]);
+});
+
 test('a check command gives back its exit code and its output with stderr, and of a long output only the end', async () => {
   const dir = tempDir(); const run = createInSandbox(bare(), tempDir());
   assert.deepEqual(await run('echo out; echo err >&2; exit 3', dir, { env: PATH, timeoutMs: 10_000, args: [] }), { code: 3, out: 'out\nerr\n', timedOut: false });
@@ -169,7 +178,9 @@ test('in the sandbox a read of a denied path, a request to a host off the list a
     const o = (args: string[]) => ({ env: PATH, timeoutMs: 60_000, args });
     const url = `http://localhost:${(server.address() as AddressInfo).port}/`;
     const read = await run('cat "$1"', dir, o([secret]));
-    const request = await run('curl -sS --max-time 5 "$1"', dir, o([url]));
+    // Through the sandbox's proxy, which takes only the listed hosts and refuses the rest with an HTTP error (so --fail). A check reaches
+    // this machine's localhost straight, past the proxy (a test below).
+    const request = await run('env -u NO_PROXY -u no_proxy curl -fsS --max-time 5 "$1"', dir, o([url]));
     const write = await run('echo x > "$1"', dir, o([join(elsewhere, 'f')]));
     assert.deepEqual([read.code !== 0, request.code !== 0, write.code !== 0], [true, true, true]);
     assert.equal(read.out.includes('secret'), false); assert.equal(requests, 0); assert.deepEqual(readdirSync(elsewhere), []);
@@ -194,4 +205,66 @@ test('a check command, and no git call, gets the allowed hosts, under an id of i
     await git(['status'], { cwd: dir, wrap: await sandbox([dir]) });
     assert.equal(lists.length, 2);
   } finally { SandboxManager.registerCommandNetworkLists = register; SandboxManager.unregisterCommandNetworkLists = unregister; }
+});
+
+// The owner's decision of 2026-12-16: a check command may listen on and connect to local TCP ports, and use unix sockets inside its own
+// clone, so a repo's tests can start a local server. Perl, because it is in /usr/bin and has both kinds of socket.
+const perl = '/usr/bin/perl -e "$1" "$2" "$3"';
+const LISTEN_TCP = 'use IO::Socket::INET; my $l = IO::Socket::INET->new(Listen => 1, LocalAddr => "localhost", LocalPort => 0, Proto => "tcp") or die "listen: $!\\n";'
+  + ' my $c = IO::Socket::INET->new(PeerAddr => "localhost", PeerPort => $l->sockport, Proto => "tcp") or die "connect: $!\\n";'
+  + ' my $s = $l->accept or die "accept: $!\\n"; print $c "tcp\\n"; close $c; print scalar <$s>;';
+const LISTEN_UNIX = 'use IO::Socket::UNIX; my $p = "$ENV{TMPDIR}/s.sock"; my $l = IO::Socket::UNIX->new(Local => $p, Listen => 1) or die "listen: $!\\n";'
+  + ' my $c = IO::Socket::UNIX->new(Peer => $p) or die "connect: $!\\n"; my $s = $l->accept or die "accept: $!\\n"; print $c "unix\\n"; close $c; print scalar <$s>;';
+const CONNECT_TCP = 'use IO::Socket::INET; IO::Socket::INET->new(PeerAddr => $ARGV[0], PeerPort => $ARGV[1], Proto => "tcp", Timeout => 5) or die "connect: $@\\n"; print "connected\\n";';
+const CONNECT_UNIX = 'use IO::Socket::UNIX; IO::Socket::UNIX->new(Peer => $ARGV[0]) or die "connect: $!\\n"; print "connected\\n";';
+const TEST_NET = ['192', '0', '2', '1'].join('.'); // RFC 5737's documentation range: no host answers there
+const REFUSED = /Operation not permitted/; // the sandbox's refusal, never a timeout or a refused connection
+
+test('in the sandbox a check command can listen on a local port and connect to it, and use a unix socket inside its clone', macOS, async () => {
+  const dir = await clone(); const run = createInSandbox(sandbox, tempDir());
+  const o = (args: string[]) => ({ env: PATH, timeoutMs: 60_000, args });
+  assert.deepEqual(await run(perl, dir, o([LISTEN_TCP])), { code: 0, out: 'tcp\n', timedOut: false });
+  assert.deepEqual(await run(perl, dir, o([LISTEN_UNIX])), { code: 0, out: 'unix\n', timedOut: false });
+});
+
+test('in the sandbox a check command reaches what listens on localhost, but no other address and no unix socket outside its clone', macOS, async () => {
+  const dir = await clone(); const run = createInSandbox(sandbox, tempDir());
+  const o = (args: string[]) => ({ env: PATH, timeoutMs: 60_000, args });
+  let requests = 0;
+  const server = createServer((_req, res) => { requests++; res.end('seen\n'); });
+  await new Promise<void>((ready) => server.listen(0, 'localhost', ready));
+  const outside = join(tempDir(), 'o.sock'); const socket = createNetServer();
+  await new Promise<void>((ready) => socket.listen(outside, ready));
+  try {
+    // The risk the owner accepted: a check reaches whatever listens on this machine's localhost.
+    const url = `http://localhost:${(server.address() as AddressInfo).port}/`;
+    assert.deepEqual(await run('curl -sS --max-time 5 "$1"', dir, o([url])), { code: 0, out: 'seen\n', timedOut: false });
+    assert.equal(requests, 1);
+    const away = await run(perl, dir, o([CONNECT_TCP, TEST_NET, '9']));
+    const straight = await run(perl, dir, o([CONNECT_UNIX, outside]));
+    const linked = await run(`ln -s "$4" l.sock && ${perl}`, dir, o([CONNECT_UNIX, 'l.sock', '', outside]));
+    for (const [name, r] of Object.entries({ away, straight, linked })) {
+      assert.notEqual(r.code, 0, name); assert.match(r.out, REFUSED, name);
+    }
+  } finally { server.close(); socket.close(); }
+});
+
+test('the runner\'s git reaches no port on this machine, also when its sandbox is made beside a check command\'s', macOS, async () => {
+  const dir = await clone();
+  let requests = 0;
+  const server = createServer((_req, res) => { requests++; res.end(); });
+  await new Promise<void>((ready) => server.listen(0, 'localhost', ready));
+  try {
+    const url = `http://localhost:${(server.address() as AddressInfo).port}/alex/larch-site.git`;
+    for (const gitFirst of [true, false]) {
+      const made = gitFirst ? await Promise.all([sandbox([dir]), sandbox([dir], undefined, dir)])
+        : (await Promise.all([sandbox([dir], undefined, dir), sandbox([dir])])).toReversed();
+      const [wrap, check] = made as [string[], string[]];
+      const seen = requests;
+      await assert.rejects(git(['ls-remote', '--', url], { cwd: dir, wrap }), GitError);
+      assert.equal(requests, seen, 'git reached the port');
+      await exec(check[0]!, [...check.slice(1), '/usr/bin/curl', '-sS', '--max-time', '5', '-o', '/dev/null', url], { cwd: dir });
+      assert.equal(requests, seen + 1, 'the check made beside it did not');
+    }
+  } finally { server.close(); }
 });

@@ -2,6 +2,8 @@
 // sandbox is built on. Written against its SandboxRuntimeConfig at that version: `network.allowedDomains` and `deniedDomains`, and
 // `filesystem` with `denyRead`, `allowWrite`, `denyWrite` and `allowGitConfig`; and against its per-command network lists at that version:
 // `wrapWithSandbox`'s `commandId` option, `registerCommandNetworkLists(id, { allowedDomains })` and `unregisterCommandNetworkLists(id)`.
+// For the code checks, also `network.allowLocalBinding` and `network.allowUnixSockets`, which on macOS the runtime reads from the config
+// `initialize` or `updateConfig` installed, not from a call's own config, as it writes each wrap's profile.
 // On macOS it runs a command under sandbox-exec with a profile it writes. Every git call the runner makes in a clone runs under it
 // (workspace.ts), and so does every code check command (createInSandbox, checks.ts).
 import { spawn } from 'node:child_process';
@@ -18,7 +20,9 @@ import { CHECK_OUTPUT_MAX_BYTES } from './constants.ts';
 // does. The program and its arguments reach the sandboxed shell as its positional parameters and run with `exec "$0" "$@"`, so no shell
 // ever reads them as code. `network`: an id of at least 16 random bytes. The program's connections present it, and SANDBOX_ALLOWED_DOMAINS
 // are open to them, and to nothing else, until the caller unregisters it once the program has ended (createInSandbox does both).
-export type Sandbox = (writable: string[], network?: string) => Promise<string[]>;
+// `local`: a code check's clone. The program may also listen on and connect to local TCP ports, and use unix sockets inside that folder.
+// That is the owner's decision of 2026-12-16, for the code checks only: the runner's own git never gets it (docs/security.md).
+export type Sandbox = (writable: string[], network?: string, local?: string) => Promise<string[]>;
 
 // What the runtime makes writable in every call unless denied (sandbox-utils.js at 0.0.83: SANDBOX_OWN_WRITE_PATHS and
 // HOME_CONVENIENCE_WRITE_DIRS), less what a program needs to run at all: /dev/stdout, /dev/stderr, /dev/null, /dev/dtracehelper and
@@ -30,23 +34,35 @@ export function createSandbox(c: RunnerConfig): Sandbox {
     denyRead: [...SANDBOX_DENY_READ, c.claude.configDir, '/Users'], allowWrite, denyWrite: RUNTIME_WRITES,
     allowGitConfig: true, // the runner's own git writes .git/config when it makes a clone; workspace.ts hashes it after
   });
+  const config = (local?: string): SandboxRuntimeConfig => ({
+    network: { allowedDomains: [], deniedDomains: [], ...(local === undefined ? {} : { allowLocalBinding: true, allowUnixSockets: [local] }) },
+    filesystem: filesystem([]),
+  });
   let ready: Promise<void> | undefined;
-  return async (writable, network) => {
+  let turn: Promise<unknown> = Promise.resolve();
+  return async (writable, network, local) => {
     // The runtime's own write denies (.git/hooks, .vscode, .gitmodules and more) are anchored at this process's working folder, so a
     // checkout in a folder under it could not write such a file. The runner must run from a folder that holds no clone.
     const cwd = process.cwd();
     const inside = writable.find((w) => { const r = relative(cwd, w); return r === '' || (!r.startsWith('..') && !isAbsolute(r)); });
     if (inside !== undefined) throw new Error(`sandbox: ${inside} is inside the runner's working folder, where the runtime's own write denies would apply`);
-    ready ??= SandboxManager.initialize({ network: { allowedDomains: [], deniedDomains: [] }, filesystem: filesystem([]) });
+    ready ??= SandboxManager.initialize(config());
     await ready;
-    const wrapped = await SandboxManager.wrapWithSandbox('exec "$0" "$@"', undefined, { filesystem: filesystem(writable) }, undefined,
-      network === undefined ? undefined : { commandId: network });
+    // Each wrap installs the config it needs and the wraps take turns, so a check's open ports never reach a git call wrapped meanwhile.
+    const wrap = turn.then(() => {
+      SandboxManager.updateConfig(config(local));
+      return SandboxManager.wrapWithSandbox('exec "$0" "$@"', undefined, { filesystem: filesystem(writable) }, undefined,
+        network === undefined ? undefined : { commandId: network });
+    });
+    turn = wrap.catch(() => {});
+    const wrapped = await wrap;
     if (network !== undefined) SandboxManager.registerCommandNetworkLists(network, { allowedDomains: SANDBOX_ALLOWED_DOMAINS });
     return ['/bin/sh', '-c', `${wrapped} "$@"`, 'sandbox'];
   };
 }
 
-// Runs a code check's `command` with /bin/sh in `dir`, in the sandbox: it writes only in `dir` and reaches only SANDBOX_ALLOWED_DOMAINS.
+// Runs a code check's `command` with /bin/sh in `dir`, in the sandbox: it writes only in `dir`, and reaches only SANDBOX_ALLOWED_DOMAINS,
+// local TCP ports and unix sockets inside `dir`.
 // `args` are the shell's positional parameters ("$@"), so no shell reads them as code. The environment is `env`, and TMPDIR, TMP and TEMP
 // name a temp folder made afresh for each run inside the clone's .git, where git never lists it. Past `timeoutMs` the command and
 // everything it started are killed; when it ends, so is what it left running. `out`: stdout and stderr together, their last
@@ -72,7 +88,7 @@ export function createInSandbox(sandbox: Sandbox, records: string): InSandbox & 
     // The runtime sets TMPDIR to its /tmp/claude, which RUNTIME_WRITES closes, so the temp folder is set inside the sandbox, after it.
     const tmp = join(dir, '.git', 'dulystaff-tmp');
     try {
-      const [program, ...args] = [...(await sandbox([dir, tmp], id)), '/usr/bin/env', `TMPDIR=${tmp}`, `TMP=${tmp}`, `TEMP=${tmp}`,
+      const [program, ...args] = [...(await sandbox([dir, tmp], id, dir)), '/usr/bin/env', `TMPDIR=${tmp}`, `TMP=${tmp}`, `TEMP=${tmp}`,
         '/bin/sh', '-c', `# ${mark}\n${FRESH_TMP}\n${command}`, 'check', ...o.args];
       return await new Promise((resolve, reject) => {
         // detached: the command leads its own process group, so one kill reaches everything it started.
