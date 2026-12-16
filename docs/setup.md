@@ -95,7 +95,7 @@ Then sign Claude in for the runner, once, on the machine. The installer prints t
 sudo -H -u dulywork /usr/bin/env CLAUDE_CONFIG_DIR="/Library/Application Support/dulystaff/claude" claude auth login
 ```
 
-The admin command `check` also says whether the runner's job runs, whether Claude is signed in on the runner, whether the firewall's job loaded the rule and turned pf on when it last ran, and the SHA-256 of the managed settings, to compare with the copy you expect. It reads the firewall from launchd's record of that job, because only root can read pf, so pf turned off since then does not show.
+The admin command `check` also says whether the runner's job runs, whether Claude is signed in on the runner, whether the firewall's job loaded the rule and turned pf on when it last ran, and the SHA-256 of the managed settings, to compare with the copy you expect. It reads the firewall from launchd's record of that job, because only root can read pf, so pf turned off, or the rule removed from the anchor, since then does not show. When that job's last run failed, a run of the installer runs it again, so the check's line is right once the cause is fixed.
 
 **Updates.** Run the installer again from a checkout at a newer commit. It copies that commit beside the one before, points `current` at it, and restarts the control plane and the runner. Sessions that run then stop, and each task goes on in a fresh session from its last pushed commit, with no attempt used. A run from the same commit changes nothing.
 
