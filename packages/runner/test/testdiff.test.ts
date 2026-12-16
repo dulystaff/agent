@@ -76,14 +76,24 @@ test('a run that ran no tests is seen in the other reporters and phrasings, and 
 
 test('the dependency report lists new packages with their licences, and a new install script fails it', () => {
   const r = dependencyReport(lock({}), lock({ 'node_modules/left-pad': { version: '1.3.0', license: 'WTFPL', hasInstallScript: true } }));
-  assert.deepEqual(r, { added: [{ name: 'left-pad', version: '1.3.0', license: 'WTFPL', installScript: true }], pass: false });
+  assert.deepEqual(r, { added: [{ name: 'left-pad', version: '1.3.0', license: 'WTFPL', installScript: true }], pass: false, bumped: [] });
 });
 
 test('a new package with no install script passes, and an unchanged lock reports nothing', () => {
   const a = { 'node_modules/a': { version: '1.0.0', license: 'MIT' } };
-  assert.deepEqual(dependencyReport(lock(a), lock(a)), { added: [], pass: true });
+  assert.deepEqual(dependencyReport(lock(a), lock(a)), { added: [], pass: true, bumped: [] });
   assert.deepEqual(dependencyReport(lock(a), lock({ ...a, 'node_modules/b': { version: '2.0.0', license: 'ISC' } })),
-    { added: [{ name: 'b', version: '2.0.0', license: 'ISC', installScript: false }], pass: true });
+    { added: [{ name: 'b', version: '2.0.0', license: 'ISC', installScript: false }], pass: true, bumped: [] });
+});
+
+test('a new version of a package whose base version ran an install script only asks; one that gains a script fails', () => {
+  const base = lock({ 'node_modules/esbuild': { version: '0.1.0', license: 'MIT', hasInstallScript: true }, 'node_modules/a': { version: '1.0.0', license: 'MIT' } });
+  const esbuild = { name: 'esbuild', version: '0.2.0', license: 'MIT', installScript: true };
+  assert.deepEqual(dependencyReport(base, lock({ 'node_modules/esbuild': { version: '0.2.0', license: 'MIT', hasInstallScript: true } })),
+    { added: [esbuild], pass: true, bumped: [esbuild] });
+  const a = { name: 'a', version: '1.1.0', license: 'MIT', installScript: true };
+  assert.deepEqual(dependencyReport(base, lock({ 'node_modules/a': { version: '1.1.0', license: 'MIT', hasInstallScript: true } })),
+    { added: [a], pass: false, bumped: [] });
 });
 
 test('a new version of a package is listed, a removed package is not, and a package at two paths is listed once', () => {
@@ -106,22 +116,22 @@ test('scoped and nested packages are named by their own folder, and a missing li
 
 test('a workspace package and its link are this repo\'s own code, not added dependencies', () => {
   const head = lock({ 'node_modules/@dulystaff/runner': { resolved: 'packages/runner', link: true }, 'packages/runner': { name: '@dulystaff/runner', version: '0.0.0' } });
-  assert.deepEqual(dependencyReport(lock({}), head), { added: [], pass: true });
+  assert.deepEqual(dependencyReport(lock({}), head), { added: [], pass: true, bumped: [] });
 });
 
 test('with no lock on the base every package is new, and with no lock on the head none is', () => {
   const head = lock({ 'node_modules/a': { version: '1.0.0', license: 'MIT' } });
   assert.deepEqual(dependencyReport(null, head).added.map((p) => p.name), ['a']);
-  assert.deepEqual(dependencyReport(head, null), { added: [], pass: true });
-  assert.deepEqual(dependencyReport(null, null), { added: [], pass: true });
+  assert.deepEqual(dependencyReport(head, null), { added: [], pass: true, bumped: [] });
+  assert.deepEqual(dependencyReport(null, null), { added: [], pass: true, bumped: [] });
 });
 
 test('lockfile version 2 reads as version 3, and a lock with no packages table or not JSON reads as empty', () => {
   const pkg = { 'node_modules/a': { version: '1.0.0', license: 'MIT' } };
   assert.equal(dependencyReport(lock({}, 2), lock(pkg, 2)).added.length, 1);
-  assert.deepEqual(dependencyReport(lock({}), JSON.stringify({ lockfileVersion: 1, dependencies: { a: { version: '1.0.0' } } })), { added: [], pass: true });
-  assert.deepEqual(dependencyReport(lock({}), 'not json'), { added: [], pass: true });
-  assert.deepEqual(dependencyReport(lock({}), '[1]'), { added: [], pass: true });
+  assert.deepEqual(dependencyReport(lock({}), JSON.stringify({ lockfileVersion: 1, dependencies: { a: { version: '1.0.0' } } })), { added: [], pass: true, bumped: [] });
+  assert.deepEqual(dependencyReport(lock({}), 'not json'), { added: [], pass: true, bumped: [] });
+  assert.deepEqual(dependencyReport(lock({}), '[1]'), { added: [], pass: true, bumped: [] });
 });
 
 // The checks' output and the test files are what a session wrote, and the regexes run on the runner's one event loop. Each shape is timed at
