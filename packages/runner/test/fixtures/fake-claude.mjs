@@ -2,7 +2,8 @@
 // `claude auth status` prints the `out` of <CLAUDE_CONFIG_DIR>/fake/auth.json and exits with its `code`; with no such file it is signed in
 // with claude.ai. Any other start reads its arguments and its prompt on standard input, adds a line about itself to
 // <CLAUDE_CONFIG_DIR>/fake/starts.jsonl, writes a transcript in the config folder as Claude Code does, and then does what its prompt asks
-// in brackets: [commit] a new commit in its folder, [stall] wait for ever with no result, [stall-once] the same unless resumed, [crash] exit 1
+// in brackets: [commit] a new commit in its folder, [stall] wait for ever with no result, [stall-once] the same unless resumed,
+// [commit-on-resume] wait for ever, and once resumed make a commit first, [crash] exit 1
 // with no result, [crash-once] the same unless resumed, [busy] start a child that keeps using CPU and wait, [stubborn] ignore SIGTERM and
 // wait, [max-turns] end at its turn limit, [error] end with an error, [text] end with a report that is not JSON, [huge] end with a report
 // over a message's size. With none of these it ends with a structured report. A resumed session (--resume) does what its first prompt asked.
@@ -38,7 +39,7 @@ const project = join(configDir, 'projects', process.cwd().replace(/[^A-Za-z0-9]/
 mkdirSync(project, { recursive: true });
 appendFileSync(join(project, `${sessionId}.jsonl`), `${JSON.stringify({ type: 'user', sessionId })}\n`);
 
-if (asks('commit')) {
+if (asks('commit') || (asks('commit-on-resume') && resumed)) {
   const name = `work-${process.pid}.txt`;
   writeFileSync(name, 'work\n');
   const email = ['otto', 'example.com'].join('@');
@@ -53,7 +54,7 @@ if (asks('busy')) {
 }
 
 if (asks('crash') || (asks('crash-once') && !resumed)) process.exit(1);
-if (asks('stall') || (asks('stall-once') && !resumed) || asks('busy') || asks('stubborn')) setInterval(() => {}, 1 << 30);
+if (asks('stall') || (asks('stall-once') && !resumed) || asks('commit-on-resume') || asks('busy') || asks('stubborn')) setInterval(() => {}, 1 << 30);
 else {
   const base = { type: 'result', session_id: sessionId };
   const result = asks('max-turns') ? { ...base, subtype: 'error_max_turns', is_error: true }

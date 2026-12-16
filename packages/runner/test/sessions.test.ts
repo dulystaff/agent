@@ -10,7 +10,7 @@ import { encodeRunnerLine, type FromRunner, type Inbound, type StartStep, type U
 import { git } from '@dulystaff/control-plane/src/git.ts';
 import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
 import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
-import { DENIALS_IN_A_ROW, HOOK_ASK_TIMEOUT_MS, NO_PROGRESS_MS, PROGRESS_SAMPLE_MS, STOP_GRACE_MS } from '../src/constants.ts';
+import { COMMIT_POLL_MS, DENIALS_IN_A_ROW, HOOK_ASK_TIMEOUT_MS, NO_PROGRESS_MS, PROGRESS_SAMPLE_MS, STOP_GRACE_MS } from '../src/constants.ts';
 import { CLONE_ENV } from '../src/hook.ts';
 import type { Log } from '../src/log.ts';
 import { watchLogin } from '../src/login.ts';
@@ -455,6 +455,22 @@ test('restarts on: a stalled coder session is restarted, and step_started(restar
   const order = s.messages.flatMap((m) => (m.type === 'step_started' || m.type === 'committed' ? [`${m.type}:${m.restarted}`] : []));
   assert.deepEqual(order, ['step_started:false', 'committed:false', 'step_started:true', 'committed:true']); // the control plane marks the step before the commit
   assert.equal(s.last('step_started')!.stepId, 9);
+});
+
+test('restarts on: a restarted session that commits while it runs is announced as restarted before the timer\'s poll sends its commit', { timeout: 60_000 }, async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [commit-on-resume]`, restartSessions: true })); // stalls; resumed, commits and stays
+  await until(() => s.fake.starts() === 1);
+  await s.clock.advance(NO_PROGRESS_MS);
+  await until(() => s.fake.starts() === 2);
+  const tip = async () => (await git(['rev-parse', 'agent/task-1'], { cwd: s.clone })).trim();
+  for (const deadline = Date.now() + 10_000; (await tip()) === BASE && Date.now() < deadline;) await new Promise((r) => setTimeout(r, 20));
+  assert.notEqual(await tip(), BASE); // the resumed session's commit is in the clone; the stalled one made none
+  assert.equal(s.of('committed').length, 0);
+  await s.clock.advance(COMMIT_POLL_MS); // the timer's poll, while the session still runs
+  assert.deepEqual(s.sessions.running(), [9]);
+  const order = s.messages.flatMap((m) => (m.type === 'step_started' || m.type === 'committed' ? [`${m.type}:${m.restarted}`] : []));
+  assert.deepEqual(order, ['step_started:false', 'step_started:true', 'committed:true']);
 });
 
 test('restarts on: a Stop that comes while a stalled session is being stopped ends the step stopped, with no restart', { timeout: 30_000 }, async (t) => {

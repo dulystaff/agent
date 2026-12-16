@@ -1,12 +1,14 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { FromControlPlane, Inbound } from '@dulystaff/contract/runner';
+import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
 import type { RunnerConfig } from '../src/config.ts';
 import { start } from '../src/main.ts';
-import { connectPeer, installFakeClaude, tempDir, testConfig, until, writeConfig } from './helpers.ts';
+import { connectPeer, fakeAuth, installFakeClaude, tempDir, testConfig, until, writeConfig, type Peer } from './helpers.ts';
 
 // A runner started from a config in a temp folder, with the fake claude signed in. The test process's working folder is put back after.
 // `before` runs after the fake is installed and before the runner starts.
@@ -21,6 +23,40 @@ async function started(t: TestContext, before: (cfg: RunnerConfig) => Promise<vo
   t.after(async () => { await runner.stop(); process.chdir(cwd); rmSync(root, { recursive: true, force: true }); });
   return { cfg, runner };
 }
+
+// Holds every recursive delete until release(). Then the delete runs, or with `fail` it fails, so a step whose clone is being made ends
+// there without running git, which in the runner goes through the real sandbox.
+function holdDeletes(t: TestContext, o: { fail?: boolean } = {}) {
+  const real = promises.rm.bind(promises);
+  const held: string[] = [];
+  let release = () => {};
+  const gate = new Promise<void>((r) => { release = r; });
+  t.mock.method(promises, 'rm', async (path: string, opts?: { recursive?: boolean }) => {
+    if (!opts?.recursive) return real(path, opts);
+    held.push(path); await gate;
+    if (o.fail) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+    return real(path, opts);
+  });
+  return { held, release };
+}
+// An inbound file whose size and hash match, so the runner copies it and starts making the clone. It is not a real bundle.
+function fakeInbound(cfg: RunnerConfig, taskId: number): Inbound {
+  const bytes = Buffer.from('not a bundle\n');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  mkdirSync(join(cfg.inboundDir, `task-${taskId}`), { recursive: true });
+  writeFileSync(join(cfg.inboundDir, `task-${taskId}`, `${sha256}.bundle`), bytes);
+  return { file: `${sha256}.bundle`, sha256, size: bytes.length, base: 'a'.repeat(40), branch: `agent/task-${taskId}`, tip: null };
+}
+const startStep = (inbound: Inbound): FromControlPlane => ({ v: 1, type: 'start_step', id: 'st1', stepId: 9, taskId: 1, step: 'coder', agent: 'coder', cli: 'claude',
+  model: 'claude-opus-5-5', effort: null, tools: ['Read'], maxTurns: 200, reportKind: 'change', inbound, fromCommit: 'a'.repeat(40), prompt: 'Fix the footer link.',
+  budget: { maxPlanShare: 0.1, maxMinutes: 60 }, policy: policyTable(['Read'], []), restartSessions: false });
+async function statusOf(cp: Peer, id: string): Promise<number[]> {
+  cp.send({ v: 1, type: 'status', id });
+  const m = await cp.next();
+  assert.ok(m.type === 'status');
+  return m.running;
+}
+const settles = (p: Promise<unknown>) => Promise.race([p.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), 100))]);
 
 const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
 // A process in a group of its own, left as a runner that crashed would leave a session, with its record in the state folder.
@@ -72,12 +108,17 @@ test('a stop for a step that does not run, a pushed and a cleanup are acked done
 
 test('at start-up, before it serves the link, the runner ends a session a crashed runner left running, children and all', async (t) => {
   let orphan: ChildProcess | undefined;
+  let aliveWhenServed: boolean | undefined; // whether the orphan still ran when the link's socket appeared
+  let watching: NodeJS.Timeout | undefined;
   const { cfg } = await started(t, async (c) => {
     const sessionId = randomUUID();
     orphan = leftRunning(t, c, c.claude.bin, ['-p', '--session-id', sessionId], '[busy]', sessionId);
     await until(() => existsSync(join(c.claude.configDir, 'fake', 'children')));
+    watching = setInterval(() => { if (aliveWhenServed === undefined && existsSync(c.socket)) aliveWhenServed = alive(orphan!.pid!); }, 1);
   });
-  assert.equal(alive(orphan!.pid!), false); // gone when start returns
+  clearInterval(watching);
+  assert.equal(aliveWhenServed, false); // dead before the link served: no message could reach a runner with an orphan still running
+  assert.equal(alive(orphan!.pid!), false);
   const busy = Number(readFileSync(join(cfg.claude.configDir, 'fake', 'children'), 'utf8').trim());
   await until(() => !alive(busy));
   assert.deepEqual(readdirSync(join(cfg.stateDir, 'sessions')), []);
@@ -100,11 +141,7 @@ test('a recorded process that is not that session\'s claude is left alone, and i
 test('a cleanup is acked while its delete still runs, so later messages are not held behind it', async (t) => {
   const { cfg } = await started(t);
   mkdirSync(join(cfg.workDir, 'task-3', 'repo', 'node_modules'), { recursive: true });
-  const real = promises.rm.bind(promises);
-  const held: string[] = [];
-  let release = () => {};
-  const gate = new Promise<void>((r) => { release = r; });
-  t.mock.method(promises, 'rm', async (path: string, o?: { recursive?: boolean }) => { if (o?.recursive) { held.push(path); await gate; } return real(path, o); });
+  const { held, release } = holdDeletes(t);
   const cp = await connectPeer(cfg.socket);
   await cp.next(); // login
   cp.send({ v: 1, type: 'cleanup', id: 'c3', taskId: 3 });
@@ -118,8 +155,9 @@ test('a cleanup is acked while its delete still runs, so later messages are not 
   await until(() => !existsSync(join(cfg.workDir, 'task-3')));
 });
 
-test('run_checks is acked as done and its checks start; checks that cannot run end with a failing line, are logged, and their step is not listed', async (t) => {
+test('run_checks is acked as done and its checks start; checks that cannot run end with a failing line and are logged; the step is listed until its clones are deleted, then not', async (t) => {
   const { cfg } = await started(t);
+  const { held, release } = holdDeletes(t);
   const cp = await connectPeer(cfg.socket);
   await cp.next(); // login
   const [base, head] = ['a'.repeat(40), 'b'.repeat(40)];
@@ -129,16 +167,14 @@ test('run_checks is acked as done and its checks start; checks that cannot run e
   const ack = two.find((x) => x.type === 'ack'); const ended = two.find((x) => x.type === 'checks_ended');
   assert.deepEqual(ack?.type === 'ack' && [ack.re, ack.ok, ack.reason], ['r1', true, null]);
   assert.deepEqual(ended?.type === 'checks_ended' && [ended.stepId, ended.checks.map((c) => [c.name, c.pass])], [30, [['setup', false]]]);
-  // The step is listed until its clones are deleted, off the event loop, so a resent run_checks cannot start in folders being deleted.
-  let running: number[] = [30];
-  for (let i = 0; i < 100 && running.length > 0; i++) {
-    cp.send({ v: 1, type: 'status', id: `s${i}` });
-    const status = await cp.next();
-    if (status.type === 'status') running = status.running;
-    if (running.length > 0) await new Promise((r) => setTimeout(r, 20));
-  }
+  // The step is listed while its clones are deleted, off the event loop, so a resent run_checks cannot start in folders being deleted.
+  try {
+    await until(() => held.includes(join(cfg.workDir, 'task-1', 'checks-30-base')));
+    assert.deepEqual(await statusOf(cp, 's1'), [30]);
+  } finally { release(); }
+  let running = [30];
+  for (let i = 2; i < 100 && running.length > 0; i++) { running = await statusOf(cp, `s${i}`); if (running.length > 0) await new Promise((r) => setTimeout(r, 20)); }
   assert.deepEqual(running, []);
-  assert.equal(existsSync(join(cfg.workDir, 'task-1', 'checks-30-base')), false);
   assert.match(readFileSync(join(cfg.logDir, 'runner.log'), 'utf8'), /the code checks did not end/);
 });
 
@@ -155,4 +191,38 @@ test('a start sends every commit the control plane has not confirmed, from the t
   const [first] = lines;
   assert.ok(first?.type === 'committed');
   assert.equal(first.commit, '2'.repeat(40));
+});
+
+test('a start_step reaches the sessions: signed out at start, it is acked with that reason and starts nothing', async (t) => {
+  const { cfg } = await started(t, (c) => { fakeAuth(c, 1, JSON.stringify({ loggedIn: false, authMethod: 'none' })); });
+  const cp = await connectPeer(cfg.socket);
+  const login = await cp.next();
+  assert.ok(login.type === 'login' && login.signedIn === false);
+  cp.send(startStep(fakeInbound(cfg, 1)));
+  const ack = await cp.next();
+  assert.ok(ack.type === 'ack');
+  assert.deepEqual([ack.re, ack.ok, ack.reason], ['st1', false, 'signed_out']); // only the sessions' login check gives this reason
+  assert.deepEqual(await statusOf(cp, 's1'), []);
+});
+
+test('status lists a running session, and stop() waits for it to end, so its step_ended goes out before the link closes', async (t) => {
+  const { cfg, runner } = await started(t);
+  const { held, release } = holdDeletes(t, { fail: true });
+  const cp = await connectPeer(cfg.socket);
+  await cp.next(); // login
+  cp.send(startStep(fakeInbound(cfg, 1)));
+  const ack = await cp.next();
+  assert.deepEqual(ack.type === 'ack' && [ack.re, ack.ok], ['st1', true]);
+  let stopping: Promise<void> | undefined;
+  try { // released whatever fails here: a held session would hold runner.stop() for ever
+    await until(() => held.includes(join(cfg.workDir, 'task-1', 'repo'))); // its clone is being made
+    assert.deepEqual(await statusOf(cp, 's1'), [9]);
+    stopping = runner.stop();
+    assert.equal(await settles(stopping), false); // waiting on the session
+  } finally { release(); }
+  await stopping;
+  const ended = await cp.next();
+  assert.ok(ended.type === 'step_ended');
+  assert.equal(ended.stepId, 9);
+  await cp.closed;
 });
