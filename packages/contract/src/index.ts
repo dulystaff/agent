@@ -241,6 +241,9 @@ export function isReportedTime(s: unknown): s is Iso {
   return !Number.isNaN(t) && new Date(t).toISOString() === s; // toISOString() throws on an invalid date, so NaN is checked first
 }
 export const isReportedCount = (n: unknown): n is number => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= REPORTED_COUNT_MAX;
+// A file tool's path as Claude Code reads it: a leading ~ or ~/ is the home folder. Any other ~, or a home that is not absolute, stays as
+// written. The reporter's hook and the runner's policy hook both read paths this way.
+export const homePath = (p: string, home: string): string => (home.startsWith('/') && /^~(?:\/|$)/.test(p) ? home + p.slice(1) : p);
 
 export type CommitSha = string; // a commit's SHA-1, whole or cut to 7 or more characters, or a whole SHA-256: REPORTED_COMMIT_PATTERN
 export const REPORTED_KINDS = ['push', 'pr_open', 'pr_merge', 'pr_comment', 'issue_open', 'issue_comment', 'api_write', 'deploy', 'message', 'file_outside'] as const;

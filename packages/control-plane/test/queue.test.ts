@@ -4,7 +4,7 @@ import type { Sha, TaskSummary } from '@dulystaff/contract';
 import type { Inbound } from '@dulystaff/contract/runner';
 import { createBus, type Bus, type BusEvent } from '../src/bus.ts';
 import { canonical, sha256hex } from '../src/canonical.ts';
-import { DAY_MS, DIFF_SEGMENT_MAX_CHARS, LOGIN_WARN_MS, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX, UI_CHECK_FILES_MAX } from '../src/constants.ts';
+import { CHECK_RUNS, DAY_MS, DIFF_SEGMENT_MAX_CHARS, LOGIN_WARN_MS, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX, UI_CHECK_FILES_MAX } from '../src/constants.ts';
 import { createControl, type Control } from '../src/control.ts';
 import { getState, tx, type Db } from '../src/db.ts';
 import { createDecisions, type ApprovalRow, type Decisions } from '../src/decisions.ts';
@@ -640,6 +640,32 @@ test('failing code checks send the task back to the coder with the failures', as
   runner.checksEnded(t.id, H1, false); await q.tick();
   assert.deepEqual([lastStarted().step, lastStarted().fromCommit, taskRow(t.id).attempts], ['coder', H1, 2]);
   assert.match(lastStarted().prompt, /test\/footer\.test\.ts failed/);
+});
+
+// A failing setup line is the runner's fault (it could not make its clones, read the bundle or start the sandbox), not the code's.
+const setupFailed: CheckResult = { name: 'setup', pass: false, preExisting: false, detail: 'Git failed in a check clone, so the checks did not run.' };
+const checksOf = (id: number) => q.steps(id).filter((s) => s.step === 'code_checks').map((s) => s.state);
+
+test('code checks the runner could not set up cost no attempt: one notice, and they run again on the next tick', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  const asked = runner.checks.length;
+  runner.checksEnded(t.id, H1, false, { checks: [setupFailed] }); await q.tick();
+  assert.deepEqual([coderRuns(t.id), taskRow(t.id).attempts, runner.checks.length - asked, checksOf(t.id)], [1, 1, 1, ['interrupted', 'running']]);
+  assert.deepEqual(notices.open().map((n) => [n.kind, n.text]), [['checks_setup', `The runner could not set up the code checks of task ${t.id}, so they run again.`]]);
+  runner.checksEnded(t.id, H1, false, { checks: [setupFailed] }); await q.tick();
+  assert.equal(notices.open().length, 1); // one notice, however often
+  runner.checksEnded(t.id, H1, true); await q.tick(); // then they run: the notice goes, and the reviews start
+  assert.deepEqual([notices.open().length, coderRuns(t.id), taskRow(t.id).attempts, q.summary(t.id).state], [0, 1, 1, 'working']);
+  assert.deepEqual(q.steps(t.id).filter((s) => s.state === 'running').map((s) => s.step), ['verifier_1', 'verifier_2']);
+});
+
+test('code checks the runner cannot set up after CHECK_RUNS more runs fail the task with that reason, and no coder runs', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  for (let i = 0; i <= CHECK_RUNS; i++) { runner.checksEnded(t.id, H1, false, { checks: [setupFailed] }); await q.tick(); }
+  assert.deepEqual(checksOf(t.id), [...Array<string>(CHECK_RUNS).fill('interrupted'), 'failed']);
+  assert.deepEqual([q.summary(t.id).state, taskRow(t.id).stop_reason, coderRuns(t.id), taskRow(t.id).attempts],
+    ['failed', `The runner could not set up the code checks in ${CHECK_RUNS + 1} tries.`, 1, 1]);
+  assert.deepEqual(notices.open(), []); assert.ok(runner.cleaned.includes(t.id));
 });
 
 test('a failing verifier sends its findings to the coder once both have ended', async () => {

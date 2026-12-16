@@ -48,9 +48,13 @@ function installed(lock: string | null): Map<string, AddedPackage> {
   return out;
 }
 
-// The packages (and versions) the head's lock has and the base's does not, in the lock's order. pass is false when any of them runs an install script.
-export function dependencyReport(baseLock: string | null, headLock: string | null): { added: AddedPackage[]; pass: boolean } {
+// The packages (and versions) the head's lock has and the base's does not, in the lock's order. pass is false when any of them runs an
+// install script that is new: a package whose base version ran none, or a new package. bumped: the new versions of packages whose base
+// version ran one too. They never fail: the code checks set testsWeakened for them, so the merge gate asks.
+export function dependencyReport(baseLock: string | null, headLock: string | null): { added: AddedPackage[]; pass: boolean; bumped: AddedPackage[] } {
   const was = installed(baseLock);
+  const scripted = new Set([...was.values()].filter((p) => p.installScript).map((p) => p.name));
   const added = [...installed(headLock)].filter(([key]) => !was.has(key)).map(([, p]) => p);
-  return { added, pass: !added.some((p) => p.installScript) };
+  const bumped = added.filter((p) => p.installScript && scripted.has(p.name));
+  return { added, pass: added.every((p) => !p.installScript || scripted.has(p.name)), bumped };
 }

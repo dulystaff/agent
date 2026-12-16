@@ -1,7 +1,7 @@
 // Which tool calls reach outside the working copy, and the short form of each that goes into the record (docs/design.md, "Your own
 // sessions on the record"). Pure: it reads no file, no environment and no clock.
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { REPORTED_FILE_PATH_MAX, REPORTED_REPO_PATTERN, REPORTED_TEXT_MAX, cut, redactAndCut, type ReportedKind } from '@dulystaff/contract';
+import { REPORTED_FILE_PATH_MAX, REPORTED_REPO_PATTERN, REPORTED_TEXT_MAX, cut, homePath, redactAndCut, type ReportedKind } from '@dulystaff/contract';
 import {
   CLAUDE_DIR, COMMAND_MAX, MCP_NAME_MAX, OUTWARD_PER_COMMAND_MAX, READ_BUDGET, SHORT_FORM_SCAN_MAX, SUBSTITUTION_DEPTH_MAX, TEMP_DIRS,
 } from './constants.ts';
@@ -409,8 +409,7 @@ const CONFIG_COUNTED =
 // inside would look outside, and this module reads no file to find out.
 // shortcut: paths compare case-sensitively, though APFS does not; a write in another case is a false receipt, never a missed one.
 export function classifyWrite(c: WriteCall): Outward | null {
-  const tilde = isAbsolute(c.home) && /^~(?:\/|$)/.test(c.filePath);
-  const path = resolve(c.cwd, tilde ? c.home + c.filePath.slice(1) : c.filePath);
+  const path = resolve(c.cwd, homePath(c.filePath, c.home));
   const inside = (dir: string) => {
     if (!isAbsolute(dir)) return false; // an empty or relative entry (no scratchpad, say) would resolve against this process's folder
     const r = relative(dir, path);

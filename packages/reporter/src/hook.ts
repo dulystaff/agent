@@ -8,7 +8,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  REPORTED_COMMIT_PATTERN, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_TEXT_MAX, redact, redactAndCut as text, type OwnSubagent,
+  REPORTED_COMMIT_PATTERN, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_TEXT_MAX, homePath, redact, redactAndCut as text, type OwnSubagent,
 } from '@dulystaff/contract';
 import { classifyBash, classifyMcp, classifyWrite, countOf, repoFromRemote, segments, type Outward } from './classify.ts';
 import { CLAUDE_DIR, COMMAND_MAX, GIT_TIMEOUT_MS, START_LINE_MAX } from './constants.ts';
@@ -80,7 +80,8 @@ function tool(input: Obj, cwd: string, root: string, line: JournalLine, env: Hoo
   }
   if ((name === 'Write' || name === 'Edit') && filePath !== null) {
     // The path as written goes to realpath first: resolve or join would take link/.. as the folder the link is in, not where it points.
-    const path = real(isAbsolute(filePath) ? filePath : /^~(?:\/|$)/.test(filePath) ? env.home + filePath.slice(1) : `${cwd}/${filePath}`);
+    const written = homePath(filePath, env.home);
+    const path = real(isAbsolute(written) ? written : `${cwd}/${written}`);
     const home = real(env.home);
     // A root that is the home folder, or holds it, is no repo to stay inside: every write there, ~/.zshrc too, would look inside.
     const repo = within(root, home) ? '' : root;

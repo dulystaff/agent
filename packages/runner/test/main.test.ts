@@ -23,7 +23,29 @@ test('start serves the socket from its config, writes its log in the log folder,
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('until later tasks add sessions, every control-plane message is acked as not done, so the queue retries it', async () => {
+test('run_checks is acked as done and its checks start; checks that cannot run end with a failing line, are logged, and their step is not listed', async () => {
+  const root = tempDir();
+  try {
+    const cfg = testConfig(root);
+    mkdirSync(cfg.logDir, { recursive: true });
+    const runner = await start(writeConfig(root));
+    const cp = await connectPeer(cfg.socket);
+    const [base, head] = ['a'.repeat(40), 'b'.repeat(40)];
+    cp.send({ v: 1, type: 'run_checks', id: 'r1', stepId: 30, taskId: 1, base, head, kind: 'behaviour', tests: [],
+      inbound: { file: 'none.bundle', sha256: 'c'.repeat(64), size: 1, base, branch: 'agent/task-1', tip: null }, repo: { install: null, test: 'npm test', newTests: null, docsBuild: null } });
+    const two = await cp.take(2); // the ack, and checks_ended, in either order
+    const ack = two.find((x) => x.type === 'ack'); const ended = two.find((x) => x.type === 'checks_ended');
+    assert.deepEqual(ack?.type === 'ack' && [ack.re, ack.ok, ack.reason], ['r1', true, null]);
+    assert.deepEqual(ended?.type === 'checks_ended' && [ended.stepId, ended.checks.map((c) => [c.name, c.pass])], [30, [['setup', false]]]);
+    cp.send({ v: 1, type: 'status', id: 's1' });
+    const status = await cp.next();
+    assert.deepEqual(status.type === 'status' && status.running, []);
+    assert.match(readFileSync(join(cfg.logDir, 'runner.log'), 'utf8'), /the code checks did not end/);
+    await runner.stop();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('until later tasks add sessions, every other control-plane message is acked as not done, so the queue retries it', async () => {
   const root = tempDir();
   try {
     const cfg = testConfig(root);
