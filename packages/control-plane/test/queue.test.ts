@@ -1796,6 +1796,29 @@ test('a notice from the runner is cut and kept as plain text, under its kind; an
   assert.match(notices.open()[2]!.text, /^Claude is signed out/);
 });
 
+test('a usage_unreadable notice from the runner is raised once and cleared by the next reading, and not by a reading that cannot be read', () => {
+  const text = "The plan usage log can't be read, so new sessions wait.";
+  q.events.notice('usage_unreadable', 'usage', text); q.events.notice('usage_unreadable', 'usage', text);
+  assert.deepEqual(notices.open().map((n) => [n.kind, n.text]), [['usage_unreadable', text]]);
+  q.events.usage({ used: 1.5, resetsAt: inDays(5) }, null); // outside 0 to 1: dropped, and no reading
+  q.events.usage({ used: 0.3, resetsAt: 'not a time' }, null);
+  assert.equal(notices.open().length, 1);
+  q.events.usage({ used: 0.3, resetsAt: inDays(5) }, null);
+  assert.deepEqual(notices.open(), []);
+  q.events.notice('usage_unreadable', 'usage', text); // a second outage raises it again
+  assert.equal(notices.open().length, 1);
+});
+
+test('a session that starts clears a usage_unreadable notice, a restart of one does not, and neither touches another notice', async () => {
+  q.create(siteTask()); const coder = await startCoder();
+  const text = "The plan usage log can't be read, so new sessions wait.";
+  q.events.notice('usage_unreadable', 'usage', text); q.events.notice('no_progress', 'task-1', 'x');
+  q.events.stepStarted(coder, 'session-2', true);
+  assert.deepEqual(notices.open().map((n) => n.kind), ['usage_unreadable', 'no_progress']);
+  q.events.stepStarted(coder, 'session-3', false); // the runner starts no session while usage cannot be read
+  assert.deepEqual(notices.open().map((n) => n.kind), ['no_progress']);
+});
+
 // ---- restarted sessions: the marks and the stricter merge (the runner restarts a session only with runner.restart_sessions on)
 
 // The coder's session was restarted by the runner: the second step_started for the same step.

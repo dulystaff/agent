@@ -205,6 +205,33 @@ test('a start_step reaches the sessions: signed out at start, it is acked with t
   assert.deepEqual(await statusOf(cp, 's1'), []);
 });
 
+test('at start-up the runner reads plan usage from the log in its config, and sends the newest reading after the login', async (t) => {
+  const { cfg } = await started(t, (c) => {
+    mkdirSync(dirname(c.usageLog), { recursive: true });
+    const line = (p: number) => `${JSON.stringify({ ts: '2026-12-16T10:00:00.000Z', session_id: 's', rate_limits: { seven_day: { used_percentage: p, resets_at: 1738857600 } } })}\n`;
+    writeFileSync(c.usageLog, line(31) + line(32.5));
+  });
+  const cp = await connectPeer(cfg.socket);
+  const [login, usage] = await cp.take(2);
+  assert.equal(login?.type, 'login');
+  assert.ok(usage?.type === 'usage');
+  assert.deepEqual([usage.weekly, usage.fiveHour], [{ used: 0.325, resetsAt: '2025-02-06T16:00:00.000Z' }, null]);
+});
+
+test('a start_step while usage cannot be read is acked as not done, with no reason, and starts nothing', async (t) => {
+  const { cfg } = await started(t, (c) => { mkdirSync(c.usageLog, { recursive: true }); }); // a folder where the log should be
+  const cp = await connectPeer(cfg.socket);
+  const [login, notice] = await cp.take(2);
+  assert.equal(login?.type, 'login');
+  assert.ok(notice?.type === 'notice' && notice.kind === 'usage_unreadable'); // sent at start-up, so Alex sees why nothing starts
+  cp.send(startStep(fakeInbound(cfg, 1)));
+  const ack = await cp.next();
+  assert.ok(ack.type === 'ack');
+  assert.deepEqual([ack.re, ack.ok, ack.reason], ['st1', false, null]); // the queue tries again
+  assert.deepEqual(await statusOf(cp, 's1'), []);
+  assert.match(readFileSync(join(cfg.logDir, 'runner.log'), 'utf8'), /plan usage cannot be read/);
+});
+
 test('status lists a running session, and stop() waits for it to end, so its step_ended goes out before the link closes', async (t) => {
   const { cfg, runner } = await started(t);
   const { held, release } = holdDeletes(t, { fail: true });

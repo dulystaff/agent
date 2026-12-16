@@ -1,6 +1,6 @@
 // The module seams, types only. The runner-link plan implements RunnerPort and BranchPublisher and calls RunnerEvents.
 import type { Sha } from '@dulystaff/contract';
-import type { CheckLine, Outcome, RunChecks, StartStep, Window } from '@dulystaff/contract/runner';
+import type { CheckLine, Outcome, RunChecks, RunnerNoticeKind, StartStep, Window } from '@dulystaff/contract/runner';
 
 export type { RunChecks, StartStep }; // written once, in the contract: the runner checks the same shapes
 
@@ -73,8 +73,8 @@ export interface RunnerEvents {
   progress(stepId: number, at: string, tool: string, target: string): void;
   usage(weekly: Window, fiveHour: Window | null): void; // a step stopped by the plan limit: send the usage that stopped it first, then its stepEnded
   unknownAction(stepId: number, tool: string): void;
-  // The runner's own notices: only these three kinds, so a runner cannot raise or clear one of the control plane's. The text is the runner's, kept cut.
-  notice(kind: 'wrong_login' | 'locks_broken' | 'no_progress', key: string, text: string): void;
+  // The runner's own notices: only the kinds of RunnerNoticeKind, so a runner cannot raise or clear one of the control plane's. The text is the runner's, kept cut.
+  notice(kind: RunnerNoticeKind, key: string, text: string): void;
   stepEnded(e: { stepId: number; outcome: StepOutcome; report: string; lastCommit: Sha | null; planShare: number | null }): void;
   // files: changed paths, used only to decide whether the designer runs; policy reads the diff from GitHub
   checksEnded(e: { taskId: number; head: Sha; checks: CheckResult[]; testsWeakened: boolean; files: string[] }): void;

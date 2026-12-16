@@ -125,7 +125,7 @@ const reviewsOf = (r: Pick<StepResult, 'ui' | 'docs'>, restarted: boolean): Step
 const OUTCOMES = new Set<StepOutcome>(['done', 'question', 'failed', 'stopped', 'over_budget', 'refused', 'denied']);
 const OLD_FAILURES = new Set(['full_suite', 'docs_build']); // the only code checks that can be pre-existing: a new test fails on the base by design, install runs first
 const FLAG_CHECKS = new Set(['tests_weakened', 'ran_tests']); // flags, not gates: they never fail the code checks, and what they find sets testsWeakened, so the gate asks
-const RUNNER_NOTICES = new Set<string>(['wrong_login', 'locks_broken', 'no_progress']); // the kinds the runner may raise; it cannot touch the control plane's own
+const RUNNER_NOTICES = new Set<string>(['wrong_login', 'locks_broken', 'no_progress', 'usage_unreadable']); // the kinds the runner may raise; it cannot touch the control plane's own
 const REFUSED = 'The repo\'s settings were refused'; // when the runner gave no words
 const AGENT: Record<StepName, Agent> = { plan: 'coder', coder: 'coder', code_checks: 'code_checks', verifier_1: 'verifier', verifier_2: 'verifier', designer_review: 'designer', designer_directions: 'designer' };
 const LABEL: Record<StepName, string> = { plan: 'The plan', coder: 'The coder', code_checks: 'The code checks', verifier_1: 'Verifier 1', verifier_2: 'Verifier 2',
@@ -764,7 +764,13 @@ export function createQueue(deps: QueueDeps): Queue {
   const events: RunnerEvents = {
     // A step's session restarted: the step keeps the mark for good. A step that is not running, or never given, changes nothing.
     stepStarted(stepId, sessionId, restarted) {
-      tx(db, () => { if (stepRow(stepId)?.state === 'running' && typeof sessionId === 'string') setStep(stepId, { session_id: cut(sessionId), ...(restarted === true ? { restarted: 1 } : {}) }); });
+      tx(db, () => {
+        if (stepRow(stepId)?.state !== 'running' || typeof sessionId !== 'string') return;
+        setStep(stepId, { session_id: cut(sessionId), ...(restarted === true ? { restarted: 1 } : {}) });
+        // The runner starts no new session while it cannot read its plan usage, so one that starts ends that notice, which only a reading
+        // would otherwise clear. A restart of a session that is already going says nothing about it.
+        if (restarted !== true) notices.clearKind('usage_unreadable');
+      });
     },
     // The task is marked from the step that made the commit (its restarted, from stepStarted), never from committed's flag: the runner's is
     // for the whole task, so a later fresh step of a task that once restarted would be marked by it. The mark on the task stays for good.
@@ -792,6 +798,7 @@ export function createQueue(deps: QueueDeps): Queue {
       const w = windowOf(weekly), f = fiveHour === null ? null : windowOf(fiveHour);
       if (!w || (fiveHour !== null && !f)) return; // a reading that cannot be read changes nothing
       setState(db, 'plan_usage', { weekly: w, fiveHour: f } satisfies PlanUsage);
+      notices.clearKind('usage_unreadable'); // a reading came, so the runner can read its usage again
       control.publishState();
     },
     notice(kind, key, text) {

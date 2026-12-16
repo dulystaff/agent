@@ -180,7 +180,7 @@ test('the enums of a message are closed', () => {
   assert.equal(reason({ ...fromRunner.step_ended, outcome: 'busy' }), 'field');
   for (const r of ['signed_out', 'wrong_login', 'locks', null]) assert.equal(parse({ ...fromRunner.ack, ok: r === null, reason: r }).ok, true, String(r));
   assert.equal(reason({ ...fromRunner.ack, reason: 'busy' }), 'field'); // a step that already runs is acked ok
-  for (const kind of ['wrong_login', 'locks_broken', 'no_progress']) assert.equal(parse({ ...fromRunner.notice, kind }).ok, true, kind);
+  for (const kind of ['wrong_login', 'locks_broken', 'no_progress', 'usage_unreadable']) assert.equal(parse({ ...fromRunner.notice, kind }).ok, true, kind);
   assert.equal(reason({ ...fromRunner.notice, kind: 'other' }), 'field');
   for (const step of ['plan', 'coder', 'code_checks', 'verifier_1', 'verifier_2', 'designer_review', 'designer_directions'])
     assert.equal(parse({ ...fromControlPlane.start_step, step }, 'control_plane').ok, true, step);

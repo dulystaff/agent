@@ -11,6 +11,7 @@ import { readClaudeLogin, watchLogin, type LoginWatch } from './login.ts';
 import { servePolicy } from './policy.ts';
 import { createInSandbox, createSandbox } from './sandbox.ts';
 import { createSessions, endOrphans, sampler, type Sessions } from './sessions.ts';
+import { createUsage } from './usage.ts';
 import { createWorkspace } from './workspace.ts';
 
 const OK: Ack = { ok: true, reason: null };
@@ -54,12 +55,16 @@ export async function start(configFile: string): Promise<{ stop(): Promise<void>
   const policy = await servePolicy({ socket: config.policySocket, send: link.send, log, clock, state: workspace.taskState });
   const watch = watchLogin({ read: readClaudeLogin(config), send: link.send, clock, log });
   await watch.check(); // its login waits in the outbox until the control plane connects
-  const sessions = createSessions({ config, workspace, policy, send: link.send, login: watch.check, sample: sampler(config.claude.configDir), clock, log });
+  // Plan usage reads the status line's log: it sends each new reading, and stops a step at its budget through the sessions made next.
+  const usage = createUsage({ file: config.usageLog, send: link.send, running: () => ready?.sessions.running() ?? [],
+    stop: (stepId, why) => { void ready?.sessions.stop(stepId, why); }, clock, log });
+  usage.check(); // its newest reading waits in the outbox until the control plane connects, like the login
+  const sessions = createSessions({ config, workspace, policy, send: link.send, login: watch.check, sample: sampler(config.claude.configDir), usage, clock, log });
   ready = { sessions, watch };
   log.info('runner started');
   return {
     async stop() {
-      watch.stop();
+      watch.stop(); usage.close();
       await sessions.stopAll('stop'); // no session outlives the runner: after a restart a task starts a fresh one
       await policy.close();
       await link.close();

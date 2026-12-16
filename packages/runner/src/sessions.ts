@@ -16,6 +16,7 @@ import type { Link } from './link.ts';
 import type { Log } from './log.ts';
 import type { PolicyRegistry } from './policy.ts';
 import { cleanEnv, repoSettingsRefusal, startArgs, type LoginProblem } from './start.ts';
+import { atLimit, type Usage } from './usage.ts';
 import { CloneChanged, type Workspace } from './workspace.ts';
 
 export interface Sample { transcriptBytes: number; childCpuMs: number }
@@ -23,6 +24,7 @@ export interface SessionsDeps {
   config: RunnerConfig; workspace: Workspace; policy: PolicyRegistry; send: Link['send'];
   login(): Promise<LoginProblem>; // the login watch's check, so a start or a failed session that finds a change sends it
   sample(pid: number, sessionId: string): Promise<Sample>; clock: Clock; log: Log;
+  usage: Usage; // plan usage: a step's share and budget, the plan limit, and whether usage can be read at all
 }
 export interface Sessions {
   start(m: StartStep): Promise<Ack>;
@@ -61,7 +63,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
   const stop: Sessions['stop'] = async (stepId, why) => {
     const run = runs.get(stepId);
     if (run === undefined) return;
-    halt(run, [why === 'denied' || why === 'over_budget' ? why : 'stopped', '']);
+    halt(run, why === 'over_budget' ? [why, `The session reached its plan-share budget of ${+(run.m.budget.maxPlanShare * 100).toFixed(1)}%.`] : [why === 'denied' ? why : 'stopped', '']);
     await run.ended.promise;
   };
   policy.onLimit((stepId) => { void stop(stepId, 'denied'); });
@@ -134,15 +136,19 @@ export function createSessions(deps: SessionsDeps): Sessions {
     });
   }
 
-  // How the step ends once its session has exited, or 'restart'. A session that fails while signed out ends stopped, so the step waits
-  // for the sign-in and uses up no attempt; one that stalled or exited with no result is restarted once per task, when the step allows it.
+  // How the step ends once its session has exited, or 'restart'. A session that fails while signed out, or while a plan window is full,
+  // ends stopped, so the step waits for the sign-in or the reset and uses up no attempt; one that stalled or exited with no result is
+  // restarted once per task, when the step allows it.
   async function outcome(run: Run, out: Buffer | null): Promise<End | 'restart'> {
+    // Reads the log now, which sends a reading the poll has not seen, so the control plane holds new sessions until the window resets.
+    const planLimitReached = () => { const { newest } = deps.usage.check(); return newest !== null && atLimit(newest, clock.now()); };
     const canRestart = () => { try { return run.m.restartSessions && !workspace.taskState.read(run.m.taskId).restarted; } catch { return false; } };
     if (run.stopping?.restart === true && canRestart()) { run.stopping = null; return 'restart'; }
     if (run.stopping !== null) return run.stopping.end;
     const r = out === null ? null : parseResult(out);
     if (r !== null && r.subtype === 'error_max_turns') return ['over_budget', r.report];
     if (r !== null && !r.isError) return ['done', r.report];
+    if (r !== null && planLimitReached()) return ['stopped', r.report];
     if ((await deps.login().catch(() => null)) === 'signed_out') return ['stopped', r?.report ?? ''];
     if (r === null && canRestart()) return 'restart';
     return ['failed', r?.report ?? ''];
@@ -156,6 +162,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
     run.dir = await workspace.prepare(m);
     const refusal = repoSettingsRefusal(run.dir);
     if (refusal !== null) return ['refused', refusal.setting === null ? `${refusal.file} cannot be read as settings` : `${refusal.file} names ${refusal.setting}, a setting that runs a command`];
+    deps.usage.check(); deps.usage.start(m.stepId, m.budget.maxPlanShare); // the log read first, so the step's rises count from here
     const inTaskClone = run.dir === join(config.workDir, `task-${m.taskId}`, 'repo'); // a review's throwaway clone is never bundled
     const stopPolling = inTaskClone ? clock.every(COMMIT_POLL_MS, () => poll(run)) : () => {};
     try {
@@ -171,6 +178,12 @@ export function createSessions(deps: SessionsDeps): Sessions {
     } finally { stopPolling(); }
   }
 
+  // The step's plan share: the readings up to its end count for it first. Never throws.
+  function shareOf(run: Run): number | null {
+    try { deps.usage.check(); } catch (e) { log.error('could not read plan usage', { stepId: run.m.stepId, error: e instanceof Error ? e.name : 'unknown' }); }
+    return deps.usage.end(run.m.stepId);
+  }
+
   // Never rejects: whatever happens, the step ends with one step_ended, and its stop and its clone go with it.
   async function begin(run: Run): Promise<void> {
     let end: End;
@@ -178,13 +191,14 @@ export function createSessions(deps: SessionsDeps): Sessions {
       if (e instanceof CloneChanged) end = ['refused', changedText(e.file)];
       else { log.error('a step failed before its session', { stepId: run.m.stepId, error: e instanceof Error ? e.name : 'unknown' }); end = ['failed', '']; }
     }
+    const planShare = shareOf(run);
     try {
       policy.unregister(run.sessionId);
       await workspace.drop(run.m.stepId);
     } catch (e) { log.error('could not clear a step', { stepId: run.m.stepId, error: e instanceof Error ? e.name : 'unknown' }); }
     runs.delete(run.m.stepId);
     try {
-      send({ type: 'step_ended', stepId: run.m.stepId, outcome: end[0], report: fit(end[1]), lastCommit: run.lastCommit, planShare: null });
+      send({ type: 'step_ended', stepId: run.m.stepId, outcome: end[0], report: fit(end[1]), lastCommit: run.lastCommit, planShare });
       log.info('step ended', { stepId: run.m.stepId, taskId: run.m.taskId, outcome: end[0] });
     } finally { run.ended.resolve(); }
   }
@@ -197,6 +211,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
       if (problem === 'wrong_login') send({ type: 'notice', kind: 'wrong_login', key: 'login', text: WRONG_LOGIN });
       if (problem !== null) return { ok: false, reason: problem === 'unknown' ? null : problem }; // unknown: not done, so the queue tries again
       if (runs.has(m.stepId)) return OK;
+      if (!deps.usage.check().readable) return { ok: false, reason: null }; // fail closed: not done, so the queue tries again; no start as if usage were zero
       const run: Run = { m, sessionId: randomUUID(), dir: '', startedAt: clock.now(), stopping: null, changed: false, kill: null, lastCommit: null, polling: null,
         ended: Promise.withResolvers<void>() };
       runs.set(m.stepId, run);

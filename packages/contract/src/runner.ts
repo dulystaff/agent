@@ -42,6 +42,7 @@ export const RUNNER_PROTOCOL = 1;
 export const RUNNER_MESSAGE_MAX_BYTES = 1_048_576; // proposed
 type Envelope<T extends string> = { v: typeof RUNNER_PROTOCOL; type: T; id: string }; // id: 1 to 64 of [A-Za-z0-9-]
 export type ReportKind = 'plan' | 'change' | 'verdict' | 'directions';
+export type RunnerNoticeKind = 'wrong_login' | 'locks_broken' | 'no_progress' | 'usage_unreadable'; // usage_unreadable: no session starts until a reading comes
 export type StopWhy = 'stop' | 'pause' | 'lockdown' | 'token_revoked';
 export type Outcome = 'done' | 'question' | 'failed' | 'stopped' | 'over_budget' | 'refused' | 'denied';
 export interface BundleRef { file: string; sha256: string; size: number } // a file name, no slash: in <INBOUND_DIR>/task-<id>/ inbound, in the outbound folder outbound
@@ -73,7 +74,7 @@ export type FromRunner =
   | Envelope<'step_ended'> & { stepId: number; outcome: Outcome; report: string; lastCommit: Sha | null; planShare: number | null }
   | Envelope<'checks_ended'> & { stepId: number; taskId: number; head: Sha; checks: CheckLine[]; testsWeakened: boolean; files: string[] }
   | Envelope<'login'> & { signedIn: boolean; until: string | null }
-  | Envelope<'notice'> & { kind: 'wrong_login' | 'locks_broken' | 'no_progress'; key: string; text: string };
+  | Envelope<'notice'> & { kind: RunnerNoticeKind; key: string; text: string };
 
 export type AckReason = 'signed_out' | 'wrong_login' | 'locks'; // a start_step for a step that already runs is acked ok (Task 13)
 export interface Ack { ok: boolean; reason: AckReason | null }
@@ -155,7 +156,7 @@ const FROM_RUNNER: Table<FromRunner> = {
   step_ended: { stepId: id, outcome, report: str, lastCommit: nul(sha), planShare: nul(amount) },
   checks_ended: { stepId: id, taskId: id, head: sha, checks: list(checkLine), testsWeakened: bool, files: list(str) },
   login: { signedIn: bool, until: nul(iso) },
-  notice: { kind: oneOf<'wrong_login' | 'locks_broken' | 'no_progress'>({ wrong_login: true, locks_broken: true, no_progress: true }), key: text, text: text },
+  notice: { kind: oneOf<RunnerNoticeKind>({ wrong_login: true, locks_broken: true, no_progress: true, usage_unreadable: true }), key: text, text: text },
 };
 // A whole message's checker: the envelope's three fields and the type's own.
 const checkers = (table: Record<string, Record<string, Check<unknown>>>): Record<string, Check<unknown>> => Object.fromEntries(Object.entries(table).map(([type, fields]) =>
