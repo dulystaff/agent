@@ -7,6 +7,9 @@
 // with no result, [crash-once] the same unless resumed, [busy] start a child that keeps using CPU and wait, [stubborn] ignore SIGTERM and
 // wait, [max-turns] end at its turn limit, [error] end with an error, [text] end with a report that is not JSON, [huge] end with a report
 // over a message's size. With none of these it ends with a structured report. A resumed session (--resume) does what its first prompt asked.
+// A test may script each report kind, the one its --json-schema asks for, in <CLAUDE_CONFIG_DIR>/fake/<kind>.json: { "asks": "[commit]",
+// "report": {...} }. Its asks count as if the prompt held them, and it ends with its report as the structured report. A list of these
+// scripts the starts of that kind in turn, and the last one goes on once the list runs out.
 import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -31,7 +34,12 @@ const stdin = readFileSync(0, 'utf8');
 const startsFile = join(fake, 'starts.jsonl');
 const earlier = existsSync(startsFile) ? readFileSync(startsFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
 const prompt = resumed ? earlier.find((s) => s.sessionId === sessionId)?.stdin ?? '' : stdin;
-const asks = (word) => prompt.includes(`[${word}]`);
+const kindOf = (a) => { try { return JSON.parse(a[a.indexOf('--json-schema') + 1]).properties.kind.enum[0]; } catch { return null; } };
+const kind = kindOf(args);
+const scriptFile = join(fake, `${kind}.json`);
+const scripts = kind !== null && existsSync(scriptFile) ? [JSON.parse(readFileSync(scriptFile, 'utf8'))].flat() : [{}];
+const script = scripts[Math.min(earlier.filter((s) => kindOf(s.args) === kind).length, scripts.length - 1)];
+const asks = (word) => prompt.includes(`[${word}]`) || (script.asks ?? '').includes(`[${word}]`);
 if (asks('stubborn')) process.on('SIGTERM', () => {}); // before the start is recorded, so a stop that follows the record finds it
 appendFileSync(startsFile, `${JSON.stringify({ pid: process.pid, sessionId, args, stdin, cwd: process.cwd(), env: process.env })}\n`);
 
@@ -61,6 +69,6 @@ else {
     : asks('error') ? { ...base, subtype: 'error_during_execution', is_error: true, result: 'It went wrong.' }
     : asks('text') ? { ...base, subtype: 'success', is_error: false, result: 'Plain words, not JSON.' }
     : asks('huge') ? { ...base, subtype: 'success', is_error: false, result: 'x'.repeat(2_000_000) }
-    : { ...base, subtype: 'success', is_error: false, result: 'Done.', structured_output: { kind: 'change', summary: 'Fixed the footer link.' } };
+    : { ...base, subtype: 'success', is_error: false, result: 'Done.', structured_output: script.report ?? { kind: 'change', summary: 'Fixed the footer link.' } };
   process.stdout.write(JSON.stringify(result));
 }
