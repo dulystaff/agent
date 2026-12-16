@@ -96,7 +96,7 @@ test('a check command gets its arguments as its own parameters, never as shell t
     assert.deepEqual(await run('printf "%s|" "$@" "$X" "${DS_RUNNER_ONLY-unset}"', dir, { env: { ...PATH, X: 'given' }, timeoutMs: 10_000, args: ['$(touch pwned)', 'a b', '; touch pwned2', '`touch pwned3`'] }),
       { code: 0, out: '$(touch pwned)|a b|; touch pwned2|`touch pwned3`|given|unset|', timedOut: false });
   } finally { delete process.env['DS_RUNNER_ONLY']; }
-  assert.deepEqual(readdirSync(dir), []);
+  assert.deepEqual(readdirSync(dir), ['.git']); // .git holds the temp folder only
   await run('true', dir, { env: PATH, timeoutMs: 10_000, args: [] });
   assert.equal(ids.length, 2); assert.notEqual(ids[0], ids[1]);
   for (const id of ids) assert.match(id ?? '', /^[A-Za-z0-9_-]{22}$/); // 16 random bytes: the runtime asks for at least 128 bits
@@ -116,7 +116,26 @@ test('past its time limit a check command and everything it started are killed, 
   assert.deepEqual([r.timedOut, r.code !== 0], [true, true]); assert.ok(Date.now() - started < 5_000);
   assert.deepEqual(await run('(sleep 1; touch left) & echo done', dir, { env: PATH, timeoutMs: 10_000, args: [] }), { code: 0, out: 'done\n', timedOut: false });
   await settle(1_500);
-  assert.deepEqual(readdirSync(dir), []);
+  assert.deepEqual(readdirSync(dir), ['.git']); // .git holds the temp folder only
+});
+
+test('each run of a check command gets a fresh temp folder inside the clone\'s .git, as TMPDIR, TMP and TEMP', async () => {
+  const dir = tempDir(); mkdirSync(join(dir, '.git')); const run = createInSandbox(bare());
+  const tmp = join(dir, '.git', 'dulystaff-tmp');
+  assert.deepEqual(await run('printf "%s|%s|%s" "$TMPDIR" "$TMP" "$TEMP"; touch "$TMPDIR/left"', dir, { env: { ...PATH, TMPDIR: '/elsewhere' }, timeoutMs: 10_000, args: [] }),
+    { code: 0, out: `${tmp}|${tmp}|${tmp}`, timedOut: false });
+  assert.deepEqual(readdirSync(tmp), ['left']);
+  assert.deepEqual(await run('ls -A "$TMPDIR"', dir, { env: PATH, timeoutMs: 10_000, args: [] }), { code: 0, out: '', timedOut: false });
+  assert.deepEqual(readdirSync(join(dir, '.git')), ['dulystaff-tmp']);
+});
+
+test('in the sandbox a check command that writes a temp file passes, and git does not list the temp folder', macOS, async () => {
+  const dir = await clone(); const run = createInSandbox(sandbox);
+  // Perl's File::Temp, as Node's os.tmpdir() does, goes by TMPDIR (macOS's mktemp does not).
+  const write = `f=$(/usr/bin/perl -MFile::Temp=tempfile -e '($fh, $f) = tempfile(); print $fh "hi\\n"; print $f') && cat "$f" && dirname "$f"`;
+  assert.deepEqual(await run(write, dir, { env: PATH, timeoutMs: 60_000, args: [] }),
+    { code: 0, out: `hi\n${join(dir, '.git', 'dulystaff-tmp')}\n`, timedOut: false });
+  assert.equal(await git(['status', '--porcelain', '--untracked-files=all'], { cwd: dir }), '');
 });
 
 test('in the sandbox a read of a denied path, a request to a host off the list and a write outside the clone all fail', macOS, async () => {

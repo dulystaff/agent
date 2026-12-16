@@ -1,19 +1,21 @@
 import { before, beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { ChangeKind, Sha } from '@dulystaff/contract';
-import type { CheckLine, FromRunner, Inbound, RunChecks, Unenveloped } from '@dulystaff/contract/runner';
-import { git } from '@dulystaff/control-plane/src/git.ts';
+import { encodeRunnerLine, parseRunnerLine, RUNNER_MESSAGE_MAX_BYTES, RUNNER_PROTOCOL, type CheckLine, type FromRunner, type Inbound, type RunChecks, type Unenveloped }
+  from '@dulystaff/contract/runner';
+import { UI_CHECK_FILES_MAX } from '@dulystaff/control-plane/src/constants.ts';
+import { git, GitError } from '@dulystaff/control-plane/src/git.ts';
 import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
 import { checksRunner, runChecks, type ChecksEnded } from '../src/checks.ts';
 import type { RunnerConfig } from '../src/config.ts';
-import { CHECK_TIMEOUT_MS } from '../src/constants.ts';
+import { CHECK_FILES_MAX, CHECK_TIMEOUT_MS } from '../src/constants.ts';
 import type { Log } from '../src/log.ts';
 import type { InSandbox, Sandbox } from '../src/sandbox.ts';
 import { cleanEnv } from '../src/start.ts';
-import { createWorkspace, type Workspace } from '../src/workspace.ts';
+import { CloneChanged, createWorkspace, type Workspace } from '../src/workspace.ts';
 import { tempDir, testConfig } from './helpers.ts';
 
 // The repo as GitHub has it: the base on main, and one branch per kind of change, all in one inbound bundle.
@@ -328,9 +330,46 @@ test('run_checks is acked at once; its step is listed while the checks run; chec
   assert.deepEqual(runner.running(), []); assert.equal(existsSync(clone('head')), false); assert.equal(existsSync(clone('base')), false);
 });
 
-test('checks that cannot run send nothing and are logged, and their step is no longer listed', async () => {
+test('checks that throw still end the step: one checks_ended with one failing line in fixed words, logged, and nothing left running', async () => {
   const sent: Unenveloped<FromRunner>[] = [];
-  const runner = checksRunner({ workspace: ws, run, config, log: quiet, send: (msg) => { sent.push(msg); } });
-  await runner.start({ ...behaviour(), inbound: { ...inbound, sha256: 'f'.repeat(64) } });
-  assert.deepEqual(sent, []); assert.deepEqual(logged, ['the code checks did not end']); assert.deepEqual(runner.running(), []);
+  const setup = (detail: string) => [{ name: 'setup', pass: false, preExisting: false, detail }];
+  const throwing = (e: Error): Workspace => ({ ...ws, checkClones: async () => { throw e; } });
+  const cases: [Workspace | null, string][] = [
+    [null, 'The runner could not set up the checks, so they did not run.'], // the real workspace, with an inbound bundle that does not match
+    [throwing(new CloneChanged('.git/config')), 'The check clone\'s .git/config changed outside the runner, so the checks did not run.'],
+    [throwing(new GitError('fetch', 128, 'fatal: /secret/path $(touch x)')), 'Git failed in a check clone, so the checks did not run.'],
+    [throwing(new Error('ENOENT: /secret/path')), 'The runner could not set up the checks, so they did not run.'],
+  ];
+  for (const [workspace, detail] of cases) {
+    sent.length = 0; logged = [];
+    const runner = checksRunner({ workspace: workspace ?? ws, run, config, log: quiet, send: (msg) => { sent.push(msg); } });
+    await runner.start({ ...behaviour(), inbound: { ...inbound, sha256: 'f'.repeat(64) } });
+    assert.deepEqual(sent, [{ type: 'checks_ended', stepId: 30, taskId: 1, head: H['behaviour'], checks: setup(detail), testsWeakened: false, files: [] }], detail);
+    assert.deepEqual(logged, ['the code checks did not end']); assert.deepEqual(runner.running(), []);
+  }
+});
+
+test('50,000 changed paths still give one valid checks_ended line under the limit, listing the first ones and counting the rest', async () => {
+  // A stand-in workspace whose diff lists the paths, and a command that prints a megabyte of control characters, the costliest to encode.
+  const stub = (paths: string[]): Workspace => ({ ...ws,
+    checkClones: async () => ({ base: clone('base'), head: clone('head') }), baseClone: async () => clone('rerun'), drop: async () => {},
+    gitIn: async (_dir, args) => { if (args[0] === 'diff') return paths.map((p) => `${p}\0`).join(''); throw new GitError(args[0]!, 128, 'none'); } });
+  outcome = () => ({ code: 0, out: `${'\u0001'.repeat(25_000)}\n`.repeat(40) });
+  for (const paths of [Array.from({ length: 50_000 }, (_, i) => `docs/page-${i}.md`), Array.from({ length: 50_000 }, (_, i) => `docs/${i}${'\u0001'.repeat(500)}`)]) {
+    const lines: string[] = [];
+    const runner = checksRunner({ workspace: stub(paths), run, config, log: quiet,
+      send: (msg) => { lines.push(encodeRunnerLine({ v: RUNNER_PROTOCOL, id: randomUUID(), ...msg } as FromRunner)); } });
+    await runner.start(checks('refactor', H['refactor']!, []));
+    assert.equal(lines.length, 1);
+    assert.ok(Buffer.byteLength(lines[0]!) <= RUNNER_MESSAGE_MAX_BYTES);
+    const parsed = parseRunnerLine(lines[0]!.trimEnd(), 'runner');
+    assert.ok(parsed.ok && parsed.msg.type === 'checks_ended');
+    const m = parsed.msg as Extract<FromRunner, { type: 'checks_ended' }>;
+    assert.deepEqual(m.files, paths.slice(0, m.files.length));
+    // More than the control plane reads as a UI change, so a cut list is never taken for a docs-only change.
+    assert.ok(m.files.length > UI_CHECK_FILES_MAX && m.files.length <= CHECK_FILES_MAX);
+    assert.deepEqual(m.checks.at(-1), { name: 'changed_files', pass: true, preExisting: false,
+      detail: `Lists the first ${m.files.length} of 50000 changed files; ${50_000 - m.files.length} more are not listed.` });
+  }
+  assert.equal(CHECK_FILES_MAX, 1_000);
 });

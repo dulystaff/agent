@@ -6,7 +6,7 @@
 // (workspace.ts), and so does every code check command (createInSandbox, checks.ts).
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { isAbsolute, relative } from 'node:path';
+import { isAbsolute, join, relative } from 'node:path';
 import { SandboxManager, type SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 import { SANDBOX_ALLOWED_DOMAINS, SANDBOX_DENY_READ } from '@dulystaff/contract/runner';
 import type { RunnerConfig } from './config.ts';
@@ -46,17 +46,24 @@ export function createSandbox(c: RunnerConfig): Sandbox {
 }
 
 // Runs a code check's `command` with /bin/sh in `dir`, in the sandbox: it writes only in `dir` and reaches only SANDBOX_ALLOWED_DOMAINS.
-// `args` are the shell's positional parameters ("$@"), so no shell reads them as code. The environment is `env` alone. Past `timeoutMs`
-// the command and everything it started are killed; when it ends, so is what it left running. `out`: stdout and stderr together, their
-// last CHECK_OUTPUT_MAX_BYTES.
+// `args` are the shell's positional parameters ("$@"), so no shell reads them as code. The environment is `env`, and TMPDIR, TMP and TEMP
+// name a temp folder made afresh for each run inside the clone's .git, where git never lists it. Past `timeoutMs` the command and
+// everything it started are killed; when it ends, so is what it left running. `out`: stdout and stderr together, their last
+// CHECK_OUTPUT_MAX_BYTES.
 export type InSandbox = (command: string, dir: string, o: { env: Record<string, string>; timeoutMs: number; args: string[] }) =>
   Promise<{ code: number; out: string; timedOut: boolean }>;
+
+// Run in the sandbox before the command, so a link a command planted in .git leads it nowhere it may write.
+const FRESH_TMP = 'rm -rf -- "$TMPDIR" && mkdir -p -- "$TMPDIR" || { echo "The temp folder could not be made." >&2; exit 1; }';
 
 export function createInSandbox(sandbox: Sandbox): InSandbox {
   return async (command, dir, o) => {
     const id = randomBytes(16).toString('base64url'); // the id is all that ties a connection to the list: the runtime asks for 128 random bits
+    // The runtime sets TMPDIR to its /tmp/claude, which RUNTIME_WRITES closes, so the temp folder is set inside the sandbox, after it.
+    const tmp = join(dir, '.git', 'dulystaff-tmp');
     try {
-      const [program, ...args] = [...(await sandbox([dir], id)), '/bin/sh', '-c', command, 'check', ...o.args];
+      const [program, ...args] = [...(await sandbox([dir, tmp], id)), '/usr/bin/env', `TMPDIR=${tmp}`, `TMP=${tmp}`, `TEMP=${tmp}`,
+        '/bin/sh', '-c', `${FRESH_TMP}\n${command}`, 'check', ...o.args];
       return await new Promise((resolve, reject) => {
         // detached: the command leads its own process group, so one kill reaches everything it started.
         const child = spawn(program!, args, { cwd: dir, env: o.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
