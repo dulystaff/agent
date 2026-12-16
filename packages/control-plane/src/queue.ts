@@ -736,9 +736,9 @@ export function createQueue(deps: QueueDeps): Queue {
     });
   }
 
-  // A Pause or a Lock down stops the code checks with the sessions, and the runner sends no end for checks it kills (the runner-link plan
-  // adds a checksEnded for them). So the first tick that may work again after one re-queues the checks the runner no longer runs. A state
-  // event marks a Pause too, so one that begins and ends between two ticks is not missed.
+  // A Pause or a Lock down stops the sessions only: the code checks run on and send checks_ended. But checks the runner lost meanwhile, as
+  // in a restart of it, send no end. So the first tick that may work again after one re-queues the checks the runner no longer runs. A
+  // state event marks a Pause too, so one that begins and ends between two ticks is not missed.
   let blocked = false;
   const sawPause = () => { blocked = true; pauses++; };
   bus.subscribe((e) => { if (e.name === 'state' && (e.data as AgentState).paused) sawPause(); });
