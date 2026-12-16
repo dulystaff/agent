@@ -82,7 +82,6 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
 
   const kept = new Map<string, TaskState['hashes']>(); // the hashes of throwaway and check clones, which never outlive their step
   const stepDirs = new Map<number, string[]>(); // what drop removes
-  const from = new Map<number, Sha>(); // each task's fromCommit, from its last prepare
   const seen = new Map<number, Sha>(); // each task's branch tip, as newCommit last settled it
 
   const taskOf = (dir: string): number | null => { const m = /^task-(\d+)\/repo$/.exec(relative(c.workDir, dir)); return m ? Number(m[1]) : null; };
@@ -143,15 +142,16 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
     await gitIn(dir, ['checkout', '-q', '-f', '-B', `agent/task-${m.taskId}`, '--end-of-options', m.fromCommit]);
     await gitIn(dir, ['reset', '-q', '--hard', '--end-of-options', m.fromCommit]);
     await gitIn(dir, ['clean', '-q', '-f', '-d']); // -d without -x: ignored files, such as node_modules, stay
-    from.set(m.taskId, m.fromCommit); seen.set(m.taskId, m.fromCommit);
+    // The queue sends only a commit that is on GitHub, or the base. So it is the last pushed one, also after the branch was rewritten there.
+    taskState.update(m.taskId, { lastPushed: m.fromCommit }); seen.set(m.taskId, m.fromCommit);
     return dir;
   }
 
-  // The branch's tip, bundled with only the commits since the last pushed one (or, before any push, since the step's fromCommit).
+  // The branch's tip, bundled with only the commits since the last pushed one: the step's fromCommit, or one pushed since.
   async function newCommit(taskId: number, stepId: number): Promise<{ commit: Sha; bundle: BundleRef } | null> {
     const dir = taskClone(taskId); const state = taskState.read(taskId);
-    const since = state.lastPushed ?? from.get(taskId);
-    if (since === undefined || !existsSync(dir)) return null;
+    const since = state.lastPushed;
+    if (since === null || !existsSync(dir)) return null;
     const head = await gitIn(dir, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${branch(taskId)}^{commit}`])
       .then((s) => s.trim(), (e: unknown) => { if (e instanceof GitError && e.code === 1) return null; throw e; }); // no branch: nothing to bundle
     if (head === null || head === since || head === seen.get(taskId)) return null;
@@ -191,7 +191,7 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
       await removeTree(taskDir(taskId));
       for (const f of readdirSync(c.outboundDir)) if (f.startsWith(`task-${taskId}-`) || f.startsWith(`.task-${taskId}-`)) rmSync(join(c.outboundDir, f), { force: true });
       rmSync(stateFile(taskId), { force: true });
-      from.delete(taskId); seen.delete(taskId);
+      seen.delete(taskId);
     },
     gitIn,
     taskState,

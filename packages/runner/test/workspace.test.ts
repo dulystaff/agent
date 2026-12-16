@@ -167,6 +167,18 @@ test('a commit that does not descend from the last pushed one is not bundled, an
   await git(['reset', '-q', '--hard', C1], { cwd: dir }); assert.equal(await ws.newCommit(1, 9), null); // back on the pushed one: nothing new
 });
 
+test('after the task\'s branch is rewritten on GitHub, a step from the new head bundles its commits since that head', async (t) => {
+  await ws.prepare(coder()); ws.pushed(1, C1); // C1 was pushed; then Alex rebases the PR, and GitHub's branch no longer holds it
+  const R1 = (await git(['commit-tree', `${BASE}^{tree}`, '-p', BASE, '-m', 'One, rebased'], { cwd: src, env: identity })).trim();
+  await git(['update-ref', 'refs/heads/rewritten', R1], { cwd: src });
+  t.after(() => git(['update-ref', '-d', 'refs/heads/rewritten'], { cwd: src }));
+  const dir = await ws.prepare(coder({ stepId: 11, fromCommit: R1, inbound: await inbound(config, 1, ['refs/dulystaff/base', 'refs/heads/rewritten']) }));
+  const C2 = await commit(dir, 'Two');
+  const c = await ws.newCommit(1, 11);
+  assert.equal(c?.commit, C2);
+  assert.deepEqual(prerequisites(join(config.outboundDir, c!.bundle.file)), [R1]);
+});
+
 test('no new commit, no bundle', async () => {
   await ws.prepare(coder()); ws.pushed(1, C1);
   assert.equal(await ws.newCommit(1, 9), null);
