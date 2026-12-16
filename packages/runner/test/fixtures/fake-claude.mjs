@@ -9,7 +9,7 @@
 // over a message's size. With none of these it ends with a structured report. A resumed session (--resume) does what its first prompt asked.
 // A test may script each report kind, the one its --json-schema asks for, in <CLAUDE_CONFIG_DIR>/fake/<kind>.json: { "asks": "[commit]",
 // "report": {...} }. Its asks count as if the prompt held them, and it ends with its report as the structured report. A list of these
-// scripts the starts of that kind in turn, and the last one goes on once the list runs out.
+// scripts the starts of that kind in turn, and the last one goes on once the list runs out. A resumed session keeps its first start's.
 import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -37,8 +37,10 @@ const prompt = resumed ? earlier.find((s) => s.sessionId === sessionId)?.stdin ?
 const kindOf = (a) => { try { return JSON.parse(a[a.indexOf('--json-schema') + 1]).properties.kind.enum[0]; } catch { return null; } };
 const kind = kindOf(args);
 const scriptFile = join(fake, `${kind}.json`);
-const scripts = kind !== null && existsSync(scriptFile) ? [JSON.parse(readFileSync(scriptFile, 'utf8'))].flat() : [{}];
-const script = scripts[Math.min(earlier.filter((s) => kindOf(s.args) === kind).length, scripts.length - 1)];
+const scripts = kind !== null && existsSync(scriptFile) ? [JSON.parse(readFileSync(scriptFile, 'utf8'))].flat() : [];
+const firsts = earlier.filter((s) => !s.args.includes('--resume') && kindOf(s.args) === kind); // the starts of that kind, not their resumes
+const turn = resumed ? Math.max(firsts.findIndex((s) => s.sessionId === sessionId), 0) : firsts.length;
+const script = scripts[Math.min(turn, scripts.length - 1)] ?? {};
 const asks = (word) => prompt.includes(`[${word}]`) || (script.asks ?? '').includes(`[${word}]`);
 if (asks('stubborn')) process.on('SIGTERM', () => {}); // before the start is recorded, so a stop that follows the record finds it
 appendFileSync(startsFile, `${JSON.stringify({ pid: process.pid, sessionId, args, stdin, cwd: process.cwd(), env: process.env })}\n`);

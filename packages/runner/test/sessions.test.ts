@@ -466,6 +466,21 @@ test('restarts on: a stalled session gets its notice and is restarted once', asy
   assert.equal(s.last('step_started')!.restarted, true);
 });
 
+test('the fake claude: a resumed session keeps the script of its first start, and an empty list scripts nothing', async (t) => {
+  const s = await setup(t);
+  const scripts = join(s.config.claude.configDir, 'fake', 'verdict.json');
+  mkdirSync(dirname(scripts), { recursive: true });
+  writeFileSync(scripts, JSON.stringify([{ asks: '[stall-once]', report: { kind: 'verdict', run: 1 } }, { report: { kind: 'verdict', run: 2 } }]));
+  await s.sessions.start(s.review({ restartSessions: true }));
+  await until(() => s.fake.starts() === 1);
+  await s.clock.advance(NO_PROGRESS_MS);
+  assert.deepEqual(JSON.parse((await s.ended(10)).report), { kind: 'verdict', run: 1 });
+  assert.equal(s.fake.starts(), 2);
+  writeFileSync(scripts, '[]');
+  await s.sessions.start(s.review({ stepId: 11 }));
+  assert.deepEqual(JSON.parse((await s.ended(11)).report), REPORT);
+});
+
 test('restarts on: a stalled coder session is restarted, and step_started(restarted) for its step comes before the restarted session\'s first commit', { timeout: 60_000 }, async (t) => {
   const s = await setup(t);
   await s.sessions.start(s.step({ prompt: `${PROMPT} [commit] [stall-once]`, restartSessions: true })); // commits, stalls; resumed, commits again and ends

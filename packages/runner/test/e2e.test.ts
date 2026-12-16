@@ -235,7 +235,7 @@ async function world(t: TestContext, o: { files?: Record<string, string>; sandbo
   };
 }
 
-test('a label becomes a merged PR: sessions, a push after each commit, code checks, both verifier runs, receipts', async (t) => {
+test('a label becomes a merged PR: sessions, the coder\'s commit pushed, code checks, both verifier runs, receipts', async (t) => {
   const w = await world(t);
   w.script('plan', { report: PLAN });
   w.script('change', { asks: '[commit]', report: change() });
@@ -244,7 +244,7 @@ test('a label becomes a merged PR: sessions, a push after each commit, code chec
   await w.drive(() => w.mergeCalls().length > 0, 'the merge');
   const coder = w.steps().find((s) => s.step === 'coder')!;
   assert.ok(coder.lastCommit !== null, 'the coder made a commit');
-  assert.equal(await w.repo.head(`refs/heads/${BRANCH}`), coder.lastCommit, 'pushed to GitHub as it was made');
+  assert.equal(await w.repo.head(`refs/heads/${BRANCH}`), coder.lastCommit, 'the coder\'s commit is on GitHub');
   assert.equal((w.mergeCalls()[0]!.body as { sha: string }).sha, coder.lastCommit, 'merged at that head');
   assert.deepEqual(w.steps().filter((s) => s.state === 'done').map((s) => s.step), ['plan', 'coder', 'code_checks', 'verifier_1', 'verifier_2']);
   assert.deepEqual(w.starts().map((s) => s.kind), ['plan', 'change', 'verdict', 'verdict'], 'one session per step, and the code checks are none');
@@ -347,25 +347,33 @@ test('the runner and the control plane restart in the middle of a task: the comm
   assert.equal(w.starts('change').length, 2);
 });
 
-test('a clean stop of the runner, as an update makes, costs no attempt: the step comes back interrupted, as after a crash, and goes on from the last pushed commit with the handoff note', async (t) => {
+test('a commit found while its session works is pushed while the step runs; a clean stop of the runner, as an update makes, then costs no attempt: the step comes back interrupted, as after a crash, and goes on from that commit with the handoff note', async (t) => {
   const w = await world(t);
   const NOTE = 'Keep the footer link relative.';
   const QUESTION = { id: 'q1', text: 'Should the footer link be relative?', options: [{ id: 'yes', label: 'Yes', instruction: 'Use a relative link.' },
     { id: 'no', label: 'No', instruction: 'Use an absolute link.' }], recommended: 'yes', default: { optionId: 'yes', undo: 'Change the link back.' }, deadlineMinutes: 60,
     evidence: 'The footer has links of both kinds.' };
   w.script('plan', { report: PLAN });
-  // The first coder run commits and ends with a question: its handoff note stands, and the run after the answer is no new attempt.
-  w.script('change', [{ asks: '[commit]', report: { ...change(NOTE), questions: [QUESTION] } }, { asks: '[stall]' }]);
+  // The first coder run commits and ends with a question: its handoff note stands, and the run after the answer is no new attempt. That run
+  // commits and works on, and so does the one after the restart.
+  w.script('change', [{ asks: '[commit]', report: { ...change(NOTE), questions: [QUESTION] } }, { asks: '[commit] [stall]' }, { asks: '[stall]' }]);
   await w.signIn();
   await w.label();
   const card = await w.drive(async () => ((await w.api('GET', '/api/today')).json.waiting as { id: number; kind: string; nonce: string }[]).find((c) => c.kind === 'question'), 'the question');
   assert.equal((await w.api('POST', `/api/decisions/${card.id}/answer`, { nonce: card.nonce, head: null, choice: 'yes' })).status, 200);
   await w.drive(() => w.starts('change').length === 2, 'the coder to go on');
-  const pushed = await w.repo.head(`refs/heads/${BRANCH}`);
+  const first = w.steps().find((s) => s.step === 'coder')!.lastCommit!;
+  assert.equal(await w.repo.head(`refs/heads/${BRANCH}`), first, 'the first run\'s commit is on GitHub');
+
+  // Durable commits: the runner's poll finds the second run's commit while it works, and the control plane pushes it while its step runs.
+  const pushed = await w.drive(async () => { const h = await w.cloneHead(); return h !== first && h; }, 'the second run to commit');
+  await w.rclock.advance(COMMIT_POLL_MS);
+  await w.drive(async () => (await w.repo.head(`refs/heads/${BRANCH}`)) === pushed, 'the push of the commit the poll found');
+  assert.equal(w.steps().filter((s) => s.step === 'coder')[1]!.state, 'running', 'pushed while the step still runs');
 
   await w.stopRunner(); await w.startRunner(); // launchd stops it cleanly and starts it again; the control plane stays up, and connects again
   const again = await w.drive(() => w.starts('change')[2], 'the coder after the restart');
-  assert.deepEqual(w.steps().filter((s) => s.step === 'coder').map((s) => [s.state, s.from]), [['question', w.repo.base], ['interrupted', pushed], ['running', pushed]]);
+  assert.deepEqual(w.steps().filter((s) => s.step === 'coder').map((s) => [s.state, s.from]), [['question', w.repo.base], ['interrupted', first], ['running', pushed]]);
   assert.equal(w.task()?.attempts, 1, 'no attempt used');
   assert.equal(again.stdin.includes('stopped before it finished'), false, 'and no finding passed on');
   assert.ok(again.stdin.includes(`## Continue from\nCommit ${pushed}.`), 'it goes on from the last pushed commit');
