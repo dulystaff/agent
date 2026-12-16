@@ -30,6 +30,10 @@ export interface Sessions {
   start(m: StartStep): Promise<Ack>;
   stop(stepId: number, why: StopWhy | 'denied' | 'over_budget'): Promise<void>; // resolves once the step's step_ended is sent
   stopAll(why: StopWhy): Promise<void>;
+  // The runner's own stop: every session ends, and no step_ended goes out for any, so to the control plane it is the same as a crash. Its
+  // next status lists none of them, and it recovers each as interrupted, with no attempt used (design: "After an interruption"). A step
+  // that ends on its own still sends its step_ended. A start after this is not done.
+  shutdown(): Promise<void>;
   running(): number[];
 }
 
@@ -51,6 +55,7 @@ interface Run {
 export function createSessions(deps: SessionsDeps): Sessions {
   const { config, workspace, policy, send, clock, log } = deps;
   const runs = new Map<number, Run>();
+  let closing = false; // shutdown has begun
   const records = join(config.stateDir, 'sessions');
   mkdirSync(records, { recursive: true, mode: 0o700 });
   const changedText = (file: string) => `${file} changed outside the runner. No git runs in this task's clone again.`;
@@ -198,14 +203,18 @@ export function createSessions(deps: SessionsDeps): Sessions {
     } catch (e) { log.error('could not clear a step', { stepId: run.m.stepId, error: e instanceof Error ? e.name : 'unknown' }); }
     runs.delete(run.m.stepId);
     try {
-      send({ type: 'step_ended', stepId: run.m.stepId, outcome: end[0], report: fit(end[1]), lastCommit: run.lastCommit, planShare });
-      log.info('step ended', { stepId: run.m.stepId, taskId: run.m.taskId, outcome: end[0] });
+      if (closing) log.info('step ended at shutdown, with no step_ended', { stepId: run.m.stepId, taskId: run.m.taskId });
+      else {
+        send({ type: 'step_ended', stepId: run.m.stepId, outcome: end[0], report: fit(end[1]), lastCommit: run.lastCommit, planShare });
+        log.info('step ended', { stepId: run.m.stepId, taskId: run.m.taskId, outcome: end[0] });
+      }
     } finally { run.ended.resolve(); }
   }
 
   return {
     // Answers once the login is checked; the clone and the session come after the ack. A step that already runs starts nothing new.
     async start(m) {
+      if (closing) return { ok: false, reason: null }; // not done: the queue tries again, on the next runner
       if (runs.has(m.stepId)) return OK;
       const problem = await deps.login();
       if (problem === 'wrong_login') send({ type: 'notice', kind: 'wrong_login', key: 'login', text: WRONG_LOGIN });
@@ -220,6 +229,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
     },
     stop,
     stopAll: async (why) => { await Promise.all([...runs.keys()].map((id) => stop(id, why))); },
+    shutdown: async () => { closing = true; await Promise.all([...runs.keys()].map((id) => stop(id, 'stop'))); },
     running: () => [...runs.keys()],
   };
 }

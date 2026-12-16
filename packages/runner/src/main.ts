@@ -3,13 +3,13 @@ import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Ack, FromControlPlane } from '@dulystaff/contract/runner';
 import { checksRunner } from './checks.ts';
-import { systemClock as clock } from './clock.ts';
+import { systemClock, type Clock } from './clock.ts';
 import { loadConfig } from './config.ts';
 import { serveLink, type Link } from './link.ts';
 import { createLog } from './log.ts';
 import { readClaudeLogin, watchLogin, type LoginWatch } from './login.ts';
 import { servePolicy } from './policy.ts';
-import { createInSandbox, createSandbox } from './sandbox.ts';
+import { createInSandbox, createSandbox, type Sandbox } from './sandbox.ts';
 import { createSessions, endOrphans, sampler, type Sessions } from './sessions.ts';
 import { createUsage } from './usage.ts';
 import { createWorkspace } from './workspace.ts';
@@ -17,9 +17,11 @@ import { createWorkspace } from './workspace.ts';
 const OK: Ack = { ok: true, reason: null };
 const NOT_DONE: Ack = { ok: false, reason: null }; // the control plane's queue tries the message again
 
-// `owner` is who must own the config: root, since sessions run as dulywork. A test passes its own uid.
-export async function start(configFile: string, owner = 0): Promise<{ stop(): Promise<void> }> {
-  const config = loadConfig(configFile, owner); // a config another user could change stops the start, with one line on standard error
+// clock and sandbox: stand-ins for the end-to-end test, which moves time by hand and runs on Linux CI too. owner: who must own the config,
+// root, since sessions run as dulywork; a test passes its own uid, and every other check stays.
+export async function start(configFile: string, o: { clock?: Clock; sandbox?: Sandbox; owner?: number } = {}): Promise<{ stop(): Promise<void> }> {
+  const clock = o.clock ?? systemClock;
+  const config = loadConfig(configFile, o.owner ?? 0); // a config another user could change stops the start, with one line on standard error
   const log = createLog(join(config.logDir, 'runner.log'));
   // The runner works from its run/ folder, which holds no clone: the sandbox runtime's own write denies apply under the working folder.
   const runDir = dirname(config.policySocket);
@@ -27,7 +29,7 @@ export async function start(configFile: string, owner = 0): Promise<{ stop(): Pr
   process.chdir(runDir);
   await endOrphans(config, clock, log); // before the link serves: no step starts while a session from before a crash still runs
 
-  const sandbox = createSandbox(config);
+  const sandbox = o.sandbox ?? createSandbox(config);
   const workspace = createWorkspace(config, log, sandbox);
   const checks = checksRunner({ workspace, run: createInSandbox(sandbox), config, log, send: (m) => { link.send(m); } }); // no check starts before the link is up
   let ready: { sessions: Sessions; watch: LoginWatch } | null = null; // null while the parts below start
@@ -66,7 +68,9 @@ export async function start(configFile: string, owner = 0): Promise<{ stop(): Pr
   return {
     async stop() {
       watch.stop(); usage.close();
-      await sessions.stopAll('stop'); // no session outlives the runner: after a restart a task starts a fresh one
+      // No session outlives the runner, and none sends step_ended: the control plane recovers each step as interrupted, as after a crash,
+      // and the task goes on in a fresh session with no attempt used.
+      await sessions.shutdown();
       await policy.close();
       await link.close();
     },

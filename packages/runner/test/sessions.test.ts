@@ -399,6 +399,20 @@ test('stop_step stops the session and its children and ends the step stopped; st
   assert.equal(s.of('step_ended').length, 3);
 });
 
+// A clean stop of the runner (an update) must look like a crash to the control plane, which recovers a step it no longer sees running as
+// interrupted, with no attempt used. A step_ended `stopped` would count as a failed run (found by e2e.test.ts).
+test('shutdown ends every session and sends no step_ended for it; a session that ended on its own sent its own; a start meanwhile is not done', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step());
+  await s.ended(9);
+  await s.sessions.start(s.step({ stepId: 10, prompt: `${PROMPT} [stall]` }));
+  await until(() => s.fake.starts() === 2);
+  const stopping = s.sessions.shutdown();
+  assert.deepEqual(await s.sessions.start(s.step({ stepId: 11, taskId: 2 })), { ok: false, reason: null });
+  await stopping;
+  assert.deepEqual([s.sessions.running(), s.fake.running(), s.of('step_ended').map((m) => m.stepId)], [[], 0, [9]]);
+});
+
 test('a session that fails while signed out ends stopped, after a login message', async (t) => {
   const s = await setup(t);
   await s.sessions.start(s.step({ prompt: `${PROMPT} [stall]`, restartSessions: true }));
@@ -450,6 +464,21 @@ test('restarts on: a stalled session gets its notice and is restarted once', asy
   assert.equal(s.fake.starts(), 2);
   assert.equal(s.last('notice')!.kind, 'no_progress');
   assert.equal(s.last('step_started')!.restarted, true);
+});
+
+test('the fake claude: a resumed session keeps the script of its first start, and an empty list scripts nothing', async (t) => {
+  const s = await setup(t);
+  const scripts = join(s.config.claude.configDir, 'fake', 'verdict.json');
+  mkdirSync(dirname(scripts), { recursive: true });
+  writeFileSync(scripts, JSON.stringify([{ asks: '[stall-once]', report: { kind: 'verdict', run: 1 } }, { report: { kind: 'verdict', run: 2 } }]));
+  await s.sessions.start(s.review({ restartSessions: true }));
+  await until(() => s.fake.starts() === 1);
+  await s.clock.advance(NO_PROGRESS_MS);
+  assert.deepEqual(JSON.parse((await s.ended(10)).report), { kind: 'verdict', run: 1 });
+  assert.equal(s.fake.starts(), 2);
+  writeFileSync(scripts, '[]');
+  await s.sessions.start(s.review({ stepId: 11 }));
+  assert.deepEqual(JSON.parse((await s.ended(11)).report), REPORT);
 });
 
 test('restarts on: a stalled coder session is restarted, and step_started(restarted) for its step comes before the restarted session\'s first commit', { timeout: 60_000 }, async (t) => {
