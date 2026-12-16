@@ -21,9 +21,9 @@ export type Effect =
   | { kind: 'rerun_check'; repo: string; run: number } // a failing required check run on main, run once more before a revert (the watch)
   | { kind: 'push_branch'; repo: string; ref: string; force: boolean }; // judged by policy here; pushed by the runner-link plan
 export interface MergeFacts { evidencePass: boolean; failing: string[]; irreversible: string[]; testsWeakened: boolean; weakened: string[];
-  firstMerge: boolean; askingAfterRevert: boolean; cleanRevert: boolean; head: Sha } // head: the commit the evidence is for; weakened: repo-file's weakenedGates
+  firstMerge: boolean; askingAfterRevert: boolean; cleanRevert: boolean; restarted: boolean; head: Sha } // head: the commit the evidence is for; weakened: repo-file's weakenedGates; restarted: the task has a pushed commit from a restarted session
 // approvalId: an approval row's id (decisions.unusedApproval). merge: the gate's evidence for a merge, `irreversible` from policy's
-// irreversibleFor; effects reads firstMerge and askingAfterRevert again from the repos table, and the stricter wins. The merge mode is
+// irreversibleFor; effects reads firstMerge and askingAfterRevert again from the repos table, and restarted from the task's, and the stricter wins. The merge mode is
 // the Charter's alone, and the policy reads it there.
 // byOwner: the owner asked for this write with a tap, as in "by Undo". Its receipts then name the owner (the owner's name, by Undo) where a rule
 // would stand. It is attribution only: the policy still decides, and no approval is made or used.
@@ -63,7 +63,8 @@ export type StepOutcome = Outcome;
 export type CheckResult = CheckLine;
 // What the runner last read of the plan, as the queue stores it (state key plan_usage): the week, and the five-hour window when there is one.
 export interface PlanUsage { weekly: Window; fiveHour: Window | null }
-// `restarted`: the step's session is a restart of one that stalled or ended with no result (the restarted-sessions task reads it).
+// `restarted`: the step's session is a restart of one that stalled or ended with no result. The queue marks the step from stepStarted's, and
+// the task from the step of a pushed commit, never from committed's: that flag is the runner's, for the whole task.
 export interface RunnerEvents {
   stepStarted(stepId: number, sessionId: string, restarted: boolean): void;
   // A commit of the step is on GitHub. The queue stores it as the step's last pushed commit (steps.last_pushed), where a restart

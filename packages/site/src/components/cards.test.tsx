@@ -401,6 +401,23 @@ it('a receipt shows its number and time, what it did, who decided, and its undo 
   expect(started.container.textContent).toContain('Stop the task'); // no Undo button, so the undo line
   expect(started.container.textContent).not.toContain('about 4% of plan week');
 });
+
+// ---- a receipt written after a restarted session's commit was pushed ----
+it('a restarted receipt carries the mark "restarted", and an ordinary one does not', () => {
+  const { container } = renderWithApp(<ReceiptRow receipt={{ ...receipt(2321), restarted: true }} />);
+  expect(container.querySelector('.t-row .st')!.textContent).toBe('restarted');
+  const plain = renderWithApp(<ReceiptRow receipt={receipt(2321)} />);
+  expect(plain.container.querySelector('.t-row .st')).toBeNull();
+});
+it('a restarted receipt keeps its mark read-only, and beside its Undo', () => {
+  const readOnly = renderWithApp(<ReceiptRow receipt={{ ...receipt(2321), restarted: true }} readOnly />);
+  expect(readOnly.container.querySelector('.st')!.textContent).toBe('restarted');
+  expect(within(readOnly.container).queryByRole('button', { name: 'Undo' })).toBeNull();
+  const live = renderWithApp(<ReceiptRow receipt={{ ...receipt(2321), restarted: true }} />);
+  expect(live.container.querySelector('.st')!.textContent).toBe('restarted');
+  expect(within(live.container).getByRole('button', { name: 'Undo' })).toBeTruthy();
+});
+
 // ---- a receipt your Mac reported: it says so, it names your session, and Dulystaff does not undo it ----
 it('a reported receipt is marked, names your session and has no Undo', () => {
   const { container } = renderWithApp(<ReceiptRow receipt={fixtures.reportedMerge} />);

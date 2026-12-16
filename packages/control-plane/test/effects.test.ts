@@ -90,7 +90,7 @@ afterEach(async () => { await fake.close(); });
 const ctx = (taskId: number | null = tasks.pr, o: Partial<EffectContext> = {}): EffectContext => ({ taskId, what: 'Write on GitHub', undo: 'Not undone by a revert', ...o });
 const comment = (issue = 9, body = 'The plan, as the coder wrote it.'): Effect => ({ kind: 'comment', repo: R, issue, body });
 const merge = (o: Partial<Extract<Effect, { kind: 'merge' }>> = {}): Effect => ({ kind: 'merge', repo: R, pr: 9, sha: H, ...o });
-const passing: MergeFacts = { evidencePass: true, failing: [], irreversible: [], testsWeakened: false, weakened: [], firstMerge: false, askingAfterRevert: false, cleanRevert: false, head: H };
+const passing: MergeFacts = { evidencePass: true, failing: [], irreversible: [], testsWeakened: false, weakened: [], firstMerge: false, askingAfterRevert: false, cleanRevert: false, restarted: false, head: H };
 const mergeCtx = (o: Partial<EffectContext> = {}) => ctx(tasks.pr, { what: `Merge PR #9 into main at ${H.slice(0, 7)}`, undo: 'Revert: PR #9', merge: passing, ...o });
 const checkRun = (o: Partial<Extract<Effect, { kind: 'check_run' }>> = {}): Effect =>
   ({ kind: 'check_run', repo: R, head: H, name: 'dulystaff/verifier_1', conclusion: 'success', summary: 'Verifier 1: pass', ...o });
@@ -158,6 +158,12 @@ test('never writes a refused receipt, names the nearest option, and makes no cal
   assert.deepEqual([body(row.seq).whoDecided, body(row.seq).data['rule'], body(row.seq).data['nearest']],
     ['Rule: push only to the task\'s own agent/ branch', 'Rule: push only to the task\'s own agent/ branch', 'push to the task\'s own branch']);
   assert.deepEqual(ledger.unsettled(), []);
+});
+
+test('a merge of a task with a commit from a restarted session asks, whatever the caller\'s facts say', async () => {
+  db.prepare('UPDATE tasks SET restarted = 1 WHERE id = ?').run(tasks.pr);
+  const asked = await fx.perform(merge(), mergeCtx()); // mergeCtx says restarted: false
+  assert.deepEqual([asked.status, (asked as { rule: string }).rule], ['needs_approval', 'Rule: a PR with a commit from a restarted session asks']);
 });
 
 test('an ask without an approval makes no call and no receipt, and opens a Face ID card: merge_approval for a merge, unknown_action for the rest', async () => {

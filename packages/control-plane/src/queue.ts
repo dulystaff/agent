@@ -94,11 +94,11 @@ function windowOf(w: unknown): Window | null {
 interface TaskRow {
   id: number; repo: string; issue: number | null; type: TaskType; source: TaskSource; mode: TaskMode; text: string; request_id: string | null; issue_author: number | null;
   title: string; plan: string | null; plan_hash: string | null; kind: TaskSummary['kind']; state: TaskState; stop_reason: string | null; base: Sha | null; branch: string | null;
-  pr: number | null; head: Sha | null; reverts_merge: number | null; attempts: number; ci_reruns: number; created_at: string; updated_at: string;
+  pr: number | null; head: Sha | null; reverts_merge: number | null; attempts: number; ci_reruns: number; created_at: string; updated_at: string; restarted: number;
 }
 interface StepRow {
   id: number; task: number; step: StepName; state: StepState; session_id: string | null; from_commit: Sha | null; last_commit: Sha | null; last_pushed: Sha | null;
-  head: Sha | null; started_at: string | null; ended_at: string | null; minutes: number | null; plan_share: number | null; report: string | null; result: string | null;
+  head: Sha | null; started_at: string | null; ended_at: string | null; minutes: number | null; plan_share: number | null; report: string | null; result: string | null; restarted: number;
 }
 // steps.result, as JSON: the findings the step's prompt was given, then what came of it. `failures` become the next step's findings.
 // `tries`: the run's number among the plan's (or the directions') runs; the coder's runs are tasks.attempts. `posted`, on the code checks
@@ -107,8 +107,10 @@ interface StepRow {
 // `fixHead`: on a coder run queued to fix findings on a head already judged (a verifier, code-check or CI send-back), that head. It goes with
 // every run that follows, a continuation after a question, a Pause, the plan limit or a restart included. A run that ends on it is a
 // failed attempt, so a judged head is never judged again; any other run needs only a head that is not the base.
+// `rerun`, on a code checks run: the second run a PR with a commit from a restarted session gets once its reviews pass, on a fresh clone of the head
+// (the runner clones afresh for every run). It asks for no reviews, since the head's reviews are done. It goes with every run that follows it.
 export interface StepResult { findings: string[]; failures?: string[]; report?: Report; checks?: CheckResult[]; testsWeakened?: boolean; files?: string[]; ui?: boolean;
-  uiPaths?: string[]; docs?: boolean; docsPaths?: string[]; tries?: number; posted?: string[]; fixHead?: Sha }
+  uiPaths?: string[]; docs?: boolean; docsPaths?: string[]; tries?: number; posted?: string[]; fixHead?: Sha; rerun?: boolean }
 // What a question card's action holds, so its answer (or its default) knows what to queue.
 type CapKind = 'attempts' | 'ci' | 'denials' | 'budget'; // denials: the policy hook's caps ended the step; budget: the task's plan share for the coder is spent
 type CardAction = { kind: 'question' | 'directions'; task: number; step: number }
@@ -116,8 +118,10 @@ type CardAction = { kind: 'question' | 'directions'; task: number; step: number 
 
 const FINAL = new Set<TaskState>(['done', 'stopped', 'failed']);
 const REVIEWS: StepName[] = ['verifier_1', 'verifier_2', 'designer_review'];
-// The reviews a head's code checks call for: none for docs only, the designer too for UI files.
-const reviewsOf = (r: Pick<StepResult, 'ui' | 'docs'>): StepName[] => (r.docs === true ? [] : ['verifier_1', 'verifier_2', ...(r.ui === true ? ['designer_review' as const] : [])]);
+// The reviews a head's code checks call for: none for docs only, the designer too for UI files. A task with a commit from a restarted
+// session always gets both verifier runs, docs only or not.
+const reviewsOf = (r: Pick<StepResult, 'ui' | 'docs'>, restarted: boolean): StepName[] =>
+  (r.docs === true && !restarted ? [] : ['verifier_1', 'verifier_2', ...(r.ui === true ? ['designer_review' as const] : [])]);
 const OUTCOMES = new Set<StepOutcome>(['done', 'question', 'failed', 'stopped', 'over_budget', 'refused', 'denied']);
 const OLD_FAILURES = new Set(['full_suite', 'docs_build']); // the only code checks that can be pre-existing: a new test fails on the base by design, install runs first
 const FLAG_CHECKS = new Set(['tests_weakened', 'ran_tests']); // flags, not gates: they never fail the code checks, and what they find sets testsWeakened, so the gate asks
@@ -203,19 +207,20 @@ export function createQueue(deps: QueueDeps): Queue {
   }
 
   // One ledger entry per move. A rule moves a task unless the owner did, by tap.
-  function entry(taskId: number, what: string, o: { owner?: string; rule?: string; agent?: Agent; cost?: string | null; data?: Record<string, unknown> } = {}): void {
+  function entry(taskId: number, what: string, o: { owner?: string; rule?: string; agent?: Agent; cost?: string | null; data?: Record<string, unknown>; restarted?: boolean } = {}): void {
     const t = taskRow(taskId)!;
     ledger.append({ task: t.id, kind: o.owner ? 'owner' : 'step', status: 'done', settles: null, body: {
       what, whoDecided: o.owner ?? o.rule ?? 'A rule: the task\'s fixed steps', decidedBy: o.owner ? 'owner' : 'rule', repo: t.repo, agent: o.agent ?? null,
       evidence: [], cost: o.cost ?? null, undo: 'Nothing to undo', model: null, charter: deps.charterCommit(), base: t.base, head: t.head, ...(o.data ? { data: o.data } : {}),
+      ...(o.restarted ? { restarted: true as const } : {}), // a restarted session's step; the ledger adds it to every entry once the task has a pushed commit of one
     } });
   }
 
-  type Carry = Pick<StepResult, 'tries' | 'fixHead'>; // what a step passes on to the run that follows it
-  const carried = (s: StepRow): Carry => { const r = resultOf(s); return { tries: r.tries, fixHead: r.fixHead }; };
+  type Carry = Pick<StepResult, 'tries' | 'fixHead' | 'rerun'>; // what a step passes on to the run that follows it
+  const carried = (s: StepRow): Carry => { const r = resultOf(s); return { tries: r.tries, fixHead: r.fixHead, rerun: r.rerun }; };
   function queueStep(t: TaskRow, step: StepName, from: Sha | null, findings: string[], head: Sha | null = null, o: Carry = {}): number {
     if (!STEPS[t.type].includes(step)) throw new Error(`a ${t.type} task has no ${step} step`); // nothing adds a step the type does not have
-    const id = Number(insertStep.run(t.id, step, from, head, JSON.stringify({ findings, ...(o.tries ? { tries: o.tries } : {}), ...(o.fixHead ? { fixHead: o.fixHead } : {}) } satisfies StepResult)).lastInsertRowid);
+    const id = Number(insertStep.run(t.id, step, from, head, JSON.stringify({ findings, ...(o.tries ? { tries: o.tries } : {}), ...(o.fixHead ? { fixHead: o.fixHead } : {}), ...(o.rerun ? { rerun: true } : {}) } satisfies StepResult)).lastInsertRowid);
     publishStep(id);
     return id;
   }
@@ -331,8 +336,12 @@ export function createQueue(deps: QueueDeps): Queue {
     const round = latestReviews(stepsOf(t.id), head);
     if (round.some((r) => r.state !== 'done' && resultOf(r).report?.kind !== 'verdict')) return; // queued, running, or ended with no verdict
     const failed = round.filter((r) => r.state !== 'done');
-    if (failed.length > 0) again(t, 'coder', head, failed.flatMap((r) => resultOf(r).failures ?? []), { fixHead: head });
+    if (failed.length > 0) return again(t, 'coder', head, failed.flatMap((r) => resultOf(r).failures ?? []), { fixHead: head });
+    // A PR with a commit from a restarted session gets its code checks once more, on a fresh clone, now that its reviews pass.
+    const checks = latestChecks(stepsOf(t.id), head);
+    if (t.restarted === 1 && t.head === head && checks && resultOf(checks).rerun !== true) queueStep(t, 'code_checks', head, [], head, { rerun: true });
   }
+  const latestChecks = (steps: StepRow[], head: Sha) => steps.filter((s) => s.step === 'code_checks' && s.head === head).at(-1);
   const latestReviews = (steps: StepRow[], head: Sha) =>
     REVIEWS.map((n) => steps.filter((s) => s.step === n && s.head === head).at(-1)).filter((s): s is StepRow => s !== undefined);
 
@@ -347,7 +356,7 @@ export function createQueue(deps: QueueDeps): Queue {
     const close = (state: StepState, more: Partial<StepResult> = {}) => {
       setStep(s.id, { state, ended_at: iso(), minutes: (clock.now() - Date.parse(s.started_at!)) / 60_000, plan_share: planShare, report: cutBytes(raw, REPORT_MAX_BYTES),
         last_commit: isSha(e.lastCommit) ? e.lastCommit : null, result: JSON.stringify({ ...given, ...more }) });
-      entry(t.id, `${LABEL[s.step]} ended: ${state}`, { agent: AGENT[s.step], cost: planShare === null ? null : `about ${Math.round(planShare * 100)}% of plan week` });
+      entry(t.id, `${LABEL[s.step]} ended: ${state}`, { agent: AGENT[s.step], cost: planShare === null ? null : `about ${Math.round(planShare * 100)}% of plan week`, restarted: s.restarted === 1 });
     };
     const failed = (state: StepState, failures: string[], more: Partial<StepResult> = {}) => {
       close(state, { ...more, failures });
@@ -455,7 +464,7 @@ export function createQueue(deps: QueueDeps): Queue {
       }
       notices.raise('checks_setup', `task-${t.id}`, `The runner could not set up the code checks of task ${t.id}, so they run again.`);
       entry(t.id, `${LABEL.code_checks} could not be set up, and start again`, { agent: 'code_checks' });
-      queueStep(t, 'code_checks', s.head, [], s.head, { tries: tries + 1 });
+      queueStep(t, 'code_checks', s.head, [], s.head, { tries: tries + 1, rerun: given.rerun });
       return;
     }
     notices.clear('checks_setup', `task-${t.id}`);
@@ -474,7 +483,7 @@ export function createQueue(deps: QueueDeps): Queue {
       result: JSON.stringify({ ...given, checks, testsWeakened: valid && (e.testsWeakened || checks.some((c) => !c.pass && FLAG_CHECKS.has(c.name))), files: valid ? e.files : [], ui, docs, ...(pass ? {} : { failures }) } satisfies StepResult) });
     entry(t.id, `${LABEL.code_checks} ended: ${pass ? 'pass' : 'fail'}`, { agent: 'code_checks' });
     if (!pass) return again(t, 'coder', s.head, failures, { fixHead: s.head! });
-    for (const name of reviewsOf({ ui, docs })) queueStep(t, name, s.head, [], s.head);
+    if (given.rerun !== true) for (const name of reviewsOf({ ui, docs }, t.restarted === 1)) queueStep(t, name, s.head, [], s.head); // a second run: the head's reviews are done
   }
 
   // ---- the question handler: an answer, or a default at its deadline, queues what comes next
@@ -642,7 +651,9 @@ export function createQueue(deps: QueueDeps): Queue {
       if (steps.some((s) => s.state === 'queued' || s.state === 'running')) return false;
       const checks = steps.filter((s) => s.step === 'code_checks' && s.head === t.head).at(-1);
       const round = latestReviews(steps, t.head);
-      return checks?.state === 'done' && round.length === reviewsOf(resultOf(checks)).length && round.every((r) => r.state === 'done');
+      // A restarted session's PR waits for the second code checks run, which reviewEnded queues.
+      return checks?.state === 'done' && (t.restarted === 0 || resultOf(checks).rerun === true) && round.length === reviewsOf(resultOf(checks), t.restarted === 1).length
+        && round.every((r) => r.state === 'done');
     });
   }
 
@@ -751,16 +762,19 @@ export function createQueue(deps: QueueDeps): Queue {
   }
 
   const events: RunnerEvents = {
-    stepStarted(stepId, sessionId) {
-      tx(db, () => { if (stepRow(stepId)?.state === 'running' && typeof sessionId === 'string') setStep(stepId, { session_id: cut(sessionId) }); });
+    // A step's session restarted: the step keeps the mark for good. A step that is not running, or never given, changes nothing.
+    stepStarted(stepId, sessionId, restarted) {
+      tx(db, () => { if (stepRow(stepId)?.state === 'running' && typeof sessionId === 'string') setStep(stepId, { session_id: cut(sessionId), ...(restarted === true ? { restarted: 1 } : {}) }); });
     },
+    // The task is marked from the step that made the commit (its restarted, from stepStarted), never from committed's flag: the runner's is
+    // for the whole task, so a later fresh step of a task that once restarted would be marked by it. The mark on the task stays for good.
     committed(stepId, commit) {
       if (!isSha(commit)) return;
       tx(db, () => {
         const s = stepRow(stepId);
         if (s?.state !== 'running' || s.step !== 'coder') return; // only the coder commits
         setStep(s.id, { last_pushed: commit });
-        setTask(s.task, { head: commit });
+        setTask(s.task, { head: commit, ...(s.restarted === 1 ? { restarted: 1 } : {}) });
       });
     },
     progress(stepId, at, tool, target) {
@@ -892,7 +906,7 @@ export function createQueue(deps: QueueDeps): Queue {
     progress: (id) => [...(lines.get(found(id).id) ?? [])],
     running: () => (sessions.all() as unknown as (StepRow & { task_title: string; task_repo: string; task_branch: string | null })[]).map((r) => ({
       stepId: r.id, taskId: r.task, step: r.step, taskTitle: r.task_title, repo: r.task_repo, branch: r.task_branch,
-      minutes: Math.max(0, Math.floor((clock.now() - Date.parse(r.started_at!)) / 60_000)), planShare: r.plan_share })),
+      minutes: Math.max(0, Math.floor((clock.now() - Date.parse(r.started_at!)) / 60_000)), planShare: r.plan_share, restarted: r.restarted === 1 })),
     detail(id) {
       const t = found(id);
       return { task: summaryOf(t), steps: queue.steps(id), progress: queue.progress(id), text: t.text, startedAt: t.created_at };

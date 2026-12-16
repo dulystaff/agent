@@ -1795,3 +1795,123 @@ test('a notice from the runner is cut and kept as plain text, under its kind; an
   assert.deepEqual(notices.open().map((n) => n.kind), ['no_progress', 'locks_broken', 'claude_signed_out']);
   assert.match(notices.open()[2]!.text, /^Claude is signed out/);
 });
+
+// ---- restarted sessions: the marks and the stricter merge (the runner restarts a session only with runner.restart_sessions on)
+
+// The coder's session was restarted by the runner: the second step_started for the same step.
+const restartedCoder = async (): Promise<[TaskSummary, number]> => {
+  const t = q.create(siteTask())!; const coder = await startCoder();
+  q.events.stepStarted(coder, 'session-2', true);
+  return [t, coder];
+};
+const viewsOf = (taskId: number) => ledger.rowsAfter(0).filter((r) => r.task === taskId).map((r) => ledger.toView(r));
+
+test('a step the runner restarted is marked restarted on Today, and one it did not restart is not', async () => {
+  q.create(siteTask()); const coder = await startCoder();
+  assert.deepEqual([q.running()[0]!.restarted, stepRow(coder).restarted], [false, 0]);
+  q.events.stepStarted(coder, 'session-2', true);
+  assert.deepEqual([q.running()[0]!.restarted, stepRow(coder).restarted, stepRow(coder).session_id], [true, 1, 'session-2']);
+  q.events.stepStarted(coder, 'session-3', false); // the mark stays for the step
+  assert.equal(q.running()[0]!.restarted, true);
+});
+
+test('a pushed commit from a restarted session marks its task, and every receipt after it', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder();
+  q.events.committed(coder, C1, false); // the first session's commit, before the restart
+  assert.equal(taskRow(t.id).restarted, 0);
+  const before = viewsOf(t.id).length;
+  q.events.stepStarted(coder, 'session-2', true);
+  assert.equal(taskRow(t.id).restarted, 0, 'a restart with no commit marks no task');
+  q.events.committed(coder, C2, false);
+  assert.equal(taskRow(t.id).restarted, 1);
+  runner.end(coder, 'done', changeReport(), C2); await q.tick();
+  const views = viewsOf(t.id);
+  assert.ok(views.length > before);
+  assert.deepEqual([views.slice(0, before).some((v) => v.restarted), views.slice(before).every((v) => v.restarted)], [false, true]);
+  assert.ok(events.some((e) => e.name === 'receipt' && (e.data as { restarted: boolean }).restarted), 'the receipt event carries the mark too');
+});
+
+test('the mark follows the step that made the commit, not the runner\'s flag for the whole task', async () => {
+  const fresh = q.create(siteTask())!; const coder = await startCoder();
+  q.events.committed(coder, C1, true); // the runner says restarted for the task, as it does for a later fresh step of a task that once restarted
+  assert.equal(taskRow(fresh.id).restarted, 0, 'a fresh step\'s commit is not from a restarted session');
+  runner.end(coder, 'done', changeReport(), C1);
+  assert.ok(viewsOf(fresh.id).every((v) => !v.restarted));
+});
+
+test('a restarted step\'s commit marks the task, whatever flag the runner sent with it', async () => {
+  const [t, coder] = await restartedCoder();
+  q.events.committed(coder, C2, false);
+  assert.equal(taskRow(t.id).restarted, 1);
+});
+
+test('a restarted step that ends is marked on its own receipt, though it pushed no commit', async () => {
+  const [t, coder] = await restartedCoder();
+  runner.end(coder, 'failed', 'no report');
+  assert.equal(taskRow(t.id).restarted, 0);
+  const ended = viewsOf(t.id).find((v) => v.what.startsWith('The coder ended'))!;
+  assert.equal(ended.restarted, true);
+});
+
+test('with no restart, nothing is marked: not the step, the task, nor a receipt', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await toMerging(t);
+  assert.deepEqual([q.steps(t.id).length > 0, db.prepare('SELECT COUNT(*) AS n FROM steps WHERE restarted <> 0').get()!['n'], taskRow(t.id).restarted], [true, 0, 0]);
+  assert.ok(viewsOf(t.id).every((v) => !v.restarted));
+  assert.ok(ledger.rowsAfter(0).every((r) => !('restarted' in JSON.parse(r.body))), 'the body has no key');
+});
+
+test('a PR with a commit from a restarted session gets both verifier runs even when its diff is docs only', async () => {
+  const [t] = await restartedCoder();
+  await finishCoder(t);
+  runner.checksEnded(t.id, H1, true, { files: ['docs/setup.md'] }); await q.tick();
+  assert.deepEqual(stepNames(t.id), ['plan', 'coder', 'code_checks', 'verifier_1', 'verifier_2']);
+  assert.equal(q.summary(t.id).state, 'working');
+});
+
+test('its code checks run once more, on a fresh clone of the head, after the reviews pass and before the PR opens', async () => {
+  const [t] = await restartedCoder();
+  await finishCoder(t); runner.checksEnded(t.id, H1, true); await q.tick();
+  assert.equal(runner.checks.length, 1);
+  for (const s of q.steps(t.id).filter((x) => x.state === 'running')) runner.end(s.id, 'done', verdict());
+  await q.tick();
+  assert.deepEqual(runner.checks.map((c) => [c.taskId, c.head]), [[t.id, H1], [t.id, H1]], 'a second code_checks run for the same head');
+  assert.deepEqual([publisher.calls.length, q.summary(t.id).state], [0, 'working'], 'nothing is pushed or opened before it ends');
+  runner.checksEnded(t.id, H1, true); await q.tick();
+  assert.deepEqual(publisher.calls, [[t.id, `agent/task-${t.id}`]]);
+  assert.equal(q.summary(t.id).state, 'merging');
+  assert.deepEqual(stepNames(t.id), ['plan', 'coder', 'code_checks', 'verifier_1', 'verifier_2', 'code_checks'], 'the reviews do not run a second time');
+  assert.deepEqual(effects.calls.filter((c) => c.kind === 'check_run').map((c) => (c as { name: string }).name),
+    ['dulystaff/code_checks', 'dulystaff/verifier_1', 'dulystaff/verifier_2']);
+});
+
+test('a task that never restarted runs its code checks once', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await toMerging(t);
+  assert.equal(runner.checks.length, 1);
+});
+
+test('the second code checks run failing sends the coder back with the failures, and the reviews are not asked again', async () => {
+  const [t] = await restartedCoder();
+  await finishCoder(t); runner.checksEnded(t.id, H1, true); await q.tick();
+  for (const s of q.steps(t.id).filter((x) => x.state === 'running')) runner.end(s.id, 'done', verdict());
+  await q.tick();
+  runner.checksEnded(t.id, H1, false); await q.tick();
+  assert.equal(publisher.calls.length, 0);
+  assert.equal(coderRuns(t.id), 2, 'a fix run');
+  assert.match(lastStarted().prompt, /test\/footer\.test\.ts failed/);
+  assert.deepEqual(stepNames(t.id).filter((n) => n.startsWith('verifier')), ['verifier_1', 'verifier_2']);
+});
+
+test('the second code checks run stays the second run through a setup failure and a restart of the control plane', async () => {
+  const [t] = await restartedCoder();
+  await finishCoder(t); runner.checksEnded(t.id, H1, true); await q.tick();
+  for (const s of q.steps(t.id).filter((x) => x.state === 'running')) runner.end(s.id, 'done', verdict());
+  await q.tick();
+  runner.checksEnded(t.id, H1, false, { checks: [{ name: 'setup', pass: false, preExisting: false, detail: 'no space' }] }); await q.tick();
+  assert.equal(runner.checks.length, 3, 'the run starts again');
+  q = makeQueue(); runner.statusReply = { running: [], signedIn: true }; // the control plane restarts while it runs
+  await q.recover(); await q.tick();
+  assert.equal(runner.checks.length, 4);
+  runner.checksEnded(t.id, H1, true); await q.tick();
+  assert.deepEqual(publisher.calls, [[t.id, `agent/task-${t.id}`]]);
+  assert.deepEqual(stepNames(t.id).filter((n) => n.startsWith('verifier')), ['verifier_1', 'verifier_2'], 'still no second review round');
+});

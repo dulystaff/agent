@@ -35,6 +35,12 @@ it('lists receipts newest first, with a count', async () => {
   expect(screen.getByText(`${all.length} receipts`)).toBeTruthy();
   expect(screen.getByRole('heading', { level: 1, name: 'Ledger' })).toBeTruthy();
 });
+it('a restarted receipt carries the mark "restarted" in its row, and an ordinary one does not', async () => {
+  renderWithApp(<Ledger />, { api: fakeApi({ ledger: async () => page([{ ...seqOf(2321), restarted: true }, seqOf(2320)]) }) });
+  await screen.findAllByRole('group');
+  expect(within(rowOf(2321)).getByText('restarted')).toBeTruthy();
+  expect(within(rowOf(2320)).queryByText('restarted')).toBeNull();
+});
 it('says "1 receipt" for one', async () => {
   renderWithApp(<Ledger />, { api: fakeApi({ ledger: async () => page([seqOf(2321)]) }) });
   expect(await screen.findByText('1 receipt')).toBeTruthy();
