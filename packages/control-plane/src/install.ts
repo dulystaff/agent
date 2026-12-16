@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-// The installer for the agent's machine, without the runner. Run as root, from a clean checkout:
+// The installer for the agent's machine. Run as root, from a clean checkout:
 //   sudo node packages/control-plane/src/install.ts --origin https://agent.example.com --team-domain ... (docs/setup.md lists every flag)
 //   sudo node packages/control-plane/src/install.ts tunnel-token        the tunnel token is typed at a prompt that shows nothing
 // It makes the user _dulystaff, a root-owned copy of this commit, the config, two deploy keys, GitHub's host keys and the owner, and starts
-// the control plane's launchd job. Run again, it keeps what it is not told to change, changes the config and restarts the job, and leaves
-// what is there. It closes the home folder of the administrator who ran it, so the agent's users cannot read it.
+// the control plane's launchd job, then the runner's part. Run again, it keeps what it is not told to change, changes the config and restarts
+// the job, and leaves what is there; from a newer commit, it restarts both jobs on it. It closes the home folder of the administrator who
+// ran it, so the agent's users cannot read it.
 // installSteps is pure: what to do, from what the machine has. inspect reads that, and stops before any change when the machine cannot
-// take the install. install does the steps, in order. The full installer, with the runner, updates and rollback, waits on spike S7.
+// take the install. install does the steps, in order. The runner's part (install-runner.ts) runs after the control plane's, in the same run.
+// Rollback, and installing Claude Code itself, wait on spike S7.
 //
 // Root writes into folders that _dulystaff owns, and _dulystaff could put a link where root is about to write: so a file is written to a new
 // name made with O_EXCL and O_NOFOLLOW, given its mode and owner through that descriptor, and renamed over the target, which replaces a link
@@ -17,17 +19,18 @@ import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { parse, stringify } from 'yaml';
 import { REPORTED_CLIENT_ID_PATTERN, paths } from '@dulystaff/contract';
+import { RUNNER_LABEL, RUNNER_SOCKET, RUNNER_USER, signIn } from '@dulystaff/contract/runner';
 import { COMMIT_ID, OWNER_EMAIL, OWNER_ID, PUBLIC_KEY, runCommand } from './admin.ts';
-import { BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_MS, INSTALL_FAIL_CHARS, INSTALL_FETCH_TIMEOUT_MS, INSTALL_READ_MAX, LAUNCHD_LABELS, LOG_DIR, METRICS_ADDRESS, MIN_CLOUDFLARED,
-  SYSTEM_ID_END, SYSTEM_ID_FIRST, TUNNEL_TOKEN_PATTERN, UNKNOWN_UID } from './constants.ts';
+import { BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_MS, CLAUDE_CODE_MIN, INSTALL_FAIL_CHARS, INSTALL_FETCH_TIMEOUT_MS, INSTALL_READ_MAX, LAUNCHD_LABELS, LOG_DIR, METRICS_ADDRESS,
+  MIN_CLOUDFLARED, SYSTEM_ID_END, SYSTEM_ID_FIRST, TUNNEL_TOKEN_PATTERN, UNKNOWN_UID, plistFile } from './constants.ts';
 import { dbFile } from './db.ts';
 import { writableAbove } from './folders.ts';
+import { RUNNER_FILES, RUNNER_STATS, runnerSteps } from './install-runner.ts';
+import { APP_DIR, STATE_DIR, T, USER, accountIds, asUser, job, makeUser, stepper } from './install-steps.ts';
 import { redact } from './log.ts';
 
-export const APP_DIR = '/usr/local/lib/dulystaff'; // one folder per commit, and `current`, a link to the one in use
-export const STATE_DIR = '/var/db/dulystaff'; // no space, so the tunnel's unix: service needs no quoting
+export { APP_DIR, STATE_DIR, asUser } from './install-steps.ts'; // what the tests and the other packages take from here
 export const SOCKET = `${STATE_DIR}/run/site.sock`;
-const USER = '_dulystaff';
 const CURRENT = `${APP_DIR}/current`;
 const CONFIG = `${STATE_DIR}/config.yaml`;
 const KNOWN_HOSTS = `${STATE_DIR}/known_hosts`;
@@ -37,13 +40,8 @@ const KEYS = { ledger: `${STATE_DIR}/ledger-deploy-key`, charter: `${STATE_DIR}/
 const LOGS = { cp: `${LOG_DIR}/control-plane.err`, cf: `${LOG_DIR}/cloudflared.log` };
 const DB = dbFile(STATE_DIR);
 const ADMIN = `${CURRENT}/packages/control-plane/src/admin.ts`;
-const plistFile = (label: string) => `/Library/LaunchDaemons/${label}.plist`;
 const CP = LAUNCHD_LABELS.controlPlane; const CF = LAUNCHD_LABELS.cloudflared;
 const SSH_HOST = `${'git'}@github.com`; // built from parts, as the tests do, so no address sits in the source
-// The system tools by their full names: this runs as root, and a PATH an attacker can write to must not pick them.
-const T = { dscl: '/usr/bin/dscl', sudo: '/usr/bin/sudo', install: '/usr/bin/install', chown: '/usr/sbin/chown', chmod: '/bin/chmod', mv: '/bin/mv', rm: '/bin/rm',
-  mkdir: '/bin/mkdir', ln: '/bin/ln', cp: '/bin/cp', tar: '/usr/bin/tar', git: '/usr/bin/git', keygen: '/usr/bin/ssh-keygen', launchctl: '/bin/launchctl', which: '/usr/bin/which',
-  find: '/usr/bin/find', id: '/usr/bin/id' };
 
 export interface InstallOptions {
   origin: string; teamDomain: string; aud: string; agentName: string; ownerName: string; ledgerRepo: string; charterRepo: string; charterBranch: string;
@@ -74,6 +72,7 @@ export interface Have {
   stats: Record<string, Stat>;
   adminHome: { path: string; mode: number } | null; // the home folder of the administrator who ran the installer
   appDrift: boolean; // the copy of this commit that is installed holds another site build or other dependencies than the checkout
+  runner: { account: Account; groupGid: number | null; freeId: number; claude: string }; // dulywork, as _dulystaff above; claude: Claude Code's path
 }
 export interface InstallDeps {
   run(args: string[]): Promise<{ code: number; out: string }>; // never throws: a command that fails to start gives a non-zero code
@@ -92,8 +91,6 @@ export interface InstallDeps {
   sudoUser: string | null; // who ran sudo
 }
 
-// The command as _dulystaff, from the root folder: a folder _dulystaff cannot enter makes node fail at start, and the installer's own may be one.
-export const asUser = (...cmd: string[]): string[] => [T.sudo, '-u', USER, '/bin/sh', '-c', 'cd / && exec "$@"', 'sh', ...cmd];
 
 const VERSION = /^\d+(?:\.\d+)*$/;
 // Whole numbers, part by part: 2025.10.0 is newer than 2025.4.0. A missing part is 0.
@@ -109,11 +106,6 @@ export function pickFreeId(used: number[]): number {
 // A .pub made again from its private key: written to a new name and moved into place, so a failing ssh-keygen leaves no empty .pub for the next run to take as there.
 export const REBUILD_PUB = '"$1" -y -f "$2" > "$3" && /bin/mv "$3" "$4" || { /bin/rm -f "$3"; exit 1; }';
 const publicKeyOf = (text: string): string | undefined => PUBLIC_KEY.exec(text.trim())?.[1];
-// The IDs _dulystaff has, or will have: the ones it has, else the group's, else a free one. A user and its group share one.
-export const accountIds = (have: Pick<Have, 'account' | 'groupGid' | 'freeId'>): { uid: number; gid: number } => {
-  const uid = have.account.uid ?? have.groupGid ?? have.freeId;
-  return { uid, gid: have.account.gid ?? have.groupGid ?? uid };
-};
 
 // ---- files, read and written without following a link a user of the agent could plant
 
@@ -255,7 +247,7 @@ function optionsOf(text: string | null): Partial<InstallOptions> {
 
 // No secret: the paths of the deploy keys, and the names and tags Cloudflare shows. The GitHub App is made later, from the site.
 // What the installer does not write is kept from the config there (`before`): the github block set by hand (owners, or path B), and any other key.
-const OWNED = ['stateDir', 'siteSocket', 'siteDist', 'origin', 'agentName', 'ownerName', 'access', 'reported', 'github', 'ledgerRepo', 'charterRepo', 'knownHostsFile'];
+const OWNED = ['stateDir', 'siteSocket', 'siteDist', 'origin', 'agentName', 'ownerName', 'access', 'reported', 'github', 'ledgerRepo', 'charterRepo', 'knownHostsFile', 'runnerSocket'];
 const configText = (o: InstallOptions, before: string | null | undefined): string => {
   let c: unknown = null;
   try { c = parse(before ?? ''); } catch { /* a config that does not load keeps nothing */ }
@@ -268,54 +260,25 @@ const configText = (o: InstallOptions, before: string | null | undefined): strin
     github,
     ledgerRepo: { fullName: o.ledgerRepo, url: `${SSH_HOST}:${o.ledgerRepo}.git`, deployKeyFile: KEYS.ledger },
     charterRepo: { url: `${SSH_HOST}:${o.charterRepo}.git`, deployKeyFile: KEYS.charter, branch: o.charterBranch },
-    knownHostsFile: KNOWN_HOSTS,
+    knownHostsFile: KNOWN_HOSTS, runnerSocket: RUNNER_SOCKET,
     ...Object.fromEntries(Object.entries(prior).filter(([k]) => !OWNED.includes(k))),
   });
 };
 
-type PlistValue = string | boolean | PlistValue[] | { [key: string]: PlistValue };
-const esc = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-const xml = (v: PlistValue): string => (typeof v === 'string' ? `<string>${esc(v)}</string>` : typeof v === 'boolean' ? `<${v}/>`
-  : Array.isArray(v) ? `<array>${v.map(xml).join('')}</array>` : `<dict>${Object.entries(v).map(([k, x]) => `<key>${esc(k)}</key>${xml(x)}`).join('')}</dict>`);
-// A job that runs as _dulystaff. The control plane stays alive, started at once: launchd starts it again whenever it stops. cloudflared's job
-// runs while its token file is there, so it does not fail again and again until the tunnel-token command has made the file.
-const job = (label: string, args: string[], node: string, errFile: string, when: { RunAtLoad: boolean; KeepAlive: PlistValue }): string => `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-${xml({ Label: label, ProgramArguments: args, UserName: USER, GroupName: USER, WorkingDirectory: STATE_DIR, ...when,
-  EnvironmentVariables: { HOME: STATE_DIR, PATH: `${dirname(node)}:/usr/bin:/bin:/usr/sbin:/sbin` }, StandardErrorPath: errFile })}
-</plist>
-`;
 
 const ADMIN_HOME_SAID = "Your home folder is now closed to other users on this machine, so the agent's users cannot read your files or your keychain.";
 
 export function installSteps(o: InstallOptions, have: Have): Step[] {
-  const steps: Step[] = [];
-  const run = (...args: string[]) => { steps.push({ run: args }); };
-  const say = (text: string) => { steps.push({ say: text }); };
-  const file = (path: string, mode: number, owner: string, text: string) => { if (have.files[path] !== text) steps.push({ file: path, mode, owner, text }); };
+  const { steps, run, say, file, folder, errors } = stepper(have);
   const { uid, gid } = accountIds(have);
   const app = `${APP_DIR}/${have.commit}`; const tmp = `${APP_DIR}/.${have.commit}.new`;
-  // A folder or a file is as it should be, or it is made so: a mode or an owner that drifted is put right.
   const stat = (p: string) => have.stats[p];
-  const folderOk = (p: string, mode: number, u: number, g: number) => { const s = stat(p); return s?.kind === 'dir' && (s.mode & 0o7777) === mode && s.uid === u && s.gid === g; };
-  const logOk = (p: string) => { const s = stat(p); return s?.kind === 'file' && (s.mode & 0o777) === 0o600 && s.uid === uid && s.gid === gid; };
-  const folder = (p: string, mode: string, who: string, g: string, u: number, gi: number) => { if (!folderOk(p, parseInt(mode, 8), u, gi)) run(T.install, '-d', '-m', mode, '-o', who, '-g', g, p); };
 
   // The administrator's home, before the agent has a user: a user of the agent could read it, and the keychain in it, if it is open.
   if (have.adminHome !== null && (have.adminHome.mode & 0o077) !== 0) { run(T.chmod, 'go-rwx', have.adminHome.path); say(ADMIN_HOME_SAID); }
 
-  // The group, and the user, whole: what a run that stopped left is made again, and the ID it has is kept.
   const changed = steps.length;
-  const make = (...a: string[]) => { run(T.dscl, '.', '-create', ...a); };
-  const group = `/Groups/${USER}`; const user = `/Users/${USER}`;
-  if (have.groupGid === null) { make(group); make(group, 'PrimaryGroupID', String(gid)); }
-  if (!have.account.exists) make(user);
-  for (const [key, want, has] of [['UniqueID', String(uid), have.account.uid], ['PrimaryGroupID', String(gid), have.account.gid], ['UserShell', '/usr/bin/false', have.account.shell],
-    ['NFSHomeDirectory', STATE_DIR, have.account.home], ['IsHidden', '1', have.account.hidden], ['Password', '*', have.account.password], // * is no password: nothing logs in as it
-    ['RealName', 'Dulystaff control plane', have.account.realName]] as const) {
-    if (String(has) !== want) make(user, key, want);
-  }
+  makeUser(run, USER, { uid, gid }, have, [['UserShell', '/usr/bin/false'], ['NFSHomeDirectory', STATE_DIR], ['IsHidden', '1'], ['Password', '*'], ['RealName', 'Dulystaff control plane']]);
   // a Node that _dulystaff cannot run is found now, not when the job fails
   if (steps.length > changed) steps.push({ run: asUser(have.node, '--version') });
 
@@ -339,7 +302,7 @@ export function installSteps(o: InstallOptions, have: Have): Step[] {
   folder(STATE_DIR, '0700', USER, USER, uid, gid);
   // The jobs' errors: files that _dulystaff can write in a folder that only root can, so it cannot swap one for a link.
   folder(LOG_DIR, '0755', 'root', 'wheel', 0, 0);
-  for (const log of [LOGS.cp, LOGS.cf]) if (!logOk(log)) run(T.install, '-m', '0600', '-o', USER, '-g', USER, '/dev/null', log);
+  for (const log of [LOGS.cp, LOGS.cf]) errors(log, USER, uid, gid);
 
   const cfg = configText(o, have.files[CONFIG]);
   const configChanged = have.files[CONFIG] !== cfg;
@@ -378,6 +341,7 @@ export function installSteps(o: InstallOptions, have: Have): Step[] {
   if (!cpLoaded || cpPlistNew) run(T.launchctl, 'bootstrap', 'system', plistFile(CP));
   else if (configChanged || have.files[CURRENT] !== app) run(T.launchctl, 'kickstart', '-k', `system/${CP}`); // it read its config at start
   if (cfReload) run(T.launchctl, 'bootstrap', 'system', plistFile(CF)); // the tunnel-token command starts it the first time
+  steps.push(...runnerSteps(o, have));
   if (!cpLoaded) {
     const admin = `sudo -u ${USER} ${have.node} ${ADMIN}`;
     say([`${o.agentName}'s control plane is installed and started. What is left, in order:`,
@@ -388,7 +352,8 @@ export function installSteps(o: InstallOptions, have: Have): Step[] {
       `  3. Start the tunnel: sudo ${have.node} ${CURRENT}/packages/control-plane/src/install.ts tunnel-token (the token is typed at a prompt that shows nothing).`,
       `  4. Make your first passkey: ${admin} setup-link --config ${CONFIG}`,
       `  5. Give ${o.agentName} its GitHub identity: open ${o.origin}${paths.githubApp}`,
-      `  6. See what is not ready: ${admin} check --config ${CONFIG}`].join('\n'));
+      `  6. Sign Claude in for the runner: ${signIn(have.runner.claude)}`,
+      `  7. See what is not ready: ${admin} check --config ${CONFIG}`].join('\n'));
   }
   return steps;
 }
@@ -423,6 +388,19 @@ async function jobNode(d: InstallDeps): Promise<string> {
   return node;
 }
 
+// Claude Code for dulywork: the one the PATH names, outside any home folder, at CLAUDE_CODE_MIN or newer. Installing or updating it stays a
+// step for the person until spike S7 says how, since the managed settings turn its own updates off.
+async function claudeCode(d: InstallDeps, node: string): Promise<string> {
+  const get = `Install Claude Code ${CLAUDE_CODE_MIN} or newer where every user can run it, then run this again: ${dirname(node)}/npm install -g @anthropic-ai/claude-code`;
+  const found = await d.run([T.which, 'claude']);
+  const claude = found.code === 0 ? found.out.trim() : '';
+  if (!claude.startsWith('/')) throw new Error(`Claude Code is not installed, or not on the PATH of this command. ${get}`);
+  if (IN_A_HOME.test(claude)) throw new Error(`Claude Code is at ${claude}, in a home folder, where the runner's user cannot run it. ${get}`);
+  const seen = /^(\d+(?:\.\d+)+)/.exec((await d.run([claude, '--version'])).out.trim())?.[1];
+  if (!seen || !atLeast(seen, CLAUDE_CODE_MIN)) throw new Error(`Claude Code ${seen ?? '(version unknown)'} is older than ${CLAUDE_CODE_MIN}, the first the runner's managed settings hold. ${get}`);
+  return claude;
+}
+
 // Reads what installSteps needs, and checks that this machine can take the install. It changes nothing. The flags are read over what a run before
 // left (the config, and the owner in the database), so a flag left out keeps its value.
 export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): Promise<{ o: InstallOptions; have: Have; ignored: string[] }> {
@@ -436,6 +414,7 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
   if (!cloudflared.startsWith('/')) throw new Error(`cloudflared is not installed, or not on the PATH of this command. Install cloudflared ${MIN_CLOUDFLARED} or newer.`);
   const seen = /version (\d+(?:\.\d+)+)/.exec((await d.run([cloudflared, '--version'])).out)?.[1];
   if (!seen || !atLeast(seen, MIN_CLOUDFLARED)) throw new Error(`cloudflared ${seen ?? '(version unknown)'} is older than ${MIN_CLOUDFLARED}, the first with --token-file. Install a newer one.`);
+  const claude = await claudeCode(d, node);
   if (d.fs.read(`${d.checkout}/packages/site/dist/index.html`, true) === null) throw new Error('The site is not built. Build it first: npm run -w @dulystaff/site build');
   if (d.fs.read(`${d.checkout}/node_modules`, true) === null) throw new Error('The dependencies are not installed. Install them first: npm ci --ignore-scripts');
   const head = await d.run([T.git, '-C', d.checkout, 'rev-parse', 'HEAD']);
@@ -447,22 +426,31 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
   const open = writableAbove(dirname(APP_DIR), (p) => d.fs.stat(p, true));
   if (open !== null) throw new Error(`${open} is writable by other users (the group, or anyone), so what is installed under it could be swapped. Take that write away (chmod go-w ${open}) and run this again.`);
 
-  // The user and the group, as dscl has them.
-  const record = await d.run([T.dscl, '.', '-read', `/Users/${USER}`]);
+  // The two users and their groups, as dscl has them.
   // dscl prints a value on the key's line, or, for a name with spaces, on the line after it
   const attr = (text: string, key: string) => new RegExp(`^${key}:[ \\t]*(?:\\n[ \\t]+)?(.*)$`, 'm').exec(text)?.[1]?.trim() || null;
   const num = (v: string | null) => (v !== null && /^[1-9]\d*$/.test(v) ? Number(v) : null); // 0 is root's, and is never kept
-  const account: Account = record.code !== 0 ? { exists: false, uid: null, gid: null, shell: null, home: null, password: null, hidden: null, realName: null }
-    : { exists: true, uid: num(attr(record.out, 'UniqueID')), gid: num(attr(record.out, 'PrimaryGroupID')), shell: attr(record.out, 'UserShell'), home: attr(record.out, 'NFSHomeDirectory'),
-      password: attr(record.out, 'Password'), hidden: attr(record.out, 'IsHidden'), realName: attr(record.out, 'RealName') };
-  const groupRecord = await d.run([T.dscl, '.', '-read', `/Groups/${USER}`]);
-  const groupGid = groupRecord.code === 0 ? num(attr(groupRecord.out, 'PrimaryGroupID')) : null;
-  let freeId = 0;
-  if (account.uid === null && groupGid === null) {
+  const readAccount = async (name: string): Promise<{ account: Account; groupGid: number | null }> => {
+    const record = await d.run([T.dscl, '.', '-read', `/Users/${name}`]);
+    const account: Account = record.code !== 0 ? { exists: false, uid: null, gid: null, shell: null, home: null, password: null, hidden: null, realName: null }
+      : { exists: true, uid: num(attr(record.out, 'UniqueID')), gid: num(attr(record.out, 'PrimaryGroupID')), shell: attr(record.out, 'UserShell'), home: attr(record.out, 'NFSHomeDirectory'),
+        password: attr(record.out, 'Password'), hidden: attr(record.out, 'IsHidden'), realName: attr(record.out, 'RealName') };
+    const groupRecord = await d.run([T.dscl, '.', '-read', `/Groups/${name}`]);
+    return { account, groupGid: groupRecord.code === 0 ? num(attr(groupRecord.out, 'PrimaryGroupID')) : null };
+  };
+  const { account, groupGid } = await readAccount(USER);
+  const runner = await readAccount(RUNNER_USER);
+  // A free ID for each user that has none, and never the same one twice: the IDs either has already count as used.
+  const needsId = (r: { account: Account; groupGid: number | null }) => r.account.uid === null && r.groupGid === null;
+  let used: number[] = [];
+  if (needsId({ account, groupGid }) || needsId(runner)) {
     const [users, groups] = [await d.run([T.dscl, '.', '-list', '/Users', 'UniqueID']), await d.run([T.dscl, '.', '-list', '/Groups', 'PrimaryGroupID'])];
     if (users.code !== 0 || groups.code !== 0) throw new Error('cannot list the user and group IDs in use (dscl)');
-    freeId = pickFreeId([...ids(users.out), ...ids(groups.out)]);
+    used = [...ids(users.out), ...ids(groups.out), ...[account.uid, account.gid, groupGid, runner.account.uid, runner.account.gid, runner.groupGid].filter((n) => n !== null)];
   }
+  const freeId = needsId({ account, groupGid }) ? pickFreeId(used) : 0;
+  const mine = accountIds({ account, groupGid, freeId });
+  const runnerFreeId = needsId(runner) ? pickFreeId([...used, mine.uid, mine.gid]) : 0;
 
   // What a run before left: the config, and who the owner is, asked of the database as _dulystaff (read-only, and by the owner set, not by the file there).
   const configText_ = d.fs.read(CONFIG); // a config that is there but does not load (a run that stopped) is read as far as it goes, and made again
@@ -489,10 +477,14 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
   const app = `${APP_DIR}/${commit}`;
   // A private key is never read: lstat says it is there, and its public half has the key.
   const stats: Record<string, Stat> = {};
-  for (const p of [APP_DIR, app, STATE_DIR, LOG_DIR, LOGS.cp, LOGS.cf, KEYS.ledger, `${KEYS.ledger}.pub`, KEYS.charter, `${KEYS.charter}.pub`]) { const s = d.fs.stat(p); if (s !== null) stats[p] = s; }
-  for (const p of [CONFIG, KNOWN_HOSTS, SIGNING_COPY, CURRENT, plistFile(CP), plistFile(CF), `${KEYS.ledger}.pub`, `${KEYS.charter}.pub`]) { const text = d.fs.read(p); if (text !== null) files[p] = text; }
+  for (const p of [APP_DIR, app, STATE_DIR, LOG_DIR, LOGS.cp, LOGS.cf, KEYS.ledger, `${KEYS.ledger}.pub`, KEYS.charter, `${KEYS.charter}.pub`, ...RUNNER_STATS]) {
+    const s = d.fs.stat(p); if (s !== null) stats[p] = s;
+  }
+  for (const p of [CONFIG, KNOWN_HOSTS, SIGNING_COPY, CURRENT, plistFile(CP), plistFile(CF), `${KEYS.ledger}.pub`, `${KEYS.charter}.pub`, ...RUNNER_FILES]) {
+    const text = d.fs.read(p); if (text !== null) files[p] = text;
+  }
   const loaded: string[] = [];
-  for (const label of [CP, CF]) if ((await d.run([T.launchctl, 'print', `system/${label}`])).code === 0) loaded.push(label);
+  for (const label of [CP, CF, RUNNER_LABEL]) if ((await d.run([T.launchctl, 'print', `system/${label}`])).code === 0) loaded.push(label);
   const hostKeys = files[KNOWN_HOSTS] === undefined ? await githubHostKeys(d) : [];
   // The same commit, built again: the copy is not made again, and a rebuilt site would not show. Said, not done.
   const appDrift = stats[app] !== undefined && (d.fs.read(`${app}/packages/site/dist/index.html`) !== d.fs.read(`${d.checkout}/packages/site/dist/index.html`, true)
@@ -518,7 +510,8 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
       }
     }
   }
-  const have: Have = { checkout: d.checkout, commit, node, cloudflared, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, adminHome, appDrift };
+  const have: Have = { checkout: d.checkout, commit, node, cloudflared, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, adminHome, appDrift,
+    runner: { ...runner, freeId: runnerFreeId, claude } };
   return { o, have, ignored };
 }
 
@@ -558,7 +551,7 @@ export async function install(flags: Partial<InstallOptions>, d: InstallDeps): P
       + `so it is for you to decide. To do it, stop the control plane, move ${DB} aside (and keep it), and run the installer again with the new owner's values.`);
   }
   const steps = installSteps(o, have);
-  const who = async (name: string) => (name === 'root' ? { uid: 0, gid: 0 } : accountIds(have));
+  const who = async (name: string) => (name === 'root' ? { uid: 0, gid: 0 } : name === RUNNER_USER ? accountIds(have.runner) : accountIds(have));
   for (const s of steps) await perform(s, d, who);
   if (steps.length === 0 && ignored.length === 0) d.out('Nothing to change: this machine already matches these options.');
 }

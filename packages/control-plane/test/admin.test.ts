@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { CLAUDE_CONFIG_DIR } from '@dulystaff/contract/runner';
 import { admin, check, listHomes, NotReady, runCommand, type CheckDeps } from '../src/admin.ts';
 import { dbFile, getState, openDb, setState } from '../src/db.ts';
 import { ALEX_EMAIL, configFixture } from './helpers/config.ts';
@@ -108,7 +109,11 @@ test('the command line runs init, and a repeat exits 1 with the reason and no st
 
 const USERS = '/Users'; // kept apart so the publish guard does not take these made-up folders for a real home
 const TEAM = 'larch.cloudflareaccess.com';
-const CP_JOB = 'system/com.dulystaff.control-plane'; const CF_JOB = 'system/com.dulystaff.cloudflared';
+const CP_JOB = 'system/com.dulystaff.control-plane'; const CF_JOB = 'system/com.dulystaff.cloudflared'; const RUNNER_JOB = 'system/com.dulystaff.runner';
+const SETTINGS = '/Library/Application Support/ClaudeCode/managed-settings.json';
+const SETTINGS_TEXT = '{"allowManagedHooksOnly":true}\n';
+// The managed settings as the installer leaves them: root's, mode 0644.
+const managed = (path: string) => (path === SETTINGS ? { data: Buffer.from(SETTINGS_TEXT), uid: 0, mode: 0o100644 } : null);
 const login = () => new Response(null, { status: 302, headers: { location: `https://${TEAM}/cdn-cgi/access/login/otto.example.com?kid=1` } });
 type Line = { ok: boolean; line: string };
 const notReady = (lines: Line[]) => lines.filter((l) => !l.ok).map((l) => l.line);
@@ -124,6 +129,7 @@ async function ready() {
   const db = s.db();
   for (const name of ['Phone', 'Key']) db.prepare("INSERT INTO passkeys (credential_id, public_key, counter, name, added_at, added_how) VALUES (?, x'00', 0, ?, ?, 'setup_link')").run(`cred-${name}`, name, '2026-12-10T14:00:00.000Z');
   setState(db, 'tunnel_connected', true);
+  setState(db, 'claude_signed_in', true);
   db.close();
   const requests: { url: string; init?: RequestInit }[] = [];
   const deps: CheckDeps = {
@@ -132,6 +138,7 @@ async function ready() {
     fetch: (async (url: string, init?: RequestInit) => { requests.push({ url, init }); return login(); }) as typeof fetch,
     isSocket: () => true,
     homes: () => [homeOf('alex', 0o40700)],
+    readFile: managed,
   };
   return { ...s, deps, requests };
 }
@@ -152,8 +159,9 @@ test('check lists nothing as not ready when the machine is ready, and sends one 
   const { deps, requests } = await ready();
   const lines = await check(deps);
   assert.deepEqual(notReady(lines), []);
-  for (const part of ['The config loads', 'The owner is set', "The control plane's job is running", "cloudflared's job is running", "The site's socket is there", 'The tunnel is connected',
-    'Cloudflare Access guards https://otto.example.com/', "Your Mac's reports are on", 'Otto has a GitHub identity', '2 passkeys']) assert.ok(lines.some((l) => l.line.includes(part)), part);
+  for (const part of ['The config loads', 'The owner is set', "The control plane's job is running", "cloudflared's job is running", "The runner's job is running", "The site's socket is there",
+    'The tunnel is connected', 'Claude is signed in on the runner', 'The managed settings are in place', 'Cloudflare Access guards https://otto.example.com/', "Your Mac's reports are on",
+    'Otto has a GitHub identity', '2 passkeys']) assert.ok(lines.some((l) => l.line.includes(part)), part);
   assert.equal(requests.length, 1);
   assert.equal(requests[0]!.url, 'https://otto.example.com/');
   assert.equal(requests[0]!.init?.redirect, 'manual');
@@ -179,7 +187,7 @@ test('check reads what the site does with a visit that has no login', async () =
 
 test('check names the job that is not loaded or not running, a socket that is missing and a tunnel that is down or unknown', async () => {
   const { fx, deps, db } = await ready();
-  deps.run = async (args) => (args.at(-1) === CF_JOB ? { code: 113, out: 'Could not find service' } : { code: 0, out: args.at(-1) === CP_JOB ? '\tstate = waiting\n' : '' });
+  deps.run = async (args) => (args.at(-1) === CF_JOB ? { code: 113, out: 'Could not find service' } : { code: 0, out: args.at(-1) === CP_JOB ? '\tstate = waiting\n' : '\tstate = running\n' });
   deps.isSocket = () => false;
   const down = db(); setState(down, 'tunnel_connected', false); down.close();
   assert.deepEqual(notReady(await check(deps)), [
@@ -192,13 +200,39 @@ test('check names the job that is not loaded or not running, a socket that is mi
   assert.ok(notReady(await check(deps)).includes("Nothing says yet whether the tunnel is connected: the heartbeat has not read cloudflared's metrics."));
 });
 
+test("check names the runner's job, its login state and the managed settings' hash", async () => {
+  const { deps, db } = await ready();
+  const sha = createHash('sha256').update(SETTINGS_TEXT).digest('hex');
+  const line = async (part: string) => (await check(deps)).find((l) => l.line.includes(part));
+  assert.deepEqual(await line("The runner's job"), { ok: true, line: "The runner's job is running." });
+  assert.deepEqual(await line('signed in'), { ok: true, line: 'Claude is signed in on the runner.' });
+  assert.deepEqual(await line('managed settings'), { ok: true, line: `The managed settings are in place: ${SETTINGS}, SHA-256 ${sha}.` });
+  const out = db(); setState(out, 'claude_signed_in', false); out.close();
+  assert.deepEqual(await line('signed out'), { ok: false,
+    line: `Claude is signed out on the runner, so no session starts. Sign in again on the machine: sudo -H -u dulywork /usr/bin/env CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR}" claude auth login` });
+  deps.run = async (args) => (args.at(-1) === RUNNER_JOB ? { code: 113, out: 'Could not find service' } : { code: 0, out: '\tstate = running\n' });
+  deps.readFile = () => null;
+  const lines = notReady(await check(deps));
+  assert.ok(lines.includes("The runner's job is not loaded. Run the installer again."), lines.join('\n'));
+  assert.ok(lines.includes(`The managed settings are not there: ${SETTINGS}. Run the installer again.`), lines.join('\n'));
+  deps.run = async (args) => ({ code: 0, out: args.at(-1) === RUNNER_JOB ? '\tstate = waiting\n' : '\tstate = running\n' });
+  assert.ok(notReady(await check(deps)).includes("The runner's job is loaded but not running (launchd says: waiting). Its errors are in /Library/Logs/Dulystaff/runner.err."));
+  // the file as the installer writes it, root's and 0644: one that another user could change does not count as in place
+  for (const f of [{ uid: 401, mode: 0o100644 }, { uid: 0, mode: 0o100666 }]) {
+    deps.readFile = (p) => (p === SETTINGS ? { data: Buffer.from(SETTINGS_TEXT), ...f } : null);
+    assert.ok(notReady(await check(deps)).some((l) => l.startsWith(`The managed settings, ${SETTINGS}, are not root's with mode 0644`)), JSON.stringify(f));
+  }
+});
+
 test("check says when no owner is set, no passkey is made, or the Mac's reports are off, and what to run", async () => {
   const s = setup();
-  const deps: CheckDeps = { config: s.cfg, run: async () => ({ code: 0, out: 'state = running' }), fetch: (async () => login()) as typeof fetch, isSocket: () => true, homes: () => [] };
+  const deps: CheckDeps = { config: s.cfg, run: async () => ({ code: 0, out: 'state = running' }), fetch: (async () => login()) as typeof fetch, isSocket: () => true, homes: () => [],
+    readFile: managed };
   mkdirSync(s.fx.valid.stateDir); openDb(dbFile(s.fx.valid.stateDir)).close(); // the database is there, made by the control plane's first start, and nobody is set up in it
   assert.deepEqual(notReady(await check(deps)), [
     'No owner is set yet. Run the installer.',
     "Nothing says yet whether the tunnel is connected: the heartbeat has not read cloudflared's metrics.",
+    'Nothing says yet whether Claude is signed in on the runner: the runner has not connected.',
     `No passkey yet. Make one: sudo -u _dulystaff ${process.execPath} ${process.argv[1]} setup-link --config ${s.cfg}`,
   ]);
   const { reported: _, ...noReported } = s.fx.valid; // the Mac's hook is not set up yet
@@ -208,7 +242,8 @@ test("check says when no owner is set, no passkey is made, or the Mac's reports 
 
 test('check on a config that does not load says so in one line, and does not throw', async () => {
   const { fx } = setup();
-  const deps: CheckDeps = { config: join(fx.dir, 'nope.yaml'), run: async () => ({ code: 0, out: '' }), fetch: (async () => login()) as typeof fetch, isSocket: () => true, homes: () => [] };
+  const deps: CheckDeps = { config: join(fx.dir, 'nope.yaml'), run: async () => ({ code: 0, out: '' }), fetch: (async () => login()) as typeof fetch, isSocket: () => true, homes: () => [],
+    readFile: managed };
   const lines = await check(deps);
   assert.equal(lines.length, 1);
   assert.equal(lines[0]!.ok, false);
@@ -274,7 +309,8 @@ const rmDb = (stateDir: string) => { for (const f of readdirSync(stateDir)) if (
 
 test('check opens the database read-only: a missing one says not set up and is not made, and a present one is left as it was', async () => {
   const s = setup();
-  const deps: CheckDeps = { config: s.cfg, run: async () => ({ code: 0, out: 'state = running' }), fetch: (async () => login()) as typeof fetch, isSocket: () => true, homes: () => [] };
+  const deps: CheckDeps = { config: s.cfg, run: async () => ({ code: 0, out: 'state = running' }), fetch: (async () => login()) as typeof fetch, isSocket: () => true, homes: () => [],
+    readFile: managed };
   assert.deepEqual(notReady(await check(deps)), ['The control plane is not set up yet: its database is not there. Run the installer.']);
   assert.equal(existsSync(s.fx.valid.stateDir), false, 'no state folder, no database');
   const good = await ready();

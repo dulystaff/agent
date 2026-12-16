@@ -1,4 +1,4 @@
-import { OWN_SESSION_GONE_MS, paths, type ReceiptView, type StartTaskRequest, type Today as TodayData } from '@dulystaff/contract';
+import { OWN_SESSION_GONE_MS, paths, type ReceiptView, type RunningRow, type StartTaskRequest, type Today as TodayData } from '@dulystaff/contract';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { ApiError, type SiteEvent } from '../api';
@@ -122,6 +122,14 @@ it('a running row with no branch yet still names the repo', async () => {
   renderWithApp(<Today />, { api: withToday({ running: [{ ...fixtures.today.running[0]!, branch: null }] }) });
   const row = (await screen.findByText(fixtures.today.running[0]!.taskTitle)).closest('.rrow') as HTMLElement;
   expect([...row.querySelectorAll('.r-meta > span')].map((e) => e.textContent)).toEqual(['alex/larch-site']);
+});
+it('a restarted running row carries the mark "restarted", and an ordinary one does not', async () => {
+  const [a, b] = fixtures.today.running as [RunningRow, RunningRow];
+  renderWithApp(<Today />, { api: withToday({ running: [{ ...a, restarted: true }, b] }) });
+  const marked = (await screen.findByText(a.taskTitle)).closest('.rrow') as HTMLElement;
+  const plain = screen.getByText(b.taskTitle).closest('.rrow') as HTMLElement;
+  expect(within(marked).getByText('restarted')).toBeTruthy();
+  expect(within(plain).queryByText('restarted')).toBeNull();
 });
 it('a running row leaves out what Today does not know', async () => {
   const running = [{ ...fixtures.today.running[0]!, branch: null, planShare: null, minutes: 0 }];

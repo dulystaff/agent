@@ -81,6 +81,12 @@ export const DIRECTIONS_MAX = 3; // the designer proposes 1 to this many directi
 export const PLAN_WEEK_MS = 7 * DAY_MS; // the plan's weekly limit window, for pacing
 export const TASK_TITLE_MAX = 80; // a task's title (the plan's, or before it the first line of your words) is cut at this length; at most 256, GitHub's limit for an issue title
 export const RUNNER_TEXT_MAX = 500; // a check's detail, a progress target or a session ID from the runner is cut at this length
+// The code checks of a head that the runner could not set up (a failing setup line: its clones, the bundle or the sandbox) run again at
+// most this many times, as the runner runs each check command, and use no coder attempt. A setup failure after that fails the task.
+export const CHECK_RUNS = 2;
+// proposed: a coder step whose last commit did not reach GitHub (its push failed, or its bundle was refused) runs again from its last pushed
+// commit at most this many times, with no attempt used; the older head is never judged in its place. After that the task fails.
+export const PUSH_RERUNS = 2;
 
 // Task 11: the event stream
 export const SSE_BACKLOG_MAX_BYTES = 1024 * 1024; // the most bytes one stream may hold unsent; past it the stream ends with a reload (a full replay of EVENT_BUFFER events fits)
@@ -182,5 +188,28 @@ export const CHECK_FETCH_TIMEOUT_MS = 15_000; // the check's one request to the 
 export const UNKNOWN_UID = 99; // macOS's _unknown: a folder it owns counts as owned by whoever asks, so no mode on it keeps another user out
 // The launchd labels the installer writes and the check reads.
 export const LAUNCHD_LABELS = { controlPlane: 'com.dulystaff.control-plane', cloudflared: 'com.dulystaff.cloudflared' } as const;
+export const plistFile = (label: string): string => `/Library/LaunchDaemons/${label}.plist`; // where the installer writes a job, by its label
 // Where the two jobs' errors go: a folder of root's, so the control plane's user can write the two files in it and cannot swap one for a link.
 export const LOG_DIR = '/Library/Logs/Dulystaff';
+
+// Task 4: the verifier's runs
+// Codex runs only once spike S10 has passed (docs/decisions.md). Until then a codex/ run runs on the agent's own model (open point 12).
+export const CODEX_READY = false;
+
+// The runner plan, Task 8: bundles
+export const BUNDLE_MAX_BYTES = 104_857_600; // proposed: the most bytes of an outbound bundle; a bigger one is refused before it is read
+export const BUNDLE_PRUNE_MS = 10 * 60_000; // proposed: how often the mirrors where a take failed are pruned, on a timer of their own
+export const BUNDLE_GIT_TIMEOUT_MS = 10 * 60_000; // proposed: a fetch or push of a bundle's repo is killed after this, so a hung one cannot hold that repo's queue
+
+// The runner plan, Task 9: the runner link
+export const RUNNER_RECONNECT_MS = 5_000; // proposed: after a connection to the runner fails, the link tries again this much later
+export const RUNNER_ACK_TIMEOUT_MS = 10_000; // proposed: a message to the runner with no ack in this long fails, and so does a status with no reply
+
+// The runner plan, Task 6: what start_step carries
+export const SESSION_MAX_TURNS = 200; // proposed: the most turns of one session, passed to Claude Code as --max-turns
+
+// The runner plan, Task 19: the installer's runner part
+export const HOOK_TIMEOUT_S = 10; // proposed: Claude Code's wait for the policy hook; past it, onFailure "block" blocks the call
+export const CLAUDE_CODE_MIN = '2.1.345'; // the managed settings' requiredMinimumVersion: the first with sandbox.allowManagedExcludedCommandsOnly. The installer refuses an older one
+export const MANAGED_DIR = '/Library/Application Support/ClaudeCode'; // where Claude Code reads its managed settings, for every user of the machine
+export const MANAGED_SETTINGS_FILE = `${MANAGED_DIR}/managed-settings.json`;

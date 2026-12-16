@@ -1,6 +1,6 @@
 # Setup
 
-The runner is not built, so no agent does work for you yet. Two installers are built: one for [the agent's machine](#the-installer-for-the-agents-machine), without the runner, and one for [your Mac's reports](#your-macs-reports), which put your own Claude Code sessions on the record. This page also lists what v0.1 will need, so you can tell whether it fits you. Costs and times are **estimates made on 2026-12-10**. Check current prices yourself.
+The runner is built but has not run real work yet. Two of its parts wait for a spike ([design](design.md)): the locked settings files and durable commits. The installer starts the runner all the same, and it runs real sessions without those two parts. Two installers are built: one for [the agent's machine](#the-installer-for-the-agents-machine), the runner included, and one for [your Mac's reports](#your-macs-reports), which put your own Claude Code sessions on the record. This page also lists what v0.1 will need, so you can tell whether it fits you. Costs and times are **estimates made on 2026-12-10**. Check current prices yourself.
 
 ## What you need
 
@@ -47,7 +47,7 @@ You create it by hand:
 
 ## The installer for the agent's machine
 
-An installer for the agent's machine is built. It sets up the control plane, the site and the tunnel, and not the runner, so a task still waits and Today says the runner is not connected. It runs as root, on the agent's machine, from a checkout of this repo that is clean (nothing uncommitted), has had `npm ci --ignore-scripts` and a site build (`npm run -w @dulystaff/site build`), with Node at the version in `.node-version` or newer, where every user can run it (not under a home folder), and `cloudflared` 2025.4.0 or later. The folders above `/usr/local/lib/dulystaff` must not be writable by a group or by others.
+An installer for the agent's machine is built. It sets up the control plane, the site and the tunnel, and then the runner ([below](#the-runners-part)). It runs as root, on the agent's machine, from a checkout of this repo that is clean (nothing uncommitted), has had `npm ci --ignore-scripts` and a site build (`npm run -w @dulystaff/site build`), with Node at the version in `.node-version` or newer, where every user can run it (not under a home folder), and `cloudflared` 2025.4.0 or later. The folders above `/usr/local/lib/dulystaff` must not be writable by a group or by others.
 
 Before it, by hand:
 
@@ -72,7 +72,30 @@ Before it, by hand:
 3. **Passkey and GitHub identity.** The admin command `setup-link` prints the one-time link for your first passkey. Open it on your phone, then add a second passkey on another device or a security key, from the site's Passkeys page. The agent has no GitHub identity until you make its App from the site's GitHub page ([how](#ottos-identity-on-github)).
 4. **Check.** The admin command `check` lists what is not ready, in plain words, and any home folder under `/Users` that other users can read or that is not owned by its own user. It only looks: it opens the database read-only and makes nothing. Every admin command refuses to run as root, because what root makes the control plane's user could not open, so run it as that user, the way the installer prints it: `sudo -u _dulystaff <node> /usr/local/lib/dulystaff/current/packages/control-plane/src/admin.ts check --config /var/db/dulystaff/config.yaml`.
 
-Run the installer again, and a flag you leave out keeps its value from the config: to turn on your Mac's reports ([how](#your-macs-reports)), give only `--reported-aud` and `--reported-client-id`. It changes the config and restarts the control plane, and nothing else. To turn them off, give only `--no-reported`: it takes the reported section out of the config and restarts the control plane, and a later run leaves it out. The owner is set once. A flag that names another owner is not applied, and the installer says so. Changing the owner means a new database, which loses this machine's record of what the agent did, so it is yours to decide: stop the control plane, move `/var/db/dulystaff/control-plane.db` aside, and run the installer again. A run that stopped part way is finished by the next one. The installer writes path A's `github` block only when the config has none: a later run keeps the block as it is, `github.owners` and a path B block included, and every other key it does not write. The full installer, with the runner, updates and rollback, is not built: it waits on spike S7.
+Run the installer again, and a flag you leave out keeps its value from the config: to turn on your Mac's reports ([how](#your-macs-reports)), give only `--reported-aud` and `--reported-client-id`. It changes the config and restarts the control plane, and nothing else. To turn them off, give only `--no-reported`: it takes the reported section out of the config and restarts the control plane, and a later run leaves it out. The owner is set once. A flag that names another owner is not applied, and the installer says so. Changing the owner means a new database, which loses this machine's record of what the agent did, so it is yours to decide: stop the control plane, move `/var/db/dulystaff/control-plane.db` aside, and run the installer again. A run that stopped part way is finished by the next one. The installer writes path A's `github` block only when the config has none: a later run keeps the block as it is, `github.owners` and a path B block included, and every other key it does not write. Rollback is not built: it waits on spike S7.
+
+### The runner's part
+
+The same installer also sets up the runner, after the control plane, in the same run. It needs Claude Code 2.1.345 or later where every user can run it, not under a home folder. One way: `npm install -g @anthropic-ai/claude-code`, with the npm beside the Node you run the installer with. If Claude Code is missing, older or in a home folder, the installer stops before any change and prints that command. Installing and updating Claude Code stays yours to do, because the managed settings turn its own updates off. [Spike S7](../spikes/S7.md) decides how the installer will do it.
+
+It does this:
+
+- make the user `dulywork`: a standard user, not an admin, with a group of its own, no password and no login shell. Its home is the runner's folder, `/var/db/dulywork` (mode 0700). `dulywork` makes the runner's own folders inside it;
+- make `/var/db/dulystaff-share` (owner `dulywork`, group `_dulystaff`, 0750), where the control plane connects to the runner, with `outbound/` for the bundles the runner hands back, and `/var/db/dulystaff-inbound` (owner `_dulystaff`, group `dulywork`, 0750) for the bundles it is handed;
+- make the runner's log folders `runner`, `hook` and `usage` in `/Library/Logs/Dulystaff`, each `dulywork`'s and 0700. The usage log moves to `usage.log.1` at 4 MiB (proposed);
+- write Claude Code's managed settings, `/Library/Application Support/ClaudeCode/managed-settings.json`, and a `managed-mcp.json` that lists no server, both root's and 0644. They are [spike S1's baseline](../spikes/S1.md#the-baseline-settings), with the policy hook on every tool call and the status line that logs plan usage. Managed settings bind every Claude Code session on the machine, yours too, which is one reason it is a machine of its own;
+- write the policy hook's config, `/Library/Application Support/dulystaff/hook.json`, and the runner's, `runner.json` beside it, both root's and 0644 in a folder of root's, and make `dulywork`'s Claude config folder there too. The hook and the runner refuse a config that root does not own, or that another user could change or replace ([why](design.md#the-runner-protocol));
+- start the runner's launchd job as `dulywork`. The control plane's config gets the runner's socket.
+
+Then sign Claude in for the runner, once, on the machine. The installer prints this command with the full path of Claude Code in place of `claude`. It runs no shell as `dulywork`, so nothing in `dulywork`'s home runs with it:
+
+```sh
+sudo -H -u dulywork /usr/bin/env CLAUDE_CONFIG_DIR="/Library/Application Support/dulystaff/claude" claude auth login
+```
+
+The admin command `check` also says whether the runner's job runs, whether Claude is signed in on the runner, and the SHA-256 of the managed settings, to compare with the copy you expect.
+
+**Updates.** Run the installer again from a checkout at a newer commit. It copies that commit beside the one before, points `current` at it, and restarts the control plane and the runner. Sessions that run then stop, and each task goes on in a fresh session from its last pushed commit, with no attempt used. A run from the same commit changes nothing.
 
 ## Your Mac's reports
 

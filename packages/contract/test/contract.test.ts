@@ -7,7 +7,7 @@ import {
   EVENT_NAMES, GITHUB_APP_SETUP_MS, OWN_SESSION_GONE_MS, OWN_SESSION_QUIET_MS, REDACTED, REPORTED_BATCH_MAX, REPORTED_BODY_MAX, REPORTED_COMMITS_MAX, REPORTED_COMMIT_PATTERN, REPORTED_COUNT_MAX,
   REPORTED_DEVICE_MAX, REPORTED_DEVICE_PATTERN, REPORTED_FILES_MAX, REPORTED_FILE_PATH_MAX, REPORTED_FOLDER_MAX, REPORTED_FOLDER_PATTERN, REPORTED_ID_PATTERN,
   REPORTED_KINDS, REPORTED_PATH, REPORTED_REPO_PATTERN, REPORTED_SESSION_PATTERN, REPORTED_SUBAGENTS_MAX, REPORTED_TEXT_MAX, REPORTED_TIME_PATTERN, ROUTES,
-  SITE_CSP, STATUS, CONTROL_CHARS, LOOPBACK_HOSTS, REPORTED_CLIENT_ID_PATTERN, cut, isReportedCount, isReportedTime, paths, redact, redactAndCut,
+  SITE_CSP, STATUS, CONTROL_CHARS, LOOPBACK_HOSTS, REPORTED_CLIENT_ID_PATTERN, cut, homePath, isReportedCount, isReportedTime, paths, redact, redactAndCut,
 } from '@dulystaff/contract';
 import type {
   Agent, AgentState, Api, AppSetupChallenge, AppSetupRequest, DecisionCard, ErrorCode, Iso, LedgerQuery, OwnSessionView, ReceiptView, ReportedBatch, ReportedItem, ReportedKind,
@@ -133,13 +133,16 @@ const pinned: Record<string, true> = {
   'AppSetupRequest.response': true satisfies Same<AppSetupRequest['response'], WebAuthnJSON>,
   'Api.appChallenge': true satisfies Same<Api['POST /api/setup/github-app/challenge'], { req: { state: string }; res: AppSetupChallenge }>,
   'AppSetupChallenge': true satisfies Same<AppSetupChallenge, { options: WebAuthnJSON; org: string | null; startedAt: Iso }>,
+  // A restarted session's step and the receipts after its first pushed commit carry the mark (the restarted-sessions task).
+  'RunningRow.restarted': true satisfies Same<RunningRow['restarted'], boolean>,
+  'ReceiptView.restarted': true satisfies Same<ReceiptView['restarted'], boolean>,
 };
 test('the fields the screens needed are in the contract, with their types', () => {
   assert.deepEqual(Object.keys(pinned), [
     'DecisionCard.repo', 'DecisionCard.pr', 'DecisionCard.passkeyChange', 'RunningRow.repo', 'ReceiptView.revertedBy', 'ReceiptView.reverted',
     'LedgerQuery.agent', 'AgentState.sessionCap', 'TaskDetail.text', 'TaskDetail.startedAt', 'TaskDetail.ci', 'TaskDetail.watchUntil',
     'AgentState.pauseReason', 'AgentState.ledgerBroken', 'ErrorCode', 'ReceiptView.reported', 'Today.ownSessions', 'LedgerQuery.source',
-    'AppSetupRequest.response', 'Api.appChallenge', 'AppSetupChallenge',
+    'AppSetupRequest.response', 'Api.appChallenge', 'AppSetupChallenge', 'RunningRow.restarted', 'ReceiptView.restarted',
   ]);
 });
 test('statuses and paths the site acts on', () => {
@@ -291,16 +294,21 @@ test('the shared pieces: the loopback names, the control characters, the cut, re
   assert.equal(redactAndCut(`x ${part('gh', 'p_', 'a'.repeat(36))}`, 5), `x ${REDACTED}`.slice(0, 5));
   for (const id of ['4f1c2b9e0a7d3c6b5e8f1a2d4c7b9e0a.access', 'abc-123_x']) assert.ok(REPORTED_CLIENT_ID_PATTERN.test(id), id);
   for (const id of ['', 'a b', 'a+b', 'a"b', 'x'.repeat(201)]) assert.ok(!REPORTED_CLIENT_ID_PATTERN.test(id), id);
+
+  // A leading ~ or ~/ is the home folder, as Claude Code reads a file tool's path; anything else, or a home that is not absolute, is as written.
+  assert.deepEqual(['~', '~/x', '~user/x', 'a/~/x', '~x'].map((p) => homePath(p, '/h')), ['/h', '/h/x', '~user/x', 'a/~/x', '~x']);
+  assert.deepEqual([homePath('~/x', ''), homePath('~/x', 'h')], ['~/x', '~/x']);
 });
 test('each rule both sides share is defined once: no package keeps its own copy', () => {
   const root = join(import.meta.dirname, '../..');
-  const sources = ['control-plane', 'reporter', 'site'].flatMap((p) => (readdirSync(join(root, p, 'src'), { recursive: true }) as string[])
+  const sources = ['control-plane', 'reporter', 'runner', 'site'].flatMap((p) => (readdirSync(join(root, p, 'src'), { recursive: true }) as string[])
     .filter((f) => /\.tsx?$/.test(f)).map((f) => [`${p}/src/${f}`, readFileSync(join(root, p, 'src', f), 'utf8')] as const));
   const holding = (re: RegExp) => sources.filter(([, text]) => re.test(text)).map(([file]) => file);
   assert.deepEqual(holding(/\['127', '0', '0', '1'\]/), [], 'the loopback names');
   assert.deepEqual(holding(/\\u0000-\\u001f/), [], 'the control characters');
   assert.deepEqual(holding(/\[\\uD800-\\uDBFF\]/), [], 'the cut that never splits a character');
   assert.deepEqual(holding(/\\x21-\\x7e/), [], 'the Client ID pattern');
+  assert.deepEqual(holding(/\^~\(\?:\\\/\|\$\)/), [], 'a leading ~ as the home folder');
   assert.deepEqual(holding(/20241/), ['control-plane/src/constants.ts'], "cloudflared's metrics port, in the control plane's constants");
 });
 

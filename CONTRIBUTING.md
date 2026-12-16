@@ -1,6 +1,6 @@
 # Contributing
 
-The control plane and the site it serves are built, on `main`. The runner and the installer are still a design, so **there is nothing to install yet**, and the most useful thing you can give is feedback on the design.
+The control plane, the site it serves, the runner and the installer are built, but the runner has not run real work yet ([status](README.md)), and the most useful thing you can give is feedback on the design.
 
 ## Feedback first
 

@@ -9,7 +9,7 @@ import {
 import { createGitHub, GitHubError, WrongCredential, type GitHub } from '../src/github.ts';
 import { createLog } from '../src/log.ts';
 import {
-  BUILT_IN_IRREVERSIBLE, classify, DiffError, diffFiles, globMatcher, matches, parseRepoFile, readRepoFile, RepoFileError, weakenedGates,
+  BUILT_IN_IRREVERSIBLE, changeOf, classify, DiffError, diffFiles, globMatcher, matches, parseRepoFile, readRepoFile, RepoFileError, weakenedGates,
   type DiffFile, type Irreversible, type PathKey, type RepoFile,
 } from '../src/repo-file.ts';
 import { fakeClock } from './helpers/clock.ts';
@@ -56,7 +56,7 @@ afterEach(async () => { await fake.close(); });
 
 test('the design example parses, every field in place', () => {
   const want: RepoFile = {
-    test: 'npm test', newTests: 'npm test -- {files}', docsBuild: 'npm run docs', preview: 'npm run preview', designTokens: 'web/tokens.css',
+    install: 'npm ci', test: 'npm test', newTests: 'npm test -- {files}', docsBuild: 'npm run docs', preview: 'npm run preview', designTokens: 'web/tokens.css',
     paths: { tests: ['test/**'], docs: ['docs/**', '*.md'], ui: ['web/**'], manifests: ['package.json'], lockfiles: ['package-lock.json'],
       migrations: ['migrations/**'], auth: ['src/auth/**'] },
   };
@@ -72,9 +72,15 @@ test('test and every one of the seven path keys are required; an empty list is a
 });
 
 test('the optional commands may be left out, and are null then', () => {
-  let text = fixture; for (const k of ['new_tests', 'docs_build', 'preview', 'design_tokens']) text = drop(text, k);
+  let text = fixture; for (const k of ['install', 'new_tests', 'docs_build', 'preview', 'design_tokens']) text = drop(text, k);
   const r = parseRepoFile(text);
-  assert.deepEqual([r.newTests, r.docsBuild, r.preview, r.designTokens], [null, null, null, null]);
+  assert.deepEqual([r.install, r.newTests, r.docsBuild, r.preview, r.designTokens], [null, null, null, null, null]);
+});
+
+test('install is optional; an unknown key still stops the repo file', () => {
+  assert.equal(parseRepoFile(add(drop(fixture, 'install'), 'install: npm ci')).install, 'npm ci');
+  assert.throws(() => parseRepoFile(add(fixture, 'instal: npm ci')), (e: unknown) => e instanceof RepoFileError && /unknown key instal\b/.test(e.message));
+  assert.throws(() => parseRepoFile(set(fixture, 'install', '""')), /install must be a command/);
 });
 
 test('an unknown key is refused, at the top and under paths', () => {
@@ -773,6 +779,17 @@ test('the diff is read from the compare API, every page (GitHub pages the commit
   ]);
   assert.equal(got.at(-1)!.path, 'src/f299.ts');
   assert.ok(classify(got, rf, false).irreversible.includes('migration'));
+});
+
+test('changeOf gives the kind of the change and the changed test files that exist at the head', async () => {
+  fake.setCompare('alex/site', BASE, HEAD, [{ filename: 'src/footer.ts', status: 'modified' }, { filename: 'test/footer.test.ts', status: 'added' }, { filename: 'test/old.test.ts', status: 'removed' },
+    { filename: 'test/moved.test.ts', status: 'renamed', previous_filename: 'spec/moved.test.ts' }, { filename: 'docs/guide.md', status: 'modified' }]);
+  assert.deepEqual(await changeOf(gh, 'alex/site', BASE, HEAD, rf, false), { kind: 'behaviour', tests: ['test/footer.test.ts', 'test/moved.test.ts'] });
+  assert.equal((await changeOf(gh, 'alex/site', BASE, HEAD, rf, true)).kind, 'refactor', 'the plan\'s refactor flag is the classification\'s');
+  fake.setCompare('alex/site', BASE, OTHER, [{ filename: 'docs/guide.md', status: 'modified' }]); fake.setTree('alex/site', OTHER, []);
+  assert.deepEqual(await changeOf(gh, 'alex/site', BASE, OTHER, rf, false), { kind: 'docs', tests: [] });
+  fake.setCompare('alex/site', BASE, 'e'.repeat(40), files(GITHUB_COMPARE_FILES_MAX)); fake.setTree('alex/site', 'e'.repeat(40), []);
+  await assert.rejects(changeOf(gh, 'alex/site', BASE, 'e'.repeat(40), rf, false), DiffError); // a diff that cannot be read in full is no kind at all
 });
 
 test('the diff keeps the patch of each file GitHub sends one for, for the weakened-gate flags', async () => {

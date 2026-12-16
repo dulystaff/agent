@@ -40,7 +40,7 @@ function Row({ r, name, sel }: { r: ReceiptView; name: string; sel: boolean }) {
       <summary>
         <span className="c-no">{r.seq}</span><span className="c-time">{clock(r.at)}</span>
         <span className="c-repo">{r.repo ?? (r.reported ? 'repo unknown' : 'all repos')}</span><span className="c-agent">{agent}</span>
-        <span className="c-what">{r.what} <StatusMark status={r.status} /></span><span className={`c-who${you ? ' you' : ''}`} title={r.whoDecided}>{r.whoDecided}</span><span className="c-undo">{r.undo}</span>
+        <span className="c-what">{r.what} <StatusMark status={r.status} />{r.restarted && <span className="st">restarted</span>}</span><span className={`c-who${you ? ' you' : ''}`} title={r.whoDecided}>{r.whoDecided}</span><span className="c-undo">{r.undo}</span>
         {r.reverted && (r.revertedBy === null
           ? <span className="stamp">Reversed</span>
           : <Link to={href.ledger(r.revertedBy)} className="stamp">{`Reversed by No. ${r.revertedBy}`}</Link>)}

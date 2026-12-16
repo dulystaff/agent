@@ -1,0 +1,52 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 38214,
+  "duration_api_ms": 36902,
+  "num_turns": 3,
+  "result": "Done.",
+  "session_id": "0b6f7a3e-2c41-4d58-9e0a-5a1d7c9b3f10",
+  "total_cost_usd": 0.18,
+  "usage": {
+    "input_tokens": 9,
+    "output_tokens": 811
+  },
+  "structured_output": {
+    "kind": "plan",
+    "title": "Make the footer call the right endpoint",
+    "approach": "Ask which endpoint is right, then change the call in src/footer.ts.",
+    "acceptance": [
+      {
+        "text": "The footer calls the endpoint Alex chose.",
+        "check": "test/footer.test.ts"
+      }
+    ],
+    "refactor": false,
+    "questions": [
+      {
+        "id": "q1",
+        "text": "Should the footer call /api/v1/links or /api/v2/links?",
+        "options": [
+          {
+            "id": "v1",
+            "label": "/api/v1/links",
+            "instruction": "Call /api/v1/links."
+          },
+          {
+            "id": "v2",
+            "label": "/api/v2/links",
+            "instruction": "Call /api/v2/links."
+          }
+        ],
+        "recommended": "v2",
+        "default": {
+          "optionId": "v2",
+          "undo": "Change one line in src/footer.ts back to the other endpoint."
+        },
+        "deadlineMinutes": 1440,
+        "evidence": "Both routes exist in src/routes.ts."
+      }
+    ]
+  }
+}

@@ -1,0 +1,267 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { dirname } from 'node:path';
+import { CLAUDE_CONFIG_DIR, HOOK_CONFIG_FILE, HOOK_ENTRY, HOOK_LOG_DIR, INBOUND_DIR, OUTBOUND_DIR, POLICY_SOCKET, RUNNER_CONFIG_FILE, RUNNER_DIR, RUNNER_LABEL,
+  RUNNER_LOG_DIR, RUNNER_RUN_DIR, RUNNER_SOCKET, RUNNER_STATE_DIR, RUNNER_WORK_DIR, SANDBOX_ALLOWED_DOMAINS, SANDBOX_DENY_READ, SHARE_DIR, USAGE_LOG_DIR,
+  signIn } from '@dulystaff/contract/runner';
+import { LOG_DIR, MANAGED_DIR } from '../src/constants.ts';
+import { MANAGED_MCP, managedSettings, runnerSteps } from '../src/install-runner.ts';
+import { APP_DIR, STATE_DIR, install, type Have, type InstallOptions, type Step } from '../src/install.ts';
+import { ALEX_EMAIL } from './helpers/config.ts';
+import { CHECKOUT, CLAUDE, COMMIT, HOST_KEYS, PUB, SIGNING_FILE, STABLE_NODE, USERS, machine } from './helpers/machine.ts';
+import { parsePlist } from './helpers/plist.ts';
+
+const O: InstallOptions = {
+  origin: 'https://otto.example.com', teamDomain: 'larch.cloudflareaccess.com', aud: 'aud-123', agentName: 'Otto', ownerName: 'Alex',
+  ledgerRepo: 'alex/otto-ledger', charterRepo: 'alex/otto-charter', charterBranch: 'main', ownerGithubId: '101', ownerAccessEmail: ALEX_EMAIL,
+  signingKeyFile: SIGNING_FILE, trustedCharter: 'a'.repeat(40),
+};
+const NODE = STABLE_NODE; const HOOK = HOOK_ENTRY;
+const NOBODY = { exists: false, uid: null, gid: null, shell: null, home: null, password: null, hidden: null, realName: null };
+// A machine with nothing of ours on it, as install.test.ts has it.
+const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: '/opt/homebrew/bin/cloudflared', account: NOBODY, groupGid: null, freeId: 401, owner: null,
+  loaded: [], hostKeys: HOST_KEYS, files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, adminHome: null, appDrift: false,
+  runner: { account: NOBODY, groupGid: null, freeId: 402, claude: CLAUDE } };
+const SETTINGS = `${MANAGED_DIR}/managed-settings.json`; const MCP = `${MANAGED_DIR}/managed-mcp.json`;
+const PLIST = `/Library/LaunchDaemons/${RUNNER_LABEL}.plist`;
+const CP = 'com.dulystaff.control-plane';
+
+const pick = (o: Record<string, unknown>, keys: string[]) => Object.fromEntries(keys.map((k) => [k, o[k]]));
+const trace = (steps: Step[]) => steps.map((s) => ('run' in s ? s.run.join(' ') : 'file' in s ? `file ${s.file}` : 'say'));
+const fileAt = (steps: Step[], path: string) => {
+  const f = steps.find((s): s is Extract<Step, { file: string }> => 'file' in s && s.file === path);
+  assert.ok(f, `a step writes ${path}`);
+  return f;
+};
+const plistOf = (steps: Step[], label: string) => {
+  const f = fileAt(steps, `/Library/LaunchDaemons/${label}.plist`);
+  assert.equal(f.mode, 0o644); assert.equal(f.owner, 'root');
+  return parsePlist(f.text) as Record<string, unknown> & { ProgramArguments: string[]; EnvironmentVariables?: Record<string, string> };
+};
+const runnerConfigOf = (steps: Step[]) => JSON.parse(fileAt(steps, RUNNER_CONFIG_FILE).text) as Record<string, unknown> & { claude: Record<string, unknown> };
+const steps = runnerSteps(O, HAVE0);
+const have = HAVE0;
+
+test('the managed settings are S1\'s baseline, row by row, apart from the config folder\'s env value, which Task 25 adds', () => {
+  const m = managedSettings(NODE) as any;
+  assert.deepEqual(pick(m, ['allowManagedHooksOnly', 'allowManagedPermissionRulesOnly', 'forceLoginMethod', 'allowedProviders', 'requiredMinimumVersion', 'disableSkillShellExecution']),
+    { allowManagedHooksOnly: true, allowManagedPermissionRulesOnly: true, forceLoginMethod: 'claudeai', allowedProviders: ['anthropic'], requiredMinimumVersion: '2.1.345', disableSkillShellExecution: true });
+  assert.deepEqual(m.env, { CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', DISABLE_UPDATES: '1' });
+  assert.equal(m.permissions.disableBypassPermissionsMode, 'disable'); assert.equal(m.permissions.blockReadsOutsideWorkingDirectories, true);
+  assert.deepEqual(m.sandbox.network.allowedDomains, SANDBOX_ALLOWED_DOMAINS); assert.equal(m.sandbox.allowManagedExcludedCommandsOnly, true);
+  // NODE_OPTIONS is taken out of the environment Claude Code gives the hook and the status line, so no settings file can load code into them.
+  assert.deepEqual(m.hooks.PreToolUse[0].hooks[0], { type: 'command', command: `/usr/bin/env -u NODE_OPTIONS ${NODE} ${HOOK}`, timeout: 10, onFailure: 'block' });
+  assert.deepEqual(m.hooks.PreSkillShellCommand[0].hooks[0].onFailure, 'block');
+  // the rest of the baseline's rows
+  assert.deepEqual(m.permissions.allow, ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash', 'Agent']);
+  for (const rule of ['Read(~/Library/Keychains/**)', 'Edit(~/Library/Keychains/**)', `Read(/${STATE_DIR}/**)`, `Edit(//private${STATE_DIR}/**)`, `Read(/${MANAGED_DIR}/**)`,
+    `Edit(/${LOG_DIR}/**)`, 'WebFetch', 'WebSearch']) assert.ok(m.permissions.deny.includes(rule), rule);
+  // The Claude login and the user settings files: the config folder, and ~/.claude and ~/.claude.json in the home, also by its real path.
+  for (const p of [`/${CLAUDE_CONFIG_DIR}/**`, '~/.claude/**', '~/.claude.json', `/${RUNNER_DIR}/.claude/**`, `//private${RUNNER_DIR}/.claude/**`,
+    `/${RUNNER_DIR}/.claude.json`, `//private${RUNNER_DIR}/.claude.json`])
+    for (const tool of ['Read', 'Edit']) assert.ok(m.permissions.deny.includes(`${tool}(${p})`), `${tool}(${p})`);
+  assert.deepEqual(pick(m.sandbox, ['enabled', 'failIfUnavailable', 'allowUnsandboxedCommands', 'enableWeakerNestedSandbox', 'enableWeakerNetworkIsolation', 'allowAppleEvents']),
+    { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, enableWeakerNestedSandbox: false, enableWeakerNetworkIsolation: false, allowAppleEvents: false });
+  assert.equal(m.sandbox.excludedCommands, undefined, 'no command leaves the sandbox');
+  assert.deepEqual(m.sandbox.filesystem, { allowManagedReadPathsOnly: true, denyRead: SANDBOX_DENY_READ });
+  assert.deepEqual(m.sandbox.credentials.envVars.map((v: { name: string; mode: string }) => `${v.name} ${v.mode}`),
+    ['ANTHROPIC_API_KEY deny', 'ANTHROPIC_AUTH_TOKEN deny', 'CLAUDE_CODE_OAUTH_TOKEN deny', 'GH_TOKEN deny', 'GITHUB_TOKEN deny']);
+  assert.deepEqual(m.hooks.PreSkillShellCommand[0].hooks[0], m.hooks.PreToolUse[0].hooks[0], 'the same policy hook on both events');
+});
+
+test("a session's sandboxed shell cannot reach the runner's policy socket: no unix socket, no local binding, and only the contract's hosts", () => {
+  const m = managedSettings(NODE) as any;
+  assert.deepEqual(m.sandbox.network, { allowedDomains: SANDBOX_ALLOWED_DOMAINS, allowManagedDomainsOnly: true, allowAllUnixSockets: false, allowLocalBinding: false });
+  const text = JSON.stringify(m);
+  assert.ok(!text.includes('allowUnixSockets') && !text.includes('allowMachLookup') && !text.includes('allowWrite'), 'nothing loosens the sandbox');
+  assert.ok(!text.includes(POLICY_SOCKET), 'the policy socket is named nowhere');
+  assert.ok(SANDBOX_DENY_READ.includes(RUNNER_RUN_DIR), 'and its folder is closed to reads');
+});
+
+test('the status line is the runner\'s own command in the app copy, with the usage log as its first argument', () => {
+  const m = managedSettings(NODE) as any;
+  const usageLog = runnerConfigOf(steps)['usageLog'];
+  assert.equal(usageLog, `${USAGE_LOG_DIR}/usage.log`);
+  assert.deepEqual(m.statusLine, { type: 'command', command: `/usr/bin/env -u NODE_OPTIONS ${NODE} ${APP_DIR}/current/packages/runner/src/statusline.ts ${usageLog}` });
+});
+
+test('the managed files are root\'s, 0644, and managed-mcp.json lists no server', () => {
+  const s = fileAt(steps, SETTINGS); const mcp = fileAt(steps, MCP);
+  for (const f of [s, mcp]) { assert.equal(f.mode, 0o644); assert.equal(f.owner, 'root'); }
+  assert.deepEqual(JSON.parse(s.text), managedSettings(NODE));
+  assert.deepEqual(JSON.parse(mcp.text), { mcpServers: {} }); assert.deepEqual(MANAGED_MCP, { mcpServers: {} });
+  assert.ok(trace(steps).includes(`/usr/bin/install -d -m 0755 -o root -g wheel ${MANAGED_DIR}`), 'in a folder of root\'s');
+});
+
+test("the hook's config is root's, 0644, in a folder of root's, and names the runner's own policy socket and work folder and the hook's log folder", () => {
+  const f = fileAt(steps, HOOK_CONFIG_FILE);
+  assert.equal(f.mode, 0o644); assert.equal(f.owner, 'root');
+  assert.deepEqual(Object.entries(JSON.parse(f.text)), [['policySocket', POLICY_SOCKET], ['workDir', RUNNER_WORK_DIR], ['logDir', HOOK_LOG_DIR]], 'exactly these, in this order');
+  const c = runnerConfigOf(steps);
+  assert.deepEqual([c['policySocket'], c['workDir']], [POLICY_SOCKET, RUNNER_WORK_DIR]);
+  assert.ok(trace(steps).includes(`/usr/bin/install -d -m 0755 -o root -g wheel ${dirname(HOOK_CONFIG_FILE)}`));
+});
+
+test('dulywork is a standard user with a primary group of its own and no login shell, not an admin', () => {
+  const t = trace(steps);
+  const user = (rest: string) => `/usr/bin/dscl . -create ${USERS}/dulywork ${rest}`;
+  for (const line of ['/usr/bin/dscl . -create /Groups/dulywork', '/usr/bin/dscl . -create /Groups/dulywork PrimaryGroupID 402', `/usr/bin/dscl . -create ${USERS}/dulywork`,
+    user('UniqueID 402'), user('PrimaryGroupID 402'), user('UserShell /usr/bin/false'), user(`NFSHomeDirectory ${RUNNER_DIR}`), user('IsHidden 1'), user('Password *'),
+    user('RealName Dulystaff runner')]) assert.ok(t.includes(line), line);
+  assert.ok(!t.some((l) => /admin|dseditgroup|GroupMembership|-append/.test(l)), 'in no admin group');
+  assert.ok(!t.some((l) => /PrimaryGroupID (20|0|401)$/.test(l) && l.includes('dulywork')), 'not staff, wheel or the control plane\'s group');
+  assert.ok(t.includes(['/usr/bin/sudo', '-u', 'dulywork', '/bin/sh', '-c', 'cd / && exec "$@"', 'sh', NODE, '--version'].join(' ')), 'Node is tried as dulywork');
+});
+
+test('the runner\'s job is a daemon that runs as dulywork with SessionCreate and KeepAlive, with nothing in its environment but HOME and PATH', () => {
+  const p = plistOf(steps, 'com.dulystaff.runner'); assert.deepEqual(pick(p, ['UserName', 'SessionCreate', 'KeepAlive']), { UserName: 'dulywork', SessionCreate: true, KeepAlive: true });
+  assert.ok(Object.keys(p.EnvironmentVariables ?? {}).every((k) => k === 'HOME' || k === 'PATH'));
+  assert.deepEqual(p.EnvironmentVariables, { HOME: RUNNER_DIR, PATH: `${dirname(NODE)}:/usr/bin:/bin:/usr/sbin:/sbin` });
+  assert.deepEqual(p.ProgramArguments, [NODE, `${APP_DIR}/current/packages/runner/src/main.ts`, RUNNER_CONFIG_FILE]);
+  assert.deepEqual(pick(p, ['Label', 'GroupName', 'RunAtLoad', 'StandardErrorPath']), { Label: RUNNER_LABEL, GroupName: 'dulywork', RunAtLoad: true, StandardErrorPath: `${LOG_DIR}/runner.err` });
+  // It starts in a folder that holds no clone (the sandbox runtime closes some writes under the working folder); the runner changes to run/ itself too.
+  assert.equal(p['WorkingDirectory'], RUNNER_RUN_DIR);
+  assert.ok(!RUNNER_WORK_DIR.startsWith(`${RUNNER_RUN_DIR}/`));
+});
+
+test('the runner\'s config names the folder of the Node the installer found', () => { assert.equal(runnerConfigOf(steps).nodeBin, dirname(have.node)); });
+
+test("the runner's config holds the contract's paths, the Claude Code the installer found, and its logs in the runner's log folder", () => {
+  const f = fileAt(steps, RUNNER_CONFIG_FILE);
+  assert.equal(f.mode, 0o644); assert.equal(f.owner, 'root');
+  assert.deepEqual(JSON.parse(f.text), {
+    socket: RUNNER_SOCKET, workDir: RUNNER_WORK_DIR, stateDir: RUNNER_STATE_DIR, policySocket: POLICY_SOCKET, outboundDir: OUTBOUND_DIR, inboundDir: INBOUND_DIR,
+    claude: { bin: CLAUDE, configDir: CLAUDE_CONFIG_DIR, auth: { mode: 'plan' } }, nodeBin: dirname(NODE), logDir: RUNNER_LOG_DIR, usageLog: `${USAGE_LOG_DIR}/usage.log`,
+  });
+});
+
+test("the runner's config is root's, 0644, beside the hook's config in a folder of root's: it names the claude the runner runs outside the sandbox", () => {
+  const f = fileAt(steps, RUNNER_CONFIG_FILE);
+  assert.deepEqual([f.mode, f.owner], [0o644, 'root']);
+  assert.equal(RUNNER_CONFIG_FILE, '/Library/Application Support/dulystaff/runner.json');
+  assert.equal(dirname(RUNNER_CONFIG_FILE), dirname(HOOK_CONFIG_FILE));
+  const t = trace(steps);
+  const folder = `/usr/bin/install -d -m 0755 -o root -g wheel ${dirname(RUNNER_CONFIG_FILE)}`;
+  assert.ok(t.includes(folder) && t.indexOf(folder) < t.indexOf(`file ${RUNNER_CONFIG_FILE}`), 'the folder is made, root\'s, first');
+  assert.ok(!RUNNER_CONFIG_FILE.startsWith(`${RUNNER_DIR}/`), 'nowhere in dulywork\'s home');
+});
+
+test('the shared, inbound, outbound and runner folders have the owners and modes of the plan', async () => {
+  const m = machine();
+  await install(O, m.deps);
+  const cp = Number(m.users.attrs['UniqueID']); const run = Number(m.runnerUser.attrs['UniqueID']);
+  assert.ok(run !== cp && run < 500, 'a user ID of its own');
+  assert.equal(Number(m.runnerGroup.gid), Number(m.runnerUser.attrs['PrimaryGroupID']));
+  const of = (p: string) => { const s = m.stat(p, false); assert.ok(s?.kind === 'dir', `${p} is a folder`); return [s.mode & 0o7777, s.uid, s.gid]; };
+  const table: [string, number, number, number][] = [
+    [RUNNER_DIR, 0o700, run, run], [RUNNER_STATE_DIR, 0o700, run, run], [RUNNER_WORK_DIR, 0o700, run, run], [RUNNER_RUN_DIR, 0o700, run, run],
+    [SHARE_DIR, 0o750, run, cp], [OUTBOUND_DIR, 0o750, run, cp], [INBOUND_DIR, 0o750, cp, run],
+    [RUNNER_LOG_DIR, 0o700, run, run], [HOOK_LOG_DIR, 0o700, run, run], [USAGE_LOG_DIR, 0o700, run, run],
+    [MANAGED_DIR, 0o755, 0, 0], [dirname(HOOK_CONFIG_FILE), 0o755, 0, 0], [CLAUDE_CONFIG_DIR, 0o700, run, run],
+  ];
+  for (const [p, mode, uid, gid] of table) assert.deepEqual(of(p), [mode, uid, gid], p);
+  const err = m.stat(`${LOG_DIR}/runner.err`, false)!;
+  assert.deepEqual([err.kind, err.mode & 0o777, err.uid], ['file', 0o600, run], "the job's error file: dulywork's, in a folder of root's");
+  for (const [path, mode, uid] of [[RUNNER_CONFIG_FILE, 0o644, 0], [HOOK_CONFIG_FILE, 0o644, 0], [SETTINGS, 0o644, 0], [MCP, 0o644, 0], [PLIST, 0o644, 0]] as const) {
+    const w = m.writes.find((x) => x.path === path)!;
+    assert.deepEqual([w.mode, w.owner.uid], [mode, uid], path);
+  }
+});
+
+test('in a folder of dulywork\'s, root runs nothing on a path, and writes a file only where the folder itself cannot be swapped for a link', async () => {
+  const m = machine();
+  await install(O, m.deps);
+  const theirs = [RUNNER_DIR, SHARE_DIR, CLAUDE_CONFIG_DIR, RUNNER_LOG_DIR, HOOK_LOG_DIR, USAGE_LOG_DIR]; // every folder dulywork owns
+  for (const d of theirs) assert.equal(m.stat(d, false)?.uid, Number(m.runnerUser.attrs['UniqueID']), d);
+  const inside = (p: string) => theirs.some((d) => p.startsWith(`${d}/`));
+  for (const c of m.changes) {
+    const asRunner = c[0] === '/usr/bin/sudo' && c[2] === 'dulywork';
+    if (c.some(inside)) assert.ok(asRunner, `as dulywork, not root: ${c.join(' ')}`);
+  }
+  for (const p of [RUNNER_STATE_DIR, RUNNER_WORK_DIR, RUNNER_RUN_DIR, OUTBOUND_DIR]) {
+    assert.ok(m.changes.some((c) => c[0] === '/usr/bin/sudo' && c[2] === 'dulywork' && c.at(-1) === p && c.includes('/usr/bin/install')), `${p} is made by dulywork`);
+  }
+  // A file is written through a new name and a rename, which follow no link at the file's own name; a folder on the way is followed, so
+  // root writes only into a folder whose own folder is root's.
+  assert.ok(!m.writes.some((w) => inside(dirname(w.path))), 'no file is written deeper than the runner\'s folder itself');
+});
+
+test('a Claude Code for dulywork older than 2.1.345 stops the install before any change, and says the command that installs it', async () => {
+  for (const [what, o, why] of [
+    ['an old Claude Code', { claudeVersion: '2.1.344' }, /Claude Code 2\.1\.344 is older than 2\.1\.345/],
+    ['no Claude Code', { whichClaude: null }, /Claude Code is not installed/],
+    ['a Claude Code in a home folder', { whichClaude: `${USERS}/alex/.local/bin/claude` }, /home folder/],
+  ] as const) {
+    const m = machine(o);
+    await assert.rejects(install(O, m.deps), (e: Error) => why.test(e.message) && e.message.includes(`${dirname(NODE)}/npm install -g @anthropic-ai/claude-code`), what);
+    assert.deepEqual(m.changes, [], `${what}: nothing was changed`);
+    assert.deepEqual(m.writes, [], `${what}: nothing was written`);
+  }
+  for (const v of ['2.1.345', '2.1.346', '2.2.0', '3.0.0']) {
+    const m = machine({ claudeVersion: v });
+    await install(O, m.deps);
+    assert.ok(m.loaded.has(RUNNER_LABEL), v);
+  }
+});
+
+test('a Node at a path the shell would split stops the install before any change: the hook and the status line run through a shell', () => {
+  for (const node of ['/opt/my tools/bin/node', '/opt/x;y/node', '/opt/$HOME/node']) {
+    assert.throws(() => runnerSteps(O, { ...HAVE0, node }), /plain path/, node);
+  }
+});
+
+test('a second run from the same commit changes nothing; a run from a new commit points current at it and restarts both jobs', async () => {
+  const m = machine();
+  await install(O, m.deps);
+  assert.ok(m.loaded.has(RUNNER_LABEL) && m.loaded.has(CP));
+  m.forget();
+  await install(O, m.deps);
+  assert.deepEqual(m.changes.map((c) => c.join(' ')), []); assert.deepEqual(m.writes.map((w) => w.path), []);
+  m.forget();
+  const next = 'd'.repeat(40);
+  m.head(next);
+  await install(O, m.deps);
+  const cmds = m.changes.map((c) => c.join(' '));
+  assert.ok(cmds.includes(`/bin/ln -sfn ${APP_DIR}/${next} ${APP_DIR}/current`));
+  assert.ok(cmds.includes(`/bin/launchctl kickstart -k system/${CP}`));
+  assert.ok(cmds.includes(`/bin/launchctl kickstart -k system/${RUNNER_LABEL}`));
+  assert.ok(cmds.indexOf(`/bin/ln -sfn ${APP_DIR}/${next} ${APP_DIR}/current`) < cmds.indexOf(`/bin/launchctl kickstart -k system/${RUNNER_LABEL}`), 'restarted once current points at the new commit');
+  assert.deepEqual(m.writes, [], 'the settings, the configs and the plists are the same');
+  assert.ok(!cmds.some((c) => c.includes('dscl')), 'the users are left alone');
+});
+
+test("the runner's job is loaded again when its plist changes, and restarted when its config changes", async () => {
+  const m = machine();
+  await install(O, m.deps);
+  m.forget();
+  m.files.set(PLIST, 'an older plist');
+  await install(O, m.deps);
+  assert.deepEqual(m.changes.map((c) => c.join(' ')), [`/bin/launchctl bootout system/${RUNNER_LABEL}`, `/bin/launchctl bootstrap system ${PLIST}`]);
+  m.forget();
+  m.files.set(RUNNER_CONFIG_FILE, '{}');
+  await install(O, m.deps);
+  assert.deepEqual(m.changes.map((c) => c.join(' ')), [`/bin/launchctl kickstart -k system/${RUNNER_LABEL}`]);
+  assert.deepEqual(m.writes.map((w) => w.path), [RUNNER_CONFIG_FILE]);
+});
+
+test('the control plane is told where the runner\'s socket is, and the runner starts after the control plane and its owner', async () => {
+  const m = machine();
+  await install(O, m.deps);
+  const at = (needle: string) => m.events.findIndex((e) => e.includes(needle));
+  assert.ok(at(`write: ${STATE_DIR}/config.yaml`) >= 0 && m.files.get(`${STATE_DIR}/config.yaml`)!.includes(`runnerSocket: ${RUNNER_SOCKET}`));
+  assert.ok(at(`bootstrap system /Library/LaunchDaemons/${CP}.plist`) < at(`bootstrap system ${PLIST}`), 'the control plane first');
+  for (const f of [RUNNER_CONFIG_FILE, HOOK_CONFIG_FILE, SETTINGS, MCP]) assert.ok(at(`write: ${f}`) < at(`bootstrap system ${PLIST}`), `${f} before the runner starts`);
+});
+
+test('a first install says how to sign Claude in as dulywork, with the config folder and the Claude Code it found, and no login shell, and a second says nothing of it', async () => {
+  const m = machine();
+  await install(O, m.deps);
+  // sudo -H, never -i: a login shell would source dotfiles in dulywork's home, which dulywork can write.
+  const cmd = `sudo -H -u dulywork /usr/bin/env CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR}" ${CLAUDE} auth login`;
+  assert.equal(signIn(CLAUDE), cmd);
+  assert.ok(m.out.some((l) => l.includes(`The runner is installed and started.`) && l.includes(cmd)));
+  assert.ok(m.out.at(-1)!.includes(cmd), 'and in the list of what is left');
+  m.forget();
+  await install(O, m.deps);
+  assert.ok(!m.out.some((l) => l.includes('auth login')));
+});

@@ -1,23 +1,30 @@
 import type { Agent, AgentState, ChangeKind, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
   TaskSummary, TaskType } from '@dulystaff/contract';
 import { cut as cutTo } from '@dulystaff/contract';
+import { signIn, type Inbound, type Window } from '@dulystaff/contract/runner';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
-import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, LOGIN_WARN_MS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX,
-  TOOL_NAME_MAX, UI_CHECK_FILES_MAX } from './constants.ts';
+import { runModel, type AgentHeader } from './charter.ts';
+import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, CHECK_RUNS, LOGIN_WARN_MS, PUSH_RERUNS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, SESSION_MAX_TURNS, STEPS,
+  TASK_TITLE_MAX, TOOL_NAME_MAX, UI_CHECK_FILES_MAX } from './constants.ts';
 import type { Control } from './control.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
 import { performApproved } from './effects.ts';
 import { BadRequestError, NotFoundError, StaleError } from './errors.ts';
 import type { Ledger } from './ledger.ts';
+import type { Log } from './log.ts';
 import type { Notices } from './notices.ts';
-import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, EffectResult, Effects, RepoFile, RunnerEvents, RunnerPort, StepOutcome } from './ports.ts';
+import { policyTable } from './policy.ts';
+import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, EffectResult, Effects, PlanUsage, RepoFile, RunnerEvents, RunnerPort, StartStep, StepOutcome } from './ports.ts';
 import { buildPrompt, quote, type Answer } from './prompt.ts';
-import { matches, pathOk, pathTooLong } from './repo-file.ts';
-import { criterionLine, cutBytes, parseReport, TAG_LABEL, type ChangeReport, type DirectionsReport, type PlanReport, type Question, type Report } from './reports.ts';
+import { DiffError, matches, pathOk, pathTooLong } from './repo-file.ts';
+import { counted, criterionLine, cutBytes, parseReport, REPORT_KIND, TAG_LABEL, type ChangeReport, type DirectionsReport, type Handoff, type PlanReport, type Question, type Report } from './reports.ts';
 
-export interface QueueSettings { maxSessions: number; attempts: number; ciReruns: number; weeklyShare: number; budget(step: StepName): { maxPlanShare: number; maxMinutes: number } }
+export interface QueueSettings { maxSessions: number; attempts: number; ciReruns: number; weeklyShare: number; budget(step: StepName): { maxPlanShare: number; maxMinutes: number };
+  brief(step: StepName): string; // the brief of the step's agent in the Charter: the text under its header
+  agent(name: Agent): AgentHeader | null; // the agent's header in the Charter: its model, planning model, runs and tools; null when the Charter has no such agent
+  restartSessions: boolean } // the Charter's runner.restart_sessions
 export interface NewTask { repo: string; source: TaskSource; mode: TaskMode; text: string; type?: TaskType; issue?: number; issueAuthor?: number; requestId?: string; pr?: number; revertsMerge?: number;
   head?: Sha } // a revert's head: the one GitHub made it with, from the revert's receipt. The gate merges a revert only at that head.
 export interface QueueDeps {
@@ -26,12 +33,19 @@ export interface QueueDeps {
   charterCommit(): Sha | null; // the trusted Charter's commit, which each entry the queue writes records; null before one is trusted
   baseOf(repo: string): Promise<Sha>; // the head of the repo's main branch: the commit a task starts from
   repoFile(repo: string, base: Sha): Promise<RepoFile>; // .dulystaff/repo.yaml at the base commit (Task 8's readRepoFile), for the code checks
+  // The bundle a step starts from (Task 8's Bundles.inbound). A failure here or in changeOf is temporary: the step stays queued and the next tick tries again.
+  inbound(taskId: number, repo: string, base: Sha, branch: string): Promise<Inbound>;
+  // The kind of the change from base to head, and its changed test files that exist at the head, for the code checks.
+  changeOf(repo: string, base: Sha, head: Sha, rf: RepoFile, refactor: boolean): Promise<{ kind: ChangeKind; tests: string[] }>;
+  log?: Log; // a step it could not prepare is logged here, with the error of GitHub or git, never a report
 }
 export interface Queue {
   create(t: NewTask): TaskSummary | null;
   stop(id: number, reason: string | null): Promise<TaskSummary>;
   tick(): Promise<void>;
-  recover(): Promise<void>;
+  // Steps marked running that the runner no longer runs start again. status: the runner's reply on a new connection, which the runner
+  // link passes; without one it asks the runner.
+  recover(status?: { running: number[]; signedIn: boolean | null }): Promise<void>;
   events: RunnerEvents;
   toMerging(taskId: number): void;
   ciFailed(taskId: number, head: Sha, failing: string[]): void;
@@ -54,30 +68,37 @@ export class NoBase extends Error {
   }
 }
 
-type Usage = { used: number; resetsAt: string } | null;
 // The share of the weekly limit that would be used by now at an even pace to `weeklyShare` (open point 1).
-export function paceNow(usage: Usage, weeklyShare: number, now: number): number | null {
-  const left = usage ? Date.parse(usage.resetsAt) - now : Number.NaN;
+export function paceNow(usage: PlanUsage | null, weeklyShare: number, now: number): number | null {
+  const left = usage ? Date.parse(usage.weekly.resetsAt) - now : Number.NaN;
   if (Number.isNaN(left)) return null;
   return (weeklyShare * Math.min(Math.max(PLAN_WEEK_MS - left, 0), PLAN_WEEK_MS)) / PLAN_WEEK_MS;
 }
-// A session may start while the week's use is within PACE_SLACK of the pace, and below the share. No usage yet allows; unreadable usage holds.
-export function canStart(usage: Usage, weeklyShare: number, now: number): boolean {
+// A session may start while the week's use is within PACE_SLACK of the pace, and below the share, and the five-hour window is not full until
+// its reset. No usage yet allows; unreadable usage holds.
+export function canStart(usage: PlanUsage | null, weeklyShare: number, now: number): boolean {
   if (!usage) return true;
-  const resets = Date.parse(usage.resetsAt);
+  const five = usage.fiveHour;
+  if (five && five.used >= 1 && !(now >= Date.parse(five.resetsAt))) return false; // the limit is reached: new sessions wait for its reset
+  const resets = Date.parse(usage.weekly.resetsAt);
   if (Number.isNaN(resets)) return false;
   if (now >= resets) return true; // the week has reset since the runner last reported
-  return usage.used < Math.min(paceNow(usage, weeklyShare, now)! + PACE_SLACK, weeklyShare);
+  return usage.weekly.used < Math.min(paceNow(usage, weeklyShare, now)! + PACE_SLACK, weeklyShare);
+}
+// A window from the runner, copied; null when it is not a share of 0 to 1 and a time.
+function windowOf(w: unknown): Window | null {
+  const { used, resetsAt } = (w ?? {}) as Partial<Window>;
+  return typeof used === 'number' && used >= 0 && used <= 1 && typeof resetsAt === 'string' && !Number.isNaN(Date.parse(resetsAt)) ? { used, resetsAt } : null;
 }
 
 interface TaskRow {
   id: number; repo: string; issue: number | null; type: TaskType; source: TaskSource; mode: TaskMode; text: string; request_id: string | null; issue_author: number | null;
   title: string; plan: string | null; plan_hash: string | null; kind: TaskSummary['kind']; state: TaskState; stop_reason: string | null; base: Sha | null; branch: string | null;
-  pr: number | null; head: Sha | null; reverts_merge: number | null; attempts: number; ci_reruns: number; created_at: string; updated_at: string;
+  pr: number | null; head: Sha | null; reverts_merge: number | null; attempts: number; ci_reruns: number; created_at: string; updated_at: string; restarted: number;
 }
 interface StepRow {
   id: number; task: number; step: StepName; state: StepState; session_id: string | null; from_commit: Sha | null; last_commit: Sha | null; last_pushed: Sha | null;
-  head: Sha | null; started_at: string | null; ended_at: string | null; minutes: number | null; plan_share: number | null; report: string | null; result: string | null;
+  head: Sha | null; started_at: string | null; ended_at: string | null; minutes: number | null; plan_share: number | null; report: string | null; result: string | null; restarted: number;
 }
 // steps.result, as JSON: the findings the step's prompt was given, then what came of it. `failures` become the next step's findings.
 // `tries`: the run's number among the plan's (or the directions') runs; the coder's runs are tasks.attempts. `posted`, on the code checks
@@ -86,17 +107,27 @@ interface StepRow {
 // `fixHead`: on a coder run queued to fix findings on a head already judged (a verifier, code-check or CI send-back), that head. It goes with
 // every run that follows, a continuation after a question, a Pause, the plan limit or a restart included. A run that ends on it is a
 // failed attempt, so a judged head is never judged again; any other run needs only a head that is not the base.
+// `rerun`, on a code checks run: the second run a PR with a commit from a restarted session gets once its reviews pass, on a fresh clone of the head
+// (the runner clones afresh for every run). It asks for no reviews, since the head's reviews are done. It goes with every run that follows it.
+// `unpushed`, on a coder run: how many runs before it, in a row and in one attempt, ended done on a commit that did not reach GitHub.
 export interface StepResult { findings: string[]; failures?: string[]; report?: Report; checks?: CheckResult[]; testsWeakened?: boolean; files?: string[]; ui?: boolean;
-  uiPaths?: string[]; docs?: boolean; docsPaths?: string[]; tries?: number; posted?: string[]; fixHead?: Sha }
+  uiPaths?: string[]; docs?: boolean; docsPaths?: string[]; tries?: number; posted?: string[]; fixHead?: Sha; rerun?: boolean; unpushed?: number }
 // What a question card's action holds, so its answer (or its default) knows what to queue.
+type CapKind = 'attempts' | 'ci' | 'denials' | 'budget'; // denials: the policy hook's caps ended the step; budget: the task's plan share for the coder is spent
 type CardAction = { kind: 'question' | 'directions'; task: number; step: number }
-  | { kind: 'cap'; cap: 'attempts' | 'ci'; task: number; step: StepName; from: Sha | null; findings: string[]; fixHead: Sha | null };
+  | { kind: 'cap'; cap: CapKind; task: number; step: StepName; from: Sha | null; findings: string[]; fixHead: Sha | null };
 
 const FINAL = new Set<TaskState>(['done', 'stopped', 'failed']);
 const REVIEWS: StepName[] = ['verifier_1', 'verifier_2', 'designer_review'];
-// The reviews a head's code checks call for: none for docs only, the designer too for UI files.
-const reviewsOf = (r: Pick<StepResult, 'ui' | 'docs'>): StepName[] => (r.docs === true ? [] : ['verifier_1', 'verifier_2', ...(r.ui === true ? ['designer_review' as const] : [])]);
-const OUTCOMES = new Set<StepOutcome>(['done', 'question', 'failed', 'stopped', 'over_budget']);
+// The reviews a head's code checks call for: none for docs only, the designer too for UI files. A task with a commit from a restarted
+// session always gets both verifier runs, docs only or not.
+const reviewsOf = (r: Pick<StepResult, 'ui' | 'docs'>, restarted: boolean): StepName[] =>
+  (r.docs === true && !restarted ? [] : ['verifier_1', 'verifier_2', ...(r.ui === true ? ['designer_review' as const] : [])]);
+const OUTCOMES = new Set<StepOutcome>(['done', 'question', 'failed', 'stopped', 'over_budget', 'refused', 'denied']);
+const OLD_FAILURES = new Set(['full_suite', 'docs_build']); // the only code checks that can be pre-existing: a new test fails on the base by design, install runs first
+const FLAG_CHECKS = new Set(['tests_weakened', 'ran_tests']); // flags, not gates: they never fail the code checks, and what they find sets testsWeakened, so the gate asks
+const RUNNER_NOTICES = new Set<string>(['wrong_login', 'locks_broken', 'no_progress', 'usage_unreadable', 'usage_missing']); // the kinds the runner may raise; it cannot touch the control plane's own
+const REFUSED = 'The repo\'s settings were refused'; // when the runner gave no words
 const AGENT: Record<StepName, Agent> = { plan: 'coder', coder: 'coder', code_checks: 'code_checks', verifier_1: 'verifier', verifier_2: 'verifier', designer_review: 'designer', designer_directions: 'designer' };
 const LABEL: Record<StepName, string> = { plan: 'The plan', coder: 'The coder', code_checks: 'The code checks', verifier_1: 'Verifier 1', verifier_2: 'Verifier 2',
   designer_review: 'The designer\'s review', designer_directions: 'The designer\'s directions' };
@@ -104,16 +135,25 @@ const TOOL_NAME = new RegExp(`^[A-Za-z0-9_.:-]{1,${TOOL_NAME_MAX}}$`); // a tool
 const isSha = (v: unknown): v is Sha => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
 const cut = (s: string, n = RUNNER_TEXT_MAX) => cutTo(s, n); // the runner's texts default to RUNNER_TEXT_MAX
 const STOP_INSTRUCTION = 'Stop the task. The branch is kept.';
+const DIFF_UNREADABLE = 'Could not read the whole diff from GitHub, so the code checks cannot tell what changed.';
+const PLAN_TOOLS = ['Read', 'Grep', 'Glob'];
+// The model, effort and tools of a session, from its agent's header. The plan and the designer's directions run on the planning model, the
+// plan with read tools only; each verifier run takes its own run's model and effort (runModel keeps a Codex run on Claude until S10 passes).
+export function sessionOf(step: StepName, a: AgentHeader): Pick<StartStep, 'cli' | 'model' | 'effort' | 'tools'> {
+  const run = step === 'verifier_1' ? 0 : step === 'verifier_2' ? 1 : null;
+  const { cli, model } = run === null ? { cli: 'claude' as const, model: step === 'plan' || step === 'designer_directions' ? a.planningModel ?? a.model : a.model } : runModel(a, run);
+  return { cli, model, effort: run === null ? null : a.runs?.[run]?.effort ?? null, tools: [...(step === 'plan' ? PLAN_TOOLS : a.tools)] };
+}
 
 // Tasks and their steps: the fixed steps per type, the session cap, pacing, questions and their defaults, the attempt and CI caps, and
 // recovery after a restart. Everything the runner sends is data: a message for a step or head the queue did not give is dropped, and a
-// report is parsed strictly (reports.ts). It writes no log, so no report text can reach one.
+// report is parsed strictly (reports.ts). It logs only a step it could not prepare, with the error of GitHub or git, so no report text can reach a log.
 export function createQueue(deps: QueueDeps): Queue {
   const { db, bus, ledger, decisions, control, notices, effects, runner, publisher, clock } = deps;
   const iso = () => new Date(clock.now()).toISOString();
   const lines = new Map<number, ProgressLine[]>();
-  // Pauses and Lock downs the queue has seen (a state event or a held tick), and the count when each running session started: a stop
-  // that comes later knows whether a Pause fell inside its run, whatever the order of the events. In memory: a restart re-queues every run.
+  // Pauses, Lock downs and sign-outs the queue has seen (a state event, a held tick or login(false)), and the count when each running session
+  // started: a stop that comes later knows whether one fell inside its run, whatever the order of the events. In memory: a restart re-queues every run.
   let pauses = 0;
   const pausesAtStart = new Map<number, number>();
 
@@ -130,6 +170,9 @@ export function createQueue(deps: QueueDeps): Queue {
   const sessions = db.prepare(`SELECT s.*, t.title AS task_title, t.repo AS task_repo, t.branch AS task_branch FROM steps s JOIN tasks t ON t.id = s.task
     WHERE s.state = 'running' AND s.step <> 'code_checks' ORDER BY s.id`);
   const runningChecks = db.prepare("SELECT * FROM steps WHERE task = ? AND head = ? AND step = 'code_checks' AND state = 'running'");
+  const coderShare = db.prepare("SELECT COALESCE(SUM(plan_share), 0) AS used FROM steps WHERE task = ? AND step = 'coder' AND id <> ?");
+  // Unknown actions the owner allowed once with Face ID, whose approval no session has used yet.
+  const allowedOnce = db.prepare("SELECT id, action FROM decisions WHERE task = ? AND kind = 'unknown_action' AND state = 'approved' AND json_extract(action, '$.kind') = 'unknown_action' ORDER BY id");
   const working = db.prepare("SELECT * FROM tasks WHERE state = 'working' ORDER BY id");
   const answers = db.prepare(`SELECT a.choice, a.instruction, a.method, d.shows FROM approvals a JOIN decisions d ON d.id = a.decision
     WHERE d.task = ? AND d.kind = 'question' AND json_extract(d.action, '$.kind') IN ('question', 'directions') ORDER BY a.id`);
@@ -165,19 +208,20 @@ export function createQueue(deps: QueueDeps): Queue {
   }
 
   // One ledger entry per move. A rule moves a task unless the owner did, by tap.
-  function entry(taskId: number, what: string, o: { owner?: string; rule?: string; agent?: Agent; cost?: string | null; data?: Record<string, unknown> } = {}): void {
+  function entry(taskId: number, what: string, o: { owner?: string; rule?: string; agent?: Agent; cost?: string | null; data?: Record<string, unknown>; restarted?: boolean } = {}): void {
     const t = taskRow(taskId)!;
     ledger.append({ task: t.id, kind: o.owner ? 'owner' : 'step', status: 'done', settles: null, body: {
       what, whoDecided: o.owner ?? o.rule ?? 'A rule: the task\'s fixed steps', decidedBy: o.owner ? 'owner' : 'rule', repo: t.repo, agent: o.agent ?? null,
       evidence: [], cost: o.cost ?? null, undo: 'Nothing to undo', model: null, charter: deps.charterCommit(), base: t.base, head: t.head, ...(o.data ? { data: o.data } : {}),
+      ...(o.restarted ? { restarted: true as const } : {}), // a restarted session's step; the ledger adds it to every entry once the task has a pushed commit of one
     } });
   }
 
-  type Carry = Pick<StepResult, 'tries' | 'fixHead'>; // what a step passes on to the run that follows it
-  const carried = (s: StepRow): Carry => { const r = resultOf(s); return { tries: r.tries, fixHead: r.fixHead }; };
+  type Carry = Pick<StepResult, 'tries' | 'fixHead' | 'rerun' | 'unpushed'>; // what a step passes on to the run that follows it
+  const carried = (s: StepRow): Carry => { const r = resultOf(s); return { tries: r.tries, fixHead: r.fixHead, rerun: r.rerun, unpushed: r.unpushed }; };
   function queueStep(t: TaskRow, step: StepName, from: Sha | null, findings: string[], head: Sha | null = null, o: Carry = {}): number {
     if (!STEPS[t.type].includes(step)) throw new Error(`a ${t.type} task has no ${step} step`); // nothing adds a step the type does not have
-    const id = Number(insertStep.run(t.id, step, from, head, JSON.stringify({ findings, ...(o.tries ? { tries: o.tries } : {}), ...(o.fixHead ? { fixHead: o.fixHead } : {}) } satisfies StepResult)).lastInsertRowid);
+    const id = Number(insertStep.run(t.id, step, from, head, JSON.stringify({ findings, ...(o.tries ? { tries: o.tries } : {}), ...(o.fixHead ? { fixHead: o.fixHead } : {}), ...(o.rerun ? { rerun: true } : {}), ...(o.unpushed ? { unpushed: o.unpushed } : {}) } satisfies StepResult)).lastInsertRowid);
     publishStep(id);
     return id;
   }
@@ -235,16 +279,22 @@ export function createQueue(deps: QueueDeps): Queue {
   // A task has at most one open question card (decisions refuses a second). While one is open the task waits on you.
   const openQuestion = (taskId: number) => decisions.forTask(taskId).some((c) => c.kind === 'question');
 
-  function capCard(t: TaskRow, cap: 'attempts' | 'ci', step: StepName, from: Sha | null, findings: string[], fixHead: Sha | null): void {
+  function capCard(t: TaskRow, cap: CapKind, step: StepName, from: Sha | null, findings: string[], fixHead: Sha | null): void {
     // One cap card per round: a second review that reaches its cap while the first one's card is open has ended with no verdict, and waits
     // on that card, whose Try again re-runs it too. Only reviews run side by side, so no other step can find a card open here.
     if (openQuestion(t.id)) return;
-    const n = cap === 'attempts' ? deps.settings().attempts : deps.settings().ciReruns;
-    const title = cap === 'attempts' ? `Stopped after ${n} attempts` : `Stopped after ${n} CI re-runs`;
+    const n = cap === 'ci' ? deps.settings().ciReruns : deps.settings().attempts;
+    const words = {
+      attempts: { title: `Stopped after ${n} attempts`, why: `${LABEL[step]} did not get through in ${n} attempts.` },
+      ci: { title: `Stopped after ${n} CI re-runs`, why: `CI failed on the PR ${n} times after a fix.` },
+      denials: { title: `${LABEL[step]} was denied too many times`, why: `The policy denied what ${LABEL[step].toLowerCase()} tried to do too many times, so its session stopped.` },
+      budget: { title: 'The task\'s plan share is spent', why: `${LABEL[step]} used all the plan share your Charter gives a task. Raise it in the coder's agent file, then try again.` },
+    }[cap];
+    const more = cap === 'budget' ? { label: 'Try again', instruction: 'Try again from the last commit, with the plan share your Charter gives now.' }
+      : { label: `Try ${n} more`, instruction: `Try ${n} more times from the last commit.` };
     decisions.open({ kind: 'question', taskId: t.id, head: null, action: { kind: 'cap', cap, task: t.id, step, from, findings, fixHead } satisfies CardAction,
-      shows: shows(t, { title, why: cap === 'attempts' ? `${LABEL[step]} did not get through in ${n} attempts.` : `CI failed on the PR ${n} times after a fix.`,
-        options: [{ id: 'more', label: `Try ${n} more`, instruction: `Try ${n} more times from the last commit.`, recommended: false },
-          { id: 'stop', label: 'Stop', instruction: STOP_INSTRUCTION, recommended: true }] }),
+      shows: shows(t, { ...words,
+        options: [{ id: 'more', ...more, recommended: false }, { id: 'stop', label: 'Stop', instruction: STOP_INSTRUCTION, recommended: true }] }),
       deadline: { afterMs: CAP_QUESTION_DEADLINE_MS, optionId: 'stop', instruction: STOP_INSTRUCTION, undo: 'Start the task again; the branch is kept' } });
     setTask(t.id, { state: 'waiting' });
   }
@@ -287,8 +337,12 @@ export function createQueue(deps: QueueDeps): Queue {
     const round = latestReviews(stepsOf(t.id), head);
     if (round.some((r) => r.state !== 'done' && resultOf(r).report?.kind !== 'verdict')) return; // queued, running, or ended with no verdict
     const failed = round.filter((r) => r.state !== 'done');
-    if (failed.length > 0) again(t, 'coder', head, failed.flatMap((r) => resultOf(r).failures ?? []), { fixHead: head });
+    if (failed.length > 0) return again(t, 'coder', head, failed.flatMap((r) => resultOf(r).failures ?? []), { fixHead: head });
+    // A PR with a commit from a restarted session gets its code checks once more, on a fresh clone, now that its reviews pass.
+    const checks = latestChecks(stepsOf(t.id), head);
+    if (t.restarted === 1 && t.head === head && checks && resultOf(checks).rerun !== true) queueStep(t, 'code_checks', head, [], head, { rerun: true });
   }
+  const latestChecks = (steps: StepRow[], head: Sha) => steps.filter((s) => s.step === 'code_checks' && s.head === head).at(-1);
   const latestReviews = (steps: StepRow[], head: Sha) =>
     REVIEWS.map((n) => steps.filter((s) => s.step === n && s.head === head).at(-1)).filter((s): s is StepRow => s !== undefined);
 
@@ -303,7 +357,7 @@ export function createQueue(deps: QueueDeps): Queue {
     const close = (state: StepState, more: Partial<StepResult> = {}) => {
       setStep(s.id, { state, ended_at: iso(), minutes: (clock.now() - Date.parse(s.started_at!)) / 60_000, plan_share: planShare, report: cutBytes(raw, REPORT_MAX_BYTES),
         last_commit: isSha(e.lastCommit) ? e.lastCommit : null, result: JSON.stringify({ ...given, ...more }) });
-      entry(t.id, `${LABEL[s.step]} ended: ${state}`, { agent: AGENT[s.step], cost: planShare === null ? null : `about ${Math.round(planShare * 100)}% of plan week` });
+      entry(t.id, `${LABEL[s.step]} ended: ${state}`, { agent: AGENT[s.step], cost: planShare === null ? null : `about ${Math.round(planShare * 100)}% of plan week`, restarted: s.restarted === 1 });
     };
     const failed = (state: StepState, failures: string[], more: Partial<StepResult> = {}) => {
       close(state, { ...more, failures });
@@ -314,10 +368,10 @@ export function createQueue(deps: QueueDeps): Queue {
       again(t, s.step, continueFrom(s), failures, carried(s)); // the plan, the directions or the coder runs again
     };
 
-    // Stopped by Pause or Lock down, or by the plan limit: the same step again from its last pushed commit, not an attempt, and it waits for
-    // Resume or the reset. That is so while work is held now, while pacing holds at the plan limit, or when the queue saw a Pause or a Lock
-    // down since the step started (a stop can come after a quick Resume, or before the usage that caused it). Any other stop counts as a
-    // failed run. A task you stopped has no running step left.
+    // Stopped by Pause or Lock down, by the plan limit, or by a sign-out: the same step again from its last pushed commit, not an attempt, and
+    // it waits for Resume, the reset or the sign-in. That is so while work is held now, while pacing holds at the plan limit, or when the queue
+    // saw a Pause, a Lock down or a sign-out since the step started (a stop can come after a quick Resume, or before the usage that caused
+    // it). Any other stop counts as a failed run. A task you stopped has no running step left.
     if (outcome === 'stopped') {
       const pausedSince = (pausesAtStart.get(s.id) ?? -1) < pauses; // unknown after a restart: the restart was the interruption
       pausesAtStart.delete(s.id);
@@ -326,6 +380,19 @@ export function createQueue(deps: QueueDeps): Queue {
       close('stopped'); queueStep(t, s.step, continueFrom(s), given.findings, s.head, carried(s)); return;
     }
     pausesAtStart.delete(s.id);
+    if (outcome === 'refused') { // the repo's settings run a command: the task ends, and nothing starts for it again
+      const why = cut(raw) || REFUSED;
+      close('failed', { failures: [why] });
+      const running = failTask(t, why);
+      notices.raise('repo_settings', `task-${t.id}`, `Task #${t.id}: ${why}. Nothing starts for it.`);
+      afterCommit(db, () => { letGo(t.id, running).catch(() => {}); }); // a cleanup that fails leaves only a worktree
+      return;
+    }
+    if (outcome === 'denied') { // the hook's denial caps: one card, as at the attempt cap
+      const failures = [`The last ${s.step} session was stopped: the policy denied it too many times.`];
+      close('failed', { failures });
+      return capCard(t, 'denials', s.step, REVIEWS.includes(s.step) ? s.head : continueFrom(s), failures, s.step === 'coder' ? given.fixHead ?? null : null);
+    }
     if (outcome === 'failed') return failed('failed', [`The last ${s.step} session failed before it finished.`]);
     if (outcome === 'over_budget') return failed('over_budget', [`The last ${s.step} session reached its time or plan budget. Do less in one session.`]);
 
@@ -339,16 +406,44 @@ export function createQueue(deps: QueueDeps): Queue {
     switch (r.kind) {
       case 'plan': close('done', { report: r }); return planDone(t, r);
       case 'directions': close('done', { report: r }); return askDirections(t, s, r);
-      case 'change': return coderDone(t, s, r, close, failed);
-      case 'verdict':
-        if (r.verdict === 'pass') { close('done', { report: r }); return reviewEnded(t, s.head!); }
-        return failed('failed', r.findings.map((f) => `${s.step}: ${f.file}${f.line === null ? '' : `:${f.line}`}: ${TAG_LABEL[f.tag]}: ${f.confirmed ? '' : '(not confirmed) '}${f.text}`), { report: r });
+      case 'change': return coderDone(t, s, r, e.lastCommit, close, failed);
+      case 'verdict': {
+        const v = counted(r, checksOf(t.id, s.head!)); // a pre-existing tag the code checks do not back counts as Important
+        if (v.verdict === 'pass') { close('done', { report: v }); return reviewEnded(t, s.head!); }
+        return failed('failed', v.findings.map((f) => `${s.step}: ${f.file}${f.line === null ? '' : `:${f.line}`}: ${TAG_LABEL[f.tag]}: ${f.confirmed ? '' : '(not confirmed) '}${f.text}`), { report: v });
+      }
     }
   }
 
-  function coderDone(t: TaskRow, s: StepRow, r: ChangeReport, close: (st: StepState, m?: Partial<StepResult>) => void,
+  // The lines the latest code checks of a head ended with.
+  const checksOf = (taskId: number, head: Sha): CheckResult[] => {
+    const s = stepsOf(taskId).filter((x) => x.step === 'code_checks' && x.head === head).at(-1);
+    return s ? resultOf(s).checks ?? [] : [];
+  };
+  // The handoff note of the task's newest coder step whose report parses, whatever its outcome. An interrupted session ended with no
+  // report, so it leaves none, and the note before it stands.
+  function lastHandoff(taskId: number): Handoff | null {
+    for (const s of stepsOf(taskId).reverse()) {
+      if (s.step !== 'coder' || !s.report) continue;
+      const p = parseReport('coder', s.report);
+      if (p.ok && p.report.kind === 'change') return p.report.handoff;
+    }
+    return null;
+  }
+
+  function coderDone(t: TaskRow, s: StepRow, r: ChangeReport, last: unknown, close: (st: StepState, m?: Partial<StepResult>) => void,
     failed: (st: StepState, f: string[], m?: Partial<StepResult>) => void): void {
     const head = continueFrom(s);
+    // The session's last commit did not reach GitHub (its push failed, or its bundle was refused), so the head it would be judged on is an
+    // older one. It runs again from its last pushed commit, as after an interruption, with no attempt used; after PUSH_RERUNS, the task fails.
+    if (isSha(last) && last !== s.last_pushed) {
+      const n = (resultOf(s).unpushed ?? 0) + 1;
+      close(n > PUSH_RERUNS ? 'failed' : 'interrupted', { report: r });
+      if (n <= PUSH_RERUNS) { queueStep(t, 'coder', head, resultOf(s).findings, s.head, { ...carried(s), unpushed: n }); return; }
+      const running = failTask(t, `The coder's last commit did not reach GitHub in ${n} tries.`);
+      afterCommit(db, () => { letGo(t.id, running).catch(() => {}); }); // a cleanup that fails leaves only a worktree
+      return;
+    }
     // A run that ends on the head it was sent to fix leaves that judged head as it was: a failed attempt. Any run needs a head that is not the base.
     if (head === null || head === t.base || head === resultOf(s).fixHead) return failed('failed', ['The coder ended with no new commit. Commit the change before you end the step.'], { report: r });
     close('done', { report: r });
@@ -361,10 +456,31 @@ export function createQueue(deps: QueueDeps): Queue {
     if (!s) return; // no checks of that task run on that head
     const t = taskRow(s.task)!;
     const given = resultOf(s);
-    const valid = Array.isArray(e.checks) && e.checks.every((c) => typeof c?.name === 'string' && typeof c.pass === 'boolean' && typeof c.detail === 'string')
+    const valid = Array.isArray(e.checks) && e.checks.every((c) => typeof c?.name === 'string' && typeof c.pass === 'boolean' && typeof c.preExisting === 'boolean' && typeof c.detail === 'string')
       && Array.isArray(e.files) && e.files.every((f) => typeof f === 'string') && typeof e.testsWeakened === 'boolean';
-    const checks = valid ? e.checks.map((c) => ({ name: cut(c.name), pass: c.pass, detail: cut(c.detail) })) : [];
-    const pass = valid && checks.length > 0 && checks.every((c) => c.pass);
+    // A mark of pre-existing is kept only on a line that can have it (open point 10). A line that is old or a flag does not fail the code checks.
+    const checks = valid ? e.checks.map((c) => { const name = cut(c.name); return { name, pass: c.pass, preExisting: c.preExisting && OLD_FAILURES.has(name), detail: cut(c.detail) }; }) : [];
+    const minutes = (clock.now() - Date.parse(s.started_at!)) / 60_000;
+    // A failing setup line is the runner's fault, not the code's: the checks run again on the next tick, with no coder attempt, at most
+    // CHECK_RUNS times, and one notice says so. A setup failure after that fails the task. The words are fixed: the runner's are data.
+    if (checks.some((c) => c.name === 'setup' && !c.pass)) {
+      const tries = given.tries ?? 1;
+      const last = tries > CHECK_RUNS;
+      setStep(s.id, { state: last ? 'failed' : 'interrupted', ended_at: iso(), minutes, result: JSON.stringify({ ...given, checks } satisfies StepResult) });
+      if (last) {
+        notices.clear('checks_setup', `task-${t.id}`);
+        const running = failTask(t, `The runner could not set up the code checks in ${tries} tries.`);
+        afterCommit(db, () => { letGo(t.id, running).catch(() => {}); }); // a cleanup that fails leaves only a worktree
+        return;
+      }
+      notices.raise('checks_setup', `task-${t.id}`, `The runner could not set up the code checks of task ${t.id}, so they run again.`);
+      entry(t.id, `${LABEL.code_checks} could not be set up, and start again`, { agent: 'code_checks' });
+      queueStep(t, 'code_checks', s.head, [], s.head, { tries: tries + 1, rerun: given.rerun });
+      return;
+    }
+    notices.clear('checks_setup', `task-${t.id}`);
+    const fails = (c: CheckResult) => !c.pass && !c.preExisting && !FLAG_CHECKS.has(c.name);
+    const pass = valid && checks.length > 0 && !checks.some(fails);
     // The repo-file matcher in wide mode, dot files included. More files than UI_CHECK_FILES_MAX, or a path too long to check, counts
     // as a UI change unchecked: the designer runs, so a doubt asks for more review, never less.
     const ui = valid && (e.files.length > UI_CHECK_FILES_MAX || e.files.some((f) => pathTooLong(f) || matches(f, given.uiPaths ?? [], true)));
@@ -373,12 +489,12 @@ export function createQueue(deps: QueueDeps): Queue {
     const docs = valid && e.files.length > 0 && e.files.length <= UI_CHECK_FILES_MAX
       && e.files.every((f) => pathOk(f) && !pathTooLong(f) && matches(f, given.docsPaths ?? []));
     const failures = !valid ? ['The code checks sent a result that could not be read.'] : checks.length === 0 ? ['No code check ran.']
-      : checks.filter((c) => !c.pass).map((c) => `code_checks: ${c.name}: ${c.detail}`);
-    setStep(s.id, { state: pass ? 'done' : 'failed', ended_at: iso(), minutes: (clock.now() - Date.parse(s.started_at!)) / 60_000,
-      result: JSON.stringify({ ...given, checks, testsWeakened: valid && e.testsWeakened, files: valid ? e.files : [], ui, docs, ...(pass ? {} : { failures }) } satisfies StepResult) });
+      : checks.filter(fails).map((c) => `code_checks: ${c.name}: ${c.detail}`);
+    setStep(s.id, { state: pass ? 'done' : 'failed', ended_at: iso(), minutes,
+      result: JSON.stringify({ ...given, checks, testsWeakened: valid && (e.testsWeakened || checks.some((c) => !c.pass && FLAG_CHECKS.has(c.name))), files: valid ? e.files : [], ui, docs, ...(pass ? {} : { failures }) } satisfies StepResult) });
     entry(t.id, `${LABEL.code_checks} ended: ${pass ? 'pass' : 'fail'}`, { agent: 'code_checks' });
     if (!pass) return again(t, 'coder', s.head, failures, { fixHead: s.head! });
-    for (const name of reviewsOf({ ui, docs })) queueStep(t, name, s.head, [], s.head);
+    if (given.rerun !== true) for (const name of reviewsOf({ ui, docs }, t.restarted === 1)) queueStep(t, name, s.head, [], s.head); // a second run: the head's reviews are done
   }
 
   // ---- the question handler: an answer, or a default at its deadline, queues what comes next
@@ -475,21 +591,67 @@ export function createQueue(deps: QueueDeps): Queue {
     } catch (e) {
       return fail(t, e instanceof NoBase ? e.message : step.step === 'code_checks' ? 'Could not read .dulystaff/repo.yaml at the base commit.' : 'Could not reach GitHub to start the step.');
     }
-    const from = step.from_commit ?? t.base;
+    const from = step.from_commit ?? t.base!;
+    const header = rf ? null : s.agent(AGENT[step.step]);
+    // The Charter has no such agent (it requires none): the step waits, and starts when the agent is added. One notice says why, per agent, and
+    // goes when a step of that agent starts. The agent's name is one of ours, so the words are fixed.
+    if (!rf && header === null) { notices.raise('agent_missing', AGENT[step.step], `No ${AGENT[step.step]} agent in your Charter, so its steps wait. Add agents/${AGENT[step.step]}.md to the Charter repo.`); return; }
+    if (!rf) notices.clear('agent_missing', AGENT[step.step]);
+    // The bundle the runner starts from and, for the code checks, the kind and test files of the change. GitHub or git failing here can pass:
+    // the step stays queued, and the next tick tries again. A diff that cannot be read in full never will (DiffError): it fails the task,
+    // once, in fixed words (GitHub's own are not copied into the task). NoBase and an unreadable repo file fail the task above.
+    const refactor = t.plan ? (JSON.parse(t.plan) as PlanReport).refactor : false;
+    let inbound: Inbound; let change: Awaited<ReturnType<QueueDeps['changeOf']>> | null = null;
+    try {
+      inbound = await deps.inbound(t.id, t.repo, t.base!, `agent/task-${t.id}`);
+      if (rf) change = await deps.changeOf(t.repo, t.base!, step.head!, rf, refactor);
+    } catch (e) {
+      if (e instanceof DiffError) { deps.log?.warn('queue: the diff cannot be read in full, so the task fails', { step: step.id, task: t.id, error: e }); return fail(t, DIFF_UNREADABLE); }
+      deps.log?.warn('queue: a step could not be prepared, so it stays queued', { step: step.id, task: t.id, error: e }); return;
+    }
     const prompt = rf ? '' : buildPrompt({ agentName: deps.agentName, step: step.step, task: { ...summaryOf(t), text: t.text }, plan: t.plan ? JSON.parse(t.plan) as PlanReport : null,
-      answers: answersFor(t.id), lastCommit: from, findings: resultOf(step).findings });
+      answers: answersFor(t.id), lastCommit: from, findings: resultOf(step).findings, brief: s.brief(step.step), handoff: step.step === 'coder' ? lastHandoff(t.id) : null,
+      checks: REPORT_KIND[step.step] === 'verdict' && step.head ? checksOf(t.id, step.head) : [] });
     // The guard again, in the same synchronous block as the start (ruling 3): a Pause or a Stop that landed during the awaits above starts nothing.
     if (!control.allows('start_step') || stepRow(step.id)?.state !== 'queued' || FINAL.has(taskRow(t.id)!.state)) return;
-    tx(db, () => setStep(step.id, { state: 'running', started_at: iso(), from_commit: from,
-      ...(rf ? { result: JSON.stringify({ ...resultOf(step), uiPaths: rf.paths.ui, docsPaths: rf.paths.docs }) } : {}) }));
+    // A coder with no plan share left starts no session, since one with a share of 0 stops at once: its step ends, and one card asks.
+    if (!rf && step.step === 'coder' && budgetOf(step, s).maxPlanShare <= 0) {
+      tx(db, () => {
+        setStep(step.id, { state: 'stopped', ended_at: iso() });
+        entry(t.id, `${LABEL.coder} did not start: the task's plan share is spent`, { agent: 'coder' });
+        capCard(t, 'budget', 'coder', from, resultOf(step).findings, resultOf(step).fixHead ?? null);
+      });
+      return;
+    }
+    const once = rf ? [] : (allowedOnce.all(t.id) as { id: number; action: string }[]).flatMap((r) => { const a = decisions.unusedApproval(r.id); return a ? [{ approval: a.id, tool: String((JSON.parse(r.action) as { tool: unknown }).tool) }] : []; });
+    // Each allowance is used up in the transaction that marks the step running, before the start is sent: it can never be used twice, whatever
+    // follows (a start that fails, a crash after the runner's ack). A start that fails costs the allowance, and the owner can approve it again. One that
+    // went stale meanwhile (a Stop) is no matter.
+    tx(db, () => {
+      setStep(step.id, { state: 'running', started_at: iso(), from_commit: from,
+        ...(rf ? { result: JSON.stringify({ ...resultOf(step), uiPaths: rf.paths.ui, docsPaths: rf.paths.docs }) } : {}) });
+      for (const o of once) { try { decisions.markUsed(o.approval); } catch (e) { if (!(e instanceof StaleError)) throw e; } }
+    });
     if (!rf) pausesAtStart.set(step.id, pauses);
     try {
-      if (rf) await runner.runChecks({ stepId: step.id, taskId: t.id, base: t.base!, head: step.head!, refactor: t.plan ? (JSON.parse(t.plan) as PlanReport).refactor : false,
-        designer: rf.preview !== null && rf.paths.ui.length > 0, repoFile: rf }); // screenshots are possible only with a preview and UI paths
-      else await runner.startStep({ stepId: step.id, taskId: t.id, step: step.step, fromCommit: from, prompt, budget: s.budget(step.step) });
+      if (rf) await runner.runChecks({ stepId: step.id, taskId: t.id, base: t.base!, head: step.head!, kind: change!.kind, tests: change!.tests, inbound,
+        repo: { install: rf.install, test: rf.test, newTests: rf.newTests, docsBuild: rf.docsBuild } });
+      else {
+        const spec = sessionOf(step.step, header!);
+        await runner.startStep({ stepId: step.id, taskId: t.id, step: step.step, agent: AGENT[step.step], ...spec, maxTurns: SESSION_MAX_TURNS, reportKind: REPORT_KIND[step.step]!,
+          inbound, fromCommit: from, prompt, budget: budgetOf(step, s), policy: policyTable(spec.tools, [...new Set(once.map((o) => o.tool))]), restartSessions: s.restartSessions });
+      }
     } catch {
       tx(db, () => { if (stepRow(step.id)?.state === 'running') setStep(step.id, { state: 'queued', started_at: null }); }); // a second start starts nothing
     }
+  }
+
+  // A step's budget, as its agent file sets it. The coder's plan share is per task: a coder step gets what the task has left.
+  function budgetOf(step: StepRow, s: QueueSettings): { maxPlanShare: number; maxMinutes: number } {
+    const b = s.budget(step.step);
+    if (step.step !== 'coder') return b;
+    const used = Number(coderShare.get(step.task, step.id)!['used']);
+    return { ...b, maxPlanShare: Math.max(0, Math.round((b.maxPlanShare - used) * 1e6) / 1e6) }; // rounded: 0.05 - 0.02 is 0.030000000000000002
   }
 
   // Working tasks whose code checks and reviews for the current head all passed, with nothing left to run.
@@ -500,7 +662,9 @@ export function createQueue(deps: QueueDeps): Queue {
       if (steps.some((s) => s.state === 'queued' || s.state === 'running')) return false;
       const checks = steps.filter((s) => s.step === 'code_checks' && s.head === t.head).at(-1);
       const round = latestReviews(steps, t.head);
-      return checks?.state === 'done' && round.length === reviewsOf(resultOf(checks)).length && round.every((r) => r.state === 'done');
+      // A restarted session's PR waits for the second code checks run, which reviewEnded queues.
+      return checks?.state === 'done' && (t.restarted === 0 || resultOf(checks).rerun === true) && round.length === reviewsOf(resultOf(checks), t.restarted === 1).length
+        && round.every((r) => r.state === 'done');
     });
   }
 
@@ -572,9 +736,9 @@ export function createQueue(deps: QueueDeps): Queue {
     });
   }
 
-  // A Pause or a Lock down stops the code checks with the sessions, and the runner sends no end for checks it kills (the runner-link plan
-  // adds a checksEnded for them). So the first tick that may work again after one re-queues the checks the runner no longer runs. A state
-  // event marks a Pause too, so one that begins and ends between two ticks is not missed.
+  // A Pause or a Lock down stops the sessions only: the code checks run on and send checks_ended. But checks the runner lost meanwhile, as
+  // in a restart of it, send no end. So the first tick that may work again after one re-queues the checks the runner no longer runs. A
+  // state event marks a Pause too, so one that begins and ends between two ticks is not missed.
   let blocked = false;
   const sawPause = () => { blocked = true; pauses++; };
   bus.subscribe((e) => { if (e.name === 'state' && (e.data as AgentState).paused) sawPause(); });
@@ -602,22 +766,32 @@ export function createQueue(deps: QueueDeps): Queue {
   let ticking: Promise<void> | null = null;
 
   function signedIn(v: boolean): void {
+    if (!v) pauses++; // a stop after a sign-out is not the step's fault either
     setState(db, 'claude_signed_in', v);
     if (v) notices.clear('claude_signed_out', 'claude');
-    else notices.raise('claude_signed_out', 'claude', 'Claude is signed out, so no session starts. Sign in again on the machine: sudo -iu dulywork claude auth login');
+    else notices.raise('claude_signed_out', 'claude', `Claude is signed out, so no session starts. Sign in again on the machine: ${signIn()}`);
   }
 
   const events: RunnerEvents = {
-    stepStarted(stepId, sessionId) {
-      tx(db, () => { if (stepRow(stepId)?.state === 'running' && typeof sessionId === 'string') setStep(stepId, { session_id: cut(sessionId) }); });
+    // A step's session restarted: the step keeps the mark for good. A step that is not running, or never given, changes nothing.
+    stepStarted(stepId, sessionId, restarted) {
+      tx(db, () => {
+        if (stepRow(stepId)?.state !== 'running' || typeof sessionId !== 'string') return;
+        setStep(stepId, { session_id: cut(sessionId), ...(restarted === true ? { restarted: 1 } : {}) });
+        // The runner starts no new session while it cannot read its plan usage, so one that starts ends that notice, which only a reading
+        // would otherwise clear. A restart of a session that is already going says nothing about it.
+        if (restarted !== true) notices.clearKind('usage_unreadable');
+      });
     },
+    // The task is marked from the step that made the commit (its restarted, from stepStarted), never from committed's flag: the runner's is
+    // for the whole task, so a later fresh step of a task that once restarted would be marked by it. The mark on the task stays for good.
     committed(stepId, commit) {
       if (!isSha(commit)) return;
       tx(db, () => {
         const s = stepRow(stepId);
         if (s?.state !== 'running' || s.step !== 'coder') return; // only the coder commits
         setStep(s.id, { last_pushed: commit });
-        setTask(s.task, { head: commit });
+        setTask(s.task, { head: commit, ...(s.restarted === 1 ? { restarted: 1 } : {}) });
       });
     },
     progress(stepId, at, tool, target) {
@@ -631,10 +805,16 @@ export function createQueue(deps: QueueDeps): Queue {
       lines.set(s.task, kept);
       bus.publish('progress', line);
     },
-    usage(used, resetsAt) {
-      if (typeof used !== 'number' || !(used >= 0 && used <= 1) || typeof resetsAt !== 'string' || Number.isNaN(Date.parse(resetsAt))) return;
-      setState(db, 'plan_usage', { used, resetsAt });
+    usage(weekly, fiveHour) {
+      const w = windowOf(weekly), f = fiveHour === null ? null : windowOf(fiveHour);
+      if (!w || (fiveHour !== null && !f)) return; // a reading that cannot be read changes nothing
+      setState(db, 'plan_usage', { weekly: w, fiveHour: f } satisfies PlanUsage);
+      notices.clearKind('usage_unreadable'); notices.clearKind('usage_missing'); // a reading came, so the runner can read its usage again
       control.publishState();
+    },
+    notice(kind, key, text) {
+      if (!RUNNER_NOTICES.has(kind) || typeof key !== 'string' || key === '' || typeof text !== 'string' || text === '') return;
+      notices.raise(kind, cut(key), cut(text)); // one open notice per kind and key, so a runner that says it twice raises it once
     },
     unknownAction(stepId, tool) {
       const s = stepRow(stepId);
@@ -650,9 +830,10 @@ export function createQueue(deps: QueueDeps): Queue {
       if (typeof v !== 'boolean') return;
       tx(db, () => {
         signedIn(v);
+        if (v) notices.clearKind('wrong_login'); // signed in again, with a login the runner accepts
         const ends = typeof until === 'string' ? Date.parse(until) : Number.NaN;
         if (v && ends - clock.now() < LOGIN_WARN_MS)
-          notices.raise('claude_login_expiring', 'claude', `The Claude login ends on ${new Date(ends).toISOString().slice(0, 10)}. Sign in again on the machine before then: sudo -iu dulywork claude auth login`);
+          notices.raise('claude_login_expiring', 'claude', `The Claude login ends on ${new Date(ends).toISOString().slice(0, 10)}. Sign in again on the machine before then: ${signIn()}`);
         else notices.clear('claude_login_expiring', 'claude');
         control.publishState();
       });
@@ -691,8 +872,8 @@ export function createQueue(deps: QueueDeps): Queue {
       ticking ??= doTick().finally(() => { ticking = null; }); // one tick at a time: a call during a tick shares it
       return ticking;
     },
-    async recover() {
-      const status = await runner.status();
+    async recover(given) {
+      const status = given ?? await runner.status();
       tx(db, () => {
         if (typeof status?.signedIn === 'boolean') signedIn(status.signedIn);
         requeueLost(status);
@@ -743,7 +924,7 @@ export function createQueue(deps: QueueDeps): Queue {
     progress: (id) => [...(lines.get(found(id).id) ?? [])],
     running: () => (sessions.all() as unknown as (StepRow & { task_title: string; task_repo: string; task_branch: string | null })[]).map((r) => ({
       stepId: r.id, taskId: r.task, step: r.step, taskTitle: r.task_title, repo: r.task_repo, branch: r.task_branch,
-      minutes: Math.max(0, Math.floor((clock.now() - Date.parse(r.started_at!)) / 60_000)), planShare: r.plan_share })),
+      minutes: Math.max(0, Math.floor((clock.now() - Date.parse(r.started_at!)) / 60_000)), planShare: r.plan_share, restarted: r.restarted === 1 })),
     detail(id) {
       const t = found(id);
       return { task: summaryOf(t), steps: queue.steps(id), progress: queue.progress(id), text: t.text, startedAt: t.created_at };

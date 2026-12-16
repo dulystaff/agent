@@ -15,7 +15,21 @@ export function openDb(file: string): Db {
   // recursive_triggers: INSERT OR REPLACE deletes the old row, and without it that delete skips the receipts_no_delete trigger.
   db.exec(`PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON; PRAGMA busy_timeout = ${DB_BUSY_TIMEOUT_MS};`);
   db.exec(schema);
+  addColumns(db);
   return db;
+}
+
+// schema.sql only creates missing tables, so a column added after a database was made is added here, once. The check and the ALTER are
+// one transaction, so two processes opening the same file cannot both add it. Each new column goes in this list and in schema.sql.
+const ADDED_COLUMNS: [table: string, column: string, definition: string][] = [
+  ['tasks', 'restarted', 'INTEGER NOT NULL DEFAULT 0'], ['steps', 'restarted', 'INTEGER NOT NULL DEFAULT 0'],
+];
+function addColumns(db: Db): void {
+  tx(db, () => {
+    for (const [table, column, definition] of ADDED_COLUMNS) {
+      if (!db.prepare(`PRAGMA table_info(${table})`).all().some((r) => r['name'] === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  });
 }
 
 // For a command that only looks: the database opened read-only, with no schema and no pragma that writes. Null where the file is not there,

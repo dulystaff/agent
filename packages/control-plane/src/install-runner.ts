@@ -1,0 +1,119 @@
+// The installer's runner part: the user dulywork and its folders, the runner's config, the managed settings Claude Code reads for every
+// session on the machine (spike S1's baseline), the policy hook's config, and the runner's launchd job. installSteps runs these after the
+// control plane's own steps, in the same run. The control plane never imports the runner: what both use is in @dulystaff/contract/runner.
+//
+// In a folder that dulywork owns, root runs nothing on a path: dulywork could put a link there, which chown, chmod or install -d would
+// follow. dulywork makes its own folders there, and root writes a file only where the folder it is in cannot be swapped (writeFileSafe).
+import { dirname } from 'node:path';
+import { CLAUDE_CONFIG_DIR, CONTROL_PLANE_STATE_DIR, HOOK_CONFIG_FILE, HOOK_ENTRY, HOOK_LOG_DIR, INBOUND_DIR, OUTBOUND_DIR, POLICY_SOCKET, RUNNER_CONFIG_FILE, RUNNER_DIR,
+  RUNNER_LABEL, RUNNER_LOG_DIR, RUNNER_LOG_ROOT, RUNNER_RUN_DIR, RUNNER_SOCKET, RUNNER_STATE_DIR, RUNNER_USER, RUNNER_WORK_DIR, SANDBOX_ALLOWED_DOMAINS, SANDBOX_DENY_READ,
+  SHARE_DIR, USAGE_LOG_DIR, signIn } from '@dulystaff/contract/runner';
+import { CLAUDE_CODE_MIN, HOOK_TIMEOUT_S, LOG_DIR, MANAGED_DIR, MANAGED_SETTINGS_FILE, plistFile } from './constants.ts';
+import { APP_DIR, T, USER, accountIds, job, makeUser, runAs, stepper } from './install-steps.ts';
+import type { Have, InstallOptions, Step } from './install.ts';
+
+const MANAGED_MCP_FILE = `${MANAGED_DIR}/managed-mcp.json`;
+export const MANAGED_MCP = { mcpServers: {} }; // with this file, Claude Code loads only the MCP servers it names: none
+const SHARED_DIR = dirname(HOOK_CONFIG_FILE); // root's: the hook's config, the runner's, and dulywork's Claude config folder
+const USAGE_LOG = `${USAGE_LOG_DIR}/usage.log`;
+const RUNNER_ERR = `${LOG_DIR}/runner.err`;
+const RUNNER_SRC = dirname(HOOK_ENTRY); // the runner's files in the root-owned copy of the commit in use
+// What inspect reads for these steps: the folders' modes and owners, and the files' text.
+export const RUNNER_STATS = [RUNNER_DIR, RUNNER_STATE_DIR, RUNNER_WORK_DIR, RUNNER_RUN_DIR, SHARE_DIR, OUTBOUND_DIR, INBOUND_DIR, RUNNER_LOG_DIR, HOOK_LOG_DIR,
+  USAGE_LOG_DIR, RUNNER_ERR, MANAGED_DIR, SHARED_DIR, CLAUDE_CONFIG_DIR];
+export const RUNNER_FILES = [RUNNER_CONFIG_FILE, HOOK_CONFIG_FILE, MANAGED_SETTINGS_FILE, MANAGED_MCP_FILE, plistFile(RUNNER_LABEL)];
+
+// The tools the agent files list, and Agent for the subagent checks: the policy hook's KNOWN_TOOLS, which a runner test holds equal.
+const TOOLS = ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash', 'Agent'];
+// Read and Edit are denied here whatever the hook answers. A permission rule writes an absolute path as //path, and /var is a link to
+// /private/var, so a path under /var is named both ways: the control plane's folder, and ~/.claude and ~/.claude.json in dulywork's home.
+const both = (p: string) => [`/${p}`, `//private${p}`];
+const DENIED = ['~/Library/Keychains/**', `/${CLAUDE_CONFIG_DIR}/**`, '~/.claude/**', '~/.claude.json', ...both(`${RUNNER_DIR}/.claude/**`),
+  ...both(`${RUNNER_DIR}/.claude.json`), ...both(`${CONTROL_PLANE_STATE_DIR}/**`), `/${MANAGED_DIR}/**`, `/${RUNNER_LOG_ROOT}/**`];
+const TOKEN_VARS = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'];
+// The hook and the status line are command strings a shell reads, so the Node they name must be a path the shell takes as one word. Each
+// runs without NODE_OPTIONS, so a settings file that sets it cannot load code into the hook or the status line, outside the sandbox.
+const PLAIN_PATH = /^\/[A-Za-z0-9._/+-]+$/;
+const NODE_RUN = '/usr/bin/env -u NODE_OPTIONS';
+const json = (v: unknown) => `${JSON.stringify(v, null, 2)}\n`;
+
+// Spike S1's baseline, row by row (spikes/S1.md, "The baseline settings"), with the runner's hook and status line. Not in it yet: the Claude
+// config folder in env (Task 25), and the SessionStart hook, which only showed the spike that hooks saw every session.
+// The sandbox allows no unix socket and no local binding, and names no socket, so nothing here opens the runner's policy socket to a session's shell.
+export function managedSettings(node: string): object {
+  const hook = [{ type: 'command', command: `${NODE_RUN} ${node} ${HOOK_ENTRY}`, timeout: HOOK_TIMEOUT_S, onFailure: 'block' }]; // a crash exits 134, not 2: block it too
+  return {
+    allowManagedHooksOnly: true, allowManagedPermissionRulesOnly: true, forceLoginMethod: 'claudeai', allowedProviders: ['anthropic'],
+    requiredMinimumVersion: CLAUDE_CODE_MIN, disableSkillShellExecution: true,
+    env: { CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', DISABLE_UPDATES: '1' },
+    permissions: {
+      allow: TOOLS, deny: [...DENIED.flatMap((p) => [`Read(${p})`, `Edit(${p})`]), 'WebFetch', 'WebSearch'],
+      disableBypassPermissionsMode: 'disable', blockReadsOutsideWorkingDirectories: true,
+    },
+    sandbox: {
+      enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, allowManagedExcludedCommandsOnly: true,
+      enableWeakerNestedSandbox: false, enableWeakerNetworkIsolation: false, allowAppleEvents: false,
+      network: { allowedDomains: SANDBOX_ALLOWED_DOMAINS, allowManagedDomainsOnly: true, allowAllUnixSockets: false, allowLocalBinding: false },
+      filesystem: { allowManagedReadPathsOnly: true, denyRead: SANDBOX_DENY_READ },
+      credentials: { envVars: TOKEN_VARS.map((name) => ({ name, mode: 'deny' })) },
+    },
+    hooks: { PreToolUse: [{ matcher: '*', hooks: hook }], PreSkillShellCommand: [{ matcher: '*', hooks: hook }] },
+    statusLine: { type: 'command', command: `${NODE_RUN} ${node} ${RUNNER_SRC}/statusline.ts ${USAGE_LOG}` },
+  };
+}
+
+// The runner's config (packages/runner/src/config.ts reads it, only from root), with the same policy socket and work folder as the hook's.
+export const runnerConfigText = (node: string, claude: string): string => json({
+  socket: RUNNER_SOCKET, workDir: RUNNER_WORK_DIR, stateDir: RUNNER_STATE_DIR, policySocket: POLICY_SOCKET, outboundDir: OUTBOUND_DIR, inboundDir: INBOUND_DIR,
+  claude: { bin: claude, configDir: CLAUDE_CONFIG_DIR, auth: { mode: 'plan' } }, nodeBin: dirname(node), logDir: RUNNER_LOG_DIR, usageLog: USAGE_LOG,
+});
+// The policy hook's config: exactly these three. The hook denies every call when it finds anything else, or the file is not root's.
+export const HOOK_CONFIG_TEXT = json({ policySocket: POLICY_SOCKET, workDir: RUNNER_WORK_DIR, logDir: HOOK_LOG_DIR });
+
+export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
+  if (!PLAIN_PATH.test(have.node)) throw new Error(`Node is at ${have.node}, a path that is not plain, and the policy hook's command would break on it. Install Node at a plain path, such as /opt/homebrew/bin/node, and run this with it.`);
+  const { steps, run, say, file, is, folder, errors } = stepper(have);
+  const R = RUNNER_USER;
+  const { uid, gid } = accountIds(have.runner); const cp = accountIds(have);
+
+  // A standard user with a group of its own and in no admin group. Its home is the runner's folder. It has no password and no login shell,
+  // so nothing logs in as it: the sign-in runs claude as it with sudo -H, and every other step names its program.
+  const changed = steps.length;
+  makeUser(run, R, { uid, gid }, have.runner, [['UserShell', '/usr/bin/false'], ['NFSHomeDirectory', RUNNER_DIR], ['IsHidden', '1'], ['Password', '*'], ['RealName', 'Dulystaff runner']]);
+  if (steps.length > changed) run(...runAs(R, have.node, '--version')); // a Node dulywork cannot run is found now, not when the job fails
+
+  // The folders, each with the owner and mode of the plan. dulywork makes the ones inside its own folders; a folder it makes takes the group
+  // of the folder it is in, so outbound/ is _dulystaff's, as the share is.
+  const own = (p: string, mode: string, g: number) => { if (!is(p, 'dir', parseInt(mode, 8), uid, g)) run(...runAs(R, T.install, '-d', '-m', mode, p)); };
+  folder(RUNNER_DIR, '0700', R, R, uid, gid);
+  for (const p of [RUNNER_STATE_DIR, RUNNER_WORK_DIR, RUNNER_RUN_DIR]) own(p, '0700', gid);
+  folder(SHARE_DIR, '0750', R, USER, uid, cp.gid);
+  own(OUTBOUND_DIR, '0750', cp.gid);
+  folder(INBOUND_DIR, '0750', USER, R, cp.uid, gid);
+  for (const p of [RUNNER_LOG_DIR, HOOK_LOG_DIR, USAGE_LOG_DIR]) folder(p, '0700', R, R, uid, gid); // without the hook's, the hook denies every call
+  errors(RUNNER_ERR, R, uid, gid);
+  folder(MANAGED_DIR, '0755', 'root', 'wheel', 0, 0);
+  folder(SHARED_DIR, '0755', 'root', 'wheel', 0, 0);
+  folder(CLAUDE_CONFIG_DIR, '0700', R, R, uid, gid); // Claude Code writes the login there; its parent is root's, so dulywork cannot swap it
+
+  const config = runnerConfigText(have.node, have.runner.claude);
+  file(RUNNER_CONFIG_FILE, 0o644, 'root', config); // it names the claude the runner runs outside the sandbox: root's, as the hook's is
+  file(HOOK_CONFIG_FILE, 0o644, 'root', HOOK_CONFIG_TEXT);
+  file(MANAGED_SETTINGS_FILE, 0o644, 'root', json(managedSettings(have.node)));
+  file(MANAGED_MCP_FILE, 0o644, 'root', json(MANAGED_MCP));
+
+  // A daemon, as S1 check 7 found starts signed-in sessions after the FileVault unlock with no login of dulywork. It starts in run/, a
+  // folder that holds no clone, since the sandbox runtime closes some writes under the working folder.
+  const app = `${APP_DIR}/${have.commit}`;
+  const plist = job(RUNNER_LABEL, [have.node, `${RUNNER_SRC}/main.ts`, RUNNER_CONFIG_FILE], have.node, RUNNER_ERR,
+    { RunAtLoad: true, KeepAlive: true, SessionCreate: true }, { user: R, home: RUNNER_DIR, cwd: RUNNER_RUN_DIR });
+  const path = plistFile(RUNNER_LABEL);
+  const loaded = have.loaded.includes(RUNNER_LABEL);
+  const plistNew = have.files[path] !== plist;
+  if (loaded && plistNew) run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`);
+  file(path, 0o644, 'root', plist);
+  if (!loaded || plistNew) run(T.launchctl, 'bootstrap', 'system', path);
+  else if (have.files[RUNNER_CONFIG_FILE] !== config || have.files[`${APP_DIR}/current`] !== app) run(T.launchctl, 'kickstart', '-k', `system/${RUNNER_LABEL}`); // it read its config at start
+  if (!loaded) say(`The runner is installed and started. Sign Claude in for it once, on this machine: ${signIn(have.runner.claude)}`);
+  return steps;
+}

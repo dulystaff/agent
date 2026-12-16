@@ -65,6 +65,7 @@ export function ReceiptRow({ receipt: r, readOnly }: { receipt: ReceiptView; rea
         <span className="t-no">{`No. ${r.seq} ${clock(r.at)}`}</span>
         <b id={whatId}>{r.repo ? `${r.what} · ${r.repo}` : r.what}</b>
         <StatusMark status={r.status} />
+        {r.restarted && <span className="st">restarted</span>}
         {r.reported && <span className="mark">Reported by your Mac</span>}
         {/* The cost where there is an Undo; a reported summary's minutes and tool calls (the only reported entry with a cost, and never
             undoable); otherwise the undo line. */}

@@ -4,8 +4,9 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseCharter, type Charter, type Rules } from '../src/charter.ts';
 import { BASE_BRANCH, CLASSIFY_BUDGET_MS, DIFF_PATH_MAX_CHARS, STEPS } from '../src/constants.ts';
+import { canonical, sha256hex } from '../src/canonical.ts';
 import { PROOF } from '../src/decisions.ts';
-import { decide, irreversibleFor, planView, stricter, type Level, type PolicyFacts } from '../src/policy.ts';
+import { decide, irreversibleFor, planView, policyTable, stricter, type Level, type PolicyFacts } from '../src/policy.ts';
 import type { Effect, MergeFacts } from '../src/ports.ts';
 import { classify, parseRepoFile, type Classification, type DiffFile, type Irreversible } from '../src/repo-file.ts';
 
@@ -21,7 +22,7 @@ const f = (path: string, link = false): DiffFile => ({ path, status: 'modified',
 const H = 'a'.repeat(40), OTHER = 'b'.repeat(40), OLD = 'c'.repeat(40);
 const LEDGER = 'alex/otto-ledger';
 const facts: PolicyFacts = { charter, task: { repo: 'alex/site', issue: 7, pr: 9, head: H, branch: 'agent/task-7' }, ledgerRepo: LEDGER };
-const passing: MergeFacts = { evidencePass: true, failing: [], irreversible: [], testsWeakened: false, weakened: [], firstMerge: false, askingAfterRevert: false, cleanRevert: false, head: H };
+const passing: MergeFacts = { evidencePass: true, failing: [], irreversible: [], testsWeakened: false, weakened: [], firstMerge: false, askingAfterRevert: false, cleanRevert: false, restarted: false, head: H };
 const withMerge = (m: Partial<MergeFacts>): PolicyFacts => ({ ...facts, merge: { ...passing, ...m } });
 const withCharterRules = (r: Rules): Charter => ({ ...charter, rules: r });
 const withRules = (r: { autonomy: Partial<Rules['autonomy']> }, m?: Partial<MergeFacts>): PolicyFacts =>
@@ -158,6 +159,7 @@ test('a merge without passing evidence is never, and names the nearest option', 
 test('each merge rule that asks, and its rule says why', () => {
   for (const [m, why] of [[{ firstMerge: true }, /first merge in a repo asks/], [{ askingAfterRevert: true }, /revert/],
     [{ irreversible: ['migration'] }, /irreversible set.*migration/], [{ testsWeakened: true }, /test/],
+    [{ restarted: true }, /^Rule: a PR with a commit from a restarted session asks$/],
     [{ weakened: ['src/a.ts: switches off a lint or type check (eslint-disable)'] }, /^Rule: a PR that weakens a gate asks: src\/a\.ts: switches off a lint or type check \(eslint-disable\)$/]] as [Partial<MergeFacts>, RegExp][]) {
     const a = decide(merge, withMerge({ ...passing, ...m }));
     assert.equal(a.level, 'ask', JSON.stringify(m)); assert.match(a.rule, why);
@@ -169,10 +171,18 @@ test('each merge rule that asks, and its rule says why', () => {
 });
 
 test('a merge fact that is missing or not a boolean asks', () => {
-  for (const k of ['firstMerge', 'askingAfterRevert', 'testsWeakened', 'weakened'] as const)
+  for (const k of ['firstMerge', 'askingAfterRevert', 'testsWeakened', 'weakened', 'restarted'] as const)
     assert.equal(decide(merge, withMerge({ [k]: undefined })).level, 'ask', k);
   assert.equal(decide(merge, withMerge({ weakened: 'src/a.ts' as unknown as string[] })).level, 'ask'); // only an empty list is none
   assert.equal(decide(merge, { ...withMerge({}), charter: withRepos([['alex/site', { merge: 'sometimes' as 'do' }]]) }).level, 'ask');
+});
+
+test('a PR with a commit from a restarted session asks for Face ID in a repo set to do', () => {
+  assert.equal(decide(merge, withMerge({})).level, 'do', 'the repo is set to do, and nothing else asks');
+  const a = decide(merge, withMerge({ restarted: true }));
+  assert.deepEqual([a.level, a.rule], ['ask', 'Rule: a PR with a commit from a restarted session asks']);
+  assert.match(decide(merge, withMerge({ restarted: true, firstMerge: true })).rule, /first merge.*; .*restarted session/); // with every rule that asked
+  assert.equal(decide(merge, withRules({ autonomy: { first_merge_in_a_repo: 'never' } }, { ...passing, restarted: true, firstMerge: true })).level, 'never', 'it never loosens another row');
 });
 
 test('a clean revert with passing CI merges at once', () => {
@@ -325,4 +335,12 @@ test('the plan view shows every step of the task type, each one undoable, whatev
   assert.ok(v.steps.every((s) => s.undoable));
   assert.deepEqual(needing(v), ['merge']);
   assert.deepEqual(planView('revert', plain).steps.map((s) => s.name), ['ci', 'merge']);
+});
+
+test('the policy table\'s hash is the SHA-256 of the canonical JSON of tools and allowOnce', () => {
+  assert.equal(policyTable(['Read'], []).hash, sha256hex(canonical({ tools: ['Read'], allowOnce: [] })));
+  assert.deepEqual(policyTable(['Read', 'Bash'], ['NotebookEdit']), { tools: ['Read', 'Bash'], allowOnce: ['NotebookEdit'],
+    hash: sha256hex(canonical({ tools: ['Read', 'Bash'], allowOnce: ['NotebookEdit'] })) });
+  assert.notEqual(policyTable(['Read'], []).hash, policyTable(['Read'], ['NotebookEdit']).hash, 'an allowance changes the hash');
+  assert.notEqual(policyTable(['Read', 'Bash'], []).hash, policyTable(['Bash', 'Read'], []).hash, 'the order of the tools is part of the table');
 });

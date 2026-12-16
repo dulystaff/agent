@@ -14,6 +14,7 @@ export interface ReceiptBody {
   what: string; whoDecided: string; decidedBy: DecidedBy; repo: string | null; agent: Agent | null; evidence: string[]; cost: string | null;
   undo: string; model: string | null; charter: string | null; base: string | null; head: string | null; data?: Record<string, unknown>;
   reported?: { device: string; session: string }; // kind `reported` only: the Mac that sent it, and your session's ID
+  restarted?: true; // a restarted session's step ended, or its task has a pushed commit from one: append adds it to every later entry of the task
 }
 
 // A row of `receipts`, as stored: `body` is the JSON text.
@@ -59,12 +60,15 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
   const merged = db.prepare('SELECT 1 FROM merges WHERE receipt = ?'); // a merge the gate wrote down, from its intended receipt
   // A revert's own merge: the gate writes is_revert from the same fact, known already when its receipt is written.
   const ofRevert = db.prepare("SELECT 1 FROM tasks WHERE id = ? AND type = 'revert'");
+  const restartedTask = db.prepare('SELECT 1 FROM tasks WHERE id = ? AND restarted = 1');
 
   const ledger: Ledger = {
     append(e) {
       // A reported entry without its field would read as the agent's own act, and the field on any other kind would claim your Mac sent it.
       if ((e.kind === 'reported') !== (e.body.reported != null)) throw new Error('A reported entry carries its device and session, and no other entry does.');
-      const body = canonical(e.body); // before the transaction: a body that cannot be hashed writes nothing
+      // A task with a commit from a restarted session marks every entry written after it, so the mark is in the hashed record.
+      const marked = e.task !== null && e.body.restarted !== true && restartedTask.get(e.task) !== undefined;
+      const body = canonical(marked ? { ...e.body, restarted: true } : e.body); // before the transaction: a body that cannot be hashed writes nothing
       const row = tx(db, () => {
         const prev = last.get() as { seq: number; hash: string } | undefined;
         const r = { seq: (prev?.seq ?? 0) + 1, at: new Date(clock.now()).toISOString(), task: e.task, kind: e.kind, status: e.status, settles: e.settles, prev_hash: prev?.hash ?? ZEROS };
@@ -122,6 +126,7 @@ export function createLedger(db: Db, bus: Bus, clock: Clock): Ledger {
         // Only `effect` entries: a reported one (your Mac's) never. Never a revert's own merge: undoing it would bring the reverted change back as a clean revert, past asking and the watch.
         undoable: r.kind === 'effect' && happened && b.undo.startsWith('Revert:') && !reverted && (r.task === null || ofRevert.get(r.task) === undefined),
         reverted, revertedBy, reported: r.kind === 'reported' && b.reported ? { device: b.reported.device, session: b.reported.session } : null,
+        restarted: b.restarted === true,
       };
     },
   };

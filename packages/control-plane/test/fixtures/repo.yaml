@@ -1,4 +1,5 @@
 # .dulystaff/repo.yaml: an example; field names are provisional
+install: npm ci                    # optional; runs first in every fresh clone
 test: npm test
 new_tests: npm test -- {files}     # runs only the named test files
 docs_build: npm run docs

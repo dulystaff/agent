@@ -99,6 +99,25 @@ test('pause stops every session and writes a receipt', async () => {
   assert.deepEqual([c.state().paused, c.state().pauseReason, c.state().lockedDown], [true, 'owner', false]);
 });
 
+test('stopAgain sends stop_all again while paused or locked down, with the reason the pause gave, writes nothing, and does nothing while running', async () => {
+  await c.stopAgain();
+  assert.deepEqual(runner.calls, [], 'running: nothing to stop');
+  await c.pause('token_revoked'); runner.calls = [];
+  const n = entries();
+  await c.stopAgain();
+  assert.deepEqual([runner.calls, entries()], [[['stopAll', 'token_revoked']], n]);
+  await c.lockDown(); runner.calls = [];
+  await c.stopAgain();
+  assert.deepEqual(runner.calls, [['stopAll', 'lockdown']]);
+  approveFaceId(decisions, c.openRelease()); await c.resume(); await c.pause('owner'); runner.calls = [];
+  runner.fail = true;
+  await c.stopAgain(); // a runner that does not confirm raises the notice, as a pause does, and never throws
+  assert.deepEqual(notices.open().map((x) => x.kind), ['runner_stop_unconfirmed']);
+  runner.fail = false;
+  await c.stopAgain();
+  assert.deepEqual([runner.calls, notices.open()], [[['stopAll', 'pause'], ['stopAll', 'pause']], []]);
+});
+
 test('a revoked token pauses with its reason, writes a receipt from a rule, and nothing resumes by itself', async () => {
   await c.pause('token_revoked');
   assert.deepEqual(runner.calls, [['stopAll', 'token_revoked']]);
@@ -382,7 +401,7 @@ test('state reads the name, sessions, sign-in, tunnel, heartbeat, plan week and 
   running = 2; pace = 0.34;
   setState(db, 'claude_signed_in', true); setState(db, 'tunnel_connected', false);
   setState(db, 'heartbeat_at', '2026-12-10T13:55:00.000Z');
-  setState(db, 'plan_usage', { used: 0.31, resetsAt: '2026-12-14T00:00:00.000Z' });
+  setState(db, 'plan_usage', { weekly: { used: 0.31, resetsAt: '2026-12-14T00:00:00.000Z' }, fiveHour: null });
   notices.raise('claude_signed_out', 'login', 'Claude is signed out');
   assert.deepEqual(c.state(), {
     agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, ledgerBroken: null, sessionsRunning: 2, sessionCap: 5, claudeSignedIn: true, tunnelConnected: false,
@@ -401,8 +420,14 @@ test('the session cap is the design default until the Charter gives one', () => 
   assert.equal(c.state().sessionCap, 8);
 });
 
+test('Today\'s plan week reads the weekly window of the stored usage', () => {
+  pace = 0.34;
+  setState(db, 'plan_usage', { weekly: { used: 0.31, resetsAt: '2026-12-14T00:00:00.000Z' }, fiveHour: { used: 0.9, resetsAt: '2026-12-10T15:00:00.000Z' } });
+  assert.deepEqual(c.state().planWeek, { used: 0.31, pace: 0.34, resetsAt: '2026-12-14T00:00:00.000Z' });
+});
+
 test('the plan week needs both the usage and the pace', () => {
-  setState(db, 'plan_usage', { used: 0.31, resetsAt: '2026-12-14T00:00:00.000Z' });
+  setState(db, 'plan_usage', { weekly: { used: 0.31, resetsAt: '2026-12-14T00:00:00.000Z' }, fiveHour: null });
   assert.equal(c.state().planWeek, null, 'no pace');
   pace = 0.34; setState(db, 'plan_usage', null);
   assert.equal(c.state().planWeek, null, 'no usage');

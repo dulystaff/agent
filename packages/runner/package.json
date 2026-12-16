@@ -1,0 +1,15 @@
+{
+  "name": "@dulystaff/runner",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.83",
+    "@dulystaff/contract": "*",
+    "@dulystaff/control-plane": "*"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json"
+  }
+}

@@ -2,13 +2,15 @@
 // Admin commands, run on the agent's machine as the control plane's own user: `sudo -u _dulystaff node <path to this file> <command>`. Run as
 // root they refuse: a database or a file root made is one the control plane could not open. check, owner and setup-link make no database.
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { paths } from '@dulystaff/contract';
+import { RUNNER_LABEL, signIn } from '@dulystaff/contract/runner';
 import { hasIdentity, loadConfig, type Config } from './config.ts';
 import { dbFile, getState, openDb, openDbReadOnly, setState, tx, type Db } from './db.ts';
-import { CHECK_FETCH_TIMEOUT_MS, COMMAND_OUTPUT_MAX, LAUNCHD_LABELS, LOG_DIR, SETUP_LINK_MS, UNKNOWN_UID } from './constants.ts';
+import { CHECK_FETCH_TIMEOUT_MS, COMMAND_OUTPUT_MAX, LAUNCHD_LABELS, LOG_DIR, MANAGED_SETTINGS_FILE, SETUP_LINK_MS, UNKNOWN_UID } from './constants.ts';
 import { newSetupLink } from './passkeys.ts';
 
 const USAGE = `usage: dulystaff-admin init --config <file> --owner-github-id <id> --owner-access-email <email> --owner-name <name> --signing-key <public key file> --trusted-charter <commit>
@@ -47,6 +49,7 @@ export interface CheckDeps {
   fetch: typeof fetch;
   isSocket(path: string): boolean;
   homes(): { path: string; mode: number; uid: number }[];
+  readFile(path: string): { data: Buffer; uid: number; mode: number } | null; // a file that is there, with its owner and mode; a link or a folder is none
 }
 export type CheckLine = { ok: boolean; line: string };
 // The command as it can be typed on the agent's machine: this file by its own path, as the user it must run as.
@@ -55,16 +58,18 @@ const adminCommand = (command: string, config: string) => `sudo -u _dulystaff ${
 export class NotReady extends Error {}
 const realCheckDeps = (): Omit<CheckDeps, 'config'> => ({
   run: runCommand, fetch, homes: () => listHomes(), isSocket: (p) => { try { return lstatSync(p).isSocket(); } catch { return false; } },
+  readFile: (p) => { try { const st = lstatSync(p); return st.isFile() ? { data: readFileSync(p), uid: st.uid, mode: st.mode } : null; } catch { return null; } },
 });
 
-// What is ready on this machine and what is not, in plain words: the config, the owner, both launchd jobs, the socket, the tunnel, what Cloudflare
-// Access does with a visit that has no login, your Mac's reports, the agent's GitHub identity and the passkeys. It changes nothing and sends no token.
+// What is ready on this machine and what is not, in plain words: the config, the owner, the three launchd jobs, the socket, the tunnel, the
+// Claude login the runner last reported, the managed settings, what Cloudflare Access does with a visit that has no login, your Mac's
+// reports, the agent's GitHub identity and the passkeys. It changes nothing and sends no token.
 export async function check(deps: CheckDeps): Promise<CheckLine[]> {
   let config: Config;
   try { config = loadConfig(deps.config); } catch (e) { return [{ ok: false, line: `The config does not load: ${(e as Error).message}` }]; }
   const { agentName, origin } = config;
   const seen = readState(config.stateDir, (db) => ({
-    owner: getState(db, 'owner') !== null, tunnel: getState<boolean>(db, 'tunnel_connected'),
+    owner: getState(db, 'owner') !== null, tunnel: getState<boolean>(db, 'tunnel_connected'), signedIn: getState<boolean>(db, 'claude_signed_in'),
     passkeys: Number(db.prepare('SELECT count(*) n FROM passkeys WHERE revoked_at IS NULL').get()!['n']),
   }));
   const lines: CheckLine[] = [{ ok: true, line: 'The config loads.' }];
@@ -72,10 +77,10 @@ export async function check(deps: CheckDeps): Promise<CheckLine[]> {
   if (seen === null) add(false, 'The control plane is not set up yet: its database is not there. Run the installer.');
   else add(seen.owner, seen.owner ? 'The owner is set.' : 'No owner is set yet. Run the installer.');
   for (const [label, name, how] of [[LAUNCHD_LABELS.controlPlane, "The control plane's job", ` Its errors are in ${LOG_DIR}/control-plane.err.`],
-    [LAUNCHD_LABELS.cloudflared, "cloudflared's job", '']] as const) {
+    [LAUNCHD_LABELS.cloudflared, "cloudflared's job", ''], [RUNNER_LABEL, "The runner's job", ` Its errors are in ${LOG_DIR}/runner.err.`]] as const) {
     const r = await deps.run(['/bin/launchctl', 'print', `system/${label}`]);
     const state = /^\s*state = (\S+)/m.exec(r.out)?.[1];
-    if (r.code !== 0) add(false, `${name} is not loaded. ${label === LAUNCHD_LABELS.controlPlane ? 'Run the installer again.' : "Run the installer's tunnel-token command to start it."}`);
+    if (r.code !== 0) add(false, `${name} is not loaded. ${label === LAUNCHD_LABELS.cloudflared ? "Run the installer's tunnel-token command to start it." : 'Run the installer again.'}`);
     else if (state !== 'running') add(false, `${name} is loaded but not running (launchd says: ${state ?? 'nothing'}).${how}`);
     else add(true, `${name} is running.`);
   }
@@ -83,6 +88,11 @@ export async function check(deps: CheckDeps): Promise<CheckLine[]> {
   add(socket, socket ? "The site's socket is there." : `The site's socket is not there: ${config.siteSocket}. The control plane is not serving.`);
   if (seen !== null && seen.tunnel === null) add(false, "Nothing says yet whether the tunnel is connected: the heartbeat has not read cloudflared's metrics.");
   else if (seen !== null) add(seen.tunnel === true, seen.tunnel ? 'The tunnel is connected.' : 'The tunnel is not connected: cloudflared is not running, or its token is wrong.');
+  if (seen !== null) {
+    add(seen.signedIn === true, seen.signedIn === null ? 'Nothing says yet whether Claude is signed in on the runner: the runner has not connected.'
+      : seen.signedIn ? 'Claude is signed in on the runner.' : `Claude is signed out on the runner, so no session starts. Sign in again on the machine: ${signIn()}`);
+  }
+  lines.push(managedLine(deps));
   lines.push(await accessLine(config, deps));
   add(config.reported !== null, config.reported !== null ? "Your Mac's reports are on." : "Your Mac's reports are off. Run the installer again with --reported-aud and --reported-client-id.");
   add(hasIdentity(config), hasIdentity(config) ? `${agentName} has a GitHub identity.` : `${agentName} has no GitHub identity yet. Open ${origin}${paths.githubApp}.`);
@@ -117,6 +127,18 @@ async function wrongOwners(homes: { path: string; uid: number }[], deps: CheckDe
     const found = idOf.find((a) => a.value === String(h.uid))?.name;
     return [`The home folder ${h.path} is owned by ${found === undefined ? `uid ${h.uid}` : `${found} (uid ${h.uid})`}, not by ${user}, so its owner could read it whatever its mode says. ${fix}`];
   });
+}
+
+// The managed settings every Claude Code session on the machine reads, by their SHA-256, to compare with the copy you expect. Root's and
+// mode 0644, as the installer writes them: another owner or mode could let a user change them, or keep Claude Code from reading them.
+function managedLine(deps: CheckDeps): CheckLine {
+  const file = MANAGED_SETTINGS_FILE;
+  const f = deps.readFile(file);
+  if (f === null) return { ok: false, line: `The managed settings are not there: ${file}. Run the installer again.` };
+  if (f.uid !== 0 || (f.mode & 0o777) !== 0o644) {
+    return { ok: false, line: `The managed settings, ${file}, are not root's with mode 0644. Put them back, as an administrator: sudo chown root:wheel "${file}" && sudo chmod 0644 "${file}"` };
+  }
+  return { ok: true, line: `The managed settings are in place: ${file}, SHA-256 ${createHash('sha256').update(f.data).digest('hex')}.` };
 }
 
 // One request from this machine to the site's own name, with no login and no token of any kind: Access should answer it with a

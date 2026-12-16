@@ -10,8 +10,9 @@ import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { REPORTED_PATH, type ReportedAction, type ReportedBatch, type Sha, type StepName } from '@dulystaff/contract';
 import { admin } from '../src/admin.ts';
+import { canonical, sha256hex } from '../src/canonical.ts';
 import { createBus } from '../src/bus.ts';
-import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, CHARTER_REFRESH_MS, DAY_MS, HEARTBEAT_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_FAIL_NOTICE_MS, POLL_MS,
+import { ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, BUNDLE_PRUNE_MS, CHARTER_REFRESH_MS, DAY_MS, HEARTBEAT_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_FAIL_NOTICE_MS, POLL_MS,
   REPOS_REFRESH_MS, SETTLE_SINCE_SLACK_MS, WATCH_POLL_MS } from '../src/constants.ts';
 import { HEARTBEAT_BRANCH } from '../src/heartbeat.ts';
 import { dbFile, getState, openDb, setState, type Db } from '../src/db.ts';
@@ -28,7 +29,8 @@ import { fakeClock, type FakeClock } from './helpers/clock.ts';
 import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD, writeAppFiles } from './helpers/config.ts';
 import { insertTask, question } from './helpers/db.ts';
 import { startFakeGitHub, type FakeGitHub } from './helpers/fake-github.ts';
-import { fakeRunner, type FakeRunner } from './helpers/fake-runner.ts';
+import { fakeRunner, serveFakeRunner, type FakeRunner, type SocketRunner } from './helpers/fake-runner.ts';
+import { fakeBundles } from './helpers/queue-deps.ts';
 import { bareRemote, charterRemote, commitFiles, identity, sshKeyPair, workClone } from './helpers/git-fixtures.ts';
 import { tempDir } from './helpers/tmp.ts';
 
@@ -39,7 +41,8 @@ const sha = (s: string) => createHash('sha1').update(s).digest('hex') as Sha;
 const H1 = sha('the coder\'s commit');
 const REPO_FILE = 'test: npm test\npaths:\n  tests: ["test/**"]\n  docs: ["docs/**"]\n  ui: ["web/**"]\n  manifests: ["package.json"]\n  lockfiles: ["package-lock.json"]\n  migrations: ["migrations/**"]\n  auth: ["src/auth/**"]\n';
 const planReport = () => ({ kind: 'plan', title: 'Fix the footer', approach: 'Change the footer link.', acceptance: [{ text: 'The footer links to /about.', check: 'test/footer.test.ts' }], refactor: false, questions: [] });
-const changeReport = () => ({ kind: 'change', summary: 'Changed the footer link.', testing: 'A new test checks the link.', owed: [], questions: [] });
+const changeReport = () => ({ kind: 'change', summary: 'Changed the footer link.', testing: 'A new test checks the link.', owed: [], questions: [],
+  handoff: { decisions: [], failed: [], lastFailure: '', next: 'Nothing is left to do.', criteria: [{ criterion: 'The footer links to /about.', status: 'met' }] } });
 const pass = () => ({ kind: 'verdict', verdict: 'pass', checked: ['src/footer.ts'], findings: [] });
 const MAIN_TS = fileURLToPath(new URL('../src/main.ts', import.meta.url));
 
@@ -116,7 +119,7 @@ afterEach(async () => {
 });
 
 const launch = async (o: StartOptions = {}) => {
-  cp = await start(cfgFile, { runner, publisher, clock, fetch: signer.fetch, every: sched.every, exit: (code) => { exits.push(code); }, ...o });
+  cp = await start(cfgFile, { runner, publisher, bundles: fakeBundles(), clock, fetch: signer.fetch, every: sched.every, exit: (code) => { exits.push(code); }, ...o });
   return cp;
 };
 const poll = () => sched.fire(POLL_MS);
@@ -318,6 +321,17 @@ test('a fresh start shows an empty Today: no card, no session, no receipt', asyn
   assert.deepEqual(t.state.notices.map((n) => n.kind), ['terms_fetch_failed']);
   assert.deepEqual(t.doneToday.map((r) => r.what), ['Passkey added: Alex\'s phone']);
   assert.equal(((await api('GET', '/api/ledger')).json as { receipts: unknown[] }).receipts.length, 1);
+});
+
+test('wiring: each step\'s prompt holds its agent\'s brief from the Charter', STREAMED, async () => {
+  await launch();
+  await signIn();
+  await toPR();
+  const prompt = (step: StepName) => runner.started.filter((s) => s.step === step).at(-1)!.prompt;
+  assert.match(prompt('plan'), /## Your brief\n`{3,}text\n# Coder\n/);
+  assert.match(prompt('coder'), /## Your brief\n`{3,}text\n# Coder\n/);
+  assert.match(prompt('verifier_1'), /## Your brief\n`{3,}text\n# Verifier\n\nFind the reason this change should not merge\./);
+  assert.match(prompt('verifier_2'), /Write a test meant to break the change\. Run it in this copy\. Never commit it\./);
 });
 
 test('end to end: your label becomes a merged PR with receipts and a copy off the machine', STREAMED, async () => {
@@ -1053,6 +1067,136 @@ test('with no runner, steps wait and a notice says so', async () => {
   await until(() => /"paused":true/.test(stream.text()), 'the pause on the stream');
   assert.doesNotMatch(stream.text(), /event: step\ndata: [^\n]*"state":"running"/, 'it is never marked running and then queued again');
   stream.close();
+});
+
+test('after the runner restarts on its own, a step it no longer runs is queued again, and a Pause goes out again', async () => {
+  const socket = join(tempDir('runner'), 'runner.sock');
+  const real = await serveFakeRunner(socket); // the runner's end of the socket: main makes the runner link from the config
+  try {
+    const stepId = peek((db) => {
+      setState(db, 'paused', true); setState(db, 'pause_reason', 'owner'); // paused before the restart: the runner knows nothing of it
+      const id = insertTask(db, { repo: R, issue: null, state: 'working' });
+      return Number(db.prepare("INSERT INTO steps (task, step, state, started_at, result) VALUES (?, 'coder', 'running', '2026-12-10T13:00:00.000Z', ?)")
+        .run(id, JSON.stringify({ findings: [] })).lastInsertRowid);
+    });
+    real.statusReply = { running: [stepId], signedIn: true };
+    writeFileSync(cfgFile, JSON.stringify({ ...cfg, runnerSocket: socket }));
+    await launch({ runner: undefined, publisher: undefined });
+    const stops = () => real.received.filter((m) => m.type === 'stop_all').map((m) => (m.type === 'stop_all' ? m.why : null));
+    await until(() => stops().length === 1, 'the Pause, sent on the first connection');
+    assert.deepEqual([stops(), stepStates()], [['pause'], ['coder:running']], 'the runner still runs the step');
+    await real.restart({ running: [], signedIn: true }); // the runner restarted alone: the step is gone with it
+    await until(() => stops().length === 2, 'the Pause, sent again');
+    assert.deepEqual([stops(), stepStates()], [['pause', 'pause'], ['coder:interrupted', 'coder:queued']]);
+  } finally { await cp?.stop(); await real.close(); }
+});
+
+// A task whose coder step runs on a runner behind the socket, with main's own runner link, its real effects and policy. Each push
+// of the fake bundles answers H1. Returns the runner's end and what it needs to send a commit of the step.
+async function coderOnSocket(o: { paused?: boolean } = {}): Promise<{ real: SocketRunner; stepId: number; taskId: number; commit(): void; pushed(): string[] }> {
+  const socket = join(tempDir('runner'), 'runner.sock');
+  const real = await serveFakeRunner(socket);
+  const { stepId, taskId } = peek((db) => {
+    if (o.paused) { setState(db, 'paused', true); setState(db, 'pause_reason', 'owner'); }
+    const id = insertTask(db, { repo: R, issue: 1, state: 'working' });
+    db.prepare('UPDATE tasks SET base = ?, branch = ? WHERE id = ?').run(sha('main'), `agent/task-${id}`, id);
+    return { taskId: id, stepId: Number(db.prepare("INSERT INTO steps (task, step, state, started_at, from_commit, result) VALUES (?, 'coder', 'running', ?, ?, ?)")
+      .run(id, '2026-12-10T13:00:00.000Z', sha('main'), JSON.stringify({ findings: [] })).lastInsertRowid) };
+  });
+  real.statusReply = { running: [stepId], signedIn: true };
+  writeFileSync(cfgFile, JSON.stringify({ ...cfg, runnerSocket: socket }));
+  await launch({ runner: undefined, publisher: undefined, bundles: { ...fakeBundles(), push: async () => H1 } });
+  return { real, stepId, taskId,
+    commit: () => real.send({ type: 'committed', stepId, taskId, commit: H1, bundle: { file: 'b.bundle', sha256: 'b'.repeat(64), size: 10 }, restarted: false }),
+    pushed: () => real.received.flatMap((m) => (m.type === 'pushed' ? [m.commit] : [])) };
+}
+const lastPushedOf = (stepId: number) => peek((db) => db.prepare('SELECT last_pushed FROM steps WHERE id = ?').get(stepId)?.['last_pushed']);
+
+test('wiring: under a Charter whose pushes are do, a commit from the runner is pushed at once, with its receipt, and the queue records it', async () => {
+  const c = await coderOnSocket();
+  try {
+    c.commit();
+    await until(() => c.pushed().length === 1, 'pushed');
+    assert.deepEqual([c.pushed(), lastPushedOf(c.stepId)], [[H1], H1]);
+    assert.ok(whats().includes(`Push ${H1.slice(0, 7)} to agent/task-${c.taskId}`));
+    assert.equal(peek((db) => db.prepare('SELECT count(*) n FROM decisions').get()!['n']), 0, 'no card');
+  } finally { await cp?.stop(); await c.real.close(); }
+});
+
+test('wiring: under a Charter whose pushes ask, a commit waits on one Face ID card, and goes out once it is approved, with no new message', async () => {
+  const rules = readFileSync(join(charterUrl.work, 'rules.yaml'), 'utf8');
+  await commitFiles(charterUrl.work, { 'rules.yaml': rules.replace('commit_in_own_worktree: do', 'commit_in_own_worktree: ask') }, { signWith: alexKey.file });
+  const c = await coderOnSocket();
+  try {
+    const card = () => peek((db) => db.prepare('SELECT id FROM decisions WHERE task = ?').all(c.taskId).map((r) => Number(r['id'])));
+    c.commit();
+    await until(() => card().length === 1, 'the card');
+    c.commit(); // the runner sends it again: still one card
+    c.real.send({ type: 'step_ended', stepId: c.stepId, outcome: 'done', report: JSON.stringify(changeReport()), lastCommit: H1, planShare: 0.01 }); // the session ends
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual([card().length, c.pushed(), stepStates()], [1, [], ['coder:running']], 'the end waits behind the push');
+    await signIn();
+    assert.equal((await faceId(card()[0]!)).status, 200);
+    await until(() => stepStates().length === 2 && c.pushed().length > 0, 'the push, then the end');
+    assert.deepEqual([[...new Set(c.pushed())], lastPushedOf(c.stepId)], [[H1], H1]); // the commit sent again is answered pushed too
+    assert.deepEqual([stepStates()[0], peek((db) => db.prepare("SELECT head FROM steps WHERE step = 'code_checks'").get()?.['head'])],
+      ['coder:done', H1], 'the coder\'s last commit is what the checks judge'); // the checks may have started already
+  } finally { await cp?.stop(); await c.real.close(); }
+});
+
+test('a push held by a Pause goes out at Resume, with no new message from the runner', async () => {
+  const c = await coderOnSocket({ paused: true });
+  try {
+    await signIn(); // the task page needs a session
+    c.commit();
+    c.real.send({ type: 'progress', stepId: c.stepId, at: '2026-12-10T14:00:00.000Z', tool: 'Read', target: 'src/footer.ts' });
+    c.real.send({ type: 'step_ended', stepId: c.stepId, outcome: 'stopped', report: '', lastCommit: H1, planShare: null }); // the Pause stopped the session
+    const shows = async () => ((await api('GET', `/api/tasks/${c.taskId}`)).json as { progress?: unknown[] }).progress?.length ?? 0;
+    await new Promise((r) => setTimeout(r, 300));
+    assert.deepEqual([await shows(), c.pushed()], [0, []], 'held while paused, and the progress waits behind it');
+    assert.equal((await api('POST', '/api/resume')).status, 200);
+    await until(() => c.pushed().length === 1, 'the push at Resume');
+    await until(() => stepStates().length === 2, 'the end, after the push');
+    assert.deepEqual([c.pushed(), lastPushedOf(c.stepId), await shows(), stepStates()[0]], [[H1], H1, 1, 'coder:stopped']);
+    assert.equal(peek((db) => db.prepare('SELECT from_commit FROM steps WHERE id > ?').get(c.stepId)?.['from_commit']), H1, 'the step goes on from the commit pushed at Resume');
+  } finally { await cp?.stop(); await c.real.close(); }
+});
+
+test('after a crash in the middle of a push, with the runner restarted too, the step starts again from the commit GitHub has', async () => {
+  const C1 = sha('the commit pushed before'); const socket = join(tempDir('runner'), 'runner.sock');
+  const real = await serveFakeRunner(socket);
+  try {
+    const { taskId, stepId } = peek((db) => {
+      const id = insertTask(db, { repo: R, issue: 1, state: 'working' });
+      db.prepare('UPDATE tasks SET base = ?, branch = ?, head = ? WHERE id = ?').run(sha('main'), `agent/task-${id}`, C1, id);
+      const step = Number(db.prepare("INSERT INTO steps (task, step, state, started_at, from_commit, last_pushed, result) VALUES (?, 'coder', 'running', ?, ?, ?, ?)")
+        .run(id, '2026-12-10T13:00:00.000Z', sha('main'), C1, JSON.stringify({ findings: [] })).lastInsertRowid);
+      // The push of H1 got to GitHub, and the process stopped before its receipt was settled.
+      const effect = { kind: 'push_branch', repo: R, ref: `refs/heads/agent/task-${id}`, force: false };
+      createLedger(db, createBus(), clock).append({ task: id, kind: 'effect', status: 'intended', settles: null, body: { what: `Push ${H1.slice(0, 7)} to agent/task-${id}`,
+        whoDecided: 'Rule: commit_in_own_worktree is do in rules.yaml', decidedBy: 'rule', repo: R, agent: null, evidence: [], cost: null, undo: 'Not undone by a revert',
+        model: null, charter: null, base: null, head: H1, data: { hash: sha256hex(canonical({ ...effect, head: H1 })), effect, approval: null, decision: null } } });
+      return { taskId: id, stepId: step };
+    });
+    fake.state.repos[R]!.branches[`agent/task-${taskId}`] = { sha: H1 };
+    real.statusReply = { running: [], signedIn: true }; // the runner restarted: the session is gone
+    real.onConnect = () => real.send({ type: 'committed', stepId, taskId, commit: H1, bundle: { file: 'b.bundle', sha256: 'b'.repeat(64), size: 10 }, restarted: false });
+    writeFileSync(cfgFile, JSON.stringify({ ...cfg, runnerSocket: socket }));
+    await launch({ runner: undefined, publisher: undefined, bundles: { ...fakeBundles(), push: async () => H1 } });
+    await until(() => stepStates().includes('coder:queued'), 'the step to start again');
+    const next = peek((db) => db.prepare("SELECT from_commit FROM steps WHERE task = ? AND state = 'queued'").get(taskId)?.['from_commit']);
+    const head = peek((db) => db.prepare('SELECT head FROM tasks WHERE id = ?').get(taskId)?.['head']);
+    assert.deepEqual([next, head, stepStates()], [H1, H1, ['coder:interrupted', 'coder:queued']]);
+    assert.deepEqual(real.received.flatMap((m) => (m.type === 'pushed' ? [m.commit] : [])), [H1], 'and the runner hears it is pushed');
+  } finally { await cp?.stop(); await real.close(); }
+});
+
+test('the mirrors are pruned on their own timer, never in a runner message\'s handling', async () => {
+  let pruned = 0;
+  await launch({ bundles: { ...fakeBundles(), prune: async () => { pruned++; } } });
+  assert.equal(pruned, 0);
+  await sched.fire(BUNDLE_PRUNE_MS);
+  assert.equal(pruned, 1);
 });
 
 // ---- stopping

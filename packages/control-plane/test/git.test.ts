@@ -103,6 +103,13 @@ test('the caller\'s environment does not reach git, and the env option does', as
   } finally { delete process.env['CANARY_FROM_PARENT']; }
 });
 
+test('wrap runs git under another program, such as a sandbox, with the same settings and environment', async () => {
+  const dir = tempDir('plain');
+  const r = await gitWithStderr(['config', '--get', 'core.hooksPath'], { cwd: dir, env: { CANARY_FROM_CALLER: 'given' },
+    wrap: ['/bin/sh', '-c', 'echo "wrapped $CANARY_FROM_CALLER $GIT_CONFIG_NOSYSTEM" >&2; exec "$0" "$@"'] }); // git is $0
+  assert.deepEqual(r, { stdout: '/dev/null\n', stderr: 'wrapped given 1\n' });
+});
+
 test('a subcommand comes first, so no caller can override the settings above', async () => {
   const dir = tempDir('plain');
   await assert.rejects(git(['-c', 'core.hooksPath=.git/hooks', 'status'], { cwd: dir }), /subcommand/);
@@ -183,4 +190,14 @@ test('a fetch may still use a forcing refspec', async () => {
   const remote = await bareRemote();
   const work = await workClone(remote.url);
   await git(['fetch', 'origin', '+refs/heads/main:refs/remotes/origin/main'], { cwd: work });
+});
+
+// The test setup (helpers/no-network.ts, loaded first by the test script) refuses both, so no test reaches a real host. The address is
+// in a range kept for documentation: without the setup, nothing answers there and the calls fail another way, after their time limit.
+const DOC_HOST = ['192', '0', '2', '1'].join('.');
+test('the test setup refuses a git call or a fetch to a host other than this machine, before anything is sent', async () => {
+  await assert.rejects(git(['ls-remote', '--', `https://${DOC_HOST}/alex/larch-site.git`], { cwd: tempDir(), timeoutMs: 3_000 }), /reach no host but this machine/);
+  await assert.rejects(fetch(`https://${DOC_HOST}/`, { signal: AbortSignal.timeout(3_000) }), /reach no host but this machine/);
+  const { refused } = await import('./helpers/no-network.ts');
+  assert.deepEqual(refused.splice(-2), [`a git call to ${DOC_HOST}`, `a request to ${DOC_HOST}`]); // meant: the file must not fail for them
 });

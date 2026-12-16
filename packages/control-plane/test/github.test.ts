@@ -110,6 +110,27 @@ test('a repo with no token for its owner throws NoToken, and no call is made', a
   assert.equal(fake.calls.length, 0);
 });
 
+// What git gets to fetch from and push to GitHub as Otto: the credential as a header in git's config, through its environment.
+const gitEnv = (token: string) => ({ GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.https://github.com/.extraHeader',
+  GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}` });
+
+test('gitAuth gives git the token of the repo\'s owner, in its environment, and sends nothing', async () => {
+  assert.deepEqual(await gh.gitAuth('alex/site'), gitEnv(fake.ottoToken('alex')));
+  assert.deepEqual(await gh.gitAuth('Larch-Org/shop'), gitEnv(fake.ottoToken('larch-org')));
+  await assert.rejects(gh.gitAuth('stranger/app'), (e: unknown) => e instanceof NoToken && e.owner === 'stranger');
+  assert.equal(fake.calls.length, 0);
+  guard.paused = true; assert.deepEqual(await gh.gitAuth('alex/site'), gitEnv(fake.ottoToken('alex'))); // a fetch still goes while paused; the push is the caller's to hold
+});
+
+test('gitAuth gives nothing while locked down, or for an owner whose token is known revoked', async () => {
+  fake.revokeOtto('alex'); await assert.rejects(read(), TokenRevoked);
+  await assert.rejects(gh.gitAuth('alex/site'), TokenRevoked);
+  assert.deepEqual(revokedOwners, ['alex']);
+  writeFileSync(tokenFiles['alex']!, `${fake.issueOttoToken('alex')}\n`); // a new token in the file is used at once
+  assert.deepEqual(await gh.gitAuth('alex/site'), gitEnv(fake.ottoToken('alex')));
+  guard.locked = true; await assert.rejects(gh.gitAuth('larch-org/shop'), GuardRefused);
+});
+
 test('the App is used for check runs and its own lookups only', async () => {
   await assert.rejects(gh.request('GET', '/repos/alex/site', { repo: 'alex/site', as: 'app' }), WrongCredential);
   await assert.rejects(gh.request('PUT', '/repos/alex/site/pulls/9/merge', { repo: 'alex/site', as: 'app', write: true }), WrongCredential);
@@ -915,6 +936,15 @@ test('path A: a repo the App is not on gets NoToken, and no request goes out', a
   await assert.rejects(gh.request('GET', '/repos/stranger/app', { repo: 'stranger/app' }), (e: unknown) => e instanceof NoToken && e.owner === 'stranger');
   await assert.rejects(gh.request('GET', '/user/repos'), (e: unknown) => e instanceof NoToken && e.owner === null);
   assert.equal(fake.calls.length, n);
+});
+
+test('path A: gitAuth gives git the token of the App\'s installation on the repo\'s owner, and none once the App is cut off there', async () => {
+  setupApp();
+  const env = await gh.gitAuth('alex/site');
+  await read(); assert.deepEqual(env, gitEnv(fake.calls.at(-1)!.auth.replace('Bearer ', '')));
+  await assert.rejects(gh.gitAuth('stranger/app'), (e: unknown) => e instanceof NoToken && e.owner === 'stranger');
+  fake.uninstallApp(7); await assert.rejects(read(), TokenRevoked);
+  await assert.rejects(gh.gitAuth('alex/site'), TokenRevoked);
 });
 
 test('path A: no token end is reported', async () => {

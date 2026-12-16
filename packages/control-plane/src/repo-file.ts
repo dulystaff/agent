@@ -51,7 +51,7 @@ export const BUILT_IN_IRREVERSIBLE: Record<'repo_file' | 'permissions_and_auth_s
 
 const REPO_FILE = '.dulystaff/repo.yaml';
 const PATH_KEYS: Record<PathKey, true> = { tests: true, docs: true, ui: true, manifests: true, lockfiles: true, migrations: true, auth: true };
-const TOP_KEYS = new Set(['test', 'new_tests', 'docs_build', 'preview', 'design_tokens', 'paths']);
+const TOP_KEYS = new Set(['install', 'test', 'new_tests', 'docs_build', 'preview', 'design_tokens', 'paths']);
 const SHA = /^[0-9a-f]{40}$/; // shortcut: SHA-1 only; add the 64-character form when GitHub serves SHA-256 repos
 const repoOk = (repo: string) => /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/.test(repo) && !/\/\.{1,2}$/.test(repo);
 
@@ -137,7 +137,7 @@ export function parseRepoFile(text: string): RepoFile {
     if (typeof v === 'string' && v.trim() !== '') return v;
     problems.push(`${key} must be a command or a path`); return null;
   };
-  const test = command('test', true); const newTests = command('new_tests', false);
+  const install = command('install', false); const test = command('test', true); const newTests = command('new_tests', false);
   const docsBuild = command('docs_build', false); const preview = command('preview', false); const designTokens = command('design_tokens', false);
   if (newTests !== null && !newTests.includes('{files}')) problems.push('new_tests must contain {files}, where the test files go');
 
@@ -158,7 +158,7 @@ export function parseRepoFile(text: string): RepoFile {
     if (total > REPO_FILE_MAX_PATTERNS) problems.push(`the paths expand to ${total} patterns in all, more than ${REPO_FILE_MAX_PATTERNS}: list fewer globs or fewer brace alternatives`);
   }
   if (problems.length > 0) throw new RepoFileError(problems);
-  return { test: test!, newTests, docsBuild, preview, designTokens, paths };
+  return { install, test: test!, newTests, docsBuild, preview, designTokens, paths };
 }
 
 // The repo file at the base commit, never the head. A 404 is RepoFileError; any other failure is GitHub's error as it came.
@@ -434,6 +434,13 @@ export function classify(files: DiffFile[], rf: RepoFile, refactor: boolean, clo
   if (testsRemoved.length > 0) risk.add('tests_removed');
   const kind: ChangeKind = !whole ? 'behaviour' : docs ? 'docs' : dependency ? 'dependency' : refactor ? 'refactor' : 'behaviour';
   return { kind, risk: RISKS.filter((r) => risk.has(r)), irreversible: IRREVERSIBLE.filter((i) => irreversible.has(i)), ui: risk.has('ui'), testsRemoved, why };
+}
+
+// What the code checks are told of a change: its kind, and its changed files under the test paths that still exist at the head (a removed
+// file is not one). The wide match, so no changed test is left out for the spelling of its path. A diff that cannot be read in full throws (DiffError).
+export async function changeOf(gh: GitHub, repo: string, base: Sha, head: Sha, rf: RepoFile, refactor: boolean): Promise<{ kind: ChangeKind; tests: string[] }> {
+  const files = await diffFiles(gh, repo, base, head);
+  return { kind: classify(files, rf, refactor).kind, tests: files.filter((f) => f.status !== 'removed' && matches(f.path, rf.paths.tests, true)).map((f) => f.path) };
 }
 
 // A weakened gate (docs/design.md, "A weakened gate"), read from each file's patch: one line per flag, in the order the diff shows them.

@@ -7,7 +7,7 @@ import type { Sha } from '@dulystaff/contract';
 import { parse } from 'yaml';
 import { PUBLIC_KEY } from './admin.ts';
 import type { Config } from './config.ts';
-import { CHARTER_FETCH_TIMEOUT_MS } from './constants.ts';
+import { CHARTER_FETCH_TIMEOUT_MS, CODEX_READY } from './constants.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
 import { git, GitError, gitWithStderr } from './git.ts';
@@ -27,7 +27,8 @@ export interface Rules {
 }
 export interface AgentHeader {
   name: string; description: string; model: string; planningModel: string | null; tools: string[]; budget: { maxPlanShare: number; maxMinutes: number };
-  runs: { effort: string }[] | null; checks: Record<string, unknown> | null;
+  runs: { effort: string; model: string | null }[] | null; checks: Record<string, unknown> | null;
+  brief: string; // the soft part: the text under the header, which goes into the agent's prompts
 }
 export interface Charter { commit: Sha; rules: Rules; repos: Map<string, { merge: 'do' | 'ask' }>; agents: Map<string, AgentHeader>; brain: string; owner: string }
 
@@ -133,7 +134,12 @@ export function parseCharter(files: Map<string, string>, commit: Sha): Charter {
       const h = r.map(raw, '', ['name', 'description', 'model', 'planning_model', 'tools', 'budget', 'runs', 'checks']);
       const budget = r.map(h['budget'], 'budget', ['max_plan_share', 'max_minutes']);
       const runs = h['runs'] == null ? null : !Array.isArray(h['runs']) ? r.bad('runs must be a list', null)
-        : h['runs'].map((x: unknown, i) => ({ effort: r.text(r.map(x, `runs[${i}]`, ['effort'])['effort'], `runs[${i}].effort`) }));
+        : h['runs'].map((x: unknown, i) => {
+          const run = r.map(x, `runs[${i}]`, ['effort', 'model']);
+          const model = run['model'] == null ? null : r.text(run['model'], `runs[${i}].model`); // unset: the agent's model
+          if (model?.startsWith('codex/') && !/^codex\/[\w.-]+$/.test(model)) r.bad(`runs[${i}].model must name a Codex model, such as codex/gpt-5.5`, null);
+          return { effort: r.text(run['effort'], `runs[${i}].effort`), model };
+        });
       const name = r.text(h['name'], 'name');
       if (agents.has(name)) r.bad(`an agent named ${name} has another file already`, null);
       agents.set(name, {
@@ -141,7 +147,7 @@ export function parseCharter(files: Map<string, string>, commit: Sha): Charter {
         planningModel: h['planning_model'] == null ? null : r.text(h['planning_model'], 'planning_model'),
         tools: typeof h['tools'] === 'string' ? h['tools'].split(',').map((t) => t.trim()).filter(Boolean) : r.names(h['tools'], 'tools'), // Claude Code's comma form, or a list
         budget: { maxPlanShare: r.share(budget['max_plan_share'], 'budget.max_plan_share'), maxMinutes: r.count(budget['max_minutes'], 'budget.max_minutes') },
-        runs, checks: h['checks'] == null ? null : r.map(h['checks'], 'checks', DESIGNER_CHECKS),
+        runs, checks: h['checks'] == null ? null : r.map(h['checks'], 'checks', DESIGNER_CHECKS), brief: text.slice(header[0].length).trim(),
       });
     }
   }
@@ -150,6 +156,14 @@ export function parseCharter(files: Map<string, string>, commit: Sha): Charter {
   const owner = soft('owner.md');
   if (problems.length > 0) throw new CharterError(problems);
   return { commit, rules, repos, agents, brain, owner };
+}
+
+// The model and CLI of verifier run `run` (0-based): the run's own model, else the agent's. A codex/ model runs Codex only once
+// codexReady says spike S10 has passed; until then it runs on the agent's own model, so run 2 writes its test instead (open point 12).
+export function runModel(a: AgentHeader, run: number, codexReady = CODEX_READY): { cli: 'claude' | 'codex'; model: string } {
+  const model = a.runs?.[run]?.model ?? a.model;
+  if (!model.startsWith('codex/')) return { cli: 'claude', model };
+  return codexReady ? { cli: 'codex', model: model.slice('codex/'.length) } : { cli: 'claude', model: a.model };
 }
 
 // The one key the Charter repo's allowed_signers names, as `type base64`, or null when the file is not there. It is only a proposal:

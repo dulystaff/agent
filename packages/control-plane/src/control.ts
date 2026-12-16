@@ -7,7 +7,7 @@ import { BadRequestError, LockedError, RefusedError } from './errors.ts';
 import { RECORD_BROKEN, type Ledger, type Mark } from './ledger.ts';
 import type { Log } from './log.ts';
 import type { Notices } from './notices.ts';
-import type { Clock, Guard, GuardAction, RunnerPort } from './ports.ts';
+import type { Clock, Guard, GuardAction, PlanUsage, RunnerPort } from './ports.ts';
 
 export interface ControlDeps {
   db: Db; decisions: Decisions; ledger: Ledger; notices: Notices; bus: Bus; clock: Clock; agentName: string; ownerName: string;
@@ -29,6 +29,9 @@ export interface Control extends Guard {
   pause(by: 'ledger_broken', from: number, cause: Broken): Promise<void>;
   lockDown(): Promise<void>;
   resume(): Promise<void>; // a tap, no Face ID. It first checks the entries written since the last check, and a break there pauses for it
+  // While paused or locked down, sends stop_all again with the reason the pause gave: a runner that restarted alone, or connected again,
+  // knows nothing of the Pause. Otherwise nothing. Writes no receipt; a runner that does not confirm raises its notice, as a pause does.
+  stopAgain(): Promise<void>;
   // The whole chain, at start and daily; a break pauses for it. A chain broken in this process answers so unchecked; after a copy pause the
   // chain is still checked, as a break outranks the copy, and a good one still answers broken.
   checkRecord(): Promise<{ ok: true } | { ok: false; seq: number }>;
@@ -170,6 +173,9 @@ export function createControl(deps: ControlDeps): Control {
       });
       await toldRunner('owner'); // locked down: it stops for the lock down
     },
+    async stopAgain() {
+      if (level() > 0) await toldRunner(getState<Reason>(db, 'pause_reason') ?? 'owner');
+    },
     async resume() {
       if (level() === 1) { // only the entries since the last check: the whole chain is checked at start and daily
         if (broken?.cause !== 'chain') { // after a copy pause too: a broken chain outranks it
@@ -203,13 +209,13 @@ export function createControl(deps: ControlDeps): Control {
     },
     state() {
       const lv = level();
-      const usage = getState<{ used: number; resetsAt: string }>(db, 'plan_usage');
+      const usage = getState<PlanUsage>(db, 'plan_usage');
       const pace = deps.pace();
       return {
         agentName: deps.agentName, paused: lv > 0, lockedDown: lv === 2, pauseReason: lv > 0 ? getState<Reason>(db, 'pause_reason') : null,
         ledgerBroken: broken?.cause ?? null,
         sessionsRunning: deps.sessionsRunning(), sessionCap: deps.sessionCap?.() ?? SESSION_CAP_DEFAULT, claudeSignedIn: getState<boolean>(db, 'claude_signed_in'), tunnelConnected: getState<boolean>(db, 'tunnel_connected'),
-        heartbeatAt: getState<string>(db, 'heartbeat_at'), planWeek: usage && pace !== null ? { used: usage.used, pace, resetsAt: usage.resetsAt } : null,
+        heartbeatAt: getState<string>(db, 'heartbeat_at'), planWeek: usage && pace !== null ? { used: usage.weekly.used, pace, resetsAt: usage.weekly.resetsAt } : null,
         notices: notices.open(),
       };
     },

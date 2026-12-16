@@ -1,13 +1,13 @@
 import { beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Sha } from '@dulystaff/contract';
 import { createBus } from '../src/bus.ts';
-import { CharterError, createCharterLoader, parseCharter, type CharterLoader } from '../src/charter.ts';
+import { CharterError, createCharterLoader, parseCharter, runModel, type CharterLoader } from '../src/charter.ts';
 import { loadConfig, type Config } from '../src/config.ts';
 import { getState, setState, type Db } from '../src/db.ts';
 import { createDecisions, type Decisions } from '../src/decisions.ts';
@@ -19,17 +19,12 @@ import { fakeClock } from './helpers/clock.ts';
 import { configFixture } from './helpers/config.ts';
 import { approveFaceId, tempDb } from './helpers/db.ts';
 import { charterRemote, commitFiles, identity, signingEnv, sshKeyPair } from './helpers/git-fixtures.ts';
+import { readTree } from './helpers/tree.ts';
 import { tempDir } from './helpers/tmp.ts';
 
 const SHA = 'c'.repeat(40);
 const EXAMPLE = fileURLToPath(new URL('../../../examples/charter/', import.meta.url));
 
-// Every file of a Charter folder, by its path inside the folder.
-function readTree(dir: string): Map<string, string> {
-  const files = new Map<string, string>();
-  for (const p of readdirSync(dir, { recursive: true, encoding: 'utf8' })) if (statSync(join(dir, p)).isFile()) files.set(p, readFileSync(join(dir, p), 'utf8'));
-  return files;
-}
 const edited = (path: string, from: string, to: string) => {
   const files = readTree(EXAMPLE);
   assert.ok(files.get(path)!.includes(from), `${path} holds ${from}`);
@@ -79,6 +74,16 @@ test('the example Charter parses', () => {
   assert.match(c.owner, /^# Owner: Alex/);
 });
 
+test('an agent keeps its brief: the text under its header, without the header', () => {
+  const agents = parseCharter(readTree(EXAMPLE), SHA).agents;
+  assert.match(agents.get('verifier')!.brief, /^# Verifier\n\nFind the reason this change should not merge\./);
+  assert.match(agents.get('coder')!.brief, /^# Coder\n[\s\S]*## Your handoff note[\s\S]*do not retry what it says failed\.$/);
+  for (const a of agents.values()) assert.doesNotMatch(a.brief, /^(?:---|name:|model:|budget:)/m, a.name);
+  const bare = readTree(EXAMPLE);
+  bare.set('agents/coder.md', bare.get('agents/coder.md')!.replace(/\n---\n[\s\S]*$/, '\n---'));
+  assert.equal(parseCharter(bare, SHA).agents.get('coder')!.brief, '', 'a header with nothing under it: an empty brief');
+});
+
 test('a repo file with no merge mode stops the load, so a repo never merges on evidence by default', () => {
   assert.throws(() => parseCharter(edited('repos/larch-site.yaml', 'merge: ask', ''), SHA), /merge must be do or ask/); // the line left holds only its comment
   assert.throws(() => parseCharter(edited('repos/larch-site.yaml', 'merge: ask', 'merge: maybe'), SHA), /merge must be do or ask/);
@@ -89,6 +94,29 @@ test('an unknown key in a hard file stops the load', () => {
   assert.throws(() => parseCharter(edited('repos/larch-site.yaml', 'merge: ask', 'merge: ask\nmerge_mode: do'), SHA), /repos\/larch-site\.yaml: unknown key merge_mode/);
   assert.throws(() => parseCharter(edited('agents/coder.md', 'max_minutes: 90', 'max_minutes: 90\n  max_tokens: 5'), SHA), /agents\/coder\.md: unknown key budget\.max_tokens/);
 });
+
+// ---- a model for each verifier run
+
+const verifier = parseCharter(readTree(EXAMPLE), SHA).agents.get('verifier')!;
+// The example's verifier file with run 2 written as `run` says. Every other line stays as the example has it.
+const withRun2 = (run: Record<string, string>) => edited('agents/verifier.md', '  - effort: xhigh', `  - ${Object.entries(run).map(([k, v]) => `${k}: ${v}`).join('\n    ')}`);
+const verifierIn = (files: Map<string, string>) => parseCharter(files, SHA).agents.get('verifier')!;
+
+test('a run without a model of its own takes the agent\'s model', () => {
+  assert.deepEqual(verifier.runs, [{ effort: 'high', model: null }, { effort: 'xhigh', model: null }]);
+  assert.deepEqual(runModel(verifier, 0), { cli: 'claude', model: 'claude-opus-5-5' });
+});
+test('a run with codex/<name> runs Codex with that model once Codex is ready', () => {
+  assert.deepEqual(runModel(verifierIn(withRun2({ effort: 'xhigh', model: 'codex/gpt-5.5' })), 1, true), { cli: 'codex', model: 'gpt-5.5' });
+});
+test('until S10 has passed, a codex run runs on the agent\'s own model, so run 2 does the test-writing job', () => {
+  assert.deepEqual(runModel(verifierIn(withRun2({ effort: 'xhigh', model: 'codex/gpt-5.5' })), 1), { cli: 'claude', model: 'claude-opus-5-5' });
+});
+test('codex/ with no name, or an unknown key in a run, stops the load and names the run', () => {
+  assert.throws(() => parseCharter(withRun2({ effort: 'xhigh', model: 'codex/' }), SHA), /runs\[1\]\.model/);
+  assert.throws(() => parseCharter(withRun2({ effort: 'xhigh', modle: 'x' }), SHA), /runs\[1\]/);
+});
+test('the example Charter still loads', () => assert.doesNotThrow(() => parseCharter(readTree(EXAMPLE), SHA)));
 
 test('the irreversible set cannot lose a built-in kind', () => assert.throws(() => parseCharter(withoutIrreversible('migration'), SHA), /migration/));
 

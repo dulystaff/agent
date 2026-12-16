@@ -7,6 +7,7 @@
 //      does not show yet stays open, and holds the same action, until SETTLE_SINCE_SLACK_MS has passed; only then has it failed.
 // So nothing is done twice. It writes no log: a body may hold text from outside.
 import { redact, type Sha } from '@dulystaff/contract';
+import { PushRefused } from './bundles.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import type { Charter, Weekday } from './charter.ts';
 import type { Config } from './config.ts';
@@ -128,7 +129,8 @@ const pick = (d: unknown): Data => {
 };
 const messageOf = (e: unknown) => (e instanceof Error ? e.message : String(e));
 // Errors that come before anything is sent, or GitHub's own refusal: the write did not happen.
-const notSent = (e: unknown) => e instanceof TokenRevoked || e instanceof NoToken || e instanceof WrongCredential || (e instanceof GitHubError && e.status > 0 && e.status < 500);
+const notSent = (e: unknown) => e instanceof TokenRevoked || e instanceof NoToken || e instanceof WrongCredential || e instanceof PushRefused
+  || (e instanceof GitHubError && e.status > 0 && e.status < 500);
 // A read that may work later: the receipt stays open. Any other read error settles unknown, so it cannot block for good. Errors that hit
 // every read (paused or locked down, a revoked token, no connection, a rate limit) stop settling; a 5xx is one request's, and it goes on.
 const everywhere = (e: unknown) => e instanceof GuardRefused || e instanceof TokenRevoked
@@ -138,13 +140,13 @@ const FINAL = new Set(['done', 'stopped', 'failed']);
 const REVERT = 'mutation Revert($id: ID!, $title: String!, $body: String!) { revertPullRequest(input: { pullRequestId: $id, title: $title, body: $body }) { revertPullRequest { id number url headRefOid } } }';
 const settling = (): EffectResult => ({ status: 'held', reason: 'settling' });
 
-interface TaskRow { repo: string; issue: number | null; pr: number | null; head: Sha | null; branch: string | null; state: string; type: string; reverts_merge: number | null }
+interface TaskRow { repo: string; issue: number | null; pr: number | null; head: Sha | null; branch: string | null; state: string; type: string; reverts_merge: number | null; restarted: number }
 type Approval = ApprovalRow & { card: string };
 
 export function createEffects(deps: EffectsDeps): EffectsModule {
   const { db, gh, ledger, decisions, guard, notices, clock, config } = deps;
   const otto = config.github.account.toLowerCase();
-  const taskQ = db.prepare('SELECT repo, issue, pr, head, branch, state, type, reverts_merge FROM tasks WHERE id = ?');
+  const taskQ = db.prepare('SELECT repo, issue, pr, head, branch, state, type, reverts_merge, restarted FROM tasks WHERE id = ?');
   const repoQ = db.prepare('SELECT asking_after_revert, merges_total FROM repos WHERE lower(full_name) = lower(?)');
   const ownMergeQ = db.prepare('SELECT repo, pr FROM merges WHERE repo = ? AND pr = ? AND reverted_by IS NULL LIMIT 1');
   const approvalQ = db.prepare('SELECT a.*, d.kind AS card FROM approvals a JOIN decisions d ON d.id = a.decision WHERE a.id = ?');
@@ -157,8 +159,8 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
   const card = (e: Effect) => (e.kind === 'merge' ? 'merge_approval' : 'unknown_action'); // both Face ID; never a tap's plan_ok or question
 
   // Every fact from one snapshot: the caller runs this inside the transaction that also writes the receipt. A fact that is missing asks
-  // or denies. The repo's own row wins where it is stricter (the merge mode is the Charter's alone, which the policy reads), and a clean
-  // revert counts only for a revert task that names the merge it reverts.
+  // or denies. The repo's own row wins where it is stricter (the merge mode is the Charter's alone, which the policy reads), the task's
+  // restarted mark too, and a clean revert counts only for a revert task that names the merge it reverts.
   function factsFor(e: Effect, ctx: EffectContext, charter: Charter | null, t: TaskRow | undefined): PolicyFacts {
     const r = repoQ.get(e.repo) as { asking_after_revert: number; merges_total: number } | undefined;
     const own = e.kind === 'revert' ? ownMergeQ.get(e.repo, e.pr) as { repo: string; pr: number } | undefined : undefined;
@@ -168,7 +170,8 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
       task: t ? { repo: t.repo, issue: t.issue, pr: t.pr, head: t.head, branch: t.branch } : null,
       ...(own ? { ownMerge: { repo: own.repo, pr: own.pr } } : {}),
       ...(m ? { merge: { ...m, cleanRevert: m.cleanRevert === true && t?.type === 'revert' && t.reverts_merge !== null,
-        firstMerge: m.firstMerge !== false || !r || r.merges_total === 0, askingAfterRevert: m.askingAfterRevert !== false || !r || r.asking_after_revert !== 0 } } : {}),
+        firstMerge: m.firstMerge !== false || !r || r.merges_total === 0, askingAfterRevert: m.askingAfterRevert !== false || !r || r.asking_after_revert !== 0,
+        restarted: m.restarted !== false || t?.restarted !== 0 } } : {}),
     };
   }
 
@@ -205,7 +208,8 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
     const why = `Rule: text bound for GitHub that holds ${hits.join(', or ')} asks first`;
     const a: PolicyAnswer = hits.length === 0 ? checked : { level: 'ask', rule: checked.level === 'ask' ? `${checked.rule}; ${why}` : why, nearest: null };
     if (a.level === 'never') return refuse(e, ctx, c, a);
-    const head = AT_HEAD.has(e.kind) ? t?.head ?? null : e.kind === 'merge' ? e.sha : null; // the head the card shows and its approval binds
+    // The head the card shows and its approval binds. A push binds the commit it pushes, so an approval never covers a later commit.
+    const head = e.kind === 'push_branch' ? ctx.head ?? t?.head ?? null : AT_HEAD.has(e.kind) ? t?.head ?? null : e.kind === 'merge' ? e.sha : null;
     const action = AT_HEAD.has(e.kind) ? { ...e, head } : e;
     const hash = sha256hex(canonical(action));
     if (openQ.get(ctx.taskId, hash)) return settling(); // the same action is on its way, or GitHub does not show it yet

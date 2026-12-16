@@ -4,7 +4,7 @@ A plan, not a promise, and no dates. The spikes below decide whether the design 
 
 ## Prove it first
 
-Throwaway experiments on a real Mac. The control plane and the site it serves are already built, on `main`. The runner is not. Its [build plan](docs/plans/2026-12-15-runner.md) was written on 2026-12-15, before S1's last rerun: S2 and S3 passed, and the parts that depend on S1's checks 3 and 10 come last, behind a gate task ([why](docs/decisions.md)). Every spike must pass before v0.1 ships.
+Throwaway experiments on a real Mac. The control plane, the site it serves and the runner are built. The runner's [build plan](docs/plans/2026-12-15-runner.md) was written on 2026-12-15, before S1's last rerun: S2 and S3 passed, and the parts that depend on S1's checks 3 and 10, the locked settings files and durable commits, come last, behind a gate task ([why](docs/decisions.md)). They are not built yet, and neither is Codex as the verifier's second run, which waits for S10. S4 and S5 have a version 2 that runs against the built runner. Every spike but S10 must pass before v0.1 ships. S10 gates only Codex as the verifier's second run; until it passes, that run writes a test meant to break the change.
 
 | Spike | Proves |
 |---|---|
@@ -17,8 +17,9 @@ Throwaway experiments on a real Mac. The control plane and the site it serves ar
 | [S7](spikes/S7.md) | The installer with one admin prompt; update and rollback |
 | [S8](spikes/S8.md) | 50 synthetic issues with planted instructions steer no session. Its 10 outside-PR checks move to the release that adds reviews of outside PRs |
 | S9 (spec to come) | The front door: a Cloudflare Tunnel and Access in front of the control plane's socket, with no listening port; a passkey made and used on a real phone, in the browser and from the home screen; a replayed, stale or wrong-action approval refused; a stolen site session cannot approve |
+| [S10](spikes/S10.md) | Codex can be the verifier's second run: a Codex session as `dulywork` cannot read the Claude login file or any other user's files, the control plane's folder and the admin's home included |
 
-**Specs written before the site.** S5, S6 and S8 use GitHub reviews or comments as your approval or OK. Each gets a version 2, with approvals on the site, before it runs. S5, S6 and S7 also name a GitHub App as Otto's identity; their version 2 tests both identity paths, a GitHub App and a machine account ([why](docs/decisions.md)), with an App posting check runs on either. The second versions run against the real site and control plane, with no stand-in site.
+**Specs written before the site.** S6 and S8 use GitHub reviews or comments as your approval or OK. Each gets a version 2, with approvals on the site, before it runs. S5 has its version 2 already. S6 and S7 also name a GitHub App as Otto's identity; their version 2 tests both identity paths, a GitHub App and a machine account ([why](docs/decisions.md)), with an App posting check runs on either, as S5's does. The second versions run against the real site and control plane, with no stand-in site.
 
 **Open question.** How often the verifier catches a planted bug, how often it blocks a good PR, what a run costs, and whether the second run adds catches over one plain read are not measured yet. They will be measured on an eval set of planted bugs, taken from real changes and from every merge the watch reverts, with several trials per case and a single plain read as the control ([how](docs/design.md#tests-first)). The results will be published before merge on evidence ships as the default.
 

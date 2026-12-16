@@ -20,14 +20,16 @@ import type http from 'node:http';
 import { dirname, join, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { paths, type AgentState, type Sha, type StepName } from '@dulystaff/contract';
+import { INBOUND_DIR, OUTBOUND_DIR } from '@dulystaff/contract/runner';
 import { createAccess } from './access.ts';
 import { createAlerts } from './alerts.ts';
 import { createAppSetup } from './app-setup.ts';
+import { createBundles, type Bundles } from './bundles.ts';
 import { createBus } from './bus.ts';
 import { createCharterLoader } from './charter.ts';
 import { hasIdentity, loadConfig } from './config.ts';
 import {
-  ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, BASE_BRANCH, BASE_READ_WAITS_MS, CHARTER_REFRESH_MS, DAY_MS, HEARTBEAT_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_MS,
+  ACTIVE_TICK_MS, ALERTS_DEBOUNCE_MS, BASE_BRANCH, BASE_READ_WAITS_MS, BUNDLE_PRUNE_MS, CHARTER_REFRESH_MS, DAY_MS, HEARTBEAT_MS, LEDGER_BEHIND_NOTICE_MS, LEDGER_PUSH_DEBOUNCE_MS, POLL_MS,
   REPOS_REFRESH_MS, WATCH_POLL_MS,
 } from './constants.ts';
 import { createControl, type Control } from './control.ts';
@@ -47,8 +49,9 @@ import { createPasskeys } from './passkeys.ts';
 import { createPoller } from './poller.ts';
 import type { BranchPublisher, Clock, Effects, RunnerEvents, RunnerPort } from './ports.ts';
 import { createQueue, NoBase, paceNow, type Queue, type QueueSettings } from './queue.ts';
-import { readRepoFile } from './repo-file.ts';
+import { changeOf, readRepoFile } from './repo-file.ts';
 import { createReported } from './reported.ts';
+import { createRunnerLink } from './runner-link.ts';
 import { close, createSiteServer, listenOnSocket } from './server.ts';
 import { createSessions } from './sessions.ts';
 import { createStepUp } from './stepup.ts';
@@ -56,8 +59,11 @@ import { createTermsWatch } from './terms.ts';
 import { createWatch } from './watch.ts';
 
 export interface StartOptions {
-  runner?: RunnerPort & { attach(events: RunnerEvents): void; close?(): Promise<void> }; // the runner link; without one, a runner that starts nothing
-  publisher?: BranchPublisher; // the runner link's push from a verified bundle
+  // In place of the runner link, for tests. Without one, main makes the link to the config's runnerSocket; with no runnerSocket either, a
+  // runner that starts nothing.
+  runner?: RunnerPort & { attach(events: RunnerEvents): void; close?(): Promise<void> };
+  publisher?: BranchPublisher; // in place of the runner link's push from a verified bundle
+  bundles?: Bundles; // the inbound and outbound bundles; without one, main makes its own, in the folders of the contract
   clock?: Clock;
   fetch?: typeof fetch; // for Cloudflare Access's certs and the terms pages
   every?: (ms: number, fn: () => Promise<void>) => () => void; // a repeating timer, and what clears it
@@ -77,7 +83,7 @@ const REVOKED: Record<CutCause, (agent: string, owner: string) => string> = {
 const APP_SUSPENDED = (agent: string) => `The check-run App is suspended on GitHub, so ${agent}'s verdicts no longer show as check runs. Nothing is paused. Unsuspend the App in its GitHub settings.`;
 const COPY_BEHIND = (since: string) => `The ledger copy in your ledger repo has been behind since ${since}: pushes to it fail. Check the network and the ledger repo's deploy key. Pushes keep trying.`;
 const CHECK_FAILED = 'The ledger copy in your ledger repo could not be read, so the ledger on this machine was not checked against it. The check runs again tomorrow.';
-// The Charter's agent whose budget a step runs on. code_checks is not a session and has none.
+// The Charter's agent whose budget and brief a step runs on. code_checks is not a session and has none.
 const AGENT_OF: Record<StepName, string> = { plan: 'coder', coder: 'coder', code_checks: 'coder', verifier_1: 'verifier', verifier_2: 'verifier',
   designer_review: 'designer', designer_directions: 'designer' };
 const NO_BUDGET = { maxPlanShare: 0, maxMinutes: 0 };
@@ -131,7 +137,8 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
   const clock = o.clock ?? { now: Date.now };
   const every = o.every ?? interval;
   const exit = o.exit ?? ((code: number) => process.exit(code));
-  const runner = o.runner ?? nullRunner;
+  let runner = o.runner ?? nullRunner; // the runner link once it is made, below
+  const hasRunner = o.runner !== undefined || config.runnerSocket !== undefined;
   mkdirSync(config.stateDir, { recursive: true, mode: 0o700 });
   chmodSync(config.stateDir, 0o700); // a folder made before keeps its mode: it holds the database and the log, for this user alone
   const db = openDb(dbFile(config.stateDir));
@@ -197,9 +204,10 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     // From the trusted Charter. Without one no session starts, so nothing runs on a default nobody wrote.
     const settings = (): QueueSettings => {
       const c = charter.current();
-      if (!c) return { maxSessions: 0, attempts: 1, ciReruns: 1, weeklyShare: 0, budget: () => NO_BUDGET };
+      if (!c) return { maxSessions: 0, attempts: 1, ciReruns: 1, weeklyShare: 0, budget: () => NO_BUDGET, brief: () => '', agent: () => null, restartSessions: false };
       return { maxSessions: c.rules.claudePlan.maxParallelSessions, attempts: c.rules.taskCaps.attempts, ciReruns: c.rules.taskCaps.ciReruns,
-        weeklyShare: c.rules.claudePlan.weeklyShare, budget: (step) => c.agents.get(AGENT_OF[step])?.budget ?? NO_BUDGET };
+        weeklyShare: c.rules.claudePlan.weeklyShare, budget: (step) => c.agents.get(AGENT_OF[step])?.budget ?? NO_BUDGET, brief: (step) => c.agents.get(AGENT_OF[step])?.brief ?? '',
+        agent: (name) => c.agents.get(name) ?? null, restartSessions: c.rules.runner.restartSessions };
     };
     // The queue swallows a runner that cannot let a task go (a worktree is left), so it is logged here.
     const logged = <T>(what: string, task: number, p: Promise<T>) => p.catch((e: unknown) => { log.warn(`main: the runner did not ${what}`, { task, error: e }); throw e; });
@@ -207,7 +215,7 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       startStep: (m) => runner.startStep(m), runChecks: (m) => runner.runChecks(m), stopAll: (why) => runner.stopAll(why), status: () => runner.status(),
       stopStep: (id, why) => logged('stop a step', id, runner.stopStep(id, why)), cleanup: (id) => logged('clean up a task', id, runner.cleanup(id)),
     };
-    control = createControl({ db, decisions, ledger, notices, bus, clock, log, agentName: config.agentName, ownerName: config.ownerName, runner: o.runner ? link : null,
+    control = createControl({ db, decisions, ledger, notices, bus, clock, log, agentName: config.agentName, ownerName: config.ownerName, runner: hasRunner ? link : null,
       pace: () => paceNow(getState(db, 'plan_usage'), settings().weeklyShare, clock.now()), sessionsRunning: () => queue.running().length,
       sessionCap: () => settings().maxSessions });
     const charter = createCharterLoader({ db, config, decisions, notices, ledger, guard: control, log });
@@ -230,8 +238,27 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       if (!isSha(head)) throw new Error(`GitHub gave no head for ${BASE_BRANCH} of ${repo}`);
       return head;
     };
+    // The runner's bundles: a bare mirror of each repo in the control plane's state folder, fetched and pushed as Otto, in the contract's folders.
+    const bundles = o.bundles ?? createBundles({ stateDir: config.stateDir, inboundDir: INBOUND_DIR, outboundDir: OUTBOUND_DIR, remote: (repo) => `https://github.com/${repo}.git`,
+      auth: (repo) => github.gitAuth(repo), log });
+    // The runner link. lastPushed is the task's head: the last commit on its branch on GitHub that the control plane knows, its own push
+    // or a move it saw there. It connects once attach (below) gives it the queue. On every connection it sends a Pause again, then, once
+    // the writes left unfinished by a crash are settled at start and the Charter is loaded, pushes what waited on them, and only then
+    // recovers the steps: a step starts again from the commit GitHub has, not from an older one.
+    // Until then it pushes nothing either: a push before the Charter loads is refused, and one before settling may be one already made.
+    let settledYet = false, done!: () => void;
+    const settledAtStart = new Promise<void>((r) => { done = r; });
+    const settled = () => { settledYet = true; done(); };
+    const taskQ = db.prepare('SELECT repo, base, head FROM tasks WHERE id = ?'); const stepQ = db.prepare('SELECT task, step, state FROM steps WHERE id = ?');
+    const taskOf = (id: number) => { const t = taskQ.get(id); if (!t) throw new Error(`There is no task ${id}`); return t; };
+    const made = o.runner || config.runnerSocket === undefined ? null : createRunnerLink({ socket: config.runnerSocket, bundles, effects: () => sent, decisions, log, clock,
+      guard: { allows: (a) => settledYet && control.allows(a) },
+      tasks: { repoOf: (id) => String(taskOf(id)['repo']), baseOf: (id) => String(taskOf(id)['base']), lastPushed: (id) => (taskOf(id)['head'] as Sha | null) ?? null,
+        stepOf: (id) => { const r = stepQ.get(id); return r ? { taskId: Number(r['task']), step: r['step'] as StepName, running: r['state'] === 'running' } : null; } },
+      connected: async (status) => { await control.stopAgain(); await settledAtStart; await made!.retryHeld(); await queue.recover(status); } });
+    if (made) runner = made;
     const effects = createEffects({ db, gh: github, ledger, decisions, guard: control, notices, clock, config, charter: () => charter.current(),
-      publisher: o.publisher ?? nullPublisher });
+      publisher: o.publisher ?? made?.publisher ?? nullPublisher });
     // A check run GitHub took means the App works again. The third argument goes through, as effects needs it.
     const sent: Effects = { async perform(e, ctx, onIntended) {
       const r = await effects.perform(e, ctx, onIntended);
@@ -239,7 +266,8 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       return r;
     } };
     queue = createQueue({ db, bus, ledger, decisions, control, notices, effects: sent, runner: link, publisher: effects.publisher, settings, clock, agentName: config.agentName, ownerName: config.ownerName,
-      charterCommit: () => charter.current()?.commit ?? null,
+      charterCommit: () => charter.current()?.commit ?? null, log,
+      inbound: (taskId, repo, base, branch) => bundles.inbound(taskId, repo, base, branch), changeOf: (repo, base, head, rf, refactor) => changeOf(github, repo, base, head, rf, refactor),
       baseOf: async (repo) => { // tried again after a 5xx or no answer; a branch that is not there is not
         for (const wait of BASE_READ_WAITS_MS) {
           try { return await readMain(repo); } catch (e) { if (!(e instanceof GitHubError && (e.status === 0 || e.status >= 500))) throw e; await sleep(wait); }
@@ -280,20 +308,21 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       events[k]!(...a);
       if (ready && !control.recordBroken()) void run('queue-event', () => queue.tick());
     }])) as unknown as RunnerEvents);
-    if (o.runner) notices.clear('runner_missing', 'runner'); else notices.raise('runner_missing', 'runner', RUNNER_MISSING);
+    if (hasRunner) notices.clear('runner_missing', 'runner'); else notices.raise('runner_missing', 'runner', RUNNER_MISSING);
     if (identity) notices.clear('github_missing', 'github');
     else notices.raise('github_missing', 'github', NO_IDENTITY(config.agentName), `${config.origin}${paths.githubApp}`);
 
     let wasPaused = control.state().paused;
     bus.subscribe((e) => {
       if (e.name === 'receipt') copyDue = true;
-      if (e.name === 'decision') alertsDue = true;
+      if (e.name === 'decision') { alertsDue = true; made?.retryHeld(); } // a push waiting on its card goes out once the card is approved
       if (e.name !== 'state') return;
       const was = wasPaused;
       wasPaused = (e.data as AgentState).paused;
       if (!was || wasPaused) return;
       // Resumed. A new token or a new install never cleared token_revoked: this does, for every owner it names. Alerts go out at once.
       notices.clearKind('token_revoked');
+      made?.retryHeld(); // a push the Pause held goes out now, not at its task's next message
       // A token still refused pauses again at its next use, and raises the notice again. An App uninstalled from an owner (path A) is
       // forgotten: the Resume takes it as meant, so that owner's repos are lost with no new pause.
       for (const gone of github.rearm()) poller.drop(gone);
@@ -348,12 +377,13 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
       if (!identity || !control.allows('github_read')) return; // with no identity, the work never starts: a new task says why
       if (!ready) await poller.refreshRepos();
       const r = await effects.settleUnfinished();
+      void made?.retryHeld(); // a push that waited on a write still settling
       if (ready || stopping || r.pending !== r.waiting) return;
       await loadCharter();
-      await queue.recover();
+      if (made) settled(); else await queue.recover(); // the runner link recovers on its connection, whenever that comes
       ready = true;
       // 8. The work. Without a runner nothing can start, so the queue waits, and so does a question's default, as while the process is down.
-      if (o.runner) loop(ACTIVE_TICK_MS, 'queue', unlessBroken(() => queue.tick()));
+      if (hasRunner) loop(ACTIVE_TICK_MS, 'queue', unlessBroken(() => queue.tick()));
       loop(POLL_MS, 'poll', unlessBroken(() => poller.pollOnce()));
       loop(POLL_MS, 'alerts', unlessBroken(() => alerts.reconcile()));
       loop(ALERTS_DEBOUNCE_MS, 'alerts-due', unlessBroken(async () => { if (alertsDue) { alertsDue = false; await alerts.reconcile(); } }));
@@ -364,6 +394,7 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
 
     loop(ACTIVE_TICK_MS, 'control', () => { control.tick(); passkeys.sweep(); }); // also the first to find a database that closed
     loop(HEARTBEAT_MS, 'heartbeat', () => heartbeat.beat());
+    loop(BUNDLE_PRUNE_MS, 'bundle-prune', () => bundles.prune()); // local only: what refused bundles left in the mirrors
     loop(DAY_MS, 'terms', () => terms.run());
     loop(DAY_MS, 'ledger-check', async () => { await checkCopy(await control.checkRecord()); }); // one check of the whole chain a day
     // A broken chain starts nothing that writes: the copy keeps what it holds, and nothing settles or works.
@@ -372,9 +403,9 @@ export async function start(configFile: string, o: StartOptions = {}): Promise<{
     loop(POLL_MS, 'settle', unlessBroken(settle));
     void run('terms', () => terms.run()); // once at start (the guard decides), then daily; not waited for: the pages may be slow
     // With an identity, settling loads the Charter, then starts the work. With none, only the Charter loads.
-    const startWork = () => (identity ? run('settle', settle) : run('charter', loadCharter));
+    const startWork = () => (identity ? run('settle', settle) : (settled(), run('charter', loadCharter))); // no identity: nothing to settle or push
     // Broken, nothing settles or works, but the steps left running are marked interrupted, so none shows as working.
-    const recoverOnly = () => run('recover', () => queue.recover());
+    const recoverOnly = () => run('recover', () => (made ? settled() : queue.recover())); // nothing settles: the link recovers on its connection
     await Promise.all([
       run('heartbeat', () => heartbeat.beat()),
       run('copy-start', async () => { if (chain.ok) await run('copy-push', pushCopy); await checkCopy(chain); }),
