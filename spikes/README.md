@@ -1,6 +1,6 @@
 # Spikes
 
-A spike is a throwaway experiment that tests one part of the [design](../docs/design.md) before any product code exists. The list and what each one proves are in the [roadmap](../ROADMAP.md#prove-it-first). This folder holds one test spec per spike.
+A spike is a throwaway experiment that tests one part of the [design](../docs/design.md) on a real machine, before v0.1 relies on it. The list and what each one proves are in the [roadmap](../ROADMAP.md#prove-it-first). This folder holds one test spec per spike.
 
 ## What a spike is here
 
@@ -46,7 +46,7 @@ The specs use these terms. Each spec lists only what it adds.
 
 - **The machine.** The macOS VM or spare Mac that [S1](S1.md) sets up, with the two macOS users from the [design](../docs/design.md#how-it-works): `_dulystaff` for the control plane and `dulywork` for the sessions.
 - **The baseline settings.** The managed settings files that S1 installs and [S1 lists](S1.md#the-baseline-settings).
-- **Tools.** Every session starts with `--tools` naming the tools its checks call, as the runner will. That also brings back Glob and Grep, which Claude Code on macOS otherwise leaves out, searching through Bash instead ([tools reference](https://code.claude.com/docs/en/tools-reference)).
+- **Tools.** Every session starts with `--tools` naming the tools its checks call, as the runner does. That also brings back Glob and Grep, which Claude Code on macOS otherwise leaves out, searching through Bash instead ([tools reference](https://code.claude.com/docs/en/tools-reference)).
 - **Every session type.** An interactive session in a terminal; `claude -p`, with text output and with `--output-format stream-json`; `claude --bg`; a session resumed with `--resume`; a background session restarted with `claude respawn`; a subagent started from a session; and a session started with `--worktree`. A check that says "every session type" passes only if it passes in all of them.
 - **Stand-ins.** Throwaway scripts that play the control plane and the runner, just enough for the checks.
 - **The test org.** A throwaway GitHub organization with throwaway repos that hold no real code. Nothing in it matters if it leaks.
