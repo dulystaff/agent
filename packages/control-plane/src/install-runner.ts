@@ -4,10 +4,12 @@
 //
 // In a folder that dulywork owns, root runs nothing on a path: dulywork could put a link there, which chown, chmod or install -d would
 // follow. dulywork makes its own folders there, and root writes a file only where the folder it is in cannot be swapped (writeFileSafe).
+// The locked settings files are the one exception: there root runs chflags -h and mv -h, which follow no link at the path, while
+// nothing runs as dulywork.
 import { dirname } from 'node:path';
-import { CLAUDE_CONFIG_DIR, CONTROL_PLANE_STATE_DIR, HOOK_CONFIG_FILE, HOOK_ENTRY, HOOK_LOG_DIR, INBOUND_DIR, OUTBOUND_DIR, POLICY_SOCKET, RUNNER_CONFIG_FILE, RUNNER_DIR,
-  RUNNER_LABEL, RUNNER_LOG_DIR, RUNNER_LOG_ROOT, RUNNER_RUN_DIR, RUNNER_SOCKET, RUNNER_STATE_DIR, RUNNER_USER, RUNNER_WORK_DIR, SANDBOX_ALLOWED_DOMAINS, SANDBOX_DENY_READ,
-  SHARE_DIR, USAGE_LOG_DIR, signIn } from '@dulystaff/contract/runner';
+import { CLAUDE_CONFIG_DIR, CONFIG_SETTINGS, CONTROL_PLANE_STATE_DIR, HOME_CLAUDE, HOME_CLAUDE_JSON, HOME_SETTINGS, HOOK_CONFIG_FILE, HOOK_ENTRY, HOOK_LOG_DIR,
+  INBOUND_DIR, LOCKED_FILES, OUTBOUND_DIR, POLICY_SOCKET, RUNNER_CONFIG_FILE, RUNNER_DIR, RUNNER_LABEL, RUNNER_LOG_DIR, RUNNER_LOG_ROOT, RUNNER_RUN_DIR, RUNNER_SOCKET,
+  RUNNER_STATE_DIR, RUNNER_USER, RUNNER_WORK_DIR, SANDBOX_ALLOWED_DOMAINS, SANDBOX_DENY_READ, SHARE_DIR, USAGE_LOG_DIR, signIn } from '@dulystaff/contract/runner';
 import { CLAUDE_CODE_MIN, HOOK_TIMEOUT_S, LOG_DIR, MANAGED_DIR, MANAGED_SETTINGS_FILE, plistFile } from './constants.ts';
 import { APP_DIR, T, USER, accountIds, job, makeUser, runAs, stepper } from './install-steps.ts';
 import type { Have, InstallOptions, Step } from './install.ts';
@@ -18,10 +20,11 @@ const SHARED_DIR = dirname(HOOK_CONFIG_FILE); // root's: the hook's config, the 
 const USAGE_LOG = `${USAGE_LOG_DIR}/usage.log`;
 const RUNNER_ERR = `${LOG_DIR}/runner.err`;
 const RUNNER_SRC = dirname(HOOK_ENTRY); // the runner's files in the root-owned copy of the commit in use
+const HOME_CLAUDE_NEW = `${dirname(RUNNER_DIR)}/dulywork-claude.new`; // ~/.claude is made whole here, in a folder of root's, then moved into the home
 // What inspect reads for these steps: the folders' modes and owners, and the files' text.
 export const RUNNER_STATS = [RUNNER_DIR, RUNNER_STATE_DIR, RUNNER_WORK_DIR, RUNNER_RUN_DIR, SHARE_DIR, OUTBOUND_DIR, INBOUND_DIR, RUNNER_LOG_DIR, HOOK_LOG_DIR,
-  USAGE_LOG_DIR, RUNNER_ERR, MANAGED_DIR, SHARED_DIR, CLAUDE_CONFIG_DIR];
-export const RUNNER_FILES = [RUNNER_CONFIG_FILE, HOOK_CONFIG_FILE, MANAGED_SETTINGS_FILE, MANAGED_MCP_FILE, plistFile(RUNNER_LABEL)];
+  USAGE_LOG_DIR, RUNNER_ERR, MANAGED_DIR, SHARED_DIR, CLAUDE_CONFIG_DIR, ...LOCKED_FILES, HOME_CLAUDE_NEW];
+export const RUNNER_FILES = [RUNNER_CONFIG_FILE, HOOK_CONFIG_FILE, MANAGED_SETTINGS_FILE, MANAGED_MCP_FILE, plistFile(RUNNER_LABEL), CONFIG_SETTINGS, HOME_SETTINGS, HOME_CLAUDE_JSON];
 
 // The tools the agent files list, and Agent for the subagent checks: the policy hook's KNOWN_TOOLS, which a runner test holds equal.
 const TOOLS = ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash', 'Agent'];
@@ -37,15 +40,15 @@ const PLAIN_PATH = /^\/[A-Za-z0-9._/+-]+$/;
 const NODE_RUN = '/usr/bin/env -u NODE_OPTIONS';
 const json = (v: unknown) => `${JSON.stringify(v, null, 2)}\n`;
 
-// Spike S1's baseline, row by row (spikes/S1.md, "The baseline settings"), with the runner's hook and status line. Not in it yet: the Claude
-// config folder in env (Task 25), and the SessionStart hook, which only showed the spike that hooks saw every session.
+// Spike S1's baseline, row by row (spikes/S1.md, "The baseline settings"), with the runner's hook and status line. Not in it: the SessionStart
+// hook, which only showed the spike that hooks saw every session.
 // The sandbox allows no unix socket and no local binding, and names no socket, so nothing here opens the runner's policy socket to a session's shell.
 export function managedSettings(node: string): object {
   const hook = [{ type: 'command', command: `${NODE_RUN} ${node} ${HOOK_ENTRY}`, timeout: HOOK_TIMEOUT_S, onFailure: 'block' }]; // a crash exits 134, not 2: block it too
   return {
     allowManagedHooksOnly: true, allowManagedPermissionRulesOnly: true, forceLoginMethod: 'claudeai', allowedProviders: ['anthropic'],
     requiredMinimumVersion: CLAUDE_CODE_MIN, disableSkillShellExecution: true,
-    env: { CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', DISABLE_UPDATES: '1' },
+    env: { CLAUDE_CONFIG_DIR, CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', DISABLE_UPDATES: '1' }, // the runner passes the same folder, and checks it before each start
     permissions: {
       allow: TOOLS, deny: [...DENIED.flatMap((p) => [`Read(${p})`, `Edit(${p})`]), 'WebFetch', 'WebSearch'],
       disableBypassPermissionsMode: 'disable', blockReadsOutsideWorkingDirectories: true,
@@ -96,6 +99,42 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   folder(SHARED_DIR, '0755', 'root', 'wheel', 0, 0);
   folder(CLAUDE_CONFIG_DIR, '0700', R, R, uid, gid); // Claude Code writes the login there; its parent is root's, so dulywork cannot swap it
 
+  // The locked settings files (spike S1, check 3), before the runner starts. A file is written as every file here is, through a new name
+  // and a rename, then made immutable with chflags -h. A flag dulywork set on a file of its own comes off first, or the rename would fail.
+  // ~/.claude is made whole in a folder of root's and moved in, so root never writes through a folder dulywork could swap; only then is it
+  // made immutable, which stops dulywork renaming it. A ~/.claude the installer did not make stops the install before any change.
+  // While the locks are set nothing runs as dulywork: the runner's job is stopped, and every process of dulywork's is killed, so nobody can
+  // put a hard link to another file at a name between its rename and its chflags. The job starts again at the end, once the runner's own check
+  // passes on every lock.
+  const EMPTY = json({});
+  const uchg = (p: string) => (have.fileFlags[p] ?? '-').split(',').includes('uchg');
+  const locked = (p: string) => is(p, 'file', 0o644, 0, 0) && have.files[p] === EMPTY && uchg(p);
+  const home = have.stats[HOME_CLAUDE];
+  const homeMade = home?.kind === 'dir' && home.uid === 0 && locked(HOME_SETTINGS); // the installer's own ~/.claude, flagged or not yet
+  if (home !== undefined && !homeMade) throw new Error(`${HOME_CLAUDE} is there and is not the folder the installer locks, so Claude Code could read a settings file dulywork can change. Nothing was changed. Move it out of the home, then run this again.`);
+  const loaded = have.loaded.includes(RUNNER_LABEL);
+  let running = loaded;
+  if (!locked(CONFIG_SETTINGS) || !locked(HOME_CLAUDE_JSON) || !homeMade || !uchg(HOME_CLAUDE)) {
+    if (running) { run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`); running = false; }
+    // Whether the job was loaded or not: a run that stopped after the bootout, or a sign-in, can leave a process of dulywork's. 1 is none found.
+    run('/bin/sh', '-c', `${T.pkill} -KILL -U "$1"; [ $? -le 1 ]`, 'sh', R);
+    for (const p of [CONFIG_SETTINGS, HOME_CLAUDE_JSON]) {
+      if (locked(p)) continue;
+      if (uchg(p)) run(T.chflags, '-h', 'nouchg', p);
+      steps.push({ file: p, mode: 0o644, owner: 'root', text: EMPTY });
+      run(T.chflags, '-h', 'uchg', p);
+    }
+    if (home === undefined) {
+      if (have.stats[HOME_CLAUDE_NEW] !== undefined) { run(T.chflags, '-R', 'nouchg', HOME_CLAUDE_NEW); run(T.rm, '-rf', HOME_CLAUDE_NEW); } // what a run that stopped left
+      run(T.install, '-d', '-m', '0755', '-o', 'root', '-g', 'wheel', HOME_CLAUDE_NEW);
+      steps.push({ file: `${HOME_CLAUDE_NEW}/settings.json`, mode: 0o644, owner: 'root', text: EMPTY });
+      run(T.chflags, 'uchg', `${HOME_CLAUDE_NEW}/settings.json`);
+      run(T.mv, '-h', HOME_CLAUDE_NEW, HOME_CLAUDE);
+    }
+    if (!uchg(HOME_CLAUDE)) run(T.chflags, '-h', 'uchg', HOME_CLAUDE); // also after a run that stopped right after the move
+    steps.push({ checkLocks: true });
+  }
+
   const config = runnerConfigText(have.node, have.runner.claude);
   file(RUNNER_CONFIG_FILE, 0o644, 'root', config); // it names the claude the runner runs outside the sandbox: root's, as the hook's is
   file(HOOK_CONFIG_FILE, 0o644, 'root', HOOK_CONFIG_TEXT);
@@ -108,11 +147,10 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   const plist = job(RUNNER_LABEL, [have.node, `${RUNNER_SRC}/main.ts`, RUNNER_CONFIG_FILE], have.node, RUNNER_ERR,
     { RunAtLoad: true, KeepAlive: true, SessionCreate: true }, { user: R, home: RUNNER_DIR, cwd: RUNNER_RUN_DIR });
   const path = plistFile(RUNNER_LABEL);
-  const loaded = have.loaded.includes(RUNNER_LABEL);
   const plistNew = have.files[path] !== plist;
-  if (loaded && plistNew) run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`);
+  if (running && plistNew) run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`);
   file(path, 0o644, 'root', plist);
-  if (!loaded || plistNew) run(T.launchctl, 'bootstrap', 'system', path);
+  if (!running || plistNew) run(T.launchctl, 'bootstrap', 'system', path);
   else if (have.files[RUNNER_CONFIG_FILE] !== config || have.files[`${APP_DIR}/current`] !== app) run(T.launchctl, 'kickstart', '-k', `system/${RUNNER_LABEL}`); // it read its config at start
   if (!loaded) say(`The runner is installed and started. Sign Claude in for it once, on this machine: ${signIn(have.runner.claude)}`);
   return steps;

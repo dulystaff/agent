@@ -11,16 +11,17 @@ import { start } from '../src/main.ts';
 import { PUSH_WAIT_MS } from '../src/constants.ts';
 import { connectPeer, fakeAuth, installFakeClaude, me, tempDir, testClock, testConfig, until, writeConfig, type Peer } from './helpers.ts';
 
-// A runner started from a config in a temp folder, with the fake claude signed in. The test process's working folder is put back after.
-// `before` runs after the fake is installed and before the runner starts.
-async function started(t: TestContext, before: (cfg: RunnerConfig) => Promise<void> | void = () => {}, o: Omit<Parameters<typeof start>[1], 'owner'> = {}) {
+// A runner started from a config in a temp folder, with the fake claude signed in and every lock in place, since a test's config cannot have
+// root's files: `o` can put the real lock check back. The test process's working folder is put back after. `before` runs after the fake is
+// installed and before the runner starts.
+async function started(t: TestContext, before: (cfg: RunnerConfig) => Promise<void> | void = () => {}, o: Parameters<typeof start>[1] = {}) {
   const root = tempDir();
   const cfg = testConfig(root);
   mkdirSync(cfg.logDir, { recursive: true });
   installFakeClaude(cfg);
   await before(cfg);
   const cwd = process.cwd();
-  const runner = await start(writeConfig(root), { ...o, owner: me });
+  const runner = await start(writeConfig(root), { owner: me, locks: () => [], ...o });
   t.after(async () => { await runner.stop(); process.chdir(cwd); rmSync(root, { recursive: true, force: true }); });
   return { cfg, runner };
 }
@@ -262,6 +263,19 @@ test('a start_step reaches the sessions: signed out at start, it is acked with t
   assert.ok(ack.type === 'ack');
   assert.deepEqual([ack.re, ack.ok, ack.reason], ['st1', false, 'signed_out']); // only the sessions' login check gives this reason
   assert.deepEqual(await statusOf(cp, 's1'), []);
+});
+
+test('a start_step reaches the real lock check: a config that names a folder of its own is acked with locks and one notice, and starts nothing', async (t) => {
+  const { cfg } = await started(t, () => {}, { locks: undefined });
+  const cp = await connectPeer(cfg.socket);
+  assert.equal((await cp.next()).type, 'login');
+  cp.send(startStep(fakeInbound(cfg, 1)));
+  const [notice, ack] = await cp.take(2);
+  assert.ok(notice?.type === 'notice' && notice.kind === 'locks_broken' && notice.text.includes(cfg.claude.configDir));
+  assert.ok(ack?.type === 'ack');
+  assert.deepEqual([ack.re, ack.ok, ack.reason], ['st1', false, 'locks']);
+  assert.deepEqual(await statusOf(cp, 's1'), []);
+  assert.match(readFileSync(join(cfg.logDir, 'runner.log'), 'utf8'), /not locked/);
 });
 
 test('at start-up the runner reads plan usage from the log in its config, and sends the newest reading after the login', async (t) => {
