@@ -778,9 +778,10 @@ export function createQueue(deps: QueueDeps): Queue {
       tx(db, () => {
         if (stepRow(stepId)?.state !== 'running' || typeof sessionId !== 'string') return;
         setStep(stepId, { session_id: cut(sessionId), ...(restarted === true ? { restarted: 1 } : {}) });
-        // The runner starts no new session while it cannot read its plan usage, so one that starts ends that notice, which only a reading
-        // would otherwise clear. A restart of a session that is already going says nothing about it.
-        if (restarted !== true) notices.clearKind('usage_unreadable');
+        // The runner starts no new session while it cannot read its plan usage, or while a settings file is not locked. So one that starts
+        // ends both notices: only a reading would clear the first otherwise, and nothing the second. A restart of a session that is already
+        // going says nothing about them.
+        if (restarted !== true) { notices.clearKind('usage_unreadable'); notices.clearKind('locks_broken'); }
       });
     },
     // The task is marked from the step that made the commit (its restarted, from stepStarted), never from committed's flag: the runner's is

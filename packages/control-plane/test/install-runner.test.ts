@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { dirname } from 'node:path';
-import { CLAUDE_CONFIG_DIR, HOOK_CONFIG_FILE, HOOK_ENTRY, HOOK_LOG_DIR, INBOUND_DIR, OUTBOUND_DIR, POLICY_SOCKET, RUNNER_CONFIG_FILE, RUNNER_DIR, RUNNER_LABEL,
+import { CLAUDE_CONFIG_DIR, CONFIG_SETTINGS, HOME_CLAUDE, HOME_CLAUDE_JSON, HOME_SETTINGS, HOOK_CONFIG_FILE, HOOK_ENTRY, HOOK_LOG_DIR, INBOUND_DIR, LOCKED_FILES, OUTBOUND_DIR,
+  POLICY_SOCKET, RUNNER_CONFIG_FILE, RUNNER_DIR, RUNNER_LABEL,
   RUNNER_LOG_DIR, RUNNER_RUN_DIR, RUNNER_SOCKET, RUNNER_STATE_DIR, RUNNER_WORK_DIR, SANDBOX_ALLOWED_DOMAINS, SANDBOX_DENY_READ, SHARE_DIR, USAGE_LOG_DIR,
   signIn } from '@dulystaff/contract/runner';
 import { LOG_DIR, MANAGED_DIR } from '../src/constants.ts';
@@ -20,7 +21,7 @@ const NODE = STABLE_NODE; const HOOK = HOOK_ENTRY;
 const NOBODY = { exists: false, uid: null, gid: null, shell: null, home: null, password: null, hidden: null, realName: null };
 // A machine with nothing of ours on it, as install.test.ts has it.
 const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: '/opt/homebrew/bin/cloudflared', account: NOBODY, groupGid: null, freeId: 401, owner: null,
-  loaded: [], hostKeys: HOST_KEYS, files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, adminHome: null, appDrift: false,
+  loaded: [], hostKeys: HOST_KEYS, files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, fileFlags: {}, adminHome: null, appDrift: false,
   runner: { account: NOBODY, groupGid: null, freeId: 402, claude: CLAUDE } };
 const SETTINGS = `${MANAGED_DIR}/managed-settings.json`; const MCP = `${MANAGED_DIR}/managed-mcp.json`;
 const PLIST = `/Library/LaunchDaemons/${RUNNER_LABEL}.plist`;
@@ -42,11 +43,11 @@ const runnerConfigOf = (steps: Step[]) => JSON.parse(fileAt(steps, RUNNER_CONFIG
 const steps = runnerSteps(O, HAVE0);
 const have = HAVE0;
 
-test('the managed settings are S1\'s baseline, row by row, apart from the config folder\'s env value, which Task 25 adds', () => {
+test('the managed settings are S1\'s baseline, row by row, and the managed env names the config folder', () => {
   const m = managedSettings(NODE) as any;
   assert.deepEqual(pick(m, ['allowManagedHooksOnly', 'allowManagedPermissionRulesOnly', 'forceLoginMethod', 'allowedProviders', 'requiredMinimumVersion', 'disableSkillShellExecution']),
     { allowManagedHooksOnly: true, allowManagedPermissionRulesOnly: true, forceLoginMethod: 'claudeai', allowedProviders: ['anthropic'], requiredMinimumVersion: '2.1.345', disableSkillShellExecution: true });
-  assert.deepEqual(m.env, { CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', DISABLE_UPDATES: '1' });
+  assert.deepEqual(m.env, { CLAUDE_CONFIG_DIR, CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1', DISABLE_UPDATES: '1' });
   assert.equal(m.permissions.disableBypassPermissionsMode, 'disable'); assert.equal(m.permissions.blockReadsOutsideWorkingDirectories, true);
   assert.deepEqual(m.sandbox.network.allowedDomains, SANDBOX_ALLOWED_DOMAINS); assert.equal(m.sandbox.allowManagedExcludedCommandsOnly, true);
   // NODE_OPTIONS is taken out of the environment Claude Code gives the hook and the status line, so no settings file can load code into them.
@@ -174,16 +175,72 @@ test('in a folder of dulywork\'s, root runs nothing on a path, and writes a file
   const theirs = [RUNNER_DIR, SHARE_DIR, CLAUDE_CONFIG_DIR, RUNNER_LOG_DIR, HOOK_LOG_DIR, USAGE_LOG_DIR]; // every folder dulywork owns
   for (const d of theirs) assert.equal(m.stat(d, false)?.uid, Number(m.runnerUser.attrs['UniqueID']), d);
   const inside = (p: string) => theirs.some((d) => p.startsWith(`${d}/`));
+  // The locks are the one exception: chflags -h and mv -h follow no link at the path, and each names a path right in a folder of dulywork's,
+  // whose own folder is root's, so the folder cannot be swapped.
+  const lock = (c: string[]) => ['/usr/bin/chflags', '/bin/mv'].includes(c[0]!) && c[1] === '-h' && c.filter(inside).every((p) => theirs.includes(dirname(p)));
   for (const c of m.changes) {
     const asRunner = c[0] === '/usr/bin/sudo' && c[2] === 'dulywork';
-    if (c.some(inside)) assert.ok(asRunner, `as dulywork, not root: ${c.join(' ')}`);
+    if (c.some(inside)) assert.ok(asRunner || lock(c), `as dulywork, not root: ${c.join(' ')}`);
   }
+  assert.ok(m.changes.some(lock), 'the locks are set');
   for (const p of [RUNNER_STATE_DIR, RUNNER_WORK_DIR, RUNNER_RUN_DIR, OUTBOUND_DIR]) {
     assert.ok(m.changes.some((c) => c[0] === '/usr/bin/sudo' && c[2] === 'dulywork' && c.at(-1) === p && c.includes('/usr/bin/install')), `${p} is made by dulywork`);
   }
   // A file is written through a new name and a rename, which follow no link at the file's own name; a folder on the way is followed, so
   // root writes only into a folder whose own folder is root's.
   assert.ok(!m.writes.some((w) => inside(dirname(w.path))), 'no file is written deeper than the runner\'s folder itself');
+});
+
+// The kind, mode and owner of a path on the machine after an install, and its flags.
+const seen = (m: ReturnType<typeof machine>, p: string) => { const s = m.stat(p, false); return s && [s.kind, s.mode & 0o7777, s.uid, m.fileFlags.get(p) ?? '-']; };
+
+test("the config folder's parent is root's, the folder is dulywork's and 0700, and its settings file is {}, root's, 0644 and immutable", async () => {
+  const m = machine();
+  await install(O, m.deps);
+  const run = Number(m.runnerUser.attrs['UniqueID']);
+  assert.deepEqual(seen(m, dirname(CLAUDE_CONFIG_DIR)), ['dir', 0o755, 0, '-']);
+  assert.deepEqual(seen(m, CLAUDE_CONFIG_DIR), ['dir', 0o700, run, '-']);
+  assert.equal(CONFIG_SETTINGS, `${CLAUDE_CONFIG_DIR}/settings.json`);
+  assert.deepEqual(seen(m, CONFIG_SETTINGS), ['file', 0o644, 0, 'uchg']);
+  assert.equal(m.files.get(CONFIG_SETTINGS), '{}\n');
+});
+
+test("in the home, ~/.claude and ~/.claude.json are root's and immutable, and hold empty objects, all set before the runner starts", async () => {
+  const m = machine();
+  await install(O, m.deps);
+  assert.deepEqual(seen(m, HOME_CLAUDE), ['dir', 0o755, 0, 'uchg']);
+  assert.deepEqual(m.subtree(HOME_CLAUDE).sort(), [HOME_CLAUDE, HOME_SETTINGS], '~/.claude holds only its settings file');
+  for (const f of [HOME_SETTINGS, HOME_CLAUDE_JSON]) { assert.deepEqual(seen(m, f), ['file', 0o644, 0, 'uchg'], f); assert.equal(m.files.get(f), '{}\n', f); }
+  const cmds = m.changes.map((c) => c.join(' '));
+  // ~/.claude is made whole in a folder of root's, moved into the home, and only then made immutable.
+  const move = cmds.findIndex((c) => c.startsWith('/bin/mv -h ') && c.endsWith(` ${HOME_CLAUDE}`));
+  assert.ok(move >= 0 && move < cmds.indexOf(`/usr/bin/chflags -h uchg ${HOME_CLAUDE}`));
+  for (const f of [CONFIG_SETTINGS, HOME_CLAUDE_JSON]) assert.ok(cmds.includes(`/usr/bin/chflags -h uchg ${f}`), f);
+  const flagged = cmds.filter((c) => c.startsWith('/usr/bin/chflags'));
+  assert.equal(flagged.length, LOCKED_FILES.length, 'one flag for each locked file');
+  const at = (needle: string) => m.events.indexOf(`run: ${needle}`);
+  assert.ok(Math.max(...flagged.map(at)) < at(`/bin/launchctl bootstrap system ${PLIST}`), 'every lock before the runner starts');
+  assert.ok(m.subtree('/var/db').every((p) => p === RUNNER_DIR || p.startsWith(`${RUNNER_DIR}/`) || !p.includes('claude')), 'nothing is left where ~/.claude was made');
+});
+
+test('a run that finds a lock in place leaves it; one that finds a lock file dulywork made immutable takes the flag off, writes it again and locks it', async () => {
+  const m = machine();
+  await install(O, m.deps);
+  m.forget();
+  const run = Number(m.runnerUser.attrs['UniqueID']);
+  m.fileFlags.delete(HOME_CLAUDE_JSON); m.files.set(HOME_CLAUDE_JSON, '{"projects":{}}'); m.meta.set(HOME_CLAUDE_JSON, { mode: 0o100600, uid: run, gid: run });
+  m.fileFlags.set(HOME_CLAUDE_JSON, 'uchg'); // its owner may set the flag
+  await install(O, m.deps);
+  assert.deepEqual(m.changes.map((c) => c.join(' ')), [`/usr/bin/chflags -h nouchg ${HOME_CLAUDE_JSON}`, `/usr/bin/chflags -h uchg ${HOME_CLAUDE_JSON}`]);
+  assert.deepEqual(m.writes.map((w) => [w.path, w.text, w.mode, w.owner.uid]), [[HOME_CLAUDE_JSON, '{}\n', 0o644, 0]]);
+  assert.deepEqual(seen(m, HOME_CLAUDE_JSON), ['file', 0o644, 0, 'uchg']);
+});
+
+test("a ~/.claude that is not the installer's stops the install before any change, and says so", () => {
+  const dir = { kind: 'dir' as const, mode: 0o40700, uid: 402, gid: 402, size: 0 };
+  for (const stats of [{ [HOME_CLAUDE]: dir }, { [HOME_CLAUDE]: { ...dir, kind: 'link' as const, uid: 0 } }, { [HOME_CLAUDE]: { ...dir, uid: 0 } }]) {
+    assert.throws(() => runnerSteps(O, { ...HAVE0, stats }), (e: Error) => e.message.includes(HOME_CLAUDE) && /Nothing was changed/.test(e.message));
+  }
 });
 
 test('a Claude Code for dulywork older than 2.1.345 stops the install before any change, and says the command that installs it', async () => {

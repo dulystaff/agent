@@ -1846,6 +1846,17 @@ test('a session that starts clears a usage_unreadable notice, a restart of one d
   assert.deepEqual(notices.open().map((n) => n.kind), ['no_progress']);
 });
 
+test('a locks_broken notice from the runner is raised once and cleared when a session starts again, not by a restart of one', async () => {
+  q.create(siteTask()); const coder = await startCoder();
+  const text = 'The settings files Claude Code reads are not all locked, so no session starts.';
+  q.events.notice('locks_broken', 'locks', text); q.events.notice('locks_broken', 'locks', text); q.events.notice('no_progress', 'task-1', 'x');
+  assert.deepEqual(notices.open().map((n) => n.kind), ['locks_broken', 'no_progress']);
+  q.events.stepStarted(coder, 'session-2', true);
+  assert.deepEqual(notices.open().map((n) => n.kind), ['locks_broken', 'no_progress']);
+  q.events.stepStarted(coder, 'session-3', false); // the runner starts no session while a lock is broken
+  assert.deepEqual(notices.open().map((n) => n.kind), ['no_progress']);
+});
+
 test('a usage_missing notice from the runner is raised once and cleared by the next reading, and not by a session that starts', async () => {
   q.create(siteTask()); const coder = await startCoder();
   const text = 'Plan usage is not being read.';

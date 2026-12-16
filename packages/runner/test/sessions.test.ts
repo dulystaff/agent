@@ -6,12 +6,13 @@ import { appendFileSync, existsSync, mkdirSync, promises, readdirSync, readFileS
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
-import { encodeRunnerLine, signIn, type FromRunner, type Inbound, type StartStep, type Unenveloped } from '@dulystaff/contract/runner';
+import { HOME_CLAUDE, encodeRunnerLine, signIn, type FromRunner, type Inbound, type StartStep, type Unenveloped } from '@dulystaff/contract/runner';
 import { git } from '@dulystaff/control-plane/src/git.ts';
 import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
 import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
 import { COMMIT_POLL_MS, DENIALS_IN_A_ROW, HOOK_ASK_TIMEOUT_MS, NO_PROGRESS_MS, PROGRESS_SAMPLE_MS, STOP_GRACE_MS, USAGE_POLL_MS } from '../src/constants.ts';
 import { CLONE_ENV } from '../src/hook.ts';
+import { lockProblems, type Seen } from '../src/locks.ts';
 import type { Log } from '../src/log.ts';
 import { watchLogin } from '../src/login.ts';
 import { servePolicy } from '../src/policy.ts';
@@ -91,8 +92,9 @@ async function setup(t: TestContext, o: { gitTimeoutMs?: number } = {}) {
   const watch = watchLogin({ read: async () => auth, send, clock, log });
   await watch.check();
   let sample = async (): Promise<Sample> => ({ transcriptBytes: 0, childCpuMs: 0 });
+  let locks = (): string[] => []; // every lock in place: the test's config cannot have root's files
   const usage = createUsage({ file: config.usageLog, send, running: () => sessions.running(), stop: (id, why) => { void sessions.stop(id, why); }, clock, log });
-  const sessions: Sessions = createSessions({ config, workspace, policy, send, login: watch.check, sample: () => sample(), usage, clock, log });
+  const sessions: Sessions = createSessions({ config, workspace, policy, send, login: watch.check, locks: () => locks(), sample: () => sample(), usage, clock, log });
 
   const fakeDir = join(config.claude.configDir, 'fake');
   const read = (file: string) => (existsSync(join(fakeDir, file)) ? readFileSync(join(fakeDir, file), 'utf8').split('\n').filter(Boolean) : []);
@@ -129,6 +131,7 @@ async function setup(t: TestContext, o: { gitTimeoutMs?: number } = {}) {
     clone: join(config.workDir, 'task-1', 'repo'),
     setAuth: (l: Login) => { auth = l; },
     setSample: (f: () => Promise<Sample>) => { sample = f; },
+    setLocks: (f: () => string[]) => { locks = f; },
     ended: (stepId?: number) => until(() => of('step_ended').find((m) => stepId === undefined || m.stepId === stepId)),
     types: () => messages.map((m) => m.type).filter((type) => type !== 'login'),
   };
@@ -371,6 +374,35 @@ test('signed out or on another login method, a start is refused with its reason 
   assert.equal(existsSync(join(s.config.workDir, 'task-1')), false);
   assert.equal(s.fake.starts(), 0);
   assert.deepEqual(s.of('login').map((m) => m.signedIn), [true, false, true]);
+});
+
+test('a start is refused when the CLAUDE_CONFIG_DIR it would pass is not the config folder: acked with locks, one locks_broken notice naming it, and nothing starts', async (t) => {
+  const s = await setup(t);
+  const locked = (p: string): Seen => (p === HOME_CLAUDE ? { owner: 'root', flags: 'uchg', text: 'settings.json', kind: 'dir' } : { owner: 'root', flags: 'uchg', text: '{}\n', kind: 'file' });
+  s.setLocks(() => lockProblems(s.config, locked)); // every file locked, but the test's config passes a folder of its own
+  assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: 'locks' });
+  assert.deepEqual(s.of('notice').map((n) => [n.kind, n.key]), [['locks_broken', 'locks']]);
+  assert.ok(s.last('notice')!.text.includes(s.config.claude.configDir));
+  assert.deepEqual(s.sessions.running(), []);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(existsSync(join(s.config.workDir, 'task-1')), false);
+  assert.equal(s.fake.starts(), 0);
+});
+
+test('the lock check runs after the login check, before the ack; once every lock is in place again, the start goes on', async (t) => {
+  const s = await setup(t);
+  let checks = 0;
+  s.setLocks(() => { checks++; return ['/var/db/dulywork/.claude.json is not immutable.']; });
+  s.setAuth(SIGNED_OUT);
+  assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: 'signed_out' });
+  assert.equal(checks, 0); assert.deepEqual(s.of('notice'), []);
+  s.setAuth(SIGNED_IN);
+  assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: 'locks' });
+  assert.equal(checks, 1); assert.match(s.last('notice')!.text, /\.claude\.json is not immutable/);
+  s.setLocks(() => []);
+  assert.deepEqual(await s.sessions.start(s.step()), { ok: true, reason: null });
+  assert.equal((await s.ended()).outcome, 'done');
+  assert.equal(s.of('notice').length, 1);
 });
 
 test('a session with no transcript write and no child CPU for 10 minutes is stopped, with a notice, and ends over budget', async (t) => {

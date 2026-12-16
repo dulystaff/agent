@@ -23,6 +23,14 @@ export const RUNNER_LOG_DIR = `${RUNNER_LOG_ROOT}/runner`; // this folder, hook/
 export const HOOK_LOG_DIR = `${RUNNER_LOG_ROOT}/hook`;
 export const USAGE_LOG_DIR = `${RUNNER_LOG_ROOT}/usage`;
 export const CLAUDE_CONFIG_DIR = '/Library/Application Support/dulystaff/claude'; // dulywork's Claude config folder (docs/design.md, "Processes and users")
+// The settings files Claude Code reads (spike S1, check 3): the config folder's, and in dulywork's home the ones a `claude` started without
+// CLAUDE_CONFIG_DIR reads. The installer locks them and the runner checks them before every session: each is root's, immutable and an
+// empty object, and ~/.claude is a folder of root's, immutable, holding only its settings.json.
+export const CONFIG_SETTINGS = `${CLAUDE_CONFIG_DIR}/settings.json`;
+export const HOME_CLAUDE = `${RUNNER_DIR}/.claude`;
+export const HOME_SETTINGS = `${HOME_CLAUDE}/settings.json`;
+export const HOME_CLAUDE_JSON = `${RUNNER_DIR}/.claude.json`;
+export const LOCKED_FILES = [CONFIG_SETTINGS, HOME_CLAUDE, HOME_SETTINGS, HOME_CLAUDE_JSON];
 // The command an administrator types on the machine to sign Claude in for the runner. `claude` is its path, where the installer knows it.
 // No login shell (sudo -i), which would source dotfiles in dulywork's home, a folder dulywork can write; dulywork has none anyway.
 export const signIn = (claude = 'claude'): string => `sudo -H -u ${RUNNER_USER} /usr/bin/env CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR}" ${claude} auth login`;

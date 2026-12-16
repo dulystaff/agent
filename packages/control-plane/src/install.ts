@@ -19,7 +19,7 @@ import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { parse, stringify } from 'yaml';
 import { REPORTED_CLIENT_ID_PATTERN, paths } from '@dulystaff/contract';
-import { RUNNER_LABEL, RUNNER_SOCKET, RUNNER_USER, signIn } from '@dulystaff/contract/runner';
+import { LOCKED_FILES, RUNNER_LABEL, RUNNER_SOCKET, RUNNER_USER, signIn } from '@dulystaff/contract/runner';
 import { COMMIT_ID, OWNER_EMAIL, OWNER_ID, PUBLIC_KEY, runCommand } from './admin.ts';
 import { BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_MS, CLAUDE_CODE_MIN, INSTALL_FAIL_CHARS, INSTALL_FETCH_TIMEOUT_MS, INSTALL_READ_MAX, LAUNCHD_LABELS, LOG_DIR, METRICS_ADDRESS,
   MIN_CLOUDFLARED, SYSTEM_ID_END, SYSTEM_ID_FIRST, TUNNEL_TOKEN_PATTERN, UNKNOWN_UID, plistFile } from './constants.ts';
@@ -60,7 +60,8 @@ export interface Account { exists: boolean; uid: number | null; gid: number | nu
 export interface Owner { githubId: number; accessEmail: string; name: string; signingKey: string | null; trustedCharter: string | null }
 // What the machine has: what installSteps needs to leave out the steps whose result is there. `files` maps each path the installer cares about
 // to its text (a link: where it points; a folder or a file too big to read: ''); `stats` holds the mode and owner of the paths that are there,
-// read with no look at their content. Neither holds a path that is not there.
+// read with no look at their content; `fileFlags` the file flags of the locked settings files that are there, as stat's %Sf shows them (uchg,
+// or - for none). None holds a path that is not there.
 export interface Have {
   checkout: string; commit: string; node: string; cloudflared: string;
   account: Account; groupGid: number | null; // null: no group record
@@ -70,6 +71,7 @@ export interface Have {
   hostKeys: string[]; // GitHub's published SSH host keys, read only when known_hosts is not there
   files: Record<string, string>;
   stats: Record<string, Stat>;
+  fileFlags: Record<string, string>;
   adminHome: { path: string; mode: number } | null; // the home folder of the administrator who ran the installer
   appDrift: boolean; // the copy of this commit that is installed holds another site build or other dependencies than the checkout
   runner: { account: Account; groupGid: number | null; freeId: number; claude: string }; // dulywork, as _dulystaff above; claude: Claude Code's path
@@ -483,6 +485,8 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
   for (const p of [CONFIG, KNOWN_HOSTS, SIGNING_COPY, CURRENT, plistFile(CP), plistFile(CF), `${KEYS.ledger}.pub`, `${KEYS.charter}.pub`, ...RUNNER_FILES]) {
     const text = d.fs.read(p); if (text !== null) files[p] = text;
   }
+  const fileFlags: Record<string, string> = {}; // Node does not show them; stat, with no -L, reads the path's own
+  for (const p of LOCKED_FILES) if (stats[p] !== undefined) fileFlags[p] = (await d.run([T.stat, '-f', '%Sf', p])).out.trim();
   const loaded: string[] = [];
   for (const label of [CP, CF, RUNNER_LABEL]) if ((await d.run([T.launchctl, 'print', `system/${label}`])).code === 0) loaded.push(label);
   const hostKeys = files[KNOWN_HOSTS] === undefined ? await githubHostKeys(d) : [];
@@ -510,7 +514,7 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
       }
     }
   }
-  const have: Have = { checkout: d.checkout, commit, node, cloudflared, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, adminHome, appDrift,
+  const have: Have = { checkout: d.checkout, commit, node, cloudflared, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, fileFlags, adminHome, appDrift,
     runner: { ...runner, freeId: runnerFreeId, claude } };
   return { o, have, ignored };
 }
