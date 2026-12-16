@@ -230,6 +230,8 @@ test('usage that cannot be read is said so in the log once, sends no reading, an
   assert.equal(u.usage.check().readable, false);
   await u.poll(); await u.poll(); await u.poll();
   assert.deepEqual(u.usageMessages(), [], 'no reading, and above all no reading of zero');
+  assert.deepEqual(u.sent.map((m) => m.type), ['notice'], 'one notice for the whole outage, and no reading');
+  assert.deepEqual(u.sent[0], { type: 'notice', kind: 'usage_unreadable', key: 'usage', text: "The plan usage log can't be read, so new sessions wait." });
   const warns = u.logged.filter((l) => l.level === 'warn');
   assert.equal(warns.length, 1);
   assert.match(warns[0]!.msg, /cannot be read/); assert.equal(warns[0]!.fields?.['code'], 'ENOTFILE');
@@ -237,7 +239,31 @@ test('usage that cannot be read is said so in the log once, sends no reading, an
   await u.poll();
   assert.equal(u.usage.check().readable, true);
   assert.equal(u.usageMessages().length, 1);
+  assert.deepEqual(u.sent.map((m) => m.type), ['notice', 'usage'], 'the next good reading is what clears the notice');
   assert.equal(u.logged.filter((l) => l.level === 'info' && /can be read again/.test(l.msg)).length, 1);
+});
+
+test('a log that is fixed clears the notice with the newest reading, even one equal to the last sent; a second outage is a new notice', async (t) => {
+  const u = setup(); t.after(() => { u.usage.close(); });
+  u.append(reading(40)); await u.poll();
+  assert.deepEqual(u.sent.map((m) => m.type), ['usage']);
+  const lines = fs.readFileSync(u.file, 'utf8');
+  rmSync(u.file); mkdirSync(u.file); await u.poll(); // the log becomes a folder
+  rmSync(u.file, { recursive: true }); writeFileSync(u.file, lines); await u.poll(); // and a log again, holding what it held
+  assert.deepEqual(u.sent.map((m) => m.type), ['usage', 'notice', 'usage'], 'the reading is sent again: the control plane clears the notice on it');
+  rmSync(u.file); writeFileSync(u.file, 'garbage\n'); await u.poll();
+  assert.deepEqual(u.sent.map((m) => m.type), ['usage', 'notice', 'usage', 'notice']);
+});
+
+test('a log read at start-up that cannot be read raises the notice at once, and a log that is merely not there yet raises none', async (t) => {
+  const file = join(tempDir(), 'usage.log');
+  writeFileSync(file, 'garbage\n');
+  const u = setup(file); t.after(() => { u.usage.close(); });
+  u.usage.check();
+  assert.deepEqual(u.sent.map((m) => m.type), ['notice']);
+  const none = setup(); t.after(() => { none.usage.close(); });
+  none.usage.check();
+  assert.deepEqual(none.sent, []);
 });
 
 test('a log that holds only lines it cannot read is unreadable too, until a reading comes; one bad line among good ones is not', async (t) => {

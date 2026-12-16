@@ -72,6 +72,8 @@ export function readUsage(file: string, from: number): { readings: Reading[]; ne
 // A window at 100 percent holds new sessions until its reset: this is the control plane's own test for it.
 export const atLimit = (r: Reading, now: number): boolean => [r.weekly, r.fiveHour].some((w) => w !== null && w.used >= 1 && now < Date.parse(w.resetsAt));
 
+const UNREADABLE = "The plan usage log can't be read, so new sessions wait.";
+
 export interface UsageNow { newest: Reading | null; readable: boolean }
 export interface Usage {
   start(stepId: number, maxPlanShare: number): void;
@@ -94,8 +96,12 @@ export function createUsage(deps: UsageDeps): Usage {
   let newest: Reading | null = null; let sent: Reading | null = null;
   let broken: 'read' | 'lines' | null = null; // why the log cannot be read, while it cannot
 
+  // Says so once per outage, in the log and in one notice, so Alex sees why nothing starts. The next reading sent clears the notice.
   function breaks(why: 'read' | 'lines', fields: Record<string, string | number>) {
-    if (broken === null) log.warn('plan usage cannot be read, so no session starts', { why, ...fields }); // once, until it can be read again
+    if (broken === null) {
+      log.warn('plan usage cannot be read, so no session starts', { why, ...fields });
+      deps.send({ type: 'notice', kind: 'usage_unreadable', key: 'usage', text: UNREADABLE });
+    }
     broken = why;
   }
   const same = (a: Reading | null, b: Reading | null) => JSON.stringify(a) === JSON.stringify(b);
@@ -124,11 +130,13 @@ export function createUsage(deps: UsageDeps): Usage {
       r.readings.forEach(take);
     }
     // The log was read. It stays unreadable only while all that came of it is lines it cannot read: a reading, or no fault now, clears it.
+    let recovered = false;
     if (any || broken === 'read') {
-      if (broken !== null) log.info('plan usage can be read again');
+      if (broken !== null) { log.info('plan usage can be read again'); recovered = true; }
       broken = null;
     } else if (skipped > 0) breaks('lines', { skipped });
-    if (any && !same(newest, sent)) { sent = newest; deps.send({ type: 'usage', weekly: newest!.weekly, fiveHour: newest!.fiveHour }); }
+    // A reading that ends an outage is sent even when equal to the last: the control plane clears the notice on a reading.
+    if (newest !== null && ((any && !same(newest, sent)) || recovered)) { sent = newest; deps.send({ type: 'usage', weekly: newest.weekly, fiveHour: newest.fiveHour }); }
     return { newest, readable: broken === null };
   }
 

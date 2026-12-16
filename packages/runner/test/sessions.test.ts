@@ -616,13 +616,15 @@ test('usage that cannot be read starts nothing, is said so in the log, and start
   mkdirSync(s.config.usageLog, { recursive: true }); // a folder where the log should be
   assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: null }); // not done: the queue tries again
   assert.equal(s.fake.starts(), 0); assert.deepEqual(s.sessions.running(), []);
-  assert.deepEqual(s.types(), [], 'no reading of zero, no notice');
+  assert.deepEqual(s.types(), ['notice'], 'no reading of zero, and one notice');
+  assert.deepEqual(s.of('notice').map((n) => [n.kind, n.key]), [['usage_unreadable', 'usage']]);
   assert.equal(s.logged.filter((l) => l.level === 'warn' && /plan usage cannot be read/.test(l.msg)).length, 1);
   assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: null });
   assert.equal(s.logged.filter((l) => l.level === 'warn' && /plan usage cannot be read/.test(l.msg)).length, 1, 'said once');
   rmSync(s.config.usageLog, { recursive: true });
   assert.deepEqual(await s.sessions.start(s.step()), { ok: true, reason: null });
   assert.equal((await s.ended()).outcome, 'done');
+  assert.equal(s.of('notice').length, 1, 'one notice for the outage, not one for each start that waited');
 });
 
 test('a step already running goes on when usage becomes unreadable, and its share is null, not zero', async (t) => {
