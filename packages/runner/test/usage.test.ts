@@ -5,7 +5,7 @@ import fs, { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { encodeRunnerLine, parseRunnerLine, type FromRunner, type Unenveloped } from '@dulystaff/contract/runner';
-import { USAGE_LOG_MAX_BYTES, USAGE_POLL_MS, USAGE_READ_MAX_BYTES } from '../src/constants.ts';
+import { NO_USAGE_NOTICE_MS, USAGE_LOG_MAX_BYTES, USAGE_POLL_MS, USAGE_READ_MAX_BYTES } from '../src/constants.ts';
 import type { Log } from '../src/log.ts';
 import { recordStatus } from '../src/statusline.ts';
 import { atLimit, createUsage, readUsage } from '../src/usage.ts';
@@ -308,6 +308,26 @@ test('a log that is fixed clears the notice with the newest reading, even one eq
   assert.deepEqual(u.sent.map((m) => m.type), ['usage', 'notice', 'usage'], 'the reading is sent again: the control plane clears the notice on it');
   rmSync(u.file); writeFileSync(u.file, 'garbage\n'); await u.poll();
   assert.deepEqual(u.sent.map((m) => m.type), ['usage', 'notice', 'usage', 'notice']);
+});
+
+test('sessions that run NO_USAGE_NOTICE_MS with no reading raise one usage_missing notice, and starts go on; a reading clears it, even one equal to the last', async (t) => {
+  const u = setup(); t.after(() => { u.usage.close(); });
+  const polls = NO_USAGE_NOTICE_MS / USAGE_POLL_MS;
+  const notices = () => u.sent.filter((m) => m.type === 'notice');
+  for (let i = 0; i < polls + 1; i++) await u.poll(); // no session runs: no notice, however long
+  assert.equal(u.sent.length, 0);
+  u.state.running = [1];
+  for (let i = 0; i < polls - 1; i++) await u.poll();
+  assert.deepEqual(notices(), [], 'not before the time');
+  await u.poll(); await u.poll();
+  assert.deepEqual(notices(), [{ type: 'notice', kind: 'usage_missing', key: 'usage',
+    text: `Plan usage is not being read: no reading came in ${NO_USAGE_NOTICE_MS / 60_000} minutes of sessions. The plan-share budgets can't be enforced until one does. Sessions still start.` }], 'once');
+  assert.equal(u.usage.check().readable, true, 'no start waits for it');
+  u.append(reading(40)); await u.poll();
+  assert.deepEqual(u.sent.map((m) => m.type), ['notice', 'usage'], 'the reading clears it');
+  for (let i = 0; i < polls; i++) await u.poll();
+  u.append(reading(40)); await u.poll(); // a second spell, ended by a reading equal to the last sent
+  assert.deepEqual(u.sent.map((m) => m.type), ['notice', 'usage', 'notice', 'usage']);
 });
 
 test('a log read at start-up that cannot be read raises the notice at once, and a log that is merely not there yet raises none', async (t) => {

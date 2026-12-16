@@ -48,7 +48,8 @@ export const RUNNER_PROTOCOL = 1;
 export const RUNNER_MESSAGE_MAX_BYTES = 1_048_576; // proposed
 type Envelope<T extends string> = { v: typeof RUNNER_PROTOCOL; type: T; id: string }; // id: 1 to 64 of [A-Za-z0-9-]
 export type ReportKind = 'plan' | 'change' | 'verdict' | 'directions';
-export type RunnerNoticeKind = 'wrong_login' | 'locks_broken' | 'no_progress' | 'usage_unreadable'; // usage_unreadable: no session starts until a reading comes
+// usage_unreadable: no session starts until a reading comes. usage_missing: sessions ran a long time with no reading, so budgets cannot hold.
+export type RunnerNoticeKind = 'wrong_login' | 'locks_broken' | 'no_progress' | 'usage_unreadable' | 'usage_missing';
 export type StopWhy = 'stop' | 'pause' | 'lockdown' | 'token_revoked';
 export type Outcome = 'done' | 'question' | 'failed' | 'stopped' | 'over_budget' | 'refused' | 'denied';
 export interface BundleRef { file: string; sha256: string; size: number } // a file name, no slash: in <INBOUND_DIR>/task-<id>/ inbound, in the outbound folder outbound
@@ -162,7 +163,7 @@ const FROM_RUNNER: Table<FromRunner> = {
   step_ended: { stepId: id, outcome, report: str, lastCommit: nul(sha), planShare: nul(amount) },
   checks_ended: { stepId: id, taskId: id, head: sha, checks: list(checkLine), testsWeakened: bool, files: list(str) },
   login: { signedIn: bool, until: nul(iso) },
-  notice: { kind: oneOf<RunnerNoticeKind>({ wrong_login: true, locks_broken: true, no_progress: true, usage_unreadable: true }), key: text, text: text },
+  notice: { kind: oneOf<RunnerNoticeKind>({ wrong_login: true, locks_broken: true, no_progress: true, usage_unreadable: true, usage_missing: true }), key: text, text: text },
 };
 // A whole message's checker: the envelope's three fields and the type's own.
 const checkers = (table: Record<string, Record<string, Check<unknown>>>): Record<string, Check<unknown>> => Object.fromEntries(Object.entries(table).map(([type, fields]) =>

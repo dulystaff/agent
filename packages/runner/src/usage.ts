@@ -4,7 +4,7 @@
 import fs from 'node:fs'; // the default import, so a test can watch the one call that names a path
 import type { Window } from '@dulystaff/contract/runner';
 import type { Clock } from './clock.ts';
-import { USAGE_POLL_MS, USAGE_READ_MAX_BYTES } from './constants.ts';
+import { NO_USAGE_NOTICE_MS, USAGE_POLL_MS, USAGE_READ_MAX_BYTES } from './constants.ts';
 import type { Link } from './link.ts';
 import type { Log } from './log.ts';
 
@@ -84,6 +84,7 @@ function higher(cur: Window | null, w: Window): [Window, number | null] {
 export const atLimit = (r: Reading, now: number): boolean => [r.weekly, r.fiveHour].some((w) => w !== null && w.used >= 1 && now < Date.parse(w.resetsAt));
 
 const UNREADABLE = "The plan usage log can't be read, so new sessions wait.";
+const MISSING = `Plan usage is not being read: no reading came in ${NO_USAGE_NOTICE_MS / 60_000} minutes of sessions. The plan-share budgets can't be enforced until one does. Sessions still start.`;
 
 export interface UsageNow { newest: Reading | null; readable: boolean }
 export interface Usage {
@@ -108,6 +109,8 @@ export function createUsage(deps: UsageDeps): Usage {
   let week: Window | null = null; let five: Window | null = null;
   let newest: Reading | null = null; let sent: Reading | null = null;
   let broken: 'read' | 'lines' | null = null; // why the log cannot be read, while it cannot
+  // Session time since the last reading, as of the last check, and whether the notice that none comes is out.
+  let quiet = 0; let quietAt = deps.clock.now(); let missing = false;
 
   // Says so once per outage, in the log and in one notice, so Alex sees why nothing starts. The next reading sent clears the notice.
   function breaks(why: 'read' | 'lines', fields: Record<string, string | number>) {
@@ -153,6 +156,16 @@ export function createUsage(deps: UsageDeps): Usage {
       if (broken !== null) { log.info('plan usage can be read again'); recovered = true; }
       broken = null;
     } else if (skipped > 0) breaks('lines', { skipped });
+    // A missing log is no usage yet, so sessions start. But sessions that run NO_USAGE_NOTICE_MS with no reading mean the status line is not
+    // logging: one notice, as the budgets cannot hold. A reading ends it, and is sent even when equal to the last, since it clears the notice.
+    const now = deps.clock.now();
+    if (any) { recovered ||= missing; quiet = 0; missing = false; } else if (deps.running().length > 0) quiet += now - quietAt;
+    quietAt = now;
+    if (!missing && quiet >= NO_USAGE_NOTICE_MS) {
+      missing = true;
+      log.warn('no plan usage reading while sessions run', { minutes: Math.round(quiet / 60_000) });
+      deps.send({ type: 'notice', kind: 'usage_missing', key: 'usage', text: MISSING });
+    }
     // A reading that ends an outage is sent even when equal to the last: the control plane clears the notice on a reading.
     if (newest !== null && ((any && !same(newest, sent)) || recovered)) { sent = newest; deps.send({ type: 'usage', weekly: newest.weekly, fiveHour: newest.fiveHour }); }
     return { newest, readable: broken === null };

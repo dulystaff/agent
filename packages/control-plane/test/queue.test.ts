@@ -1846,6 +1846,17 @@ test('a session that starts clears a usage_unreadable notice, a restart of one d
   assert.deepEqual(notices.open().map((n) => n.kind), ['no_progress']);
 });
 
+test('a usage_missing notice from the runner is raised once and cleared by the next reading, and not by a session that starts', async () => {
+  q.create(siteTask()); const coder = await startCoder();
+  const text = 'Plan usage is not being read.';
+  q.events.notice('usage_missing', 'usage', text); q.events.notice('usage_missing', 'usage', text);
+  assert.deepEqual(notices.open().map((n) => [n.kind, n.text]), [['usage_missing', text]]);
+  q.events.stepStarted(coder, 'session-2', false); // sessions start while usage is missing: a start says nothing of it
+  assert.equal(notices.open().length, 1);
+  q.events.usage({ used: 0.3, resetsAt: inDays(5) }, null);
+  assert.deepEqual(notices.open(), []);
+});
+
 // ---- restarted sessions: the marks and the stricter merge (the runner restarts a session only with runner.restart_sessions on)
 
 // The coder's session was restarted by the runner: the second step_started for the same step.
