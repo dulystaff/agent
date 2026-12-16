@@ -2,6 +2,7 @@
 // A clone's .git sits where a session may write. So before every git call the runner makes in a clone (gitIn), it checks the two files
 // that could make git run a command of the session's, .git/config and .git/info/attributes, against their hashes from the runner's own
 // last write. Every such call also runs in the sandbox (sandbox.ts), pinned to the clone's own .git. Nothing else runs git in a clone.
+// A new commit is given back only once it is flushed to the disk itself, with its bundle and the task's state (flush.ts).
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, closeSync, constants, copyFileSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, promises, readdirSync, readFileSync,
   renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -11,6 +12,7 @@ import type { Body, BundleRef, FromRunner, Inbound, RunChecks, StartStep } from 
 import { git, GitError } from '@dulystaff/control-plane/src/git.ts';
 import type { RunnerConfig } from './config.ts';
 import { CLONE_GIT_TIMEOUT_MS, GIT_FILE_MAX_BYTES } from './constants.ts';
+import { flushCommit, fullSync, type Sync } from './flush.ts';
 import type { Log } from './log.ts';
 import type { Sandbox } from './sandbox.ts';
 
@@ -66,8 +68,8 @@ async function sha256(path: string): Promise<string> {
   return hash.digest('hex');
 }
 
-// timeoutMs: smaller only in tests.
-export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, timeoutMs = CLONE_GIT_TIMEOUT_MS): Workspace {
+// timeoutMs: smaller only in tests; sync: a stand-in only in tests.
+export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, timeoutMs = CLONE_GIT_TIMEOUT_MS, sync: Sync = fullSync): Workspace {
   for (const d of [c.workDir, c.stateDir, c.outboundDir]) mkdirSync(d, { recursive: true });
   const taskDir = (taskId: number) => join(c.workDir, `task-${taskId}`);
   const taskClone = (taskId: number) => join(taskDir(taskId), 'repo');
@@ -87,6 +89,7 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
   const kept = new Map<string, TaskState['hashes']>(); // the hashes of throwaway and check clones, which never outlive their step
   const stepDirs = new Map<number, string[]>(); // what drop removes
   const seen = new Map<number, Sha>(); // each task's branch tip, as newCommit last settled it
+  const flushed = new Map<number, number>(); // when each task clone's last flush began, or its prepare: what changed after is not on disk yet
 
   const taskOf = (dir: string): number | null => { const m = /^task-(\d+)\/repo$/.exec(relative(c.workDir, dir)); return m ? Number(m[1]) : null; };
   const record = (dir: string) => { const id = taskOf(dir); if (id === null) kept.set(dir, hashesOf(dir)); else taskState.update(id, { hashes: hashesOf(dir) }); };
@@ -142,6 +145,7 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
   async function prepare(m: StartStep): Promise<string> {
     if (!IN_TASK_CLONE.has(m.step)) return throwaway(m.stepId, join(taskDir(m.taskId), `run-${m.stepId}`), m.taskId, m.inbound, m.fromCommit);
     const dir = taskClone(m.taskId);
+    flushed.set(m.taskId, Date.now()); // what the steps below change goes to the disk with the first commit
     await withInbound(m.taskId, m.inbound, async (bundle) => { if (existsSync(join(dir, '.git'))) await fetch(dir, bundle); else await fresh(dir, bundle); });
     rmSync(join(dir, '.git/index.lock'), { force: true }); // left by a session stopped in the middle of a git command
     await gitIn(dir, ['checkout', '-q', '-f', '-B', `agent/task-${m.taskId}`, '--end-of-options', m.fromCommit]);
@@ -176,8 +180,18 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
       chmodSync(made, 0o640);
       const bundle: BundleRef = { file, sha256: await sha256(made), size: statSync(made).size };
       renameSync(made, join(c.outboundDir, file));
-      seen.set(taskId, head);
+      // The record the link sends again after a restart is written first, so the flush puts it on the disk too, before committed goes out.
       taskState.update(taskId, { reported: { stepId, taskId, commit: head, bundle, restarted: state.restarted } });
+      const began = Date.now();
+      try {
+        const ms = await flushCommit(join(dir, '.git'), flushed.get(taskId) ?? 0, [join(c.outboundDir, file), c.outboundDir, stateFile(taskId), c.stateDir], sync);
+        log.info('commit flushed to disk', { taskId, stepId, commit: head, ms });
+      } catch (e) { // not seen, so the next look tries again
+        taskState.update(taskId, { reported: state.reported });
+        log.error('a commit could not be flushed to disk, so it is not reported yet', { taskId, stepId, commit: head, code: (e as NodeJS.ErrnoException).code ?? 'unknown' });
+        return null;
+      }
+      seen.set(taskId, head); flushed.set(taskId, began);
       return { commit: head, bundle };
     } finally { rmSync(made, { force: true }); }
   }

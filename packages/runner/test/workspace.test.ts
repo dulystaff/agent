@@ -148,6 +148,49 @@ test('a new commit makes a bundle of only the commits since the last pushed one,
   ws.pushed(1, C3); assert.equal(await ws.newCommit(1, 9), null);
 });
 
+// Durable commits: what a commit changed reaches the disk itself before newCommit gives it to the sessions, which send committed.
+test('committed is sent only after the files the commit changed, their folders, .git, the bundle, the outbound folder and the task\'s state are flushed', async () => {
+  const order: string[] = [];
+  const w = createWorkspace(config, log, unsandboxed, undefined, async (p) => { order.push(p); });
+  const dir = await w.prepare(coder()); w.pushed(1, C1);
+  const C2 = await commit(dir, 'Two');
+  order.length = 0;
+  const c = await w.newCommit(1, 9);
+  order.push('send committed');
+  const gitDir = join(dir, '.git');
+  const object = join(gitDir, 'objects', C2.slice(0, 2), C2.slice(2)); const ref = join(gitDir, 'refs/heads/agent/task-1');
+  for (const [file, folder] of [[object, dirname(object)], [ref, dirname(ref)]] as const) {
+    assert.ok(order.includes(file) && order.indexOf(file) < order.indexOf(folder), file);
+  }
+  assert.deepEqual(order.slice(-6), [gitDir, join(config.outboundDir, c!.bundle.file), config.outboundDir, join(config.stateDir, 'task-1.json'), config.stateDir,
+    'send committed']);
+  assert.ok(!order.some((p) => p.startsWith(join(gitDir, 'npm-cache'))));
+});
+
+test('a flush that fails reports nothing, and the next look tries again', async () => {
+  let failing = true;
+  const w = createWorkspace(config, log, unsandboxed, undefined, async (p) => {
+    if (failing && p === config.outboundDir) throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+  });
+  const dir = await w.prepare(coder()); w.pushed(1, C1);
+  const C2 = await commit(dir, 'Two');
+  assert.equal(await w.newCommit(1, 9), null);
+  assert.equal(w.taskState.read(1).reported, null);
+  assert.deepEqual(logged.filter((l) => l.level === 'error').map((l) => [l.msg, l.fields]),
+    [['a commit could not be flushed to disk, so it is not reported yet', { taskId: 1, stepId: 9, commit: C2, code: 'EIO' }]]);
+  failing = false;
+  assert.equal((await w.newCommit(1, 9))?.commit, C2);
+  assert.equal(w.taskState.read(1).reported?.commit, C2);
+});
+
+test('the flush time is logged in milliseconds', async () => {
+  const dir = await ws.prepare(coder()); ws.pushed(1, C1);
+  const C2 = await commit(dir, 'Two');
+  await ws.newCommit(1, 9); // the real flush
+  const line = logged.find((l) => l.msg === 'commit flushed to disk');
+  assert.deepEqual(line && { ...line.fields, ms: typeof line.fields['ms'] }, { taskId: 1, stepId: 9, commit: C2, ms: 'number' });
+});
+
 test('before anything is pushed, a bundle holds the commits since the step\'s fromCommit', async () => {
   const dir = await ws.prepare(coder({ taskId: 2, inbound: IN2, fromCommit: BASE }));
   const C2 = await commit(dir, 'Two');

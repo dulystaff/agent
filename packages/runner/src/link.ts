@@ -45,7 +45,11 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
 
   const send = (m: Unenveloped<FromRunner>) => {
     const line = encode(m);
-    if (m.type === 'committed') { const { type: _, ...reported } = m; o.state.update(m.taskId, { reported }); }
+    if (m.type === 'committed') {
+      const { type: _, ...reported } = m;
+      // The workspace wrote this one and flushed it to disk: writing it again would put a copy not yet on disk in its place.
+      if (o.state.read(m.taskId).reported?.commit !== m.commit) o.state.update(m.taskId, { reported });
+    }
     if (current?.writable) { current.write(line); return; } // not writable: the other end has closed it, and its 'close' has not come yet
     outbox.push({ type: m.type, line, ...(m.type === 'committed' ? { commit: m.commit } : {}) });
     if (outbox.length > RUNNER_OUTBOX_MAX) { // the oldest progress line goes; nothing else is ever dropped, so with none left the outbox grows

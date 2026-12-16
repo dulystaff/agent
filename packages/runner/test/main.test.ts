@@ -8,18 +8,19 @@ import type { FromControlPlane, Inbound } from '@dulystaff/contract/runner';
 import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
 import type { RunnerConfig } from '../src/config.ts';
 import { start } from '../src/main.ts';
-import { connectPeer, fakeAuth, installFakeClaude, me, tempDir, testConfig, until, writeConfig, type Peer } from './helpers.ts';
+import { PUSH_WAIT_MS } from '../src/constants.ts';
+import { connectPeer, fakeAuth, installFakeClaude, me, tempDir, testClock, testConfig, until, writeConfig, type Peer } from './helpers.ts';
 
 // A runner started from a config in a temp folder, with the fake claude signed in. The test process's working folder is put back after.
 // `before` runs after the fake is installed and before the runner starts.
-async function started(t: TestContext, before: (cfg: RunnerConfig) => Promise<void> | void = () => {}) {
+async function started(t: TestContext, before: (cfg: RunnerConfig) => Promise<void> | void = () => {}, o: Omit<Parameters<typeof start>[1], 'owner'> = {}) {
   const root = tempDir();
   const cfg = testConfig(root);
   mkdirSync(cfg.logDir, { recursive: true });
   installFakeClaude(cfg);
   await before(cfg);
   const cwd = process.cwd();
-  const runner = await start(writeConfig(root), { owner: me });
+  const runner = await start(writeConfig(root), { ...o, owner: me });
   t.after(async () => { await runner.stop(); process.chdir(cwd); rmSync(root, { recursive: true, force: true }); });
   return { cfg, runner };
 }
@@ -191,6 +192,55 @@ test('a start sends every commit the control plane has not confirmed, from the t
   const [first] = lines;
   assert.ok(first?.type === 'committed');
   assert.equal(first.commit, '2'.repeat(40));
+});
+
+test('at start-up, before it serves the link, the runner removes the lock files git left in the tasks\' clones when no git process runs', async (t) => {
+  const lock = (c: RunnerConfig) => join(c.workDir, 'task-1', 'repo', '.git', 'index.lock');
+  let servedWithLock: boolean | undefined;
+  let watching: NodeJS.Timeout | undefined;
+  const { cfg } = await started(t, (c) => {
+    mkdirSync(dirname(lock(c)), { recursive: true }); writeFileSync(lock(c), '');
+    watching = setInterval(() => { if (servedWithLock === undefined && existsSync(c.socket)) servedWithLock = existsSync(lock(c)); }, 1);
+  }, { gitRunning: () => false });
+  clearInterval(watching);
+  assert.equal(servedWithLock ?? false, false);
+  assert.equal(existsSync(lock(cfg)), false);
+  assert.match(readFileSync(join(cfg.logDir, 'runner.log'), 'utf8'), /removed a stale git lock.*task-1\/repo\/\.git\/index\.lock/);
+});
+
+// Durable commits: a commit the runner sent again at its start gets up to PUSH_WAIT_MS to be pushed, so its task's next step starts from it.
+// The clone's reset to the commit a start_step names is prepare's (workspace.test.ts). Its clone is never made here: each delete fails.
+const [C1, C2] = ['1'.repeat(40), '2'.repeat(40)];
+async function unpushedAtStart(t: TestContext) {
+  const reported = { stepId: 8, taskId: 1, commit: C2, bundle: { file: `task-1-${C2}.bundle`, sha256: 'b'.repeat(64), size: 10 }, restarted: false };
+  const clock = testClock();
+  const { cfg } = await started(t, (c) => { mkdirSync(c.stateDir, { recursive: true }); writeFileSync(join(c.stateDir, 'task-1.json'), JSON.stringify({ lastPushed: C1, reported })); },
+    { clock });
+  holdDeletes(t, { fail: true }).release();
+  const cp = await connectPeer(cfg.socket);
+  assert.deepEqual((await cp.take(2)).map((m) => m.type), ['committed', 'login']); // the commit sent again, at the start
+  const ack = async (m: FromControlPlane) => { cp.send(m); const a = await cp.next(); assert.ok(a.type === 'ack' && a.re === m.id); return [a.ok, a.reason]; };
+  return { cfg, clock, cp, ack, step: (id: string, fromCommit: string) => ({ ...startStep(fakeInbound(cfg, 1)), id, fromCommit }) };
+}
+
+test('the runner waits for pushed before a step of a task whose commit it sent again starts, and the next start_step starts from that commit', async (t) => {
+  const { cfg, cp, ack, step } = await unpushedAtStart(t);
+  assert.deepEqual(await ack(step('st1', C1)), [false, null]); // not done: the queue tries again
+  assert.deepEqual(await ack({ v: 1, type: 'pushed', id: 'p1', taskId: 1, commit: C2 }), [true, null]);
+  const state = JSON.parse(readFileSync(join(cfg.stateDir, 'task-1.json'), 'utf8'));
+  assert.deepEqual([state.lastPushed, state.reported], [C2, null]);
+  assert.deepEqual(await ack(step('st2', C2)), [true, null]);
+  const ended = await cp.next(); // its clone cannot be made here, so it ends before any git
+  assert.ok(ended.type === 'step_ended' && ended.stepId === 9);
+});
+
+test('with no pushed, the runner waits 60 seconds, then the next start_step starts from the commit it names', async (t) => {
+  const { clock, ack, step } = await unpushedAtStart(t);
+  assert.deepEqual(await ack(step('st1', C1)), [false, null]);
+  await clock.advance(PUSH_WAIT_MS - 1);
+  assert.deepEqual(await ack(step('st2', C1)), [false, null]);
+  await clock.advance(1);
+  assert.deepEqual(await ack(step('st3', C1)), [true, null]);
 });
 
 test('a start_step reaches the sessions: signed out at start, it is acked with that reason and starts nothing', async (t) => {

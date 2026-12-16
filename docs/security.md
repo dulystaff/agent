@@ -1,6 +1,6 @@
 # Security
 
-**Dulystaff makes no security promise.** The control plane, its site, the runner with its policy hook and its sandbox, the reporter for your own Claude Code sessions and an installer for each machine are built. The runner has not run real work yet, and three parts are not built: Codex as the verifier's second run, the runner's check of the locked settings files, and durable commits after a power cut ([design](design.md)). So parts of this page describe planned mechanisms and their limits. It is an agent with credentials on a machine, and prompt injection is not solved. The design aims to make the damage smaller and the record clearer. Give it nothing you cannot afford to lose. To report a problem, see [CONTRIBUTING.md](../CONTRIBUTING.md#security-issues).
+**Dulystaff makes no security promise.** The control plane, its site, the runner with its policy hook and its sandbox, the reporter for your own Claude Code sessions and an installer for each machine are built. The runner has not run real work yet, and two parts are not built: Codex as the verifier's second run and the runner's check of the locked settings files ([design](design.md)). So parts of this page describe planned mechanisms and their limits. It is an agent with credentials on a machine, and prompt injection is not solved. The design aims to make the damage smaller and the record clearer. Give it nothing you cannot afford to lose. To report a problem, see [CONTRIBUTING.md](../CONTRIBUTING.md#security-issues).
 
 ## Boundaries
 

@@ -4,7 +4,7 @@ A plan, not a promise, and no dates. The spikes below decide whether the design 
 
 ## Prove it first
 
-Throwaway experiments on a real Mac. The control plane, the site it serves and the runner are built. The runner's [build plan](docs/plans/2026-12-15-runner.md) was written on 2026-12-15, before S1's last rerun: S2 and S3 passed, and the parts that depend on S1's checks 3 and 10, the locked settings files and durable commits, come last, behind a gate task ([why](docs/decisions.md)). They are not built yet, and neither is Codex as the verifier's second run, which waits for S10. S4 and S5 have a version 2 that runs against the built runner. Every spike but S10 must pass before v0.1 ships. S10 gates only Codex as the verifier's second run; until it passes, that run writes a test meant to break the change.
+Throwaway experiments on a real Mac. The control plane, the site it serves and the runner are built. The runner's [build plan](docs/plans/2026-12-15-runner.md) was written on 2026-12-15, before S1's last rerun: S2 and S3 passed, and the parts that depend on S1's checks 3 and 10, the locked settings files and durable commits, come last, behind a gate task ([why](docs/decisions.md)). Check 10 passed, and durable commits are built. The locked settings files are not built yet, and neither is Codex as the verifier's second run, which waits for S10. S4 and S5 have a version 2 that runs against the built runner. Every spike but S10 must pass before v0.1 ships. S10 gates only Codex as the verifier's second run; until it passes, that run writes a test meant to break the change.
 
 | Spike | Proves |
 |---|---|
