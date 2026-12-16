@@ -162,6 +162,16 @@ export function createSessions(deps: SessionsDeps): Sessions {
     return ['failed', r?.report ?? ''];
   }
 
+  // No session starts while a lock is broken, a restart neither: a settings file anyone but root can change could open the sandbox.
+  // Says so in the log and in one notice.
+  function refusedForLocks(): boolean {
+    const broken = deps.locks();
+    if (broken.length === 0) return false;
+    log.warn('a settings file Claude Code reads is not locked', { problems: broken.length });
+    send({ type: 'notice', kind: 'locks_broken', key: 'locks', text: locksBroken(broken) });
+    return true;
+  }
+
   // The step after its ack: the clone, the checks, the session and any restart. Throws only for a failure before the session.
   async function steps(run: Run): Promise<End> {
     const { m } = run;
@@ -176,6 +186,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
     try {
       for (let resume = false; ; resume = true) {
         if (run.stopping !== null) return run.stopping.end; // stopped while its clone was made, or before a restart
+        if (resume && refusedForLocks()) return ['stopped', '']; // a restart starts a session too
         const out = await session(run, resume);
         if (inTaskClone) { await run.polling; await poll(run); } // one last look, after the exit
         const end = await outcome(run, out);
@@ -223,12 +234,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
       if (problem === 'wrong_login') send({ type: 'notice', kind: 'wrong_login', key: 'login', text: wrongLogin(config.claude.bin) });
       if (problem !== null) return { ok: false, reason: problem === 'unknown' ? null : problem }; // unknown: not done, so the queue tries again
       if (runs.has(m.stepId)) return OK;
-      const broken = deps.locks(); // refused before the ack (pre-flight ruling P2): a settings file anyone but root can change could open the sandbox
-      if (broken.length > 0) {
-        log.warn('a settings file Claude Code reads is not locked', { problems: broken.length });
-        send({ type: 'notice', kind: 'locks_broken', key: 'locks', text: locksBroken(broken) });
-        return { ok: false, reason: 'locks' };
-      }
+      if (refusedForLocks()) return { ok: false, reason: 'locks' }; // before the ack
       if (!deps.usage.check().readable) return { ok: false, reason: null }; // fail closed: not done, so the queue tries again; no start as if usage were zero
       const run: Run = { m, sessionId: randomUUID(), dir: '', startedAt: clock.now(), stopping: null, changed: false, kill: null, lastCommit: null, polling: null,
         ended: Promise.withResolvers<void>() };

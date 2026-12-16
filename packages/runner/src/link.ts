@@ -45,9 +45,10 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
 
   const send = (m: Unenveloped<FromRunner>) => {
     const line = encode(m);
-    if (m.type === 'committed') {
-      const { type: _, ...reported } = m;
-      if (o.state.read(m.taskId).reported?.commit !== m.commit) void o.state.update(m.taskId, { reported }); // the workspace has written it already
+    // The workspace records each commit on disk before it is sent. A write here would come after the send, the wrong order, so a commit
+    // with no record is only logged: after a restart it is not sent again.
+    if (m.type === 'committed' && o.state.read(m.taskId).reported?.commit !== m.commit) {
+      log.warn('a commit was sent with no record of it in its task\'s state', { taskId: m.taskId, commit: m.commit });
     }
     if (current?.writable) { current.write(line); return; } // not writable: the other end has closed it, and its 'close' has not come yet
     outbox.push({ type: m.type, line, ...(m.type === 'committed' ? { commit: m.commit } : {}) });

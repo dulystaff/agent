@@ -1,6 +1,6 @@
 // The locked settings files (docs/design.md, "The Claude config folder"). Before every session the runner checks that the CLAUDE_CONFIG_DIR
-// it passes is the locked config folder, and that each of LOCKED_FILES is as the installer left it: root's, immutable and an empty object,
-// and ~/.claude a folder holding only its settings.json. The check is the contract's, which the installer runs too; the look is here.
+// it passes is the locked config folder, and that each of LOCKED_FILES is as the installer left it: root's, immutable, with no ACL and an
+// empty object, and ~/.claude a folder holding only its settings.json. The check is the contract's, which the installer runs too; the look is here.
 // Node does not show a file's flags, so stat reads them.
 import { execFileSync } from 'node:child_process';
 import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync } from 'node:fs';
@@ -21,9 +21,11 @@ export function lookAt(path: string): Seen | null {
   try {
     const [owner = '', flags = ''] = execFileSync('/usr/bin/stat', ['-f', '%Su %Sf'], { stdio: [fd, 'pipe', 'ignore'], encoding: 'utf8' }).trim().split(' ');
     const st = fstatSync(fd);
-    // A folder is listed by its path. That counts only once it is root's and immutable, and then nobody can put another in its place.
-    if (st.isDirectory()) return { owner, flags, kind: 'dir', text: readdirSync(path).sort().join('\n') };
+    // A folder's names and the ACL are read by the path, as no command reads them from a descriptor. That counts only once the path is
+    // root's and immutable, and then nobody can put another in its place. ls -e prints each entry of an ACL on a line of its own.
+    const acl = /^ \d+: /m.test(execFileSync('/bin/ls', ['-lde', path], { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' }));
+    if (st.isDirectory()) return { owner, flags, kind: 'dir', text: readdirSync(path).sort().join('\n'), acl };
     if (!st.isFile()) throw new Error('neither a file nor a folder');
-    return { owner, flags, kind: 'file', text: st.size <= TEXT_MAX ? readFileSync(fd, 'utf8') : null };
+    return { owner, flags, kind: 'file', text: st.size <= TEXT_MAX ? readFileSync(fd, 'utf8') : null, acl };
   } finally { closeSync(fd); }
 }

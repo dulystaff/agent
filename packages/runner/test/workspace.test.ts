@@ -2,7 +2,7 @@ import { before, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, statSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import type { Sha } from '@dulystaff/contract';
@@ -190,22 +190,38 @@ test('every state write goes to the disk: a new file, flushed, renamed into plac
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).lastPushed, C1);
 });
 
-test('at start, a state write a cut left unfinished goes with one log line each, and the last good copy is kept', async () => {
+test('at start, a state write a cut left unfinished goes with one log line each, the last good copy is kept, and a file no copy replaces is set aside', async () => {
   const good = (o: object) => JSON.stringify({ lastPushed: C1, restarted: false, denials: 0, reported: null, hashes: null, ...o });
   mkdirSync(config.stateDir, { recursive: true });
   const put = (name: string, text: string) => writeFileSync(join(config.stateDir, name), text);
   put('task-1.json', good({ denials: 1 })); put('task-1.json.aaaaaaaaaaaa.new', '{"lastPus'); // a new copy cut short: the old one stands
   put('task-2.json', ''); put('task-2.json.bbbbbbbbbbbb.new', good({ denials: 2 })); // an empty file, from a write before this fix: the whole new copy takes its place
-  put('task-3.json', ''); // empty, and nothing better: the task's state starts afresh
+  put('task-3.json', ''); // empty, and nothing better: the task's state starts afresh, and the file is kept aside, as a read can fail on a whole file too
   put('task-4.json', good({ denials: 4 })); // untouched
   const w = createWorkspace(config, log, unsandboxed);
   assert.deepEqual([1, 2, 3, 4].map((id) => w.taskState.read(id).denials), [1, 2, 0, 4]);
-  assert.deepEqual(readdirSync(config.stateDir).sort(), ['task-1.json', 'task-2.json', 'task-4.json']);
+  assert.deepEqual(readdirSync(config.stateDir).sort(), ['task-1.json', 'task-2.json', 'task-3.json.unreadable', 'task-4.json']);
   assert.deepEqual(logged.map((l) => [l.level, l.msg, l.fields['taskId']]), [
     ['warn', 'removed a write of a task\'s state that a cut left unfinished; the last good copy stays', 1],
     ['warn', 'a task\'s state file could not be read; its last whole copy, left by a cut, takes its place', 2],
-    ['warn', 'a task\'s state file could not be read, and no whole copy is left; its state starts afresh', 3],
+    ['warn', 'a task\'s state file could not be read, and no whole copy is left; it is set aside as .unreadable, and its state starts afresh', 3],
   ]);
+  await w.cleanup(3);
+  assert.equal(existsSync(join(config.stateDir, 'task-3.json.unreadable')), false, 'and it goes with its task');
+});
+
+// A runner started again flushes all of a task clone's .git with its first commit: prepare sets no flush time, so what changed before it,
+// a change a crash left unflushed say, goes to the disk too.
+test('the first commit after the runner starts again flushes all of .git, what changed before its prepare too', async () => {
+  const dir = await ws.prepare(coder()); // the clone, as the runner before left it
+  const before = new Date(Date.now() - 10_000); utimesSync(join(dir, '.git/config'), before, before);
+  const order: string[] = [];
+  const w = createWorkspace(config, log, unsandboxed, undefined, async (p) => { order.push(p); }); // the runner, started again
+  await w.prepare(coder()); await w.pushed(1, C1);
+  await commit(dir, 'Two');
+  order.length = 0;
+  assert.ok(await w.newCommit(1, 9));
+  assert.ok(order.includes(join(dir, '.git/config')));
 });
 
 test('a flush that fails reports nothing, and the next look tries again', async () => {

@@ -20,13 +20,13 @@ import { dirname, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { parse, stringify } from 'yaml';
 import { REPORTED_CLIENT_ID_PATTERN, paths } from '@dulystaff/contract';
-import { CLAUDE_CONFIG_DIR, LOCKED_FILES, RUNNER_LABEL, RUNNER_SOCKET, RUNNER_USER, lockProblems, signIn, type Seen } from '@dulystaff/contract/runner';
+import { CLAUDE_CONFIG_DIR, HOME_CLAUDE, LOCKED_FILES, RUNNER_LABEL, RUNNER_SOCKET, RUNNER_USER, lockProblems, signIn, type Seen } from '@dulystaff/contract/runner';
 import { COMMIT_ID, OWNER_EMAIL, OWNER_ID, PUBLIC_KEY, runCommand } from './admin.ts';
 import { BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_MS, CLAUDE_CODE_MIN, INSTALL_FAIL_CHARS, INSTALL_FETCH_TIMEOUT_MS, INSTALL_READ_MAX, KILL_PASSES, KILL_WAIT_MS, LAUNCHD_LABELS, LOG_DIR,
   METRICS_ADDRESS, MIN_CLOUDFLARED, SYSTEM_ID_END, SYSTEM_ID_FIRST, TUNNEL_TOKEN_PATTERN, UNKNOWN_UID, plistFile } from './constants.ts';
 import { dbFile } from './db.ts';
 import { writableAbove } from './folders.ts';
-import { PF_LABEL, RUNNER_FILES, RUNNER_STATS, firewallLoaded, runnerSteps } from './install-runner.ts';
+import { PF_LABEL, RUNNER_FILES, RUNNER_STATS, firewallLoaded, lastExit, runnerSteps } from './install-runner.ts';
 import { APP_DIR, STATE_DIR, T, USER, accountIds, asUser, job, makeUser, stepper } from './install-steps.ts';
 import { redact } from './log.ts';
 
@@ -64,7 +64,7 @@ export interface Owner { githubId: number; accessEmail: string; name: string; si
 // What the machine has: what installSteps needs to leave out the steps whose result is there. `files` maps each path the installer cares about
 // to its text (a link: where it points; a folder or a file too big to read: ''); `stats` holds the mode and owner of the paths that are there,
 // read with no look at their content; `fileFlags` the file flags of the locked settings files that are there, as stat's %Sf shows them (uchg,
-// or - for none). None holds a path that is not there.
+// or - for none); `acls` those of them that have an ACL. None holds a path that is not there.
 export interface Have {
   checkout: string; commit: string; node: string; cloudflared: string;
   account: Account; groupGid: number | null; // null: no group record
@@ -75,9 +75,11 @@ export interface Have {
   files: Record<string, string>;
   stats: Record<string, Stat>;
   fileFlags: Record<string, string>;
+  acls: string[];
   adminHome: { path: string; mode: number } | null; // the home folder of the administrator who ran the installer
   appDrift: boolean; // the copy of this commit that is installed holds another site build or other dependencies than the checkout
   firewall: boolean; // pf is on, and the firewall rule is loaded (install-runner.ts)
+  firewallRan: boolean; // the firewall's job is loaded and last exited 0, as launchd records it: what admin check reads
   runner: { account: Account; groupGid: number | null; freeId: number; claude: string }; // dulywork, as _dulystaff above; claude: Claude Code's path
 }
 export interface InstallDeps {
@@ -150,6 +152,14 @@ export function writeFileSafe(path: string, text: string, mode: number, owner: {
   } catch (e) { closeSync(fd); rmSync(next, { force: true }); throw e; }
   closeSync(fd);
   try { renameSync(next, path); } catch (e) { rmSync(next, { force: true }); throw e; }
+}
+
+// Whether the path itself has an ACL: ls -e prints each entry on a line of its own, and with -l and -d it follows no link and lists no folder.
+// An ls that fails stops the step: a lock whose ACL cannot be read is not judged locked.
+export async function hasAcl(d: Pick<InstallDeps, 'run'>, path: string): Promise<boolean> {
+  const r = await d.run([T.ls, '-lde', path]);
+  if (r.code !== 0) throw new Error(`cannot read the ACL of ${path} (ls exited ${r.code}): ${r.out.trim().slice(-INSTALL_FAIL_CHARS)}`);
+  return /^ \d+: /m.test(r.out);
 }
 
 // ---- the options
@@ -482,18 +492,29 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
     if (owner !== null) { if (key !== owner.signingKey) ignored.push('--signing-key'); o = { ...o, signingKeyFile: '' }; } else files[o.signingKeyFile] = keyText;
   }
   const app = `${APP_DIR}/${commit}`;
-  // A private key is never read: lstat says it is there, and its public half has the key.
+  // A private key is never read: lstat says it is there, and its public half has the key. Nothing in ~/.claude is looked at unless it is a
+  // folder of root's: a link there is dulywork's, and lstat, stat and open follow a link on the way.
+  const claudeHome = d.fs.stat(HOME_CLAUDE);
+  const lookable = (p: string) => !p.startsWith(`${HOME_CLAUDE}/`) || (claudeHome?.kind === 'dir' && claudeHome.uid === 0);
   const stats: Record<string, Stat> = {};
-  for (const p of [APP_DIR, app, STATE_DIR, LOG_DIR, LOGS.cp, LOGS.cf, KEYS.ledger, `${KEYS.ledger}.pub`, KEYS.charter, `${KEYS.charter}.pub`, ...RUNNER_STATS]) {
+  for (const p of [APP_DIR, app, STATE_DIR, LOG_DIR, LOGS.cp, LOGS.cf, KEYS.ledger, `${KEYS.ledger}.pub`, KEYS.charter, `${KEYS.charter}.pub`, ...RUNNER_STATS].filter(lookable)) {
     const s = d.fs.stat(p); if (s !== null) stats[p] = s;
   }
-  for (const p of [CONFIG, KNOWN_HOSTS, SIGNING_COPY, CURRENT, plistFile(CP), plistFile(CF), `${KEYS.ledger}.pub`, `${KEYS.charter}.pub`, ...RUNNER_FILES]) {
+  for (const p of [CONFIG, KNOWN_HOSTS, SIGNING_COPY, CURRENT, plistFile(CP), plistFile(CF), `${KEYS.ledger}.pub`, `${KEYS.charter}.pub`, ...RUNNER_FILES].filter(lookable)) {
     const text = d.fs.read(p); if (text !== null) files[p] = text;
   }
-  const fileFlags: Record<string, string> = {}; // Node does not show them; stat, with no -L, reads the path's own
-  for (const p of LOCKED_FILES) if (stats[p] !== undefined) fileFlags[p] = (await d.run([T.stat, '-f', '%Sf', p])).out.trim();
-  const loaded: string[] = [];
-  for (const label of [CP, CF, RUNNER_LABEL, PF_LABEL]) if ((await d.run([T.launchctl, 'print', `system/${label}`])).code === 0) loaded.push(label);
+  const fileFlags: Record<string, string> = {}; const acls: string[] = []; // Node shows neither; stat and ls, with no -L, read the path's own
+  for (const p of LOCKED_FILES) {
+    if (stats[p] === undefined) continue;
+    fileFlags[p] = (await d.run([T.stat, '-f', '%Sf', p])).out.trim();
+    if (await hasAcl(d, p)) acls.push(p);
+  }
+  const loaded: string[] = []; let firewallRan = false;
+  for (const label of [CP, CF, RUNNER_LABEL, PF_LABEL]) {
+    const r = await d.run([T.launchctl, 'print', `system/${label}`]);
+    if (r.code === 0) loaded.push(label);
+    if (label === PF_LABEL) firewallRan = r.code === 0 && lastExit(r.out) === '0';
+  }
   const hostKeys = files[KNOWN_HOSTS] === undefined ? await githubHostKeys(d) : [];
   const firewall = await firewallLoaded(d.run);
   // The same commit, built again: the copy is not made again, and a rebuilt site would not show. Said, not done.
@@ -520,8 +541,8 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
       }
     }
   }
-  const have: Have = { checkout: d.checkout, commit, node, cloudflared, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, fileFlags, adminHome, appDrift,
-    firewall,
+  const have: Have = { checkout: d.checkout, commit, node, cloudflared, account, groupGid, freeId, owner, loaded, hostKeys, files, stats, fileFlags, acls, adminHome, appDrift,
+    firewall, firewallRan,
     runner: { ...runner, freeId: runnerFreeId, claude } };
   return { o, have, ignored };
 }
@@ -550,17 +571,20 @@ async function perform(s: Step, d: Perform, who: (name: string) => Promise<{ uid
     for (const p of LOCKED_FILES) {
       const st = d.fs.stat(p);
       seen.set(p, st === null ? null : st.kind !== 'file' && st.kind !== 'dir' ? 'other' : { owner: st.uid === 0 ? 'root' : `uid ${st.uid}`,
-        flags: (await d.run([T.stat, '-f', '%Sf', p])).out.trim(), kind: st.kind, text: st.kind === 'dir' ? (d.fs.list(p) ?? []).sort().join('\n') : d.fs.read(p) });
+        flags: (await d.run([T.stat, '-f', '%Sf', p])).out.trim(), kind: st.kind, text: st.kind === 'dir' ? (d.fs.list(p) ?? []).sort().join('\n') : d.fs.read(p),
+        acl: await hasAcl(d, p) });
     }
     const problems = lockProblems({ claude: { configDir: CLAUDE_CONFIG_DIR } }, (p) => { const v = seen.get(p) ?? null; if (v === 'other') throw new Error('not a file or a folder'); return v; });
     if (problems.length > 0) throw new Error(`The settings files Claude Code reads are not all locked, so the runner is not started again. ${problems.join(' ')} Run this again.`);
     return;
   }
   if ('endProcesses' in s) { // the user's own launchd domain first, which could start a process again; then pkill until pgrep finds none
+    // The runner's job, just booted out, may still be ending its sessions in order while launchd lists it: the kill waits for that, a while.
+    for (let look = 1; (await d.run([T.launchctl, 'print', `system/${RUNNER_LABEL}`])).code === 0 && look < BOOTSTRAP_TRIES; look++) await d.wait(BOOTSTRAP_WAIT_MS);
     await d.run([T.launchctl, 'bootout', `user/${s.uid}`]); // a domain that is not there, or any other failure here, is no error: the passes are the check
     for (let pass = 0; ; pass++) {
       const found = await d.run([T.pgrep, '-U', s.endProcesses]);
-      if (found.code === 1) return; // none runs
+      if (found.code === 1 && found.out.trim() === '') return; // none runs. A pgrep that cannot start gives 1 too, with its reason (runCommand)
       if (found.code !== 0) throw new Error(`${T.pgrep} -U ${s.endProcesses} failed (exit ${found.code}): ${found.out.trim().slice(-INSTALL_FAIL_CHARS)}`); // an error is no process
       if (pass === KILL_PASSES) throw new Error(`${s.endProcesses} still has a process after ${KILL_PASSES} passes of pkill, so the settings files are not locked. Find what starts it again (ps -U ${s.endProcesses}) and stop it.`);
       await d.run([T.pkill, '-KILL', '-U', s.endProcesses]); // its exit is not judged: the next pgrep is
@@ -585,9 +609,10 @@ export async function install(flags: Partial<InstallOptions>, d: InstallDeps): P
   }
   const steps = installSteps(o, have);
   const who = async (name: string) => (name === 'root' ? { uid: 0, gid: 0 } : name === RUNNER_USER ? accountIds(have.runner) : accountIds(have));
-  // A step that fails between the runner's bootout and its bootstrap leaves the runner stopped, and the site does not say so.
+  // A step that fails between the runner's bootout and its bootstrap leaves the runner stopped, and the site does not say so. So does one
+  // that fails before the bootstrap of a runner installed before and stopped, as an earlier run that failed leaves it.
   const [stop, start] = [`${T.launchctl} bootout system/${RUNNER_LABEL}`, `${T.launchctl} bootstrap system ${plistFile(RUNNER_LABEL)}`];
-  let stopped = false;
+  let stopped = !have.loaded.includes(RUNNER_LABEL) && have.files[plistFile(RUNNER_LABEL)] !== undefined;
   for (const s of steps) {
     try { await perform(s, d, who); } catch (e) {
       if (stopped && e instanceof Error) e.message += " The runner's job is stopped; run the installer again once this is fixed.";

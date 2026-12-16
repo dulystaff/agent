@@ -36,8 +36,10 @@ export async function start(configFile: string, o: { clock?: Clock; sandbox?: Sa
   await endOrphans(config, clock, log); // before the link serves: no step starts while a session from before a crash still runs
   staleLocks(config.workDir, o.gitRunning ?? gitRunning, log); // once those sessions are gone, before any step can start
   // Durable commits: for PUSH_WAIT_MS a task whose commit the link sends again, on connecting, starts no step until the control plane has
-  // pushed it, so the step starts from it.
-  const pushWaitEnds = clock.now() + PUSH_WAIT_MS;
+  // pushed it, so the step starts from it. A timer, not the wall clock: a timer's clock never goes back, as the wall clock can after a boot.
+  let pushWait = true;
+  const endPushWait = clock.after(PUSH_WAIT_MS, () => { pushWait = false; });
+  const cleanups = new Set<Promise<void>>(); // the deletes still running, which stop waits for
 
   const sandbox = o.sandbox ?? createSandbox(config);
   const sync = o.sync ?? fullSync;
@@ -56,13 +58,15 @@ export async function start(configFile: string, o: { clock?: Clock; sandbox?: Sa
     const { sessions } = ready;
     switch (m.type) {
       case 'start_step':
-        if (clock.now() < pushWaitEnds && workspace.taskState.read(m.taskId).reported !== null) return NOT_DONE; // the queue tries again
+        if (pushWait && workspace.taskState.read(m.taskId).reported !== null) return NOT_DONE; // the queue tries again
         return sessions.start(m);
       case 'stop_step': void sessions.stop(m.stepId, m.why); return OK;
       case 'stop_all': void sessions.stopAll(m.why); return OK;
-      case 'cleanup': // acked at once: a large clone's delete would hold every later message on the link
-        workspace.cleanup(m.taskId).catch((e: unknown) => log.error('cleanup failed', { taskId: m.taskId, error: e instanceof Error ? e.name : 'unknown' }));
+      case 'cleanup': { // acked at once: a large clone's delete would hold every later message on the link
+        const p = workspace.cleanup(m.taskId).catch((e: unknown) => log.error('cleanup failed', { taskId: m.taskId, error: e instanceof Error ? e.name : 'unknown' }));
+        cleanups.add(p); void p.finally(() => cleanups.delete(p));
         return OK;
+      }
       default: return NOT_DONE;
     }
   }
@@ -84,12 +88,13 @@ export async function start(configFile: string, o: { clock?: Clock; sandbox?: Sa
   log.info('runner started');
   return {
     async stop() {
-      watch.stop(); usage.close();
+      watch.stop(); usage.close(); endPushWait();
       // No session outlives the runner, and none sends step_ended: the control plane recovers each step as interrupted, as after a crash,
       // and the task goes on in a fresh session with no attempt used.
       await sessions.shutdown();
       await policy.close();
       await link.close();
+      await Promise.all(cleanups); // once no cleanup can come: a delete is not cut short
       // The check commands too, once the link is closed, so no failing line from a killed one reaches the control plane: it finds them
       // gone from the next status, and runs them again.
       inSandbox.stop();

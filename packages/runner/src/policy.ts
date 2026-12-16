@@ -80,7 +80,7 @@ export async function servePolicy(o: PolicyOptions): Promise<PolicyRegistry> {
 
   // A denial of a registered session. At a cap the step ends, and the task's count starts again: a denied step is followed only by the
   // owner's Stop (the task ends) or "Try more" (a new step that gets the full cap again), so the reset needs no field in start_step.
-  // A task state that cannot be read or written ends the step too: the caps never turn off.
+  // A task state that cannot be read ends the step too, and a count the disk refuses stays in memory: the caps never turn off.
   function denied(s: Session, why: string): Answer {
     s.inRow += 1;
     let cap: 'in_a_row' | 'per_task' | 'no_state' | null;

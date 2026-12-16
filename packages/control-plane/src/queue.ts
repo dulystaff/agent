@@ -817,6 +817,9 @@ export function createQueue(deps: QueueDeps): Queue {
     },
     notice(kind, key, text) {
       if (!RUNNER_NOTICES.has(kind) || typeof key !== 'string' || key === '' || typeof text !== 'string' || text === '') return;
+      // a step's no_progress that comes after its task ended, whose end cleared it already: nothing would clear it again
+      const late = kind === 'no_progress' ? stepRow(Number(/^step-(\d+)$/.exec(key)?.[1])) : undefined;
+      if (late !== undefined && FINAL.has(taskRow(late.task)!.state)) return;
       notices.raise(kind, cut(key), cut(text)); // one open notice per kind and key, so a runner that says it twice raises it once
     },
     unknownAction(stepId, tool) {

@@ -1842,6 +1842,14 @@ test('a no_progress notice clears when its task ends, stopped, failed or merged,
   assert.deepEqual(open(), ['Step 999 made no progress.'], 'merged');
 });
 
+// The runner may send it just before the stop that the task's end sends it, so it comes after the end cleared its step's notices.
+test('a no_progress notice that comes after its task ended is dropped, since nothing would clear it', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder();
+  await q.stop(t.id, null);
+  q.events.notice('no_progress', noProgressKey(coder), 'The coder session made no progress.');
+  assert.deepEqual(notices.open().filter((n) => n.kind === 'no_progress'), []);
+});
+
 test('a usage_unreadable notice from the runner is raised once and cleared by the next reading, and not by a reading that cannot be read', () => {
   const text = "The plan usage log can't be read, so new sessions wait.";
   q.events.notice('usage_unreadable', 'usage', text); q.events.notice('usage_unreadable', 'usage', text);

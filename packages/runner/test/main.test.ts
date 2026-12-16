@@ -9,7 +9,8 @@ import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
 import type { RunnerConfig } from '../src/config.ts';
 import { start } from '../src/main.ts';
 import { PUSH_WAIT_MS } from '../src/constants.ts';
-import { connectPeer, fakeAuth, installFakeClaude, me, tempDir, testClock, testConfig, until, writeConfig, type Peer } from './helpers.ts';
+import type { Clock } from '../src/clock.ts';
+import { connectPeer, fakeAuth, installFakeClaude, me, tempDir, testClock, testConfig, until, writeConfig, type Peer, type TestClock } from './helpers.ts';
 
 // A runner started from a config in a temp folder, with the fake claude signed in and every lock in place, since a test's config cannot have
 // root's files: `o` can put the real lock check back. The test process's working folder is put back after. `before` runs after the fake is
@@ -242,11 +243,12 @@ test('with nothing to recover, the state folder is flushed at start all the same
 // Durable commits: a commit the runner sent again at its start gets up to PUSH_WAIT_MS to be pushed, so its task's next step starts from it.
 // The clone's reset to the commit a start_step names is prepare's (workspace.test.ts). Its clone is never made here: each delete fails.
 const [C1, C2] = ['1'.repeat(40), '2'.repeat(40)];
-async function unpushedAtStart(t: TestContext) {
+// `wall`: the clock the runner gets, made from the test's clock, so a test can set the wall clock apart from the timers.
+async function unpushedAtStart(t: TestContext, wall = (c: TestClock): Clock => c) {
   const reported = { stepId: 8, taskId: 1, commit: C2, bundle: { file: `task-1-${C2}.bundle`, sha256: 'b'.repeat(64), size: 10 }, restarted: false };
   const clock = testClock();
   const { cfg } = await started(t, (c) => { mkdirSync(c.stateDir, { recursive: true }); writeFileSync(join(c.stateDir, 'task-1.json'), JSON.stringify({ lastPushed: C1, reported })); },
-    { clock });
+    { clock: wall(clock) });
   holdDeletes(t, { fail: true }).release();
   const cp = await connectPeer(cfg.socket);
   assert.deepEqual((await cp.take(2)).map((m) => m.type), ['committed', 'login']); // the commit sent again, at the start
@@ -272,6 +274,34 @@ test('with no pushed, the runner waits 60 seconds, then the next start_step star
   assert.deepEqual(await ack(step('st2', C1)), [false, null]);
   await clock.advance(1);
   assert.deepEqual(await ack(step('st3', C1)), [true, null]);
+});
+
+// A machine's wall clock is often set back just after it starts, when it first reads the time from the network.
+test('the 60 seconds are timed on a clock that never goes back: a wall clock set back an hour after the start does not make them longer', async (t) => {
+  let back = 0;
+  const { clock, ack, step } = await unpushedAtStart(t, (c) => ({ ...c, now: () => c.now() - back }));
+  back = 3_600_000;
+  assert.deepEqual(await ack(step('st1', C1)), [false, null]);
+  await clock.advance(PUSH_WAIT_MS);
+  assert.deepEqual(await ack(step('st2', C1)), [true, null]);
+});
+
+test('stop waits for a cleanup whose delete still runs, so the delete is not cut short and nothing of it is logged after the stop', async (t) => {
+  const { cfg, runner } = await started(t);
+  mkdirSync(join(cfg.workDir, 'task-3', 'repo'), { recursive: true });
+  const { held, release } = holdDeletes(t);
+  const cp = await connectPeer(cfg.socket);
+  await cp.next(); // login
+  cp.send({ v: 1, type: 'cleanup', id: 'c3', taskId: 3 });
+  assert.equal((await cp.next()).type, 'ack');
+  let stopping: Promise<void> | undefined;
+  try { // released whatever fails here: a held delete would hold runner.stop() for ever
+    await until(() => held.includes(join(cfg.workDir, 'task-3')));
+    stopping = runner.stop();
+    assert.equal(await settles(stopping), false); // waiting on the delete
+  } finally { release(); }
+  await stopping;
+  assert.equal(existsSync(join(cfg.workDir, 'task-3')), false);
 });
 
 test('a start_step reaches the sessions: signed out at start, it is acked with that reason and starts nothing', async (t) => {

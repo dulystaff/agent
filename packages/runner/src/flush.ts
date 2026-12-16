@@ -60,8 +60,9 @@ export function staleLocks(workDir: string, gitRunning: () => boolean, log: Log)
   return locks;
 }
 
-// Whether any git process of this user runs. pgrep exits 1 when none does; any other answer counts as one running, so no lock is removed.
-export function gitRunning(): boolean {
-  try { execFileSync('/usr/bin/pgrep', ['-u', String(process.getuid!()), '-x', 'git'], { stdio: 'ignore' }); return true; }
+// Whether any git process of this user runs (`name`: another name, for a test). pgrep exits 1 when none does; any other answer counts as
+// one running, so no lock is removed.
+export function gitRunning(name = 'git'): boolean {
+  try { execFileSync('/usr/bin/pgrep', ['-u', String(process.getuid!()), '-x', name], { stdio: 'ignore' }); return true; }
   catch (e) { return (e as { status?: number | null }).status !== 1; }
 }

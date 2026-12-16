@@ -25,7 +25,7 @@ const NODE = STABLE_NODE; const CLOUDFLARED = '/opt/homebrew/bin/cloudflared';
 // A machine with nothing of ours on it: no user, no group, no folder, no owner.
 const NOBODY = { exists: false, uid: null, gid: null, shell: null, home: null, password: null, hidden: null, realName: null };
 const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: CLOUDFLARED, account: NOBODY, groupGid: null, freeId: 401, owner: null, loaded: [], hostKeys: HOST_KEYS,
-  files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, fileFlags: {}, adminHome: null, appDrift: false, firewall: false,
+  files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, fileFlags: {}, acls: [], adminHome: null, appDrift: false, firewall: false, firewallRan: false,
   runner: { account: NOBODY, groupGid: null, freeId: 402, claude: CLAUDE } };
 const CONFIG = `${STATE_DIR}/config.yaml`; const TOKEN_FILE = `${STATE_DIR}/tunnel-token`;
 const CP = 'com.dulystaff.control-plane'; const CF = 'com.dulystaff.cloudflared';

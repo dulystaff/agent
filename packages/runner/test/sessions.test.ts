@@ -378,7 +378,8 @@ test('signed out or on another login method, a start is refused with its reason 
 
 test('a start is refused when the CLAUDE_CONFIG_DIR it would pass is not the config folder: acked with locks, one locks_broken notice naming it, and nothing starts', async (t) => {
   const s = await setup(t);
-  const locked = (p: string): Seen => (p === HOME_CLAUDE ? { owner: 'root', flags: 'uchg', text: 'settings.json', kind: 'dir' } : { owner: 'root', flags: 'uchg', text: '{}\n', kind: 'file' });
+  const locked = (p: string): Seen => (p === HOME_CLAUDE ? { owner: 'root', flags: 'uchg', text: 'settings.json', kind: 'dir', acl: false }
+    : { owner: 'root', flags: 'uchg', text: '{}\n', kind: 'file', acl: false });
   s.setLocks(() => lockProblems(s.config, locked)); // every file locked, but the test's config passes a folder of its own
   assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: 'locks' });
   assert.deepEqual(s.of('notice').map((n) => [n.kind, n.key]), [['locks_broken', 'locks']]);
@@ -529,6 +530,15 @@ test('restarts on: an interrupted session is restarted once with --resume and ma
   assert.deepEqual(s.of('committed').map((m) => m.restarted), [false, true]);
   assert.equal(end.lastCommit, s.last('committed')!.commit);
   assert.equal(s.workspace.taskState.read(1).restarted, true);
+});
+
+test('restarts on: the locks are checked again before a restart, so a lock broken while the session ran ends the step stopped, with the notice, and starts nothing', async (t) => {
+  const s = await setup(t);
+  s.hooks.onSend = (m) => { if (m.type === 'step_started') s.setLocks(() => ['/var/db/dulywork/.claude.json is not immutable.']); };
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [crash-once]`, restartSessions: true }));
+  assert.equal((await s.ended()).outcome, 'stopped');
+  assert.equal(s.fake.starts(), 1);
+  assert.deepEqual(s.of('notice').map((n) => [n.kind, n.key]), [['locks_broken', 'locks']]);
 });
 
 test('restarts on: a stalled session gets its notice and is restarted once', async (t) => {

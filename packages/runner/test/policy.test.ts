@@ -74,7 +74,7 @@ test('a table whose hash does not match its content is refused, and its session 
   assert.doesNotThrow(() => policy.register('s-1', { stepId: 3, taskId: 7, table: table(['Read', 'Edit'], ['NotebookEdit']) }));
 });
 
-test('a denial whose task state cannot be read or written ends the step: the caps never turn off', async (t) => {
+test('a denial whose task state cannot be read, or whose update throws, ends the step: the caps never turn off', async (t) => {
   const { ask, policy, limits, state } = await setup(t);
   policy.register('s-1', { stepId: 3, taskId: 7, table: CODER });
   const read = state.read;
@@ -84,9 +84,19 @@ test('a denial whose task state cannot be read or written ends the step: the cap
   assert.deepEqual(await ask(), { decision: 'deny', reason: 'This step has reached its limit of denied calls and is ending.' });
   state.read = read;
   policy.register('s-2', { stepId: 4, taskId: 8, table: CODER });
-  state.update = () => { throw new Error('EACCES'); };
+  state.update = () => { throw new Error('EACCES'); }; // the workspace's own update never throws; it rejects (below)
   assert.equal((await ask({ sessionId: 's-2', tool: 'Edit' })).decision, 'deny');
   assert.deepEqual(limits, [3, 4]);
+});
+
+test('a denial whose count the disk refuses ends no step: the count stays in memory for every read, so the caps still hold', async (t) => {
+  const { ask, policy, limits, state, counts } = await setup(t);
+  policy.register('s-1', { stepId: 3, taskId: 7, table: CODER });
+  // As the workspace's update does when the disk refuses the write: the new count is read at once, and the promise rejects.
+  state.update = (id, p) => { counts.set(id, p.denials); const failed = Promise.reject(new Error('EACCES')); failed.catch(() => {}); return failed; };
+  assert.equal((await ask({ tool: 'Edit' })).decision, 'deny');
+  assert.deepEqual(limits, []);
+  assert.equal(counts.get(7), 1, 'counted all the same');
 });
 
 test('a call from a session the runner did not start counts as no denial and ends no step', async (t) => {

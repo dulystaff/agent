@@ -23,8 +23,8 @@ const NODE = STABLE_NODE; const HOOK = HOOK_ENTRY;
 const NOBODY = { exists: false, uid: null, gid: null, shell: null, home: null, password: null, hidden: null, realName: null };
 // A machine with nothing of ours on it, as install.test.ts has it.
 const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: '/opt/homebrew/bin/cloudflared', account: NOBODY, groupGid: null, freeId: 401, owner: null,
-  loaded: [], hostKeys: HOST_KEYS, files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, fileFlags: {}, adminHome: null, appDrift: false, firewall: false,
-  runner: { account: NOBODY, groupGid: null, freeId: 402, claude: CLAUDE } };
+  loaded: [], hostKeys: HOST_KEYS, files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, fileFlags: {}, acls: [], adminHome: null, appDrift: false, firewall: false,
+  firewallRan: false, runner: { account: NOBODY, groupGid: null, freeId: 402, claude: CLAUDE } };
 const SETTINGS = `${MANAGED_DIR}/managed-settings.json`; const MCP = `${MANAGED_DIR}/managed-mcp.json`;
 const PLIST = `/Library/LaunchDaemons/${RUNNER_LABEL}.plist`;
 const CP = 'com.dulystaff.control-plane';
@@ -536,8 +536,8 @@ test("a process of dulywork's that never ends fails the step at the 10th pass, b
   assert.ok(!m.events.includes(`run: ${KILL}`));
 });
 
+const pfFails = (m: ReturnType<typeof machine>) => ({ ...m.deps, run: async (a: string[]) => (a.join(' ') === PF_LOAD ? { code: 1, out: 'pfctl: DIOCSTART: Operation not permitted' } : m.deps.run(a)) });
 test("a step that fails once the runner's job is stopped says so, and how to start it again; one that fails before it does not", async () => {
-  const pfFails = (m: ReturnType<typeof machine>) => ({ ...m.deps, run: async (a: string[]) => (a.join(' ') === PF_LOAD ? { code: 1, out: 'pfctl: DIOCSTART: Operation not permitted' } : m.deps.run(a)) });
   const m = machine();
   await install(O, m.deps);
   m.forget();
@@ -578,4 +578,104 @@ test('the upgrade from a machine of part 1 (the runner loaded, no locks, no fire
   assert.ok(!m.events.some((e) => e.includes(`kickstart -k system/${RUNNER_LABEL}`)), 'started by its bootstrap, not restarted');
   assert.ok(m.loaded.has(RUNNER_LABEL) && m.pf.enabled && m.procs.length === 0);
   for (const p of LOCKED_FILES) assert.equal(m.fileFlags.get(p), 'uchg', p);
+});
+
+// ---- the leftovers of part 2's reviews
+
+test("a pgrep that cannot run is no answer: only exit 1 with no output says no process of dulywork's is left, and anything else fails the step before any lock", async () => {
+  const m = machine();
+  await install(O, m.deps);
+  m.forget();
+  m.fileFlags.delete(HOME_CLAUDE_JSON);
+  // runCommand gives a command that cannot start exit 1, with its reason as the output
+  const cannotRun = { ...m.deps, run: async (a: string[]) => (a.join(' ') === NONE_LEFT ? { code: 1, out: 'spawn /usr/bin/pgrep ENOENT' } : m.deps.run(a)) };
+  await assert.rejects(install(O, cannotRun), (e: Error) => e.message.startsWith(`${NONE_LEFT} failed (exit 1): spawn /usr/bin/pgrep ENOENT`) && e.message.endsWith(STOPPED));
+  assert.equal(m.events.findIndex(lockStep), -1, 'no lock step ran');
+});
+
+test("a run that finds the runner's job stopped by an earlier failed run, and fails again, says it is stopped too; a first install that fails does not", async () => {
+  const m = machine();
+  await install(O, m.deps);
+  m.forget();
+  m.fileFlags.delete(HOME_CLAUDE_JSON); m.pf.enabled = false;
+  await assert.rejects(install(O, pfFails(m)), (e: Error) => e.message.endsWith(` ${STOPPED}`));
+  m.forget();
+  await assert.rejects(install(O, pfFails(m)), (e: Error) => e.message.startsWith(`${PF_LOAD} failed (exit 1)`) && e.message.endsWith(` ${STOPPED}`));
+  assert.ok(!m.events.some((e) => e.includes('bootout system/')), 'this run booted nothing out: the job was stopped already');
+  const fresh = machine();
+  await assert.rejects(install(O, pfFails(fresh)), (e: Error) => e.message.startsWith(`${PF_LOAD} failed (exit 1)`) && !e.message.includes(STOPPED));
+});
+
+test("a run clears a failed record of the firewall's job, which admin check reads, by running the job again, also when the rule is loaded", async () => {
+  const m = machine();
+  await install(O, m.deps);
+  for (const exit of ['1', '(never exited)']) {
+    m.forget(); m.exits.set(PF_LABEL, exit); // a load at boot that failed; the rule was loaded since
+    await install(O, m.deps);
+    assert.deepEqual(m.changes.map((c) => c.join(' ')), [PF_AGAIN], exit);
+    assert.equal(m.exits.get(PF_LABEL), undefined, exit);
+  }
+  m.forget();
+  await install(O, m.deps);
+  assert.deepEqual(m.changes, [], 'and a run after that changes nothing');
+});
+
+test('a lock set before the installer took ACLs off is set again: each lock loses its ACL while the runner is stopped, and the runner starts once every lock is checked', async () => {
+  const m = machine();
+  await install(O, m.deps);
+  m.forget();
+  for (const p of LOCKED_FILES) m.acls.add(p);
+  await install(O, m.deps);
+  assert.deepEqual([...m.acls], []);
+  for (const p of LOCKED_FILES) assert.equal(m.fileFlags.get(p), 'uchg', p);
+  const cmds = m.changes.map((c) => c.join(' '));
+  for (const p of [HOME_CLAUDE, HOME_SETTINGS]) {
+    assert.deepEqual(cmds.filter((c) => c.endsWith(` ${p}`)), [`/usr/bin/chflags -h nouchg ${p}`, `/bin/chmod -h -N ${p}`, `/usr/bin/chflags -h uchg ${p}`], p);
+  }
+  assert.deepEqual([cmds[0], cmds.at(-1)], [`/bin/launchctl bootout system/${RUNNER_LABEL}`, `/bin/launchctl bootstrap system ${PLIST}`], 'stopped first, started last');
+  m.forget();
+  await install(O, m.deps);
+  assert.deepEqual(m.changes, [], 'then nothing more to do');
+});
+
+test('an ACL that does not come off stops the install at the lock check, which names it, and the runner is not started again', async () => {
+  const m = machine();
+  await install(O, m.deps);
+  m.forget();
+  m.acls.add(HOME_CLAUDE);
+  const kept = { ...m.deps, run: async (a: string[]) => (a.join(' ') === `/bin/chmod -h -N ${HOME_CLAUDE}` ? { code: 0, out: '' } : m.deps.run(a)) }; // exits 0, takes nothing off
+  await assert.rejects(install(O, kept), (e: Error) => e.message.includes(`${HOME_CLAUDE} has an ACL.`) && /not started again/.test(e.message));
+  assert.ok(!m.loaded.has(RUNNER_LABEL));
+});
+
+test("after the runner's bootout, the kill waits while launchd still lists its job, so the runner ends its sessions in order first; at most 4 waits", async () => {
+  const m = machine();
+  await install(O, m.deps);
+  const PRINT = `/bin/launchctl print system/${RUNNER_LABEL}`;
+  let lingers = 0; // launchd lists the job this many more times after its bootout, as one that is still stopping
+  const slow = { ...m.deps, run: async (a: string[]) => {
+    const r = await m.deps.run(a);
+    return a.join(' ') === PRINT && !m.loaded.has(RUNNER_LABEL) && lingers-- > 0 ? { code: 0, out: 'state = running\n' } : r;
+  } };
+  for (const [times, waits] of [[2, [1_000, 1_000]], [Infinity, [1_000, 1_000, 1_000, 1_000]]] as const) {
+    m.forget(); m.fileFlags.delete(HOME_CLAUDE_JSON); lingers = times;
+    await install(O, slow);
+    const looks = m.events.flatMap((e, i) => (e === `run: ${PRINT}` && i > m.events.indexOf(`run: /bin/launchctl bootout system/${RUNNER_LABEL}`) ? [i] : []));
+    assert.equal(looks.length, waits.length + 1, `${times}: one look more than the waits`);
+    assert.ok(looks.at(-1)! < m.events.indexOf(`run: ${UNLOAD}`), `${times}: all before the kill`);
+    assert.deepEqual(m.waits, waits, `${times}`);
+    assert.equal(m.fileFlags.get(HOME_CLAUDE_JSON), 'uchg', `${times}: then the locks go on`);
+  }
+});
+
+test("root does not look inside a ~/.claude that is not a folder of root's: a link there would lead it into a folder dulywork chose", async () => {
+  const m = machine();
+  const theirs = `${RUNNER_DIR}/elsewhere`;
+  m.dirs.add(theirs); m.files.set(`${theirs}/settings.json`, '{}\n'); m.files.set(HOME_CLAUDE, theirs); m.links.set(HOME_CLAUDE, theirs);
+  const looked: string[] = [];
+  const fs = { ...m.deps.fs, read: (p: string, f?: boolean) => { looked.push(p); return m.deps.fs.read(p, f); }, stat: (p: string, f?: boolean) => { looked.push(p); return m.deps.fs.stat(p, f); } };
+  const run = async (a: string[]) => { looked.push(...a); return m.deps.run(a); };
+  await assert.rejects(install(O, { ...m.deps, fs, run }), (e: Error) => e.message.includes(HOME_CLAUDE) && /Nothing was changed/.test(e.message));
+  assert.deepEqual(looked.filter((p) => p.startsWith(`${HOME_CLAUDE}/`)), [], 'nothing under it was read, looked at or asked about');
+  assert.deepEqual(m.changes, []);
 });

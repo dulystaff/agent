@@ -105,7 +105,7 @@ test('a check command gets its arguments as its own parameters, never as shell t
   for (const id of ids) assert.match(id ?? '', /^[A-Za-z0-9_-]{22}$/); // 16 random bytes: the runtime asks for at least 128 bits
 });
 
-test('a check command, and no git call, may use local ports and unix sockets inside its own clone', async () => {
+test('a check command passes its own clone to the sandbox, which opens local ports and unix sockets in that clone to it', async () => {
   const dir = tempDir(); const local: (string | undefined)[] = [];
   const run = createInSandbox(async (_writable, _network, clone) => { local.push(clone); return []; }, tempDir());
   await run('true', dir, { env: PATH, timeoutMs: 10_000, args: [] });
@@ -267,4 +267,20 @@ test('the runner\'s git reaches no port on this machine, also when its sandbox i
       assert.equal(requests, seen + 1, 'the check made beside it did not');
     }
   } finally { server.close(); }
+});
+
+test('a wrap that fails does not stop the turns: the next git wrap installs git\'s own config, with no local ports', macOS, async () => {
+  const local: boolean[] = []; let fail = true;
+  const update = SandboxManager.updateConfig; const wrap = SandboxManager.wrapWithSandbox;
+  SandboxManager.updateConfig = (c) => { local.push(c.network.allowLocalBinding === true); update(c); };
+  SandboxManager.wrapWithSandbox = (async (...a: Parameters<typeof wrap>) => {
+    if (fail) { fail = false; throw new Error('the runtime refused'); }
+    return wrap(...a);
+  }) as typeof wrap;
+  try {
+    const dir = await clone();
+    await assert.rejects(sandbox([dir], undefined, dir), /the runtime refused/); // a check's
+    await sandbox([dir]); // then git's, which does not wait for ever on the one that failed
+    assert.deepEqual(local, [true, false]);
+  } finally { SandboxManager.updateConfig = update; SandboxManager.wrapWithSandbox = wrap; }
 });

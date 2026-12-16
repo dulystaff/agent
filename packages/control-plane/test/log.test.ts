@@ -229,6 +229,10 @@ test('a log with no file writes nothing and does not throw', () => {
   createLog(null, () => []).info('x', { a: 1 });
 });
 
-test('a log that cannot write does not throw', () => {
+test('a log that cannot write does not throw, and says so on standard error, where the test keeps it', (t) => {
+  const said: string[] = [];
+  t.mock.method(process.stderr, 'write', (line: string) => { said.push(line); return true; });
   createLog(join(tempDir('log'), 'missing-folder', 'cp.log'), () => []).error('x');
+  t.mock.restoreAll();
+  assert.equal(said.length, 1); assert.match(said[0]!, /^log: cannot write .*\/missing-folder\/cp\.log: ENOENT\n$/);
 });
