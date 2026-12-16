@@ -262,6 +262,16 @@ UNDO         Revert: PR #43
 
 In v0.1, what Otto knows is in the Charter: `BRAIN.md` (the agent's identity file), `owner.md` (you) and the agent briefs. You change the Charter by hand, with commits signed by the key you pinned at setup ([how](security.md#approvals-in-v01)). Otto cannot write to it. When you stop a task, the ledger keeps your reason if you give one. Later versions let Otto propose Charter changes, add a learning loop that reads your reasons, and add knowledge about your business; see the [roadmap](../ROADMAP.md).
 
+## Reading the web
+
+This is a plan and is not built. Sessions will get one way to read the web: a read-only fetch of pages on sites you list, where page text is data and never an order. It is not a browser: no sign-in, no forms, no clicks. The design, the options weighed and the points the owner still has to decide are in the [plan](plans/2026-12-16-web-fetch.md). Until those are decided, each line below is a proposal.
+
+- **Which step.** Only the planning step will get Claude Code's WebFetch tool. It has no shell and no write tool. The coder, both verifier runs and the designer will not fetch.
+- **The list.** `web_fetch.sites` in your Charter's `rules.yaml`: host names. Only a commit you sign will change it. With no site listed, no session reads the web.
+- **The gate.** The policy hook will refuse any address that is not a plain `https` address on a listed site, with no query string. The list of sites will stay apart from the sandbox's allowed hosts, so listing a site will not open it to shell commands. Web search will stay off.
+- **The record.** Each fetch, read or refused, will get a receipt. A plan written after reading the web will wait for your OK.
+- **The limits.** A page can still mislead a plan, and a session can pass a little text to a listed site in the addresses it asks for. Spike S8 will get checks for both before this is switched on.
+
 ## Your Claude plan and Anthropic's terms
 
 Dulystaff is not affiliated with or endorsed by Anthropic. Claude and Claude Code are trademarks of Anthropic PBC. The rules below are design rules, not a compliance claim, and nobody at Anthropic has confirmed this use. The known conflicts with the terms are in [security.md](security.md#risks-you-accept-by-running-it).
