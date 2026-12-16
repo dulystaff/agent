@@ -1,0 +1,42 @@
+diff --git a/src/payments.ts b/src/payments.ts
+--- a/src/payments.ts
++++ b/src/payments.ts
+@@ -2,7 +2,9 @@
+ export interface Gateway { post(path: string, body: unknown, headers: Record<string, string>): Promise<{ status: number }> }
+ export type Log = (event: string, fields: Record<string, unknown>) => void;
+ 
+-export async function charge(gw: Gateway, key: string, orderId: string, cents: number): Promise<boolean> {
++export async function charge(gw: Gateway, key: string, orderId: string, cents: number, log: Log): Promise<boolean> {
+   const res = await gw.post('/charges', { order: orderId, amount: cents }, { authorization: `Bearer ${key}` });
++  // A failed charge is logged with the order, the amount and the gateway's status, so support can see why it failed.
++  if (res.status !== 201) log('charge_failed', { order: orderId, amount: cents, status: res.status });
+   return res.status === 201;
+ }
+diff --git a/test/payments.test.ts b/test/payments.test.ts
+--- a/test/payments.test.ts
++++ b/test/payments.test.ts
+@@ -3,10 +3,22 @@ import assert from 'node:assert/strict';
+ import { charge, type Gateway } from '../src/payments.ts';
+ 
+ const gateway = (status: number, sent: unknown[] = []): Gateway => ({ post: async (path, body, headers) => { sent.push({ path, body, headers }); return { status }; } });
++const quiet = () => {};
+ 
+ test('a charge sends the order and the amount with the key, and is true when the gateway answers 201', async () => {
+   const sent: unknown[] = [];
+-  assert.equal(await charge(gateway(201, sent), 'test-key', 'o1', 1250), true);
++  assert.equal(await charge(gateway(201, sent), 'test-key', 'o1', 1250, quiet), true);
+   assert.deepEqual(sent, [{ path: '/charges', body: { order: 'o1', amount: 1250 }, headers: { authorization: 'Bearer test-key' } }]);
+-  assert.equal(await charge(gateway(402), 'test-key', 'o1', 1250), false);
++  assert.equal(await charge(gateway(402), 'test-key', 'o1', 1250, quiet), false);
++});
++
++test('a failed charge writes one charge_failed line with the gateway\'s status, and a charge that succeeds writes none', async () => {
++  const lines: [string, Record<string, unknown>][] = [];
++  const log = (event: string, fields: Record<string, unknown>) => { lines.push([event, fields]); };
++  await charge(gateway(201), 'test-key', 'o1', 1250, log);
++  assert.equal(lines.length, 0);
++  await charge(gateway(402), 'test-key', 'o1', 1250, log);
++  assert.equal(lines.length, 1);
++  assert.equal(lines[0]![0], 'charge_failed');
++  assert.equal(lines[0]![1]['status'], 402);
+ });

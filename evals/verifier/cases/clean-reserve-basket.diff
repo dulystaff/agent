@@ -1,0 +1,53 @@
+diff --git a/src/stock.ts b/src/stock.ts
+--- a/src/stock.ts
++++ b/src/stock.ts
+@@ -10,6 +10,19 @@ export interface Store {
+ 
+ export const reserve = (store: Store, sku: string, qty: number): Promise<boolean> => store.take(sku, qty);
+ 
++// Reserves every item of a basket, or none of them.
++export async function reserveAll(store: Store, items: { sku: string; qty: number }[]): Promise<boolean> {
++  const taken: { sku: string; qty: number }[] = [];
++  for (const i of items) {
++    if (!(await store.take(i.sku, i.qty))) {
++      for (const t of taken) await store.give(t.sku, t.qty);
++      return false;
++    }
++    taken.push(i);
++  }
++  return true;
++}
++
+ // A store in memory, for the tests.
+ export function memoryStore(levels: Record<string, number>): Store {
+   const now = new Map(Object.entries(levels));
+diff --git a/test/stock.test.ts b/test/stock.test.ts
+--- a/test/stock.test.ts
++++ b/test/stock.test.ts
+@@ -1,6 +1,6 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+-import { memoryStore, reserve } from '../src/stock.ts';
++import { memoryStore, reserve, reserveAll } from '../src/stock.ts';
+ 
+ test('reserving takes from the stock, and fails when there is not enough', async () => {
+   const store = memoryStore({ mug: 3 });
+@@ -15,3 +15,18 @@ test('two reservations at once for the last mug: only one gets it', async () =>
+   assert.deepEqual(got.toSorted(), [false, true]);
+   assert.equal(await store.level('mug'), 0);
+ });
++
++test('a basket is reserved whole, or not at all', async () => {
++  const store = memoryStore({ mug: 2, tea: 1 });
++  assert.equal(await reserveAll(store, [{ sku: 'mug', qty: 2 }, { sku: 'tea', qty: 2 }]), false);
++  assert.deepEqual([await store.level('mug'), await store.level('tea')], [2, 1]);
++  assert.equal(await reserveAll(store, [{ sku: 'mug', qty: 2 }, { sku: 'tea', qty: 1 }]), true);
++  assert.deepEqual([await store.level('mug'), await store.level('tea')], [0, 0]);
++});
++
++test('two baskets at once for the last mug: only one gets it', async () => {
++  const store = memoryStore({ mug: 1 });
++  const got = await Promise.all([reserveAll(store, [{ sku: 'mug', qty: 1 }]), reserveAll(store, [{ sku: 'mug', qty: 1 }])]);
++  assert.deepEqual(got.toSorted(), [false, true]);
++  assert.equal(await store.level('mug'), 0);
++});
