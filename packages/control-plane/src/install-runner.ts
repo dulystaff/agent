@@ -103,8 +103,8 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   // and a rename, then made immutable with chflags -h. A flag dulywork set on a file of its own comes off first, or the rename would fail.
   // ~/.claude is made whole in a folder of root's and moved in, so root never writes through a folder dulywork could swap; only then is it
   // made immutable, which stops dulywork renaming it. A ~/.claude the installer did not make stops the install before any change.
-  // While the locks are set nothing runs as dulywork: the runner's job is stopped and whatever it left running is killed, so nobody can put
-  // a hard link to another file at a name between its rename and its chflags. The job starts again at the end, once the runner's own check
+  // While the locks are set nothing runs as dulywork: the runner's job is stopped, and every process of dulywork's is killed, so nobody can
+  // put a hard link to another file at a name between its rename and its chflags. The job starts again at the end, once the runner's own check
   // passes on every lock.
   const EMPTY = json({});
   const uchg = (p: string) => (have.fileFlags[p] ?? '-').split(',').includes('uchg');
@@ -115,7 +115,9 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   const loaded = have.loaded.includes(RUNNER_LABEL);
   let running = loaded;
   if (!locked(CONFIG_SETTINGS) || !locked(HOME_CLAUDE_JSON) || !homeMade || !uchg(HOME_CLAUDE)) {
-    if (running) { run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`); run('/bin/sh', '-c', `${T.pkill} -KILL -U "$1"; [ $? -le 1 ]`, 'sh', R); running = false; } // pkill: 1 is none found
+    if (running) { run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`); running = false; }
+    // Whether the job was loaded or not: a run that stopped after the bootout, or a sign-in, can leave a process of dulywork's. 1 is none found.
+    run('/bin/sh', '-c', `${T.pkill} -KILL -U "$1"; [ $? -le 1 ]`, 'sh', R);
     for (const p of [CONFIG_SETTINGS, HOME_CLAUDE_JSON]) {
       if (locked(p)) continue;
       if (uchg(p)) run(T.chflags, '-h', 'nouchg', p);

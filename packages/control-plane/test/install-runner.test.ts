@@ -192,6 +192,10 @@ test('in a folder of dulywork\'s, root runs nothing on a path, and writes a file
   assert.ok(!m.writes.some((w) => inside(dirname(w.path))), 'no file is written deeper than the runner\'s folder itself');
 });
 
+// A step of the locks, in the machine's events: a flag set or taken off, the move of ~/.claude, or a write of a locked file or of the folder
+// ~/.claude is made in.
+const lockStep = (e: string) => /^run: \/usr\/bin\/chflags |^run: \/bin\/mv -h /.test(e) || [CONFIG_SETTINGS, HOME_CLAUDE_JSON].some((p) => e === `write: ${p}`)
+  || /^write: \/var\/db\/dulywork-claude\.new\//.test(e);
 // The kind, mode and owner of a path on the machine after an install, and its flags.
 const seen = (m: ReturnType<typeof machine>, p: string) => { const s = m.stat(p, false); return s && [s.kind, s.mode & 0o7777, s.uid, m.fileFlags.get(p) ?? '-']; };
 
@@ -246,7 +250,6 @@ test("the runner's job is stopped, and what it left running killed, before any l
   await install(O, m.deps);
   const at = (match: (e: string) => boolean) => m.events.findIndex(match);
   const last = (match: (e: string) => boolean) => m.events.findLastIndex(match);
-  const lockStep = (e: string) => /^run: \/usr\/bin\/chflags -h |^run: \/bin\/mv -h |^write: /.test(e);
   const check = (e: string) => e.startsWith('run: /usr/bin/stat -f %Sf ');
   const stop = at((e) => e === `run: /bin/launchctl bootout system/${RUNNER_LABEL}`);
   const kill = at((e) => e === `run: ${KILL}`);
@@ -256,11 +259,28 @@ test("the runner's job is stopped, and what it left running killed, before any l
   assert.ok(last(check) < at((e) => e === `run: /bin/launchctl bootstrap system ${PLIST}`), 'started again after the last check');
   assert.ok(m.loaded.has(RUNNER_LABEL));
   for (const p of [HOME_CLAUDE_JSON, HOME_CLAUDE]) assert.equal(m.fileFlags.get(p), 'uchg', p);
-  // A first install has no job to stop: the locks are set and checked before it is started.
+  // A first install has no job to stop, but dulywork may have a process all the same, a sign-in for one: it is killed before the first lock.
   const fresh = machine();
   await install(O, fresh.deps);
-  assert.ok(!fresh.events.some((e) => e.includes('bootout') || e.includes('pkill')));
+  assert.ok(!fresh.events.some((e) => e.includes('bootout')));
+  assert.ok(fresh.events.indexOf(`run: ${KILL}`) >= 0 && fresh.events.indexOf(`run: ${KILL}`) < fresh.events.findIndex(lockStep));
   assert.ok(fresh.events.findLastIndex(check) < fresh.events.indexOf(`run: /bin/launchctl bootstrap system ${PLIST}`));
+});
+
+test('a run that stopped after the bootout leaves the job unloaded; the next run kills every process of dulywork\'s before its first lock step', async () => {
+  const m = machine();
+  await install(O, m.deps);
+  m.forget();
+  m.fileFlags.delete(HOME_CLAUDE_JSON);
+  const stopsAtKill = { ...m.deps, run: async (a: string[]) => (a.join(' ') === KILL ? { code: 1, out: 'the machine stopped here' } : m.deps.run(a)) };
+  await assert.rejects(install(O, stopsAtKill), /stopped here/);
+  assert.ok(!m.loaded.has(RUNNER_LABEL) && m.fileFlags.get(HOME_CLAUDE_JSON) === undefined, 'booted out, and no lock set');
+  m.forget();
+  await install(O, m.deps);
+  const kill = m.events.indexOf(`run: ${KILL}`);
+  assert.ok(kill >= 0 && kill < m.events.findIndex(lockStep), 'killed before the first lock step');
+  assert.ok(!m.events.some((e) => e.includes('bootout')), 'nothing to boot out: the job was not loaded');
+  assert.ok(m.loaded.has(RUNNER_LABEL)); assert.equal(m.fileFlags.get(HOME_CLAUDE_JSON), 'uchg');
 });
 
 test('a lock that does not take stops the install, and the runner is not started again until a run sets every lock', async () => {
@@ -274,7 +294,8 @@ test('a lock that does not take stops the install, and the runner is not started
   m.forget();
   await install(O, m.deps);
   assert.ok(m.loaded.has(RUNNER_LABEL));
-  assert.ok(!m.events.some((e) => e.includes('bootout')), 'nothing to stop: it was not running');
+  assert.ok(!m.events.some((e) => e.includes('bootout')), 'nothing to boot out: it was not running');
+  assert.ok(m.events.includes(`run: ${KILL}`), 'but every process of dulywork\'s is killed all the same');
 });
 
 test("a ~/.claude that is not the installer's stops the install before any change, and says so", () => {
