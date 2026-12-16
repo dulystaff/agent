@@ -15,7 +15,9 @@ export const PROOF: Record<DecisionKind, Proof> = {
   resume_merges: 'face_id', // loosening: merges go on before main passes again
 };
 
-export type Shows = Pick<DecisionCard, 'title' | 'why' | 'options' | 'evidence' | 'risk' | 'cost' | 'undo' | 'links' | 'githubReviewNeeded' | 'repo' | 'pr' | 'passkeyChange'>;
+// `lines` is optional: a card stored before it existed has none, and is served with none.
+export type Shows = Pick<DecisionCard, 'title' | 'why' | 'options' | 'evidence' | 'risk' | 'cost' | 'undo' | 'links' | 'githubReviewNeeded' | 'repo' | 'pr' | 'passkeyChange'>
+  & Partial<Pick<DecisionCard, 'lines'>>;
 // A question's default: the option, the instruction Otto follows for it, how to undo it, and how much active time it waits.
 export interface QuestionDefault { afterMs: number; optionId: string; instruction: string; undo: string }
 export interface OpenInput { kind: DecisionKind; taskId: number | null; shows: Shows; action: unknown; head: Sha | null; deadline?: QuestionDefault }
@@ -71,7 +73,8 @@ function checkShows(kind: DecisionKind, s: Shows): void {
     || !textOrNull(s.repo) || !(s.pr === null || Number.isSafeInteger(s.pr)) || !(s.passkeyChange === null || s.passkeyChange === 'add' || s.passkeyChange === 'remove')
     || !listOf(s.options, (o) => isText(o?.id) && isText(o?.label) && isText(o?.instruction) && typeof o?.recommended === 'boolean')
     || !listOf(s.evidence, (e) => isText(e?.name) && isText(e?.result) && Object.hasOwn(SIGNAL, e.result) && isText(e?.detail))
-    || !listOf(s.risk, isText) || !listOf(s.links, (l) => isText(l?.label) && isText(l?.url)))
+    || !listOf(s.risk, isText) || !listOf(s.links, (l) => isText(l?.label) && isText(l?.url))
+    || !(s.lines === undefined || listOf(s.lines, (l) => isText(l?.head) && isText(l?.text))))
     throw new BadRequestError('a card needs the right type for every field it shows');
   if ((kind === 'passkey_change') !== (s.passkeyChange !== null)) throw new BadRequestError('a passkey change card says add or remove, and no other card does');
 }
@@ -194,7 +197,8 @@ export function createDecisions(db: Db, ledger: Ledger, bus: Bus, clock: Clock, 
     card(row) {
       const deadline = row.deadline_active_ms === null ? null
         : { at: new Date(clock.now() + row.deadline_active_ms - active()).toISOString(), optionId: row.default_option!, undo: row.default_undo! };
-      return { id: row.id, taskId: row.task, kind: row.kind, proof: PROOF[row.kind], ...showsOf(row), deadline, nonce: row.nonce, head: row.head, openedAt: row.opened_at };
+      const shows = showsOf(row);
+      return { id: row.id, taskId: row.task, kind: row.kind, proof: PROOF[row.kind], ...shows, lines: shows.lines ?? [], deadline, nonce: row.nonce, head: row.head, openedAt: row.opened_at };
     },
     openCards: () => (openRows.all() as unknown as DecisionRow[]).map((r) => decisions.card(r)),
     forTask: (taskId) => (openForTask.all(taskId) as unknown as DecisionRow[]).map((r) => decisions.card(r)),

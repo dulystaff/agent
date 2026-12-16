@@ -1,4 +1,4 @@
-import type { AgentState, DecisionCard as Decision } from '@dulystaff/contract';
+import type { AgentState, CardLine, DecisionCard as Decision } from '@dulystaff/contract';
 import { useId, useState } from 'react';
 import { ApiError } from '../api';
 import { ADD_WAITS, agentName, clock, passkeyLabel } from '../format';
@@ -24,6 +24,14 @@ export function foldedLine(d: Decision, choice?: string): string {
   const at = clock(new Date().toISOString());
   if (choice === undefined) return `${ref(d)} approved. Decided by you, ${passkeyLabel(navigator.userAgent, navigator.maxTouchPoints)}, ${at}.`;
   return `${ref(d)} answered: ${answerName(d, choice)}. Decided by you, a tap, ${at}.`;
+}
+
+// A card's lines, each head then its text whole, with its line breaks kept. A question's options are lines too: the label, then the
+// instruction a tap sends, which can say more than the label does. Never folded or cut: a planted line could sit below a fold.
+export const optionLines = (d: Decision): CardLine[] => d.options.map((o) => ({ head: `${o.id}: ${o.label}`, text: o.instruction }));
+export function Lines({ lines }: { lines: CardLine[] }) {
+  if (lines.length === 0) return null;
+  return <dl className="lines">{lines.map((l, i) => <div key={i}><dt>{l.head}</dt><dd><p>{l.text}</p></dd></div>)}</dl>;
 }
 
 // The deadline of a card, or that it has none. While paused or locked down no deadline runs: the server moves `at` later, so the site never counts time itself.
@@ -80,10 +88,8 @@ export function DecisionCard({ decision: d, onDecided, readOnly: asked }: { deci
   return (
     <Slip tone="wait" stub={<><b>{ref(d)}</b>{d.repo && <span>{d.repo}</span>}<span>{`${when} ${clock(d.openedAt)}`}</span></>}>
       <h2 id={titleId}>{target ? <Link to={target}>{d.title}</Link> : d.title}</h2>
-      {d.kind !== 'question' && d.why && <p>{d.why}</p>}
-      {!plan && d.options.length > 0 && (
-        <dl className="opts">{d.options.map((o) => <div key={o.id}><dt>{o.id}</dt><dd>{o.label}</dd></div>)}</dl>
-      )}
+      {d.why && <p>{d.why}</p>}
+      <Lines lines={plan ? d.lines : [...d.lines, ...optionLines(d)]} />
       {!readOnly && (
         <div className="acts">
           {faceId && <span className="flag">Sign here</span>}

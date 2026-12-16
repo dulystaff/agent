@@ -125,6 +125,7 @@ describe('the fixtures', () => {
       if (Array.isArray(value)) value.forEach((v, i) => walk(v, `${path}[${i}]`));
       else if (value && typeof value === 'object')
         for (const [k, v] of Object.entries(value)) {
+          if (k === 'lines') continue; // a card line's head is a heading, not a commit
           if (['head', 'base', 'charter', 'fromCommit', 'lastCommit'].includes(k) && v !== null) found.push([`${path}.${k}`, v]);
           else walk(v, `${path}.${k}`);
         }

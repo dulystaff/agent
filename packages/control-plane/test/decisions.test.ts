@@ -64,8 +64,14 @@ test('proof follows the design table', () => {
 test('a card shows what was opened, with its proof, nonce and head', () => {
   const id = d.open({ ...release(), head: H1 });
   assert.deepEqual(d.card(d.get(id)!), {
-    id, taskId: null, kind: 'release', proof: 'face_id', ...release().shows, deadline: null, nonce: d.get(id)!.nonce, head: H1, openedAt: '2026-12-10T14:00:00.000Z',
+    id, taskId: null, kind: 'release', proof: 'face_id', ...release().shows, lines: [], deadline: null, nonce: d.get(id)!.nonce, head: H1, openedAt: '2026-12-10T14:00:00.000Z',
   });
+});
+
+test('a card carries the lines it was opened with, and one stored with none (as every card before lines was) has none', () => {
+  const lines = [{ head: 'Which footer layout? You chose: Two columns', text: 'Use layout b.\nKeep every link.' }];
+  assert.deepEqual(d.card(d.get(d.open({ ...planOk(), shows: { ...planOk().shows, lines } }))!).lines, lines);
+  assert.deepEqual(d.card(d.get(d.open(release()))!).lines, []);
 });
 
 test('a card carries the repo, the PR and the passkey change it was opened with', () => {
@@ -291,6 +297,11 @@ test('a card whose text is not text is refused, never a crash', () => {
     { ...q, shows: { ...q.shows, pr: undefined } },
     { ...q, shows: { ...q.shows, passkeyChange: 'swap' } },
     { ...q, shows: { ...q.shows, passkeyChange: undefined } },
+    { ...q, shows: { ...q.shows, lines: 'Use layout b.' } },
+    { ...q, shows: { ...q.shows, lines: null } },
+    { ...q, shows: { ...q.shows, lines: [{ head: 'Which layout?' }] } },
+    { ...q, shows: { ...q.shows, lines: [{ head: 1, text: 'Use layout b.' }] } },
+    { ...q, shows: { ...q.shows, lines: [null] } },
   ] as unknown as OpenInput[];
   for (const [n, i] of bad.entries()) assert.throws(() => d.open(i), BadRequestError, `case ${n}`);
   assert.equal(count('decisions'), 0);
