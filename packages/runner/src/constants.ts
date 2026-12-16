@@ -18,3 +18,4 @@ export const LOGIN_POLL_MS = 60_000; // how often the runner runs `claude auth s
 // killed and the login is unknown.
 export const LOGIN_CHECK_TIMEOUT_MS = 5_000;
 export const SESSION_OUTPUT_MAX_BYTES = 8_388_608; // a session's JSON result is kilobytes; past this its output is not kept, and it has no result
+export const ORPHAN_CHECK_MS = 100; // at start-up, how often the runner looks whether the sessions a crashed runner left have exited

@@ -9,7 +9,7 @@ import { createLog } from './log.ts';
 import { readClaudeLogin, watchLogin, type LoginWatch } from './login.ts';
 import { servePolicy } from './policy.ts';
 import { createSandbox } from './sandbox.ts';
-import { createSessions, sampler, type Sessions } from './sessions.ts';
+import { createSessions, endOrphans, sampler, type Sessions } from './sessions.ts';
 import { createWorkspace, type Workspace } from './workspace.ts';
 
 const OK: Ack = { ok: true, reason: null };
@@ -22,6 +22,7 @@ export async function start(configFile: string): Promise<{ stop(): Promise<void>
   const runDir = dirname(config.policySocket);
   mkdirSync(runDir, { recursive: true, mode: 0o700 });
   process.chdir(runDir);
+  await endOrphans(config, clock, log); // before the link serves: no step starts while a session from before a crash still runs
 
   let ready: { sessions: Sessions; workspace: Workspace; watch: LoginWatch } | null = null; // null while the parts below start
   // Each handler returns quickly: a stop is acked once it is sent, and its step_ended follows the session's exit.

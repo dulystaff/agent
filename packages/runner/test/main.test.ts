@@ -1,20 +1,36 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { RunnerConfig } from '../src/config.ts';
 import { start } from '../src/main.ts';
-import { connectPeer, installFakeClaude, tempDir, testConfig, writeConfig } from './helpers.ts';
+import { connectPeer, installFakeClaude, tempDir, testConfig, until, writeConfig } from './helpers.ts';
 
 // A runner started from a config in a temp folder, with the fake claude signed in. The test process's working folder is put back after.
-async function started(t: TestContext) {
+// `before` runs after the fake is installed and before the runner starts.
+async function started(t: TestContext, before: (cfg: RunnerConfig) => Promise<void> | void = () => {}) {
   const root = tempDir();
   const cfg = testConfig(root);
   mkdirSync(cfg.logDir, { recursive: true });
   installFakeClaude(cfg);
+  await before(cfg);
   const cwd = process.cwd();
   const runner = await start(writeConfig(root));
   t.after(async () => { await runner.stop(); process.chdir(cwd); rmSync(root, { recursive: true, force: true }); });
   return { cfg, runner };
+}
+
+const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// A process in a group of its own, left as a runner that crashed would leave a session, with its record in the state folder.
+function leftRunning(t: TestContext, cfg: RunnerConfig, command: string, args: string[], stdin: string, sessionId: string): ChildProcess {
+  const child = spawn(command, args, { env: { CLAUDE_CONFIG_DIR: cfg.claude.configDir, PATH: cfg.nodeBin }, detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+  child.stdin!.end(stdin);
+  t.after(() => { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* gone */ } });
+  mkdirSync(join(cfg.stateDir, 'sessions'), { recursive: true });
+  writeFileSync(join(cfg.stateDir, 'sessions', String(child.pid)), sessionId);
+  return child;
 }
 
 test('start serves the socket from its config, writes its log in the log folder, and stop removes the socket', async (t) => {
@@ -54,4 +70,31 @@ test('a stop for a step that does not run, a pushed and a cleanup are acked done
   const acks = await cp.take(5);
   assert.deepEqual(acks.map((a) => a.type === 'ack' && [a.re, a.ok, a.reason]), [['m1', true, null], ['m2', true, null], ['m3', true, null], ['m4', true, null], ['m5', false, null]]);
   assert.equal(JSON.parse(readFileSync(join(cfg.stateDir, 'task-1.json'), 'utf8')).lastPushed, sha);
+});
+
+test('at start-up, before it serves the link, the runner ends a session a crashed runner left running, children and all', async (t) => {
+  let orphan: ChildProcess | undefined;
+  const { cfg } = await started(t, async (c) => {
+    const sessionId = randomUUID();
+    orphan = leftRunning(t, c, c.claude.bin, ['-p', '--session-id', sessionId], '[busy]', sessionId);
+    await until(() => existsSync(join(c.claude.configDir, 'fake', 'children')));
+  });
+  assert.equal(alive(orphan!.pid!), false); // gone when start returns
+  const busy = Number(readFileSync(join(cfg.claude.configDir, 'fake', 'children'), 'utf8').trim());
+  await until(() => !alive(busy));
+  assert.deepEqual(readdirSync(join(cfg.stateDir, 'sessions')), []);
+});
+
+test('a recorded process that is not that session\'s claude is left alone, and its record goes', async (t) => {
+  let other: ChildProcess | undefined;
+  let sessionAgain: ChildProcess | undefined;
+  const { cfg } = await started(t, (c) => {
+    other = leftRunning(t, c, process.execPath, ['-e', 'setInterval(() => {}, 1e9)'], '', randomUUID()); // a reused process ID
+    sessionAgain = leftRunning(t, c, c.claude.bin, ['-p', '--session-id', randomUUID()], '[stall]', randomUUID()); // a claude of another session
+    writeFileSync(join(c.stateDir, 'sessions', '999999'), randomUUID()); // gone already
+  });
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(alive(other!.pid!), true);
+  assert.equal(alive(sessionAgain!.pid!), true);
+  assert.deepEqual(readdirSync(join(cfg.stateDir, 'sessions')), []);
 });

@@ -2,14 +2,16 @@
 // clean environment and the prompt on standard input. Each runs in a process group of its own, so a stop reaches its children too.
 // From what a session prints the runner reads only the result's structured_output, result, is_error and subtype, and sends the report
 // on as text. Restarts happen only here, while the runner runs: after the runner restarts, a task's next step starts a fresh session.
+// Each running session's process group is on record in <stateDir>/sessions/<group>, which holds its session ID and which sessions cannot
+// read, so a runner that starts after a crash ends what the last one left running (endOrphans).
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readdirSync, statSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { REPORT_SCHEMAS, RUNNER_MESSAGE_MAX_BYTES, type Ack, type Outcome, type StartStep, type StopWhy } from '@dulystaff/contract/runner';
 import type { Clock } from './clock.ts';
 import type { RunnerConfig } from './config.ts';
-import { COMMIT_POLL_MS, NO_PROGRESS_MS, PROGRESS_SAMPLE_MS, SESSION_OUTPUT_MAX_BYTES, STOP_GRACE_MS } from './constants.ts';
+import { COMMIT_POLL_MS, NO_PROGRESS_MS, ORPHAN_CHECK_MS, PROGRESS_SAMPLE_MS, SESSION_OUTPUT_MAX_BYTES, STOP_GRACE_MS } from './constants.ts';
 import type { Link } from './link.ts';
 import type { Log } from './log.ts';
 import type { PolicyRegistry } from './policy.ts';
@@ -47,6 +49,8 @@ interface Run {
 export function createSessions(deps: SessionsDeps): Sessions {
   const { config, workspace, policy, send, clock, log } = deps;
   const runs = new Map<number, Run>();
+  const records = join(config.stateDir, 'sessions');
+  mkdirSync(records, { recursive: true, mode: 0o700 });
   const changedText = (file: string) => `${file} changed outside the runner. No git runs in this task's clone again.`;
 
   // The first reason to stop wins, but a stop that allows no restart wins over a stall that does: a Stop then ends the step.
@@ -99,6 +103,11 @@ export function createSessions(deps: SessionsDeps): Sessions {
       const group = (signal: NodeJS.Signals) => { try { process.kill(-pid, signal); } catch { /* the group is gone */ } };
       let cancelKill = () => {};
       run.kill = () => { run.kill = null; group('SIGTERM'); cancelKill = clock.after(STOP_GRACE_MS, () => group('SIGKILL')); };
+      const record = join(records, String(pid));
+      try { writeFileSync(record, run.sessionId, { mode: 0o600 }); } catch (e) { // unrecorded, a crash of the runner would leave it running
+        log.error('could not record a session', { stepId: m.stepId, code: (e as NodeJS.ErrnoException).code ?? 'unknown' });
+        halt(run, ['failed', '']);
+      }
       // No progress counts from the start: a session that never writes its transcript is as stuck as one that stopped writing it.
       let seen: Sample = { transcriptBytes: 0, childCpuMs: 0 }; let progressAt = clock.now(); let sampling = false;
       const stopSampling = clock.every(PROGRESS_SAMPLE_MS, async () => {
@@ -118,7 +127,10 @@ export function createSessions(deps: SessionsDeps): Sessions {
           log.warn('could not sample a session', { stepId: m.stepId, error: e instanceof Error ? e.name : 'unknown' });
         } finally { sampling = false; }
       });
-      child.once('exit', () => { stopSampling(); cancelKill(); run.kill = null; group('SIGKILL'); }); // whatever it left running goes with it
+      child.once('exit', () => { // whatever it left running goes with it, and then its record
+        stopSampling(); cancelKill(); run.kill = null; group('SIGKILL');
+        rmSync(record, { force: true });
+      });
     });
   }
 
@@ -195,6 +207,45 @@ export function createSessions(deps: SessionsDeps): Sessions {
     stopAll: async (why) => { await Promise.all([...runs.keys()].map((id) => stop(id, why))); },
     running: () => [...runs.keys()],
   };
+}
+
+// At start-up, before anything else: ends each session a runner that crashed left running, and clears every record. A recorded group gets
+// SIGTERM, then SIGKILL after STOP_GRACE_MS, only while its leader is that session's claude: run by this user, with the session's ID on
+// its command line. A process ID reused by any other process is left alone. A group whose leader has exited cannot be checked, so it is left.
+export async function endOrphans(config: RunnerConfig, clock: Clock, log: Log): Promise<void> {
+  const records = join(config.stateDir, 'sessions');
+  const group = (pid: number, signal: NodeJS.Signals) => { try { process.kill(-pid, signal); } catch { /* the group is gone */ } };
+  const left: { pid: number; sessionId: string }[] = [];
+  for (const name of entries(records).map((e) => e.name)) {
+    let sessionId = '';
+    try { sessionId = readFileSync(join(records, name), 'utf8'); } catch { /* unreadable: nothing to check it against */ }
+    rmSync(join(records, name), { force: true });
+    const pid = /^[1-9]\d*$/.test(name) ? Number(name) : 0;
+    if (pid === 0 || !(await isSession(pid, sessionId))) { log.info('a recorded session is not running', { pid: name }); continue; }
+    log.warn('ending a session the last runner left running', { pid });
+    group(pid, 'SIGTERM');
+    left.push({ pid, sessionId });
+  }
+  if (left.length === 0) return;
+  await new Promise<void>((resolve) => {
+    const gone = () => left.every(({ pid }) => { try { process.kill(pid, 0); return false; } catch { return true; } });
+    let stopChecks = () => {};
+    const cancel = clock.after(STOP_GRACE_MS, () => { stopChecks(); resolve(); });
+    stopChecks = clock.every(ORPHAN_CHECK_MS, () => { if (gone()) { stopChecks(); cancel(); resolve(); } });
+  });
+  for (const { pid, sessionId } of left) if (await isSession(pid, sessionId)) group(pid, 'SIGKILL'); // checked again: the ID may be reused by now
+}
+
+// Whether `pid` is that session's claude: its user is this one, and its command line is claude's with the session's ID.
+async function isSession(pid: number, sessionId: string): Promise<boolean> {
+  if (!/^[0-9a-f-]{36}$/.test(sessionId)) return false;
+  const out = await new Promise<string>((resolve) => {
+    execFile('/bin/ps', ['-ww', '-o', 'uid=,args=', '-p', String(pid)], (e, stdout) => resolve(e ? '' : stdout)); // -ww: the whole command line
+  });
+  const m = /^\s*(\d+)\s+(.*)$/s.exec(out.trim());
+  if (m === null || Number(m[1]) !== process.getuid!()) return false;
+  const args = m[2]!;
+  return args.includes('claude') && (args.includes(`--session-id ${sessionId}`) || args.includes(`--resume ${sessionId}`));
 }
 
 // The fields of claude's result the runner reads, and nothing else. The report is the structured output as JSON, or the result's text.

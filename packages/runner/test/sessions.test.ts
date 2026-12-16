@@ -2,7 +2,7 @@ import { before, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
@@ -15,7 +15,7 @@ import { CLONE_ENV } from '../src/hook.ts';
 import type { Log } from '../src/log.ts';
 import { watchLogin } from '../src/login.ts';
 import { servePolicy } from '../src/policy.ts';
-import { createSessions, sampler, type Sample } from '../src/sessions.ts';
+import { createSessions, endOrphans, sampler, type Sample } from '../src/sessions.ts';
 import type { Login } from '../src/start.ts';
 import { createWorkspace } from '../src/workspace.ts';
 import { installFakeClaude, tempDir, testClock, testConfig, until } from './helpers.ts';
@@ -164,6 +164,39 @@ test('a review runs in a throwaway clone that its environment names; no commit i
   assert.equal((await s.ended(10)).lastCommit, null);
   assert.deepEqual(s.of('committed'), []);
   assert.equal(existsSync(dir), false);
+});
+
+test('a running session\'s process group is on record in the state folder, with its session, until it ends', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.review({ prompt: `${PROMPT} [stall]` }));
+  await until(() => s.fake.starts() === 1);
+  const [{ pid, sessionId }] = s.fake.all() as [FakeStart];
+  const records = join(s.config.stateDir, 'sessions');
+  assert.deepEqual(readdirSync(records), [String(pid)]);
+  assert.equal(readFileSync(join(records, String(pid)), 'utf8'), sessionId);
+  await s.sessions.stop(10, 'stop');
+  assert.deepEqual(readdirSync(records), []);
+});
+
+test('at start-up, a recorded session that ignores SIGTERM gets SIGKILL after the grace, and its record goes', async (t) => {
+  const root = tempDir();
+  const config = testConfig(root);
+  installFakeClaude(config);
+  const sessionId = randomUUID();
+  const child = spawn(config.claude.bin, ['-p', '--session-id', sessionId], { cwd: root, env: { CLAUDE_CONFIG_DIR: config.claude.configDir, PATH: config.nodeBin },
+    detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+  child.stdin.end('[stubborn] [busy]');
+  t.after(() => { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* gone */ } rmSync(root, { recursive: true, force: true }); });
+  await until(() => existsSync(join(config.claude.configDir, 'fake', 'children')));
+  const [busy] = readFileSync(join(config.claude.configDir, 'fake', 'children'), 'utf8').trim().split('\n').map(Number);
+  mkdirSync(join(config.stateDir, 'sessions'), { recursive: true });
+  writeFileSync(join(config.stateDir, 'sessions', String(child.pid)), sessionId);
+  const graces: number[] = [];
+  const clock = { ...testClock(), after: (ms: number, f: () => unknown) => { graces.push(ms); setImmediate(f); return () => {}; } }; // the grace passes at once
+  await endOrphans(config, clock, { info: () => {}, warn: () => {}, error: () => {} });
+  assert.deepEqual(graces, [STOP_GRACE_MS]);
+  await until(() => !alive(child.pid!) && !alive(busy!));
+  assert.deepEqual(readdirSync(join(config.stateDir, 'sessions')), []);
 });
 
 test('a second start for a running step is acked ok and starts nothing new', async (t) => {
