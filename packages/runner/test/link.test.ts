@@ -8,7 +8,7 @@ import { RUNNER_OUTBOX_MAX } from '../src/constants.ts';
 import { serveLink } from '../src/link.ts';
 import { createLog } from '../src/log.ts';
 import { createWorkspace } from '../src/workspace.ts';
-import { connectPeer, tempDir, testConfig } from './helpers.ts';
+import { connectPeer, tempDir, testConfig, until } from './helpers.ts';
 
 type Handle = (m: FromControlPlane) => Promise<Ack>;
 const OK: Ack = { ok: true, reason: null };
@@ -24,13 +24,14 @@ async function setup(t: TestContext, o: { handle?: Handle; status?: () => { runn
   const socket = join(dir, 'share', 'runner.sock');
   const logFile = join(dir, 'runner.log');
   const handled: FromControlPlane[] = [];
+  const state = stateIn(dir);
   const link = await serveLink({
-    socket, log: createLog(logFile), state: stateIn(dir),
+    socket, log: createLog(logFile), state,
     handle: o.handle ?? (async (m) => { handled.push(m); return OK; }),
     status: o.status ?? (() => ({ running: [4], signedIn: true })),
   });
   t.after(async () => { await link.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { dir, socket, link, handled, logText: () => (existsSync(logFile) ? readFileSync(logFile, 'utf8') : '') };
+  return { dir, socket, link, handled, state, logText: () => (existsSync(logFile) ? readFileSync(logFile, 'utf8') : '') };
 }
 
 test('the socket is made 0660 in a folder the runner made 0750', async (t) => {
@@ -259,13 +260,14 @@ test('on every new connection, the newest commit of each task with no pushed is 
 });
 
 test('a commit a pushed has named is not sent again, and one still in the outbox goes out once', async (t) => {
-  const { socket, link } = await setup(t);
+  const { socket, link, state } = await setup(t);
   link.send(committed(1, C1)); link.send(committed(1, C2)); link.send(committed(2, C3));
   const first = await connectPeer(socket);
   await first.take(3);
   first.send(pushed('p1', 1, C1)); // an older commit of task 1: its newest, C2, is still not pushed
   first.send(pushed('p2', 2, C3));
   await first.take(2);
+  await state.settled(); // a connection sends again only what is on disk
   const cp = await connectPeer(socket);
   cp.write(statusLine('s1'));
   assert.deepEqual((await cp.take(2)).map(shown), [`1:${C2}`, 'status']);
@@ -287,6 +289,48 @@ test('a committed the workspace has recorded already is not written again, so th
   link.send({ type: 'committed', ...reported, commit: '3'.repeat(40) }); // one it has not recorded is
   await link.close(); // which waits for the state writes
   assert.equal(stateIn(dir).read(1).reported?.commit, '3'.repeat(40));
+});
+
+// The commit a connection gets again comes only from state that is on disk: one a cut could still lose was never safe to report.
+// `hold`: a flush of the state folder waits until release(); `failing`: every flush fails.
+async function linkOnDisk(t: TestContext) {
+  const dir = tempDir(); const socket = join(dir, 'share', 'runner.sock'); const logFile = join(dir, 'runner.log');
+  const o = { failing: false, hold: null as Promise<void> | null, held: false, release: () => {} };
+  const ws = createWorkspace(testConfig(dir), createLog(null), async () => [], undefined, async (p) => {
+    if (o.failing) throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+    if (o.hold !== null && p === testConfig(dir).stateDir) { o.held = true; await o.hold; }
+  });
+  const link = await serveLink({ socket, log: createLog(logFile), state: ws.taskState, handle: async () => OK, status: () => ({ running: [], signedIn: true }) });
+  t.after(async () => { o.release(); await link.close(); rmSync(dir, { recursive: true, force: true }); }); // released first: close waits for the writes
+  let n = 0;
+  const sentAgain = async () => {
+    const cp = await connectPeer(socket); cp.write(statusLine(`s${++n}`));
+    const lines: string[] = [];
+    for (let m = await cp.next(); ; m = await cp.next()) { lines.push(shown(m)); if (m.type === 'status') break; }
+    cp.end(); return lines;
+  };
+  return { o, ws, sentAgain, logText: () => (existsSync(logFile) ? readFileSync(logFile, 'utf8') : '') };
+}
+const record = (commit: string) => { const { type: _, ...r } = committed(1, commit); return r; }; // as the task's state holds it
+
+test('a commit whose state write failed is not sent again to a control plane that connects, and a log line says why', async (t) => {
+  const { o, ws, sentAgain, logText } = await linkOnDisk(t);
+  await ws.taskState.update(1, { reported: record(C1) });
+  o.failing = true;
+  await assert.rejects(ws.taskState.update(1, { reported: record(C2) }), { code: 'EIO' });
+  assert.equal(ws.taskState.read(1).reported?.commit, C2); // in memory only
+  assert.deepEqual(await sentAgain(), [`1:${C1}`, 'status']); // the newest one on disk, never C2
+  assert.match(logText(), new RegExp(`not on disk yet.*"taskId":1.*"commit":"${C2}"`));
+});
+
+test('a reconnect while a reported commit\'s state is flushed does not send it again until the flush has ended', async (t) => {
+  const { o, ws, sentAgain } = await linkOnDisk(t);
+  o.hold = new Promise<void>((r) => { o.release = r; });
+  const writing = ws.taskState.update(1, { reported: record(C2) });
+  await until(() => o.held); // renamed into place, its folder not flushed yet
+  assert.deepEqual(await sentAgain(), ['status']);
+  o.release(); await writing;
+  assert.deepEqual(await sentAgain(), [`1:${C2}`, 'status']);
 });
 
 test('after a runner restart, its first connection sends the unpushed commit again, from the task\'s state', async (t) => {

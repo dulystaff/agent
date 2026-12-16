@@ -84,8 +84,11 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
     current = sock;
     log.info('control plane connected');
     for (const taskId of o.state.all()) {
-      const r = o.state.read(taskId).reported;
-      if (r && !outbox.some((x) => x.commit === r.commit)) write(sock, encode({ type: 'committed', ...r }));
+      // Only a record on disk: one a cut could still lose was never safe to report. A newer one goes out live once its write ends. With
+      // none in memory, a pushed has named the one on disk, and only the record of that is still being written.
+      const r = o.state.onDisk(taskId).reported; const newest = o.state.read(taskId).reported;
+      if (newest !== null && newest.commit !== r?.commit) log.warn('a commit whose record is not on disk yet is not sent again', { taskId, commit: newest.commit });
+      if (r && newest !== null && !outbox.some((x) => x.commit === r.commit)) write(sock, encode({ type: 'committed', ...r }));
     }
     for (const x of outbox.splice(0)) write(sock, x.line);
 

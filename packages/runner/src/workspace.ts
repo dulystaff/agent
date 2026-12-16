@@ -42,8 +42,12 @@ export interface Workspace {
   cleanup(taskId: number): Promise<void>; // the task's folder, outbound files and state; runs no git
   gitIn(dir: string, args: string[]): Promise<string>;
   // read sees every update at once. update resolves once that state is on disk, and rejects, after a log line, when it could not be
-  // written; a caller that does not wait loses nothing it reads. settled: once every write begun so far has ended.
-  taskState: { read(taskId: number): TaskState; update(taskId: number, patch: Partial<TaskState>): Promise<void>; all(): number[]; settled(): Promise<void> };
+  // written; a caller that does not wait loses nothing it reads. onDisk: the state as the last finished write left it on disk, which a cut
+  // cannot take away. settled: once every write begun so far has ended.
+  taskState: {
+    read(taskId: number): TaskState; onDisk(taskId: number): TaskState; update(taskId: number, patch: Partial<TaskState>): Promise<void>; all(): number[];
+    settled(): Promise<void>;
+  };
 }
 
 // The steps that run in the task's own clone. The others, the reviews, each get a throwaway clone at the head.
@@ -80,8 +84,10 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
 
   // Each task's state: what a read gets at once, and its writes, one at a time. A write puts the newest state on the disk itself, whole:
   // a new copy, flushed, renamed into place, then the folder flushed, so a power cut leaves the old copy or the new one, never a copy whose
-  // data is not there. pending: a task's newest state that is not on disk yet.
+  // data is not there. pending: a task's newest state that is not on disk yet. written: each task's state as its last finished write left it,
+  // taken from the file before this runner's first write of it, since a renamed copy is on disk only once its folder is flushed.
   const pending = new Map<number, TaskState>();
+  const written = new Map<number, TaskState>();
   const writes = new Map<number, Promise<void>>();
   const fromDisk = (taskId: number): TaskState =>
     (existsSync(stateFile(taskId)) ? { ...FRESH, ...JSON.parse(readFileSync(stateFile(taskId), 'utf8')) as Partial<TaskState> } : { ...FRESH });
@@ -95,11 +101,14 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
       await promises.rename(next, stateFile(taskId));
     } catch (e) { await promises.rm(next, { force: true }); throw e; }
     await sync(c.stateDir);
+    written.set(taskId, s);
     if (pending.get(taskId) === s) pending.delete(taskId);
   }
   const taskState: Workspace['taskState'] = {
     read: (taskId) => ({ ...(pending.get(taskId) ?? fromDisk(taskId)) }),
+    onDisk: (taskId) => ({ ...(written.get(taskId) ?? fromDisk(taskId)) }),
     update(taskId, patch) {
+      if (!written.has(taskId)) written.set(taskId, fromDisk(taskId));
       pending.set(taskId, { ...taskState.read(taskId), ...patch });
       const p = (writes.get(taskId) ?? Promise.resolve()).catch(() => {}).then(() => persist(taskId));
       writes.set(taskId, p);
@@ -251,7 +260,7 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
     async cleanup(taskId) {
       await removeTree(taskDir(taskId));
       for (const f of readdirSync(c.outboundDir)) if (f.startsWith(`task-${taskId}-`) || f.startsWith(`.task-${taskId}-`)) rmSync(join(c.outboundDir, f), { force: true });
-      await writes.get(taskId)?.catch(() => {}); pending.delete(taskId); // a write still going would bring the file back
+      await writes.get(taskId)?.catch(() => {}); pending.delete(taskId); written.delete(taskId); // a write still going would bring the file back
       rmSync(stateFile(taskId), { force: true });
       seen.delete(taskId);
     },
