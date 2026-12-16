@@ -50,6 +50,7 @@ type Envelope<T extends string> = { v: typeof RUNNER_PROTOCOL; type: T; id: stri
 export type ReportKind = 'plan' | 'change' | 'verdict' | 'directions';
 // usage_unreadable: no session starts until a reading comes. usage_missing: sessions ran a long time with no reading, so budgets cannot hold.
 export type RunnerNoticeKind = 'wrong_login' | 'locks_broken' | 'no_progress' | 'usage_unreadable' | 'usage_missing';
+export const noProgressKey = (stepId: number): string => `step-${stepId}`; // a no_progress notice's key: the control plane clears it when the step's task ends
 export type StopWhy = 'stop' | 'pause' | 'lockdown' | 'token_revoked';
 export type Outcome = 'done' | 'question' | 'failed' | 'stopped' | 'over_budget' | 'refused' | 'denied';
 export interface BundleRef { file: string; sha256: string; size: number } // a file name, no slash: in <INBOUND_DIR>/task-<id>/ inbound, in the outbound folder outbound

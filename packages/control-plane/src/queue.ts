@@ -1,7 +1,7 @@
 import type { Agent, AgentState, ChangeKind, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
   TaskSummary, TaskType } from '@dulystaff/contract';
 import { cut as cutTo } from '@dulystaff/contract';
-import { signIn, type Inbound, type Window } from '@dulystaff/contract/runner';
+import { noProgressKey, signIn, type Inbound, type Window } from '@dulystaff/contract/runner';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { runModel, type AgentHeader } from './charter.ts';
@@ -228,10 +228,12 @@ export function createQueue(deps: QueueDeps): Queue {
 
   // ---- ending a task
 
-  // Marks the task ended, its live steps stopped (so a late end from the runner is dropped), and closes its cards, approved ones included.
-  // Returns the steps that were running, for the runner.
+  // Marks the task ended, its live steps stopped (so a late end from the runner is dropped), and closes its cards, approved ones included,
+  // and its steps' no_progress notices. Returns the steps that were running, for the runner.
   function endTask(id: number, state: 'done' | 'stopped' | 'failed', reason: string | null, what: string, owner: boolean): number[] {
-    const running = stepsOf(id).filter((s) => s.state === 'running').map((s) => s.id);
+    const steps = stepsOf(id);
+    const running = steps.filter((s) => s.state === 'running').map((s) => s.id);
+    for (const s of steps) notices.clear('no_progress', noProgressKey(s.id));
     for (const r of db.prepare("UPDATE steps SET state = 'stopped', ended_at = ? WHERE task = ? AND state IN ('queued', 'running') RETURNING id").all(iso(), id)) {
       publishStep(Number(r['id'])); pausesAtStart.delete(Number(r['id']));
     }

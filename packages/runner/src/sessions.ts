@@ -8,7 +8,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { REPORT_SCHEMAS, RUNNER_MESSAGE_MAX_BYTES, signIn, type Ack, type Outcome, type StartStep, type StopWhy } from '@dulystaff/contract/runner';
+import { noProgressKey, REPORT_SCHEMAS, RUNNER_MESSAGE_MAX_BYTES, signIn, type Ack, type Outcome, type StartStep, type StopWhy } from '@dulystaff/contract/runner';
 import type { Clock } from './clock.ts';
 import type { RunnerConfig } from './config.ts';
 import { COMMIT_POLL_MS, NO_PROGRESS_MS, ORPHAN_CHECK_MS, PROGRESS_SAMPLE_MS, SESSION_OUTPUT_MAX_BYTES, STOP_GRACE_MS } from './constants.ts';
@@ -128,7 +128,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
           if (s.transcriptBytes !== seen.transcriptBytes || s.childCpuMs !== seen.childCpuMs) { seen = s; progressAt = now; }
           else if (now - progressAt >= NO_PROGRESS_MS && run.stopping === null) {
             const minutes = NO_PROGRESS_MS / 60_000;
-            send({ type: 'notice', kind: 'no_progress', key: `step-${m.stepId}`, text: `The ${m.step} session of task #${m.taskId} made no progress for ${minutes} minutes, so the runner stopped it.` });
+            send({ type: 'notice', kind: 'no_progress', key: noProgressKey(m.stepId), text: `The ${m.step} session of task #${m.taskId} made no progress for ${minutes} minutes, so the runner stopped it.` });
             halt(run, ['over_budget', `The session made no progress for ${minutes} minutes.`], true);
           }
         } catch (e) {
