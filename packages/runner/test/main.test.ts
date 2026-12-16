@@ -208,6 +208,15 @@ test('at start-up, before it serves the link, the runner removes the lock files 
   assert.match(readFileSync(join(cfg.logDir, 'runner.log'), 'utf8'), /removed a stale git lock.*task-1\/repo\/\.git\/index\.lock/);
 });
 
+test('a task\'s state file a cut left empty does not stop the start: one log line, and that task\'s state starts afresh', async (t) => {
+  const { cfg } = await started(t, (c) => { mkdirSync(c.stateDir, { recursive: true }); writeFileSync(join(c.stateDir, 'task-1.json'), ''); });
+  const cp = await connectPeer(cfg.socket);
+  cp.send({ v: 1, type: 'status', id: 's1' });
+  assert.deepEqual((await cp.take(2)).map((m) => m.type), ['login', 'status']); // the link read every task's state, and nothing was sent again
+  const lines = readFileSync(join(cfg.logDir, 'runner.log'), 'utf8').split('\n').filter((l) => l.includes('state file could not be read'));
+  assert.equal(lines.length, 1);
+});
+
 // Durable commits: a commit the runner sent again at its start gets up to PUSH_WAIT_MS to be pushed, so its task's next step starts from it.
 // The clone's reset to the commit a start_step names is prepare's (workspace.test.ts). Its clone is never made here: each delete fails.
 const [C1, C2] = ['1'.repeat(40), '2'.repeat(40)];

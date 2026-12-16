@@ -280,11 +280,12 @@ test('a commit a pushed has named is not sent again, and one still in the outbox
 test('a committed the workspace has recorded already is not written again, so the copy flushed to disk stays in place', async (t) => {
   const { dir, link } = await setup(t);
   const reported = { stepId: 9, taskId: 1, commit: '2'.repeat(40), bundle: { file: 'b.bundle', sha256: 'b'.repeat(64), size: 10 }, restarted: false };
-  stateIn(dir).update(1, { reported }); // as newCommit writes it, before its flush
+  await stateIn(dir).update(1, { reported }); // as newCommit writes it, before committed goes out
   const file = join(testConfig(dir).stateDir, 'task-1.json'); const before = statSync(file).ino;
   link.send({ type: 'committed', ...reported });
   assert.equal(statSync(file).ino, before);
   link.send({ type: 'committed', ...reported, commit: '3'.repeat(40) }); // one it has not recorded is
+  await link.close(); // which waits for the state writes
   assert.equal(stateIn(dir).read(1).reported?.commit, '3'.repeat(40));
 });
 

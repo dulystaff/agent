@@ -178,7 +178,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
         if (inTaskClone) { await run.polling; await poll(run); } // one last look, after the exit
         const end = await outcome(run, out);
         if (end !== 'restart') return end;
-        workspace.taskState.update(m.taskId, { restarted: true });
+        void workspace.taskState.update(m.taskId, { restarted: true }); // a read sees it at once
         log.info('session restarted', { stepId: m.stepId, taskId: m.taskId });
       }
     } finally { stopPolling(); }

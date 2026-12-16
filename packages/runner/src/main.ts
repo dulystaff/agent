@@ -46,7 +46,7 @@ export async function start(configFile: string, o: { clock?: Clock; sandbox?: Sa
   // once its delete has started; run_checks once its checks have started.
   async function handle(m: FromControlPlane): Promise<Ack> {
     if (m.type === 'run_checks') { void checks.start(m); return OK; }
-    if (m.type === 'pushed') { workspace.pushed(m.taskId, m.commit); return OK; } // also while the parts below start: the wait ends on it
+    if (m.type === 'pushed') { await workspace.pushed(m.taskId, m.commit); return OK; } // also while the parts below start: the wait ends on it
     if (ready === null) return NOT_DONE;
     const { sessions } = ready;
     switch (m.type) {

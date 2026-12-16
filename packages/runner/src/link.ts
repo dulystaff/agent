@@ -47,8 +47,7 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
     const line = encode(m);
     if (m.type === 'committed') {
       const { type: _, ...reported } = m;
-      // The workspace wrote this one and flushed it to disk: writing it again would put a copy not yet on disk in its place.
-      if (o.state.read(m.taskId).reported?.commit !== m.commit) o.state.update(m.taskId, { reported });
+      if (o.state.read(m.taskId).reported?.commit !== m.commit) void o.state.update(m.taskId, { reported }); // the workspace has written it already
     }
     if (current?.writable) { current.write(line); return; } // not writable: the other end has closed it, and its 'close' has not come yet
     outbox.push({ type: m.type, line, ...(m.type === 'committed' ? { commit: m.commit } : {}) });
@@ -68,7 +67,7 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
         write(sock, encodeRunnerLine({ v: RUNNER_PROTOCOL, type: 'status', id: randomUUID(), re: m.id, running, signedIn }));
         return;
       }
-      if (m.type === 'pushed' && o.state.read(m.taskId).reported?.commit === m.commit) o.state.update(m.taskId, { reported: null });
+      if (m.type === 'pushed' && o.state.read(m.taskId).reported?.commit === m.commit) void o.state.update(m.taskId, { reported: null });
       let ack: Ack;
       try { ack = await o.handle(m); } catch (e) {
         log.error('handle failed', { type: m.type, error: e instanceof Error ? e.name : 'unknown' }); // never its message: it may hold a command's arguments
@@ -128,6 +127,7 @@ export async function serveLink(o: LinkOptions): Promise<Link> {
   let closing: Promise<void> | undefined;
   return {
     send,
-    close: () => (closing ??= new Promise<void>((resolve) => { current?.destroy(); server.close(() => resolve()); })), // closing the server removes the socket file
+    // Closing the server removes the socket file. Then the state writes still going end, so a runner that starts next reads them.
+    close: () => (closing ??= new Promise<void>((resolve) => { current?.destroy(); server.close(() => resolve()); }).then(() => o.state.settled())),
   };
 }
