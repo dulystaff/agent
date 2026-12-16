@@ -24,6 +24,7 @@ export interface Sample { transcriptBytes: number; childCpuMs: number }
 export interface SessionsDeps {
   config: RunnerConfig; workspace: Workspace; policy: PolicyRegistry; send: Link['send'];
   login(): Promise<LoginProblem>; // the login watch's check, so a start or a failed session that finds a change sends it
+  locks(): string[]; // what is wrong with the locked settings files (locks.ts), each naming its path; none when every lock is in place
   sample(pid: number, sessionId: string): Promise<Sample>; clock: Clock; log: Log;
   usage: Usage; // plan usage: a step's share and budget, the plan limit, and whether usage can be read at all
 }
@@ -42,6 +43,7 @@ const OK: Ack = { ok: true, reason: null };
 // What a restarted session reads on standard input: --resume gives it its transcript, the step's prompt included.
 export const RESUME_PROMPT = 'The runner restarted this session after it was interrupted. Go on with the same work from where it stopped, and end with your report.';
 const wrongLogin = (claude: string) => `Claude is signed in with a method other than a Claude plan (claude.ai), so no session starts. Sign in with your plan on the machine: ${signIn(claude)}`;
+const locksBroken = (problems: string[]) => `The settings files Claude Code reads are not all locked, so no session starts. Run the installer again on the machine. ${problems.join(' ')}`;
 
 type End = [Outcome, string]; // the outcome and the report
 interface Run {
@@ -178,7 +180,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
         if (inTaskClone) { await run.polling; await poll(run); } // one last look, after the exit
         const end = await outcome(run, out);
         if (end !== 'restart') return end;
-        workspace.taskState.update(m.taskId, { restarted: true });
+        void workspace.taskState.update(m.taskId, { restarted: true }); // a read sees it at once
         log.info('session restarted', { stepId: m.stepId, taskId: m.taskId });
       }
     } finally { stopPolling(); }
@@ -213,7 +215,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
   }
 
   return {
-    // Answers once the login is checked; the clone and the session come after the ack. A step that already runs starts nothing new.
+    // Answers once the login and the locks are checked; the clone and the session come after the ack. A step that already runs starts nothing new.
     async start(m) {
       if (closing) return { ok: false, reason: null }; // not done: the queue tries again, on the next runner
       if (runs.has(m.stepId)) return OK;
@@ -221,6 +223,12 @@ export function createSessions(deps: SessionsDeps): Sessions {
       if (problem === 'wrong_login') send({ type: 'notice', kind: 'wrong_login', key: 'login', text: wrongLogin(config.claude.bin) });
       if (problem !== null) return { ok: false, reason: problem === 'unknown' ? null : problem }; // unknown: not done, so the queue tries again
       if (runs.has(m.stepId)) return OK;
+      const broken = deps.locks(); // refused before the ack (pre-flight ruling P2): a settings file anyone but root can change could open the sandbox
+      if (broken.length > 0) {
+        log.warn('a settings file Claude Code reads is not locked', { problems: broken.length });
+        send({ type: 'notice', kind: 'locks_broken', key: 'locks', text: locksBroken(broken) });
+        return { ok: false, reason: 'locks' };
+      }
       if (!deps.usage.check().readable) return { ok: false, reason: null }; // fail closed: not done, so the queue tries again; no start as if usage were zero
       const run: Run = { m, sessionId: randomUUID(), dir: '', startedAt: clock.now(), stopping: null, changed: false, kill: null, lastCommit: null, polling: null,
         ended: Promise.withResolvers<void>() };

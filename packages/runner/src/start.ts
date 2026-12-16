@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path';
 import type { RunnerConfig } from './config.ts';
 import { CLONE_ENV } from './hook.ts';
 
+export const NPM_CACHE = 'npm-cache'; // the sessions' npm cache, a folder in the clone's .git: nothing in it needs to outlast a power cut
+
 // The one environment a session or `claude auth status` gets: nothing is copied from the runner's own, so no token variable gets in.
 // HOME and USER come from the user database, not the runner's HOME. SHELL is named, since the account has no login shell: Claude Code's
 // shell tool takes its shell from it. `dir` is the session's clone, which the policy hook reads from
@@ -15,7 +17,7 @@ export function cleanEnv(c: Pick<RunnerConfig, 'claude' | 'nodeBin'>, dir: strin
     PATH: [dirname(c.claude.bin), c.nodeBin, '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':'), // the installer's Node folder, so `npm` and `node` run
     CLAUDE_CONFIG_DIR: c.claude.configDir, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.fsync', GIT_CONFIG_VALUE_0: 'all', GIT_CONFIG_KEY_1: 'core.fsyncMethod', GIT_CONFIG_VALUE_1: 'fsync',
-    npm_config_cache: join(dir, '.git', 'npm-cache'),
+    npm_config_cache: join(dir, '.git', NPM_CACHE),
   };
 }
 

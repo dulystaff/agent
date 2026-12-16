@@ -87,7 +87,7 @@ export async function servePolicy(o: PolicyOptions): Promise<PolicyRegistry> {
     try {
       const total = o.state.read(s.taskId).denials + 1;
       cap = s.inRow >= DENIALS_IN_A_ROW ? 'in_a_row' : total >= DENIALS_PER_TASK ? 'per_task' : null;
-      o.state.update(s.taskId, { denials: cap === null ? total : 0 });
+      void o.state.update(s.taskId, { denials: cap === null ? total : 0 }); // a read sees it at once; the answer does not wait for the disk
     } catch (e) {
       log.error('cannot count a denial', { taskId: s.taskId, error: e instanceof Error ? e.name : 'unknown' });
       cap = 'no_state';

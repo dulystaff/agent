@@ -11,7 +11,7 @@ export const USER = '_dulystaff'; // the control plane's user
 // The system tools by their full names: this runs as root, and a PATH an attacker can write to must not pick them.
 export const T = { dscl: '/usr/bin/dscl', sudo: '/usr/bin/sudo', install: '/usr/bin/install', chown: '/usr/sbin/chown', chmod: '/bin/chmod', mv: '/bin/mv', rm: '/bin/rm',
   mkdir: '/bin/mkdir', ln: '/bin/ln', cp: '/bin/cp', tar: '/usr/bin/tar', git: '/usr/bin/git', keygen: '/usr/bin/ssh-keygen', launchctl: '/bin/launchctl', which: '/usr/bin/which',
-  find: '/usr/bin/find', id: '/usr/bin/id', pfctl: '/sbin/pfctl' };
+  find: '/usr/bin/find', id: '/usr/bin/id', chflags: '/usr/bin/chflags', stat: '/usr/bin/stat', pkill: '/usr/bin/pkill', pfctl: '/sbin/pfctl' };
 
 // The command as that user, from the root folder: a folder the user cannot enter makes node fail at start, and the installer's own may be one.
 export const runAs = (user: string, ...cmd: string[]): string[] => [T.sudo, '-u', user, '/bin/sh', '-c', 'cd / && exec "$@"', 'sh', ...cmd];

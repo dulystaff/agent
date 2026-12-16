@@ -122,7 +122,7 @@ async function world(t: TestContext, o: { files?: Record<string, string>; sandbo
   const rclock = testClock();
   const cwd = process.cwd(); // the runner works from its run/ folder
   const runnerConfig = writeConfig(root);
-  let runner = await startRunner(runnerConfig, { clock: rclock, sandbox, owner: me }); // the test owns its config: trust its uid, not root
+  let runner = await startRunner(runnerConfig, { clock: rclock, sandbox, owner: me, locks: () => [] }); // the test owns its config: trust its uid, not root; it has no root's files to lock
 
   // The control plane: a Charter that merges this repo on passing evidence, an empty ledger repo, and the runner's socket.
   const alexKey = sshKeyPair(tempDir());
@@ -231,7 +231,7 @@ async function world(t: TestContext, o: { files?: Record<string, string>; sandbo
     fake, repo, rcfg, rclock, exits, starts, script, steps, task, notices, whats, mergeCalls, cloneHead, reported, drive, idle, label, api, signIn,
     // A restart of either, as launchd does after a crash or an update.
     stopControlPlane: () => cp.stop(), startControlPlane: async () => { cp = await launch(); },
-    stopRunner: () => runner.stop(), startRunner: async () => { runner = await startRunner(runnerConfig, { clock: rclock, sandbox, owner: me }); },
+    stopRunner: () => runner.stop(), startRunner: async () => { runner = await startRunner(runnerConfig, { clock: rclock, sandbox, owner: me, locks: () => [] }); },
   };
 }
 
