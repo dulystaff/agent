@@ -2,7 +2,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { RunnerConfig } from '../src/config.ts';
 import { start } from '../src/main.ts';
@@ -97,4 +97,25 @@ test('a recorded process that is not that session\'s claude is left alone, and i
   assert.equal(alive(other!.pid!), true);
   assert.equal(alive(sessionAgain!.pid!), true);
   assert.deepEqual(readdirSync(join(cfg.stateDir, 'sessions')), []);
+});
+
+test('a cleanup is acked while its delete still runs, so later messages are not held behind it', async (t) => {
+  const { cfg } = await started(t);
+  mkdirSync(join(cfg.workDir, 'task-3', 'repo', 'node_modules'), { recursive: true });
+  const real = promises.rm.bind(promises);
+  const held: string[] = [];
+  let release = () => {};
+  const gate = new Promise<void>((r) => { release = r; });
+  t.mock.method(promises, 'rm', async (path: string, o?: { recursive?: boolean }) => { if (o?.recursive) { held.push(path); await gate; } return real(path, o); });
+  const cp = await connectPeer(cfg.socket);
+  await cp.next(); // login
+  cp.send({ v: 1, type: 'cleanup', id: 'c3', taskId: 3 });
+  cp.send({ v: 1, type: 'status', id: 's3' });
+  const [ack, status] = await cp.take(2);
+  assert.ok(ack?.type === 'ack');
+  assert.deepEqual([ack.re, ack.ok], ['c3', true]);
+  assert.equal(status?.type, 'status');
+  assert.deepEqual(held, [join(cfg.workDir, 'task-3')]); // still deleting
+  release();
+  await until(() => !existsSync(join(cfg.workDir, 'task-3')));
 });

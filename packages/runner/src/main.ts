@@ -25,7 +25,8 @@ export async function start(configFile: string): Promise<{ stop(): Promise<void>
   await endOrphans(config, clock, log); // before the link serves: no step starts while a session from before a crash still runs
 
   let ready: { sessions: Sessions; workspace: Workspace; watch: LoginWatch } | null = null; // null while the parts below start
-  // Each handler returns quickly: a stop is acked once it is sent, and its step_ended follows the session's exit.
+  // Each handler returns quickly: a stop is acked once it is sent, and its step_ended follows the session's exit; a cleanup is acked
+  // once its delete has started.
   async function handle(m: FromControlPlane): Promise<Ack> {
     if (ready === null) return NOT_DONE;
     const { sessions, workspace } = ready;
@@ -34,7 +35,9 @@ export async function start(configFile: string): Promise<{ stop(): Promise<void>
       case 'stop_step': void sessions.stop(m.stepId, m.why); return OK;
       case 'stop_all': void sessions.stopAll(m.why); return OK;
       case 'pushed': workspace.pushed(m.taskId, m.commit); return OK;
-      case 'cleanup': await workspace.cleanup(m.taskId); return OK;
+      case 'cleanup': // acked at once: a large clone's delete would hold every later message on the link
+        workspace.cleanup(m.taskId).catch((e: unknown) => log.error('cleanup failed', { taskId: m.taskId, error: e instanceof Error ? e.name : 'unknown' }));
+        return OK;
       default: return NOT_DONE; // run_checks: the code checks come with Task 17
     }
   }

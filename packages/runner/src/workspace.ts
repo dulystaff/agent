@@ -3,7 +3,7 @@
 // that could make git run a command of the session's, .git/config and .git/info/attributes, against their hashes from the runner's own
 // last write. Every such call also runs in the sandbox (sandbox.ts), pinned to the clone's own .git. Nothing else runs git in a clone.
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, closeSync, constants, copyFileSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync,
+import { chmodSync, closeSync, constants, copyFileSync, createReadStream, existsSync, fstatSync, mkdirSync, openSync, promises, readdirSync, readFileSync,
   renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import type { Sha, StepName } from '@dulystaff/contract';
@@ -52,6 +52,9 @@ function digest(path: string): string {
   try { fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK); } catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable'; }
   try { return fstatSync(fd).isFile() ? createHash('sha256').update(readFileSync(fd)).digest('hex') : 'not a file'; } finally { closeSync(fd); }
 }
+// A whole folder, deleted off the event loop: a clone with its node_modules and npm cache is tens of thousands of files, and a
+// synchronous delete would hold the policy answers, the link and every session's timers for seconds.
+const removeTree = (dir: string) => promises.rm(dir, { recursive: true, force: true });
 const hashesOf = (dir: string) => ({ config: digest(join(dir, '.git/config')), attributes: digest(join(dir, '.git/info/attributes')) });
 async function sha256(path: string): Promise<string> {
   const hash = createHash('sha256');
@@ -119,7 +122,7 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
     gitIn(dir, ['fetch', '-q', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--', bundle, '+refs/*:refs/inbound/*']);
   // A new clone in `dir`. Its init is the runner's own write of .git/config: the hashes are taken right after it, and every later call is checked.
   async function fresh(dir: string, bundle: string): Promise<void> {
-    rmSync(dir, { recursive: true, force: true }); mkdirSync(dir, { recursive: true });
+    await removeTree(dir); mkdirSync(dir, { recursive: true });
     await run(dir, ['init', '-q', '--template='], [dir], false);
     record(dir);
     await fetch(dir, bundle);
@@ -181,11 +184,11 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
     newCommit,
     pushed: (taskId, commit) => { taskState.update(taskId, { lastPushed: commit }); },
     async drop(stepId) {
-      for (const d of stepDirs.get(stepId) ?? []) { rmSync(d, { recursive: true, force: true }); kept.delete(d); }
+      for (const d of stepDirs.get(stepId) ?? []) { await removeTree(d); kept.delete(d); }
       stepDirs.delete(stepId);
     },
     async cleanup(taskId) {
-      rmSync(taskDir(taskId), { recursive: true, force: true });
+      await removeTree(taskDir(taskId));
       for (const f of readdirSync(c.outboundDir)) if (f.startsWith(`task-${taskId}-`) || f.startsWith(`.task-${taskId}-`)) rmSync(join(c.outboundDir, f), { force: true });
       rmSync(stateFile(taskId), { force: true });
       from.delete(taskId); seen.delete(taskId);

@@ -2,7 +2,7 @@ import { before, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
@@ -10,7 +10,7 @@ import { encodeRunnerLine, type FromRunner, type Inbound, type StartStep, type U
 import { git } from '@dulystaff/control-plane/src/git.ts';
 import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
 import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
-import { DENIALS_IN_A_ROW, NO_PROGRESS_MS, PROGRESS_SAMPLE_MS, STOP_GRACE_MS } from '../src/constants.ts';
+import { DENIALS_IN_A_ROW, HOOK_ASK_TIMEOUT_MS, NO_PROGRESS_MS, PROGRESS_SAMPLE_MS, STOP_GRACE_MS } from '../src/constants.ts';
 import { CLONE_ENV } from '../src/hook.ts';
 import type { Log } from '../src/log.ts';
 import { watchLogin } from '../src/login.ts';
@@ -197,6 +197,29 @@ test('at start-up, a recorded session that ignores SIGTERM gets SIGKILL after th
   assert.deepEqual(graces, [STOP_GRACE_MS]);
   await until(() => !alive(child.pid!) && !alive(busy!));
   assert.deepEqual(readdirSync(join(config.stateDir, 'sessions')), []);
+});
+
+test('while an ended step\'s clone is deleted, the policy socket still answers another session in time, and the step ends after the delete', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.review({ prompt: `${PROMPT} [stall]` }));
+  await s.sessions.start(s.step({ stepId: 11, taskId: 2, prompt: `${PROMPT} [stall]` }));
+  await until(() => s.of('step_started').length === 2);
+  const other = s.of('step_started').find((m) => m.stepId === 11)!.sessionId;
+  const real = promises.rm.bind(promises);
+  const held: string[] = [];
+  let release = () => {};
+  const gate = new Promise<void>((r) => { release = r; });
+  t.mock.method(promises, 'rm', async (path: string, o?: { recursive?: boolean }) => { if (o?.recursive) { held.push(path); await gate; } return real(path, o); }); // a delete that takes long
+  const stopping = s.sessions.stop(10, 'stop');
+  await until(() => held.includes(join(s.config.workDir, 'task-1', 'run-10')));
+  const asked = Date.now();
+  assert.equal((await ask(s.config.policySocket, other, 'Read')).decision, 'allow');
+  assert.ok(Date.now() - asked < HOOK_ASK_TIMEOUT_MS);
+  assert.equal(s.of('step_ended').length, 0); // it ends once its clone is gone
+  release();
+  await stopping;
+  assert.equal(s.last('step_ended')!.stepId, 10);
+  assert.equal(existsSync(join(s.config.workDir, 'task-1', 'run-10')), false);
 });
 
 test('a second start for a running step is acked ok and starts nothing new', async (t) => {

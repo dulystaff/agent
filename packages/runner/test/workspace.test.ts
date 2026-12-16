@@ -1,8 +1,8 @@
-import { before, beforeEach, test } from 'node:test';
+import { before, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import type { Sha } from '@dulystaff/contract';
@@ -181,6 +181,33 @@ test('two tasks share no objects and no refs', async () => {
   await commit(one, 'Only in task 1');
   await assert.rejects(git(['cat-file', '-e', `${C1}^{commit}`], { cwd: two }), GitError);
   assert.equal(await git(['for-each-ref', '--format=%(refname)', 'refs/heads/agent/task-1'], { cwd: two }), '');
+});
+
+// Holds every recursive delete until the test lets it go, so a test can show the event loop runs meanwhile. A synchronous delete of a
+// clone with its node_modules and npm cache would stop the runner's one loop, its policy answers included, for seconds.
+function heldDeletes(t: TestContext) {
+  const real = promises.rm.bind(promises);
+  const held: string[] = [];
+  let release = () => {};
+  const gate = new Promise<void>((r) => { release = r; });
+  t.mock.method(promises, 'rm', async (path: string, o?: { recursive?: boolean }) => { if (o?.recursive) { held.push(path); await gate; } return real(path, o); });
+  return { held, release };
+}
+const settles = (p: Promise<unknown>) => Promise.race([p.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), 50))]);
+const timerFires = () => new Promise<boolean>((r) => setTimeout(() => r(true), 10));
+
+test('a clone is deleted off the event loop: timers run while drop, cleanup and a fresh clone wait on the delete', async (t) => {
+  const { base } = await ws.checkClones(checks()); // two clones of task 1's step 30
+  const other = await ws.prepare(coder({ stepId: 40, taskId: 2, inbound: IN2, fromCommit: BASE }));
+  const { held, release } = heldDeletes(t);
+  const dropping = ws.drop(30); const cleaning = ws.cleanup(2); const making = ws.prepare(coder({ stepId: 31, step: 'verifier_1' }));
+  assert.equal(await timerFires(), true);
+  assert.deepEqual(await Promise.all([settles(dropping), settles(cleaning), settles(making)]), [false, false, false]);
+  assert.deepEqual(held.sort(), [base, join(config.workDir, 'task-1', 'run-31'), join(config.workDir, 'task-2')].sort()); // drop deletes one folder at a time
+  release();
+  await dropping; await cleaning; await making;
+  assert.equal(existsSync(base), false); assert.equal(existsSync(join(config.workDir, 'task-1', 'checks-30-head')), false); assert.equal(existsSync(other), false);
+  assert.equal(existsSync(join(config.workDir, 'task-1', 'run-31', '.git')), true);
 });
 
 test('cleanup removes the task\'s folder, its outbound files and its state, and runs no git', async () => {
