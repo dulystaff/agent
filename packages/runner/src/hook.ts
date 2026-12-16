@@ -3,9 +3,10 @@
 // cannot read ends in exit code 2, which blocks the call, and it never answers "ask". It denies with exit code 2 and a reason, never
 // through JSON. It exits 0 only after printing an allow it has checked (docs/design.md, "The policy hook").
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { homePath } from '@dulystaff/contract';
 import type { HookConfig } from '@dulystaff/contract/runner';
 import { HOOK_ASK_TIMEOUT_MS } from './constants.ts';
 import { commandName, runsClaude, shellPieces, writesGitDir } from './shell.ts';
@@ -67,15 +68,29 @@ function parseCall(stdin: string): Call {
 }
 
 // Paths are compared in lower case, since APFS ignores case by default. The work folder and the clone are each taken as given and real
-// (on macOS /var and /tmp are links to /private).
-interface Bounds { work: string[]; clone: string[] }
+// (on macOS /var and /tmp are links to /private). home is the session user's, for a leading ~.
+interface Bounds { work: string[]; clone: string[]; home: string }
 const fold = (p: string) => p.toLowerCase();
 const within = (p: string, dirs: string[]) => dirs.some((d) => fold(p) === d || fold(p).startsWith(d.endsWith('/') ? d : `${d}/`));
-const forms = (dir: string) => [...new Set([resolve(dir), realpathSync.native(dir)])].map(fold);
 // In the work folder but not in the clone: another task's clone, or the folders around them.
 const inOtherClone = (p: string, b: Bounds) => within(p, b.work) && !within(p, b.clone);
 // That, or a folder above the work folder, which a search from it would reach.
 const reachesOtherClone = (p: string, b: Bounds) => inOtherClone(p, b) || (!within(p, b.clone) && b.work.some((w) => within(w, [fold(p)])));
+// A path that still starts with ~ once homePath has read it (~user, ~+, or ~ with no home): this does not read it, so it is denied.
+const unread = (p: string, b: Bounds) => homePath(p, b.home).startsWith('~');
+const MAX_LINKS = 32; // the kernel's own limit on links in one path (MAXSYMLINKS)
+
+// The clone named for the session, as given and real, must be a folder at <work>/task-<id>/<name> (Task 12's layout), so that no value
+// can widen it to a task's folder, the work folder or beyond. null when it is not.
+function bounds(workDir: string, clone: string | undefined, home: string): Bounds | null {
+  if (clone === undefined || !isAbsolute(clone)) return null;
+  const work = [resolve(workDir), realpathSync.native(workDir)];
+  let real: string;
+  try { real = realpathSync.native(clone); } catch { return null; }
+  const twoBelow = (dir: string, parent: string) => { const r = relative(fold(parent), fold(dir)).split('/'); return r.length === 2 && !r.includes('..'); };
+  if (!statSync(real).isDirectory() || !work.some((w) => twoBelow(resolve(clone), w)) || !twoBelow(real, work[1]!)) return null;
+  return { work: [...new Set(work.map(fold))], clone: [...new Set([resolve(clone), real].map(fold))], home };
+}
 
 // The real path of the longest leading part of p that exists, then the rest: a link the session made cannot hide where p leads.
 function realOf(p: string): string {
@@ -88,32 +103,52 @@ function realOf(p: string): string {
   }
 }
 
-// Where a path can lead: as text, with each .. taken first; as the kernel follows it, links first; and real once each .. is taken. Write
-// makes missing folders, so `nope/../link/x` goes through the link, though a walk from the text stops at the missing `nope`.
+// The path as the kernel walks it: from / or the real cwd, one part at a time, each link resolved where it is met, and each .. applied
+// to the real folder reached so far. A part that is not there is kept as written, as Write makes it a plain folder.
+function walk(cwd: string, p: string, hops = { n: 0 }): string {
+  let at = isAbsolute(p) ? '/' : realOf(cwd);
+  for (const part of p.split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') { at = dirname(at); continue; }
+    let link: string | null = null;
+    try { link = readlinkSync(join(at, part)); } catch { /* not a link, or not there */ }
+    if (link === null) at = join(at, part);
+    else if (++hops.n > MAX_LINKS) throw new Error('too many links');
+    else at = walk(at, link, hops);
+  }
+  return at;
+}
+
+// Where a path can lead, p with any ~ read already: as text, with each .. taken first; real, from the text as it stands; real once each ..
+// is taken; and as the kernel walks it. Write makes missing folders, so `nope/../link/x` and `nope/../link/../x` go through the link.
 function views(cwd: string, p: string): string[] {
   const given = resolve(cwd, p);
-  return [given, realOf(isAbsolute(p) ? p : `${cwd}/${p}`), realOf(given)];
+  return [given, realOf(isAbsolute(p) ? p : `${cwd}/${p}`), realOf(given), walk(cwd, p)];
 }
 
 // A file tool's path. An Edit or Write stays in the clone and out of every .git folder; a Read stays out of other clones.
 function fileDeny(cwd: string, p: string, b: Bounds, writes: boolean): string | null {
-  const v = views(cwd, p);
+  if (unread(p, b)) return `outside its clone: ${p}`;
+  const v = views(cwd, homePath(p, b.home));
   if (writes && v.some((x) => fold(x).split('/').includes('.git'))) return `writes inside .git: ${p}`;
   const bad = writes ? (x: string) => !within(x, b.clone) : (x: string) => inOtherClone(x, b);
   return v.some(bad) ? `outside its clone: ${p}` : null;
 }
 
-// A Grep or Glob searches from its path, then, for a Glob, from the pattern's leading parts before the first wildcard or brace. A ..
-// after that point (`*/../..`, `{../x,y}`) can climb anywhere, so it is denied.
+// A Grep or Glob searches from its path, or cwd, then, for a Glob, from the pattern's leading parts before the first wildcard or brace.
+// A .. after that point (`*/../..`, `{../x,y}`) can climb anywhere, so it is denied.
 function searchDeny(cwd: string, b: Bounds, path: string | undefined, pattern: string | undefined): string | null {
-  if (path !== undefined && views(cwd, path).some((x) => reachesOtherClone(x, b))) return `outside its clone: ${path}`;
+  const from = path === undefined ? cwd : homePath(path, b.home);
+  if ((path !== undefined && unread(path, b)) || views(cwd, from).some((x) => reachesOtherClone(x, b))) return `outside its clone: ${path ?? cwd}`;
   if (pattern === undefined) return null;
-  const parts = pattern.split('/');
+  if (unread(pattern, b)) return `outside its clone: ${pattern}`;
+  const glob = homePath(pattern, b.home);
+  const parts = glob.split('/');
   const wild = parts.findIndex((s) => /[*?[{]/.test(s));
-  const lead = parts.slice(0, wild < 0 ? parts.length : wild).join('/') || (pattern.startsWith('/') ? '/' : '.');
+  const lead = parts.slice(0, wild < 0 ? parts.length : wild).join('/') || (glob.startsWith('/') ? '/' : '.');
   const rest = wild < 0 ? '' : parts.slice(wild).join('/');
   if (/(^|[/{,])\.\.($|[/},])/.test(rest)) return `outside its clone: ${pattern}`;
-  return views(resolve(cwd, path ?? '.'), lead).some((x) => reachesOtherClone(x, b)) ? `outside its clone: ${pattern}` : null;
+  return views(resolve(cwd, from), lead).some((x) => reachesOtherClone(x, b)) ? `outside its clone: ${pattern}` : null;
 }
 
 // What the question names (never a command's arguments), and the denial that needs no table.
@@ -125,17 +160,16 @@ function judge(c: Call, env: HookIO['env'], workDir: string): { target: string; 
   const pattern = c.tool === 'Glob' ? text(i['pattern']) : undefined;
   const command = c.tool === 'Bash' ? text(i['command']) : '';
   const target = c.tool === 'Bash' ? commandName(command) : c.tool === 'Agent' ? (maybe(i['subagent_type']) ?? '') : rel(file ?? path);
-  const clone = env[CLONE_ENV];
-  if (clone === undefined || !isAbsolute(clone)) return { target, staticDeny: 'no clone named for this session' };
+  const b = bounds(workDir, env[CLONE_ENV], env['HOME'] ?? '');
+  if (b === null) return { target, staticDeny: 'no clone named for this session' };
   if (!KNOWN_TOOLS.includes(c.tool)) return { target, staticDeny: `${UNKNOWN}${c.tool}` };
-  const b: Bounds = { work: forms(workDir), clone: forms(clone) };
   let deny: string | null = null;
   if (file !== undefined) deny = fileDeny(c.cwd, file, b, c.tool !== 'Read');
   else if (c.tool === 'Grep' || c.tool === 'Glob') deny = searchDeny(c.cwd, b, path, pattern);
   else if (c.tool === 'Bash') {
     if (runsClaude(command)) deny = 'runs claude';
     else if (writesGitDir(command)) deny = 'writes inside .git';
-    else if (shellPieces(command).some((p) => reachesOtherClone(resolve(c.cwd, p), b))) deny = 'names a path outside its clone';
+    else if (shellPieces(command).some((p) => unread(p, b) || reachesOtherClone(resolve(c.cwd, homePath(p, b.home)), b))) deny = 'names a path outside its clone';
   }
   return { target, staticDeny: deny };
 }

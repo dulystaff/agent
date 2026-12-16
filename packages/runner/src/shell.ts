@@ -115,6 +115,7 @@ const CONFIG_READS = new Set(['--get', '--get-all', '--get-regexp', '--list', '-
 const base = (word: string) => word.slice(word.lastIndexOf('/') + 1);
 
 const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh']);
+const SYNTAX = /[\s;&|()<>'"`$\\]/; // a word the shell would split or expand again
 const isGit = (w: Word) => base(w.text).toLowerCase() === 'git';
 
 // The subcommand of the git at args[k], in lower case (APFS finds git-CONFIG too), and where it stands.
@@ -166,8 +167,14 @@ function simple(cmd: Token[], into: Scan): void {
     for (const t of cmd) if (t.t === 'doc' && t.quoted && t.ended) skip.add(t);
   }
   if (git?.name === 'config' && !args.slice(git.at + 1).some((a) => CONFIG_READS.has(a.text))) into.gitConfig = true;
-  // A string a shell runs is read as commands too: sh -c '...', bash -lc '...', eval ...
-  if (name === 'eval') scan(tokenize(args.slice(first + 1).map((a) => a.text).join(' ')), into);
+  // A string a shell runs is read as commands too: sh -c '...', bash -lc '...', eval ... . A chain of evals is passed over at once and
+  // each word after it read once, as it is (without its $( ), which this level reads) or, with shell syntax in it, split again: reading the
+  // rest again after each eval took time and memory in the square of the length.
+  if (name === 'eval') {
+    let k = first + 1;
+    while (k < args.length && args[k]!.text === 'eval') k++;
+    scan(args.slice(k).flatMap((a): Token[] => (SYNTAX.test(a.text) ? tokenize(a.text) : [{ ...a, subs: [] }])), into);
+  }
   if (SHELLS.has(name)) {
     const c = args.findIndex((a, k) => k > first && /^-[A-Za-z]*c[A-Za-z]*$/.test(a.text));
     if (c >= 0 && c + 1 < args.length) scan(tokenize(args[c + 1]!.text), into);

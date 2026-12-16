@@ -32,14 +32,15 @@ for (const c of ['echo \'[filter "x"]\' >> .git/config', 'git config filter.x.sm
   'GIT_DIR=x /usr/bin/git config user.name x', "sh <<'EOF'\ngit config core.fsmonitor x\nEOF", 'x=$(cp a .git/config)', 'git commit -F .git/x',
   // git config behind a wrapper, or inside a string a shell runs.
   'env git config filter.x.smudge "sh x"', 'env -i A=1 git config core.x y', 'command git config core.fsmonitor x', 'nohup git config core.x y',
-  "sh -c 'git config filter.x.smudge \"sh x\"'", 'bash -lc "git config core.hooksPath h"', "eval 'git config core.x y'", 'eval git config core.x y'])
+  "sh -c 'git config filter.x.smudge \"sh x\"'", 'bash -lc "git config core.hooksPath h"', "eval 'git config core.x y'", 'eval git config core.x y',
+  'eval eval eval git config core.x y', "eval 'eval \"git config core.x y\"'", 'eval x; eval git config core.x y'])
   test(`denies a write inside .git: ${c}`, () => { assert.equal(writesGitDir(c), true); });
 
 for (const c of ['git status', 'git commit -m "edit .git/config"', 'git config --get user.name', 'cat .gitignore', 'ls .github/workflows',
   // The git commands sessions need (preflight ruling P4).
   'git add -A', 'git add .', 'git add src/a.ts', 'git diff', 'git diff --cached HEAD~1..HEAD', 'git log --oneline -5', 'git config --list', 'git config -l',
   'git config --get-all remote.origin.url', heredoc('Edit .git/config by hand'), 'env A=1 git config --get user.name', "sh -c 'git status'",
-  'git log -- config'])
+  'git log -- config', 'eval eval git status', "eval 'git config --get x'"])
   test(`does not flag: ${c}`, () => { assert.equal(writesGitDir(c), false); });
 
 test('the pieces a command names leave out a commit message, and split words on = and :', () => {
@@ -68,6 +69,8 @@ test('runsClaude takes linear time', (t) => {
     (k) => `cat <<A\n${'x\n'.repeat(80_000 * k)}`,
     (k) => `${'git '.repeat(40_000 * k)}config`,
     (k) => `env A=1 git config ${'x '.repeat(40_000 * k)}--get; ${"sh -c 'git status'; ".repeat(4_000 * k)}`,
+    (k) => `${'eval '.repeat(2_000 * k)}${'x '.repeat(20_000 * k)}`, // each eval read the rest again: 50 kB ran out of heap
+    (k) => "eval 'eval x' ".repeat(10_000 * k),
   ];
   for (const make of shapes) {
     const r = linearity(make, (c) => runsClaude(c), 0.25, 1);

@@ -109,6 +109,10 @@ test('a link to .git does not hide it from an Edit or Write; a Read there, and a
   assert.equal((await askedFor({ tool_name: 'Write', tool_input: { file_path: 'g/config' } })).staticDeny, 'writes inside .git: g/config');
   // A missing folder, then .., then the link: Write makes the missing folder, so the kernel goes through g after all.
   assert.equal((await askedFor({ tool_name: 'Write', tool_input: { file_path: 'nope/../g/config' } })).staticDeny, 'writes inside .git: nope/../g/config');
+  // The kernel applies the .. after h to the folder h leads to: .git/hooks/.. is .git, though as text it is the clone.
+  mkdirSync(join(clone, '.git', 'hooks'));
+  symlinkSync(join(clone, '.git', 'hooks'), join(clone, 'h'));
+  assert.equal((await askedFor({ tool_name: 'Write', tool_input: { file_path: 'nope/../h/../config' } })).staticDeny, 'writes inside .git: nope/../h/../config');
   assert.equal((await askedFor({ tool_input: { file_path: '.git/HEAD' } })).staticDeny, null);
   assert.equal((await askedFor({ tool_name: 'Write', tool_input: { file_path: '.gitignore' } })).staticDeny, null);
 });
@@ -197,6 +201,44 @@ test('a link inside the clone does not reach another clone', async () => {
   // And the other way round: a missing folder, then .., then the link.
   assert.equal((await askedFor({ tool_input: { file_path: 'nope/../peek/secret' } })).staticDeny, 'outside its clone: nope/../peek/secret');
   assert.equal((await askedFor({ tool_name: 'Write', tool_input: { file_path: 'nope/../peek/new' } })).staticDeny, 'outside its clone: nope/../peek/new');
+  // peek/../repo is the other task's clone to the kernel.
+  assert.equal((await askedFor({ tool_name: 'Write', tool_input: { file_path: 'nope/../peek/../repo/new' } })).staticDeny, 'outside its clone: nope/../peek/../repo/new');
+});
+
+test('a leading ~ or ~/ is the session user\'s home, as Claude Code reads it; ~user and a ~ with no home are denied', async () => {
+  const asHome = async (over: Record<string, unknown>, env: Record<string, string> = { [CLONE_ENV]: clone, HOME: root }) => // a home above the work folder
+    (await hook({ stdin: call(over), env })).asked[0]!.staticDeny;
+  for (const [over, p] of [[{ tool_name: 'Write', tool_input: { file_path: '~/.zshrc' } }, '~/.zshrc'], [{ tool_name: 'Edit', tool_input: { file_path: '~/.zshrc' } }, '~/.zshrc'],
+    [{ tool_input: { file_path: '~/work/task-9/repo/secret' } }, '~/work/task-9/repo/secret'], [{ tool_name: 'Grep', tool_input: { pattern: 'key', path: '~' } }, '~'],
+    [{ tool_name: 'Glob', tool_input: { pattern: '*', path: '~' } }, '~'], [{ tool_name: 'Glob', tool_input: { pattern: '~/work/*/repo/**' } }, '~/work/*/repo/**'],
+    [{ tool_input: { file_path: '~dulywork/work/task-9/repo/secret' } }, '~dulywork/work/task-9/repo/secret'],
+    [{ tool_name: 'Write', tool_input: { file_path: '~dulywork/x' } }, '~dulywork/x'], [{ tool_name: 'Grep', tool_input: { pattern: 'key', path: '~root' } }, '~root'],
+    [{ tool_name: 'Glob', tool_input: { pattern: '~dulywork/*' } }, '~dulywork/*'], [{ tool_input: { file_path: '~+/x' } }, '~+/x']] as const)
+    assert.equal(await asHome(over), `outside its clone: ${p}`, p);
+  assert.equal(await asHome({ tool_input: { file_path: '~/x' } }, { [CLONE_ENV]: clone }), 'outside its clone: ~/x', 'no home to read ~ against');
+  assert.equal(await asHome({ tool_input: { file_path: '~/notes.md' } }), null, 'a Read outside the clone, not in the work folder');
+  for (const c of ['cat ~/work/task-9/repo/secret', 'cat ~dulywork/x', 'ls ~'])
+    assert.equal(await asHome({ tool_name: 'Bash', tool_input: { command: c } }), 'names a path outside its clone', c);
+});
+
+test('a Grep with no path searches from cwd, and is denied from the work folder, another clone or above them', async () => {
+  for (const cwd of [root, work, other, join(work, 'task-7')]) {
+    const r = await hook({ stdin: call({ tool_name: 'Grep', tool_input: { pattern: 'key' }, cwd }) });
+    assert.equal(r.asked[0]!.staticDeny, `outside its clone: ${cwd}`);
+    assert.deepEqual([r.code, r.out], [2, '']);
+  }
+});
+
+test('with a clone that is not a folder at <work>/task-<id>/<name>, as given and real, every call is denied', async () => {
+  mkdirSync(join(clone, 'sub'), { recursive: true });
+  mkdirSync(join(work, 'task-8'));
+  symlinkSync('/', join(work, 'task-8', 'repo')); // two below the work folder as given, but the whole disk to the kernel
+  for (const dir of ['/', work, join(work, 'task-7'), root, join(clone, 'sub'), join(work, 'task-8', 'repo'), join(work, 'task-7', 'missing')])
+    for (const stdin of [call(), bash('ls')]) {
+      const r = await hook({ stdin, env: { [CLONE_ENV]: dir } });
+      assert.equal(r.asked[0]!.staticDeny, 'no clone named for this session', dir);
+      assert.deepEqual([r.code, r.out], [2, '']);
+    }
 });
 
 test('a Grep or Glob rooted at the work folder, in it or above it is denied, also through a wildcard, a brace or a link', async () => {
@@ -328,6 +370,9 @@ test('the hook process asks the policy socket, prints the allow and logs the cal
   assert.deepEqual(lines.map((l) => [l.session, l.decision]), [['s-1', 'allow']]);
   const d = await spawnHook(bash('claude -p x'));
   assert.deepEqual([d.code, d.out, d.err], [2, '', 'Blocked by the policy: runs claude\n']);
+  // A chain of evals ran the hook out of heap, which aborts with 134, not 2. Now it is read once.
+  const e = await spawnHook(bash(`${'eval '.repeat(2_000)}${'x '.repeat(20_000)}`));
+  assert.deepEqual([e.code, e.out], [0, ALLOW]);
 });
 
 test('the hook process denies every call when its config is not root\'s alone to write', async (t) => {
