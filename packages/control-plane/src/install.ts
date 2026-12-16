@@ -22,11 +22,11 @@ import { parse, stringify } from 'yaml';
 import { REPORTED_CLIENT_ID_PATTERN, paths } from '@dulystaff/contract';
 import { CLAUDE_CONFIG_DIR, LOCKED_FILES, RUNNER_LABEL, RUNNER_SOCKET, RUNNER_USER, lockProblems, signIn, type Seen } from '@dulystaff/contract/runner';
 import { COMMIT_ID, OWNER_EMAIL, OWNER_ID, PUBLIC_KEY, runCommand } from './admin.ts';
-import { BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_MS, CLAUDE_CODE_MIN, INSTALL_FAIL_CHARS, INSTALL_FETCH_TIMEOUT_MS, INSTALL_READ_MAX, LAUNCHD_LABELS, LOG_DIR, METRICS_ADDRESS,
-  MIN_CLOUDFLARED, SYSTEM_ID_END, SYSTEM_ID_FIRST, TUNNEL_TOKEN_PATTERN, UNKNOWN_UID, plistFile } from './constants.ts';
+import { BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_MS, CLAUDE_CODE_MIN, INSTALL_FAIL_CHARS, INSTALL_FETCH_TIMEOUT_MS, INSTALL_READ_MAX, KILL_PASSES, KILL_WAIT_MS, LAUNCHD_LABELS, LOG_DIR,
+  METRICS_ADDRESS, MIN_CLOUDFLARED, SYSTEM_ID_END, SYSTEM_ID_FIRST, TUNNEL_TOKEN_PATTERN, UNKNOWN_UID, plistFile } from './constants.ts';
 import { dbFile } from './db.ts';
 import { writableAbove } from './folders.ts';
-import { RUNNER_FILES, RUNNER_STATS, firewallLoaded, runnerSteps } from './install-runner.ts';
+import { PF_LABEL, RUNNER_FILES, RUNNER_STATS, firewallLoaded, runnerSteps } from './install-runner.ts';
 import { APP_DIR, STATE_DIR, T, USER, accountIds, asUser, job, makeUser, stepper } from './install-steps.ts';
 import { redact } from './log.ts';
 
@@ -50,10 +50,11 @@ export interface InstallOptions {
   noReported?: boolean; // a flag, not a value: it takes the reported section out of the config, and is not kept
 }
 // A command to run; a file to write (with that mode, for that owner, through a descriptor); words to show; a look at a folder just copied,
-// which stops the install if a link in it leaves it; or a look at the locked settings files, which stops it unless the runner would take
-// them. In `say`, {pub:<path>.pub} is replaced by that public key when the words are shown, because the key does not exist until an earlier
-// step has made it.
-export type Step = { run: string[] } | { file: string; mode: number; owner: string; text: string } | { say: string } | { noEscapingLinks: string } | { checkLocks: true };
+// which stops the install if a link in it leaves it; a look at the locked settings files, which stops it unless the runner would take
+// them; or the end of every process of a user's (endProcesses: its name; uid: its ID). In `say`, {pub:<path>.pub} is replaced by that public
+// key when the words are shown, because the key does not exist until an earlier step has made it.
+export type Step = { run: string[] } | { file: string; mode: number; owner: string; text: string } | { say: string } | { noEscapingLinks: string } | { checkLocks: true }
+  | { endProcesses: string; uid: number };
 
 export interface Stat { kind: 'file' | 'dir' | 'link' | 'other'; mode: number; uid: number; gid: number; size: number }
 // The user record, as dscl has it. A key that is not there is null: a run that stopped part way leaves a record with some of them.
@@ -492,7 +493,7 @@ export async function inspect(flags: Partial<InstallOptions>, d: InstallDeps): P
   const fileFlags: Record<string, string> = {}; // Node does not show them; stat, with no -L, reads the path's own
   for (const p of LOCKED_FILES) if (stats[p] !== undefined) fileFlags[p] = (await d.run([T.stat, '-f', '%Sf', p])).out.trim();
   const loaded: string[] = [];
-  for (const label of [CP, CF, RUNNER_LABEL]) if ((await d.run([T.launchctl, 'print', `system/${label}`])).code === 0) loaded.push(label);
+  for (const label of [CP, CF, RUNNER_LABEL, PF_LABEL]) if ((await d.run([T.launchctl, 'print', `system/${label}`])).code === 0) loaded.push(label);
   const hostKeys = files[KNOWN_HOSTS] === undefined ? await githubHostKeys(d) : [];
   const firewall = await firewallLoaded(d.run);
   // The same commit, built again: the copy is not made again, and a rebuilt site would not show. Said, not done.
@@ -555,6 +556,17 @@ async function perform(s: Step, d: Perform, who: (name: string) => Promise<{ uid
     if (problems.length > 0) throw new Error(`The settings files Claude Code reads are not all locked, so the runner is not started again. ${problems.join(' ')} Run this again.`);
     return;
   }
+  if ('endProcesses' in s) { // the user's own launchd domain first, which could start a process again; then pkill until pgrep finds none
+    await d.run([T.launchctl, 'bootout', `user/${s.uid}`]); // a domain that is not there, or any other failure here, is no error: the passes are the check
+    for (let pass = 0; ; pass++) {
+      const found = await d.run([T.pgrep, '-U', s.endProcesses]);
+      if (found.code === 1) return; // none runs
+      if (found.code !== 0) throw new Error(`${T.pgrep} -U ${s.endProcesses} failed (exit ${found.code}): ${found.out.trim().slice(-INSTALL_FAIL_CHARS)}`); // an error is no process
+      if (pass === KILL_PASSES) throw new Error(`${s.endProcesses} still has a process after ${KILL_PASSES} passes of pkill, so the settings files are not locked. Find what starts it again (ps -U ${s.endProcesses}) and stop it.`);
+      await d.run([T.pkill, '-KILL', '-U', s.endProcesses]); // its exit is not judged: the next pgrep is
+      await d.wait(KILL_WAIT_MS);
+    }
+  }
   const bootstrap = s.run[0] === T.launchctl && s.run[1] === 'bootstrap'; // a job just booted out may not be gone yet
   for (let tries = 1; ; tries++) {
     const r = await d.run(s.run);
@@ -573,7 +585,16 @@ export async function install(flags: Partial<InstallOptions>, d: InstallDeps): P
   }
   const steps = installSteps(o, have);
   const who = async (name: string) => (name === 'root' ? { uid: 0, gid: 0 } : name === RUNNER_USER ? accountIds(have.runner) : accountIds(have));
-  for (const s of steps) await perform(s, d, who);
+  // A step that fails between the runner's bootout and its bootstrap leaves the runner stopped, and the site does not say so.
+  const [stop, start] = [`${T.launchctl} bootout system/${RUNNER_LABEL}`, `${T.launchctl} bootstrap system ${plistFile(RUNNER_LABEL)}`];
+  let stopped = false;
+  for (const s of steps) {
+    try { await perform(s, d, who); } catch (e) {
+      if (stopped && e instanceof Error) e.message += " The runner's job is stopped; run the installer again once this is fixed.";
+      throw e;
+    }
+    if ('run' in s && [stop, start].includes(s.run.join(' '))) stopped = s.run.join(' ') === stop;
+  }
   if (steps.length === 0 && ignored.length === 0) d.out('Nothing to change: this machine already matches these options.');
 }
 

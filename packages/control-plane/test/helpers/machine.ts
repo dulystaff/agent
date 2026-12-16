@@ -37,7 +37,7 @@ interface Options {
   claudeVersion?: string; // what `claude --version` says (default 2.1.345)
   whichClaude?: string | null; // where the PATH finds claude (default CLAUDE); null: not there
 }
-const READ_ONLY = [/^\/sbin\/pfctl (?:-a \S+ )?-s /, /^stat -f %Sf /, /^dscl \. -(read|list) /, /^which /, / --version$/, /rev-parse HEAD$/, /status --porcelain$/, /^launchctl print /, /^id -[ug] /, /^find .* -type l -print0$/, /admin\.ts owner --state-dir=/];
+const READ_ONLY = [/^\/sbin\/pfctl (?:-a \S+ )?-s /, /^stat -f %Sf /, /^pgrep /, /^dscl \. -(read|list) /, /^which /, / --version$/, /rev-parse HEAD$/, /status --porcelain$/, /^launchctl print /, /^id -[ug] /, /^find .* -type l -print0$/, /admin\.ts owner --state-dir=/];
 
 export function machine(o: Options = {}) {
   const files = new Map<string, string>([
@@ -63,6 +63,7 @@ export function machine(o: Options = {}) {
   let owner = o.ownerSet ?? null;
   const loaded = new Set<string>();
   const pf = { enabled: false, anchors: new Map<string, string>() }; // pf's state: on or off, and the rules loaded in each anchor
+  const procs: { lives: number }[] = []; // dulywork's processes: each comes back after this many more kills, as one a parent starts again does
   const calls: string[][] = []; const events: string[] = []; const out: string[] = []; const waits: number[] = [];
   const writes: { path: string; mode: number; text: string; owner: { uid: number; gid: number } }[] = [];
   const cloudflared = o.cloudflared === undefined ? '2025.4.0' : o.cloudflared;
@@ -176,6 +177,15 @@ export function machine(o: Options = {}) {
       if (at === null || stat(at, false) === null) return { code: 1, out: 'chflags: No such file or directory' };
       for (const p of chflags[1] === '-R ' ? subtree(at) : [at]) { if (chflags[2]) fileFlags.delete(p); else fileFlags.set(p, 'uchg'); }
     }
+    // chmod -h -N takes any ACL off the path itself, a link too, and macOS refuses it on an immutable file.
+    const acl = /^\/bin\/chmod -h -N (.+)$/.exec(line);
+    if (acl && (stat(acl[1]!, false) === null || immutable(acl[1]!))) return { code: 1, out: `chmod: Failed to clear ACL on file ${acl[1]}: Operation not permitted` };
+    if (line === '/usr/bin/pgrep -U dulywork') return procs.length > 0 ? { code: 0, out: `${procs.map((_, i) => 600 + i).join('\n')}\n` } : { code: 1, out: '' };
+    if (line === '/usr/bin/pkill -KILL -U dulywork') {
+      if (procs.length === 0) return { code: 1, out: '' };
+      for (const p of procs) p.lives--;
+      procs.splice(0, procs.length, ...procs.filter((p) => p.lives >= 0));
+    }
     const ln = /^\/bin\/ln -sfn (\S+) (\S+)$/.exec(line);
     if (ln) link(ln[2]!, ln[1]!);
     const dir = /^\/usr\/bin\/install -d -m (\d+) -o (\S+) -g (\S+) (.+)$/.exec(line);
@@ -222,6 +232,7 @@ export function machine(o: Options = {}) {
       if (state.bootstrapFailures > 0) { state.bootstrapFailures--; return { code: 5, out: 'Bootstrap failed: 5: Input/output error' }; }
       loaded.add(labelOf(boot[1]!));
     }
+    if (/^\/bin\/launchctl bootout user\/\d+$/.test(line)) return { code: 3, out: 'Boot-out failed: 3: No such process\n' }; // no user of ours has a launchd domain here
     const out_ = /^\/bin\/launchctl bootout system\/(\S+)$/.exec(line);
     if (out_) loaded.delete(out_[1]!);
     const kick = /^\/bin\/launchctl kickstart -k system\/(\S+)$/.exec(line);
@@ -259,7 +270,7 @@ export function machine(o: Options = {}) {
   for (const p of ['/usr/local/lib', '/usr/local', '/usr', '/']) if (!meta.has(p)) meta.set(p, { mode: 0o40755, uid: 0, gid: 0 });
   const isChange = (args: string[]) => !READ_ONLY.some((re) => re.test(unwrap(args).join(' ').replace(/^\/(usr\/bin|bin|usr\/sbin)\//, '')));
   return {
-    deps, files, links, dirs, meta, fileFlags, loaded, pf, users, group, runnerUser, runnerGroup, calls, events, out, writes, fetched, waits,
+    deps, files, links, dirs, meta, fileFlags, loaded, pf, procs, users, group, runnerUser, runnerGroup, calls, events, out, writes, fetched, waits,
     get changes() { return calls.filter(isChange); },
     get owner() { return owner; },
     // What the machine did so far is forgotten, to look at what the next run does.

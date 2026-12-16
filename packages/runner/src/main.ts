@@ -6,7 +6,7 @@ import { checksRunner } from './checks.ts';
 import { systemClock, type Clock } from './clock.ts';
 import { loadConfig } from './config.ts';
 import { PUSH_WAIT_MS } from './constants.ts';
-import { gitRunning, staleLocks } from './flush.ts';
+import { fullSync, gitRunning, staleLocks, type Sync } from './flush.ts';
 import { serveLink, type Link } from './link.ts';
 import { lockProblems, lookAt } from './locks.ts';
 import { createLog } from './log.ts';
@@ -23,7 +23,8 @@ const NOT_DONE: Ack = { ok: false, reason: null }; // the control plane's queue 
 // clock and sandbox: stand-ins for the end-to-end test, which moves time by hand and runs on Linux CI too. owner: who must own the config,
 // root, since sessions run as dulywork; a test passes its own uid, and every other check stays. locks: the lock check; a test's config
 // cannot have root's files, so a test passes its own. gitRunning: a stand-in for tests, since other git processes of the test's user may run.
-export async function start(configFile: string, o: { clock?: Clock; sandbox?: Sandbox; owner?: number; locks?: () => string[]; gitRunning?: () => boolean } = {}):
+// sync: the flush, a stand-in only in tests.
+export async function start(configFile: string, o: { clock?: Clock; sandbox?: Sandbox; owner?: number; locks?: () => string[]; gitRunning?: () => boolean; sync?: Sync } = {}):
   Promise<{ stop(): Promise<void> }> {
   const clock = o.clock ?? systemClock;
   const config = loadConfig(configFile, o.owner ?? 0); // a config another user could change stops the start, with one line on standard error
@@ -39,7 +40,10 @@ export async function start(configFile: string, o: { clock?: Clock; sandbox?: Sa
   const pushWaitEnds = clock.now() + PUSH_WAIT_MS;
 
   const sandbox = o.sandbox ?? createSandbox(config);
-  const workspace = createWorkspace(config, log, sandbox);
+  const sync = o.sync ?? fullSync;
+  const workspace = createWorkspace(config, log, sandbox, undefined, sync);
+  // The state folder, flushed once before the link sends a commit again from it: the recovery's rename, and one a crash left unflushed.
+  await sync(config.stateDir);
   const inSandbox = createInSandbox(sandbox, join(config.stateDir, 'sessions')); // the check commands' groups are on record with the sessions'
   const checks = checksRunner({ workspace, run: inSandbox, config, log, send: (m) => { link.send(m); } }); // no check starts before the link is up
   let ready: { sessions: Sessions; watch: LoginWatch } | null = null; // null while the parts below start

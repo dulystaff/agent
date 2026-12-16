@@ -11,6 +11,7 @@ import { RUNNER_LABEL, signIn } from '@dulystaff/contract/runner';
 import { hasIdentity, loadConfig, type Config } from './config.ts';
 import { dbFile, getState, openDb, openDbReadOnly, setState, tx, type Db } from './db.ts';
 import { CHECK_FETCH_TIMEOUT_MS, COMMAND_OUTPUT_MAX, LAUNCHD_LABELS, LOG_DIR, MANAGED_SETTINGS_FILE, SETUP_LINK_MS, UNKNOWN_UID } from './constants.ts';
+import { PF_LABEL } from './install-runner.ts';
 import { newSetupLink } from './passkeys.ts';
 
 const USAGE = `usage: dulystaff-admin init --config <file> --owner-github-id <id> --owner-access-email <email> --owner-name <name> --signing-key <public key file> --trusted-charter <commit>
@@ -62,8 +63,8 @@ const realCheckDeps = (): Omit<CheckDeps, 'config'> => ({
 });
 
 // What is ready on this machine and what is not, in plain words: the config, the owner, the three launchd jobs, the socket, the tunnel, the
-// Claude login the runner last reported, the managed settings, what Cloudflare Access does with a visit that has no login, your Mac's
-// reports, the agent's GitHub identity and the passkeys. It changes nothing and sends no token.
+// Claude login the runner last reported, the firewall's job, the managed settings, what Cloudflare Access does with a visit that has no
+// login, your Mac's reports, the agent's GitHub identity and the passkeys. It changes nothing and sends no token.
 export async function check(deps: CheckDeps): Promise<CheckLine[]> {
   let config: Config;
   try { config = loadConfig(deps.config); } catch (e) { return [{ ok: false, line: `The config does not load: ${(e as Error).message}` }]; }
@@ -92,6 +93,7 @@ export async function check(deps: CheckDeps): Promise<CheckLine[]> {
     add(seen.signedIn === true, seen.signedIn === null ? 'Nothing says yet whether Claude is signed in on the runner: the runner has not connected.'
       : seen.signedIn ? 'Claude is signed in on the runner.' : `Claude is signed out on the runner, so no session starts. Sign in again on the machine: ${signIn()}`);
   }
+  lines.push(await firewallLine(deps));
   lines.push(managedLine(deps));
   lines.push(await accessLine(config, deps));
   add(config.reported !== null, config.reported !== null ? "Your Mac's reports are on." : "Your Mac's reports are off. Run the installer again with --reported-aud and --reported-client-id.");
@@ -127,6 +129,19 @@ async function wrongOwners(homes: { path: string; uid: number }[], deps: CheckDe
     const found = idOf.find((a) => a.value === String(h.uid))?.name;
     return [`The home folder ${h.path} is owned by ${found === undefined ? `uid ${h.uid}` : `${found} (uid ${h.uid})`}, not by ${user}, so its owner could read it whatever its mode says. ${fix}`];
   });
+}
+
+// The firewall rule, by launchd's record of its job's last run: the check runs as _dulystaff, and only root can read pf. pfctl -E -f ends
+// with 0 only once the rule is loaded and pf is on, and the installer runs the job again after each load of its own.
+// shortcut: pf turned off since the job last ran does not show; read pf itself if the check ever runs with root's help.
+async function firewallLine(deps: CheckDeps): Promise<CheckLine> {
+  const r = await deps.run(['/bin/launchctl', 'print', `system/${PF_LABEL}`]);
+  const exit = /^\s*last exit code = (.+)$/m.exec(r.out)?.[1]?.trim();
+  if (r.code !== 0) return { ok: false, line: "The firewall's job is not loaded, so nothing loads the firewall rule at the next start. Run the installer again." };
+  if (exit !== '0') {
+    return { ok: false, line: `The firewall rule did not load when its job last ran (launchd says: last exit code ${exit ?? 'nothing'}), so other machines may reach a port a code check opens. Its errors are in ${LOG_DIR}/firewall.err. Run the installer again.` };
+  }
+  return { ok: true, line: "The firewall's job loaded the firewall rule and turned pf on when it last ran." };
 }
 
 // The managed settings every Claude Code session on the machine reads, by their SHA-256, to compare with the copy you expect. Root's and

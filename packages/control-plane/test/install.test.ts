@@ -702,12 +702,13 @@ test('a run that stopped at any step is finished by the next, and the machine en
   for (let n = 1; n <= total; n++) {
     const m = machine({ failNth: n });
     const stopped = await install(O, m.deps).then(() => false, (e: Error) => { assert.match(e.message, /stopped here/); return true; });
-    if (stopped) stops++; else assert.match(clean.changes[n - 1]!.join(' '), /launchctl bootstrap/, 'only a bootstrap is tried again, and gets through');
+    // only a bootstrap is tried again, and gets through; and the bootout of dulywork's own launchd domain is not judged, as the pgrep after it is
+    if (stopped) stops++; else assert.match(clean.changes[n - 1]!.join(' '), /launchctl bootstrap |launchctl bootout user\/\d+$/, clean.changes[n - 1]!.join(' '));
     m.heal();
     await install(O, m.deps);
     assert.deepEqual(ends(m), ends(clean), `stopped at change ${n} of ${total}: ${clean.changes[n - 1]?.join(' ')}`);
   }
-  assert.equal(stops, total - 2, "every change but the two retried bootstraps, the control plane's and the runner's, stopped the run");
+  assert.equal(stops, total - 4, "every change but the three retried bootstraps, the control plane's, the firewall's and the runner's, and dulywork's domain bootout stopped the run");
 });
 
 test('a first run that stopped after the config was written is finished by the next, though the config cannot load yet', async () => {

@@ -218,6 +218,27 @@ test('a task\'s state file a cut left empty does not stop the start: one log lin
   assert.equal(lines.length, 1);
 });
 
+test('at start, before it serves the link, the runner flushes the state folder once, after the recovery has put the last whole copy in place', async (t) => {
+  const whole = JSON.stringify({ lastPushed: '1'.repeat(40) });
+  const synced: { path: string; served: boolean; state: string }[] = [];
+  let at: RunnerConfig | undefined;
+  const sync = async (path: string) => { synced.push({ path, served: existsSync(at!.socket), state: readFileSync(join(at!.stateDir, 'task-1.json'), 'utf8') }); };
+  const { cfg } = await started(t, (c) => {
+    at = c;
+    mkdirSync(c.stateDir, { recursive: true });
+    writeFileSync(join(c.stateDir, 'task-1.json'), ''); // what a cut left: the rename on disk, the new copy's data not
+    writeFileSync(join(c.stateDir, 'task-1.json.0123456789ab.new'), whole);
+  }, { sync });
+  assert.deepEqual(synced, [{ path: cfg.stateDir, served: false, state: whole }]);
+  assert.deepEqual(readdirSync(cfg.stateDir).filter((f) => f.startsWith('task-')), ['task-1.json']);
+});
+
+test('with nothing to recover, the state folder is flushed at start all the same: a rename a crash left unflushed is on disk before the link resends', async (t) => {
+  const synced: string[] = [];
+  const { cfg } = await started(t, () => {}, { sync: async (path) => { synced.push(path); } });
+  assert.deepEqual(synced, [cfg.stateDir]);
+});
+
 // Durable commits: a commit the runner sent again at its start gets up to PUSH_WAIT_MS to be pushed, so its task's next step starts from it.
 // The clone's reset to the commit a start_step names is prepare's (workspace.test.ts). Its clone is never made here: each delete fails.
 const [C1, C2] = ['1'.repeat(40), '2'.repeat(40)];
