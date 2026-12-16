@@ -31,3 +31,6 @@ export const LOGIN_POLL_MS = 60_000; // how often the runner runs `claude auth s
 export const LOGIN_CHECK_TIMEOUT_MS = 5_000;
 export const SESSION_OUTPUT_MAX_BYTES = 8_388_608; // a session's JSON result is kilobytes; past this its output is not kept, and it has no result
 export const ORPHAN_CHECK_MS = 100; // at start-up, how often the runner looks whether the sessions a crashed runner left have exited
+export const USAGE_POLL_MS = 60_000; // how often the runner reads what the status line logged, sends the newest reading and checks each step's plan-share budget
+// One read of the usage log takes at most this many bytes: a week's log is large, and only the newest reading matters at start-up.
+export const USAGE_READ_MAX_BYTES = 1_048_576;

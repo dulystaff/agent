@@ -1,0 +1,146 @@
+// Plan usage (docs/design.md, "Your Claude plan and Anthropic's terms"): the readings the managed status line logs, sent on to the control
+// plane, and each step's plan share and budget. The source is the status line's log until spike S4 decides (open point 14); only readUsage
+// knows its format. The runner reads this one file and nothing else for it, and never the Claude login.
+import fs from 'node:fs'; // the default import, so a test can watch the one call that names a path
+import type { Window } from '@dulystaff/contract/runner';
+import type { Clock } from './clock.ts';
+import { USAGE_POLL_MS, USAGE_READ_MAX_BYTES } from './constants.ts';
+import type { Link } from './link.ts';
+import type { Log } from './log.ts';
+
+export interface Reading { weekly: Window; fiveHour: Window | null }
+
+const round6 = (n: number) => Math.round(n * 1e6) / 1e6; // below the status line's own precision; it also keeps 0.42 - 0.40 from missing 0.02 by a float
+const MAX_EPOCH_S = 253_402_300_799; // 9999-12-31T23:59:59Z: the last time the contract's ISO check takes
+
+// A window as the status line gives it: percent used and the reset in epoch seconds. The share is clamped into 0 to 1, as the contract drops
+// any other. Anything else it cannot read (a string, a missing field, a time out of range) is null: never taken as 0.
+function windowOf(w: unknown): Window | null {
+  if (typeof w !== 'object' || w === null) return null;
+  const { used_percentage: percent, resets_at: reset } = w as Record<string, unknown>;
+  if (typeof percent !== 'number' || !Number.isFinite(percent) || typeof reset !== 'number' || !(reset >= 0 && reset <= MAX_EPOCH_S)) return null;
+  return { used: round6(Math.min(Math.max(percent / 100, 0), 1)), resetsAt: new Date(reset * 1000).toISOString() };
+}
+
+// One line of the log: a reading, 'none' when it carries no weekly window (a session's first status line comes before any answer, and a
+// login with no limits never has one), or 'bad' when it holds something it cannot read.
+function readingOf(line: string): Reading | 'none' | 'bad' {
+  let v: unknown;
+  try { v = JSON.parse(line); } catch { return 'bad'; }
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return 'bad';
+  const limits = (v as Record<string, unknown>)['rate_limits'];
+  if (typeof limits !== 'object' || limits === null) return 'none';
+  const { seven_day: week, five_hour: five } = limits as Record<string, unknown>;
+  if (week === undefined || week === null) return 'none';
+  const weekly = windowOf(week);
+  const fiveHour = five === undefined || five === null ? null : windowOf(five);
+  return weekly === null || (fiveHour === null && five !== undefined && five !== null) ? 'bad' : { weekly, fiveHour };
+}
+
+// The whole lines of the log from byte `from`, at most USAGE_READ_MAX_BYTES of it; `next` is where to go on. A line still being written
+// waits for its newline, and one longer than a read is dropped whole, counted in `skipped` like every line it cannot read. A log shorter
+// than `from` has been replaced and is read from its start; one that is not there yet has nothing. It throws when the log is there and
+// cannot be read, so the caller can say so.
+export function readUsage(file: string, from: number): { readings: Reading[]; next: number; skipped: number } {
+  let fd: number;
+  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); } // non-blocking: a pipe put there would block a plain open for ever
+  catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return { readings: [], next: from, skipped: 0 };
+    throw e;
+  }
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw Object.assign(new Error('the usage log is not a file'), { code: 'ENOTFILE' });
+    const start = stat.size < from ? 0 : from;
+    const buf = Buffer.alloc(Math.min(stat.size - start, USAGE_READ_MAX_BYTES));
+    const got = fs.readSync(fd, buf, 0, buf.length, start);
+    let end = buf.subarray(0, got).lastIndexOf(0x0a) + 1;
+    let skipped = 0;
+    if (end === 0 && got === USAGE_READ_MAX_BYTES) { end = got; skipped = 1; } // no end of line in a whole read
+    const readings: Reading[] = [];
+    if (skipped === 0) {
+      for (const line of buf.subarray(0, end).toString('utf8').split('\n')) {
+        if (line.trim() === '') continue;
+        const r = readingOf(line);
+        if (r === 'bad') skipped++; else if (r !== 'none') readings.push(r);
+      }
+    }
+    return { readings, next: start + end, skipped };
+  } finally { fs.closeSync(fd); }
+}
+
+// A window at 100 percent holds new sessions until its reset: this is the control plane's own test for it.
+export const atLimit = (r: Reading, now: number): boolean => [r.weekly, r.fiveHour].some((w) => w !== null && w.used >= 1 && now < Date.parse(w.resetsAt));
+
+export interface UsageNow { newest: Reading | null; readable: boolean }
+export interface Usage {
+  start(stepId: number, maxPlanShare: number): void;
+  end(stepId: number): number | null; // the step's plan share, null when no reading could say
+  check(): UsageNow; // reads the log now; sends a newer reading; readable is false while the log cannot be read, so no session may start
+  close(): void;
+}
+export interface UsageDeps {
+  file: string; send: Link['send']; running(): number[]; stop(stepId: number, outcome: 'over_budget'): void; clock: Clock; log: Log;
+}
+
+interface Step { max: number; share: number; known: boolean; stopped: boolean }
+
+export function createUsage(deps: UsageDeps): Usage {
+  const { log } = deps;
+  const steps = new Map<number, Step>();
+  let since = new Set<number>(); // the sessions that ran since the last reading: those running at it, and any that started after
+  let offset = 0; // where the log has been read to
+  let prev: number | null = null; // the weekly share at the last reading
+  let newest: Reading | null = null; let sent: Reading | null = null;
+  let broken: 'read' | 'lines' | null = null; // why the log cannot be read, while it cannot
+
+  function breaks(why: 'read' | 'lines', fields: Record<string, string | number>) {
+    if (broken === null) log.warn('plan usage cannot be read, so no session starts', { why, ...fields }); // once, until it can be read again
+    broken = why;
+  }
+  const same = (a: Reading | null, b: Reading | null) => JSON.stringify(a) === JSON.stringify(b);
+
+  // A reading's rise (a reset or a fall is none) goes in equal parts to the sessions that ran since the last reading; a step then at its
+  // budget is stopped, once. The share is rounded where it is compared: 0.42 - 0.40 split in two must reach 0.01.
+  function take(r: Reading) {
+    if (prev !== null) {
+      const rise = Math.max(0, round6(r.weekly.used - prev));
+      for (const id of since) {
+        const s = steps.get(id);
+        if (s) { s.share += rise / since.size; s.known = true; }
+      }
+    }
+    prev = r.weekly.used; newest = r; since = new Set(deps.running());
+    for (const [id, s] of steps) if (!s.stopped && round6(s.share) >= s.max) { s.stopped = true; deps.stop(id, 'over_budget'); }
+  }
+
+  function check(): UsageNow {
+    let skipped = 0; let any = false;
+    for (;;) {
+      let r: ReturnType<typeof readUsage>;
+      try { r = readUsage(deps.file, offset); } catch (e) { breaks('read', { code: (e as NodeJS.ErrnoException).code ?? 'unknown' }); return { newest, readable: false }; }
+      if (r.next === offset) break;
+      offset = r.next; skipped += r.skipped; any ||= r.readings.length > 0;
+      r.readings.forEach(take);
+    }
+    // The log was read. It stays unreadable only while all that came of it is lines it cannot read: a reading, or no fault now, clears it.
+    if (any || broken === 'read') {
+      if (broken !== null) log.info('plan usage can be read again');
+      broken = null;
+    } else if (skipped > 0) breaks('lines', { skipped });
+    if (any && !same(newest, sent)) { sent = newest; deps.send({ type: 'usage', weekly: newest!.weekly, fiveHour: newest!.fiveHour }); }
+    return { newest, readable: broken === null };
+  }
+
+  const stopPolling = deps.clock.every(USAGE_POLL_MS, check);
+  return {
+    start(stepId, maxPlanShare) { steps.set(stepId, { max: maxPlanShare, share: 0, known: false, stopped: false }); since.add(stepId); },
+    end(stepId) {
+      const s = steps.get(stepId);
+      steps.delete(stepId);
+      return s?.known ? round6(s.share) : null;
+    },
+    check,
+    close: stopPolling,
+  };
+}

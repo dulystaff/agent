@@ -4,19 +4,20 @@ import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
 import { encodeRunnerLine, type FromRunner, type Inbound, type StartStep, type Unenveloped } from '@dulystaff/contract/runner';
 import { git } from '@dulystaff/control-plane/src/git.ts';
 import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
 import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
-import { COMMIT_POLL_MS, DENIALS_IN_A_ROW, HOOK_ASK_TIMEOUT_MS, NO_PROGRESS_MS, PROGRESS_SAMPLE_MS, STOP_GRACE_MS } from '../src/constants.ts';
+import { COMMIT_POLL_MS, DENIALS_IN_A_ROW, HOOK_ASK_TIMEOUT_MS, NO_PROGRESS_MS, PROGRESS_SAMPLE_MS, STOP_GRACE_MS, USAGE_POLL_MS } from '../src/constants.ts';
 import { CLONE_ENV } from '../src/hook.ts';
 import type { Log } from '../src/log.ts';
 import { watchLogin } from '../src/login.ts';
 import { servePolicy } from '../src/policy.ts';
-import { createSessions, endOrphans, sampler, type Sample } from '../src/sessions.ts';
+import { createSessions, endOrphans, sampler, type Sample, type Sessions } from '../src/sessions.ts';
 import type { Login } from '../src/start.ts';
+import { createUsage } from '../src/usage.ts';
 import { createWorkspace } from '../src/workspace.ts';
 import { installFakeClaude, tempDir, testClock, testConfig, until } from './helpers.ts';
 
@@ -80,7 +81,8 @@ async function setup(t: TestContext, o: { gitTimeoutMs?: number } = {}) {
   const logged: { level: string; msg: string }[] = [];
   const log: Log = { info: (msg) => { logged.push({ level: 'info', msg }); }, warn: (msg) => { logged.push({ level: 'warn', msg }); }, error: (msg) => { logged.push({ level: 'error', msg }); } };
   const messages: Sent[] = [];
-  const send = (m: Sent) => { messages.push(m); };
+  const hooks: { onSend?: (m: Sent) => void } = {}; // a test's reaction to a message the runner sends, as a session's own work would be
+  const send = (m: Sent) => { messages.push(m); hooks.onSend?.(m); };
   const clock = testClock();
   const workspace = createWorkspace(config, log, async () => [], o.gitTimeoutMs);
   const policy = await servePolicy({ socket: config.policySocket, send, log, clock, state: workspace.taskState });
@@ -88,7 +90,8 @@ async function setup(t: TestContext, o: { gitTimeoutMs?: number } = {}) {
   const watch = watchLogin({ read: async () => auth, send, clock, log });
   await watch.check();
   let sample = async (): Promise<Sample> => ({ transcriptBytes: 0, childCpuMs: 0 });
-  const sessions = createSessions({ config, workspace, policy, send, login: watch.check, sample: () => sample(), clock, log });
+  const usage = createUsage({ file: config.usageLog, send, running: () => sessions.running(), stop: (id, why) => { void sessions.stop(id, why); }, clock, log });
+  const sessions: Sessions = createSessions({ config, workspace, policy, send, login: watch.check, sample: () => sample(), usage, clock, log });
 
   const fakeDir = join(config.claude.configDir, 'fake');
   const read = (file: string) => (existsSync(join(fakeDir, file)) ? readFileSync(join(fakeDir, file), 'utf8').split('\n').filter(Boolean) : []);
@@ -102,7 +105,7 @@ async function setup(t: TestContext, o: { gitTimeoutMs?: number } = {}) {
     for (const s of all()) { try { process.kill(-s.pid, 'SIGKILL'); } catch { /* gone */ } }
     for (const pid of fake.children()) kill(pid);
     await sessions.stopAll('stop');
-    watch.stop(); await policy.close();
+    watch.stop(); usage.close(); await policy.close();
     rmSync(root, { recursive: true, force: true });
   });
 
@@ -116,7 +119,12 @@ async function setup(t: TestContext, o: { gitTimeoutMs?: number } = {}) {
   };
   const review = (o: Partial<StartStep> = {}) => step({ stepId: 10, step: 'verifier_1', agent: 'verifier', reportKind: 'verdict', ...o });
   return {
-    config, sessions, messages, clock, fake, workspace, logged, of, last, step, review,
+    config, sessions, messages, clock, fake, workspace, logged, of, last, step, review, hooks,
+    // What the status line would append to the usage log, as it does while a session runs.
+    logUsage: (rateLimits: unknown) => {
+      mkdirSync(dirname(config.usageLog), { recursive: true });
+      appendFileSync(config.usageLog, `${JSON.stringify({ ts: '2026-12-16T10:00:00.000Z', session_id: 's', rate_limits: rateLimits })}\n`);
+    },
     clone: join(config.workDir, 'task-1', 'repo'),
     setAuth: (l: Login) => { auth = l; },
     setSample: (f: () => Promise<Sample>) => { sample = f; },
@@ -125,7 +133,7 @@ async function setup(t: TestContext, o: { gitTimeoutMs?: number } = {}) {
   };
 }
 
-test('a start sends step_started, then step_ended with the structured report, the last commit, and a null plan share until Task 18', async (t) => {
+test('a start sends step_started, then step_ended with the structured report, the last commit, and a null plan share when no reading could say', async (t) => {
   const s = await setup(t);
   assert.deepEqual(await s.sessions.start(s.step({ prompt: `${PROMPT} [commit]` })), { ok: true, reason: null });
   const end = await s.ended();
@@ -537,4 +545,91 @@ test('the real sample counts the transcript\'s bytes and the CPU time of the ses
   assert.equal((await sample(child.pid!, sessionId)).transcriptBytes, a.transcriptBytes + 3); // a subagent's transcript counts too
   assert.ok(b.childCpuMs > a.childCpuMs, `${a.childCpuMs} then ${b.childCpuMs}`);
   assert.equal((await sample(process.pid, randomUUID())).transcriptBytes, 0);
+});
+
+// Plan usage (Task 18): readings from the status line's log, each step's share and budget, and the plan limit.
+const WEEK_END = Date.parse('2026-12-20T00:00:00.000Z') / 1000; // epoch seconds, as the status line gives them; the test clock starts at 2026-12-16T10:00
+const FIVE_END = Date.parse('2026-12-16T12:00:00.000Z') / 1000;
+const FIVE_PAST = Date.parse('2026-12-16T09:00:00.000Z') / 1000;
+const reading = (week: number, five?: number, fiveEnd = FIVE_END) => ({ seven_day: { used_percentage: week, resets_at: WEEK_END },
+  ...(five === undefined ? {} : { five_hour: { used_percentage: five, resets_at: fiveEnd } }) });
+
+test('a session stopped by the plan limit sends the usage that stopped it, then step_ended stopped', async (t) => {
+  const s = await setup(t);
+  s.hooks.onSend = (m) => { if (m.type === 'step_started') s.logUsage(reading(50, 100)); }; // the limit is reached while it works
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [error]` }));
+  const end = await s.ended();
+  assert.deepEqual(s.types(), ['step_started', 'usage', 'step_ended']);
+  assert.equal(end.outcome, 'stopped');
+  assert.deepEqual(s.last('usage'), { type: 'usage', weekly: { used: 0.5, resetsAt: '2026-12-20T00:00:00.000Z' }, fiveHour: { used: 1, resetsAt: '2026-12-16T12:00:00.000Z' } });
+  assert.equal(end.report, 'It went wrong.');
+});
+
+test('a full weekly window stops a failed session too, and a failure with no window full, or the full one already reset, is a failure', async (t) => {
+  const s = await setup(t);
+  s.logUsage(reading(100, 10));
+  await s.sessions.start(s.step({ stepId: 1, prompt: `${PROMPT} [error]` }));
+  assert.equal((await s.ended(1)).outcome, 'stopped');
+  s.logUsage(reading(99.9, 99.9));
+  await s.sessions.start(s.step({ stepId: 2, prompt: `${PROMPT} [error]` }));
+  assert.equal((await s.ended(2)).outcome, 'failed');
+  s.logUsage(reading(60, 100, FIVE_PAST)); // its reset has gone by: the log has not been written since
+  await s.sessions.start(s.step({ stepId: 3, prompt: `${PROMPT} [error]` }));
+  assert.equal((await s.ended(3)).outcome, 'failed');
+});
+
+test('a limit reading does not turn a session that finished into a stop', async (t) => {
+  const s = await setup(t);
+  s.logUsage(reading(100, 100));
+  await s.sessions.start(s.step());
+  assert.equal((await s.ended()).outcome, 'done');
+});
+
+test('a step at its plan-share budget is stopped at it, ends over budget with its share, and the session is gone', async (t) => {
+  const s = await setup(t);
+  s.logUsage(reading(40));
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [stall]`, budget: { maxPlanShare: 0.01, maxMinutes: 60 } }));
+  await until(() => s.fake.starts() === 1);
+  s.logUsage(reading(40.5)); await s.clock.advance(USAGE_POLL_MS);
+  assert.deepEqual(s.sessions.running(), [9]); // 0.005: below
+  s.logUsage(reading(41)); await s.clock.advance(USAGE_POLL_MS);
+  const end = await s.ended();
+  assert.equal(end.outcome, 'over_budget'); assert.equal(end.planShare, 0.01);
+  assert.match(end.report, /plan-share budget of 1%/);
+  await until(() => s.fake.running() === 0);
+  assert.equal(s.fake.starts(), 1); // a budget stop is not restarted
+});
+
+test('step_ended carries the step\'s plan share: its part of each rise in the readings while it ran', async (t) => {
+  const s = await setup(t);
+  s.logUsage(reading(40));
+  s.hooks.onSend = (m) => { if (m.type === 'step_started') s.logUsage(reading(42)); };
+  await s.sessions.start(s.step());
+  const end = await s.ended();
+  assert.equal(end.outcome, 'done'); assert.equal(end.planShare, 0.02);
+  assert.deepEqual(s.of('usage').map((u) => u.weekly.used), [0.4, 0.42]);
+  assert.deepEqual(s.types(), ['usage', 'step_started', 'usage', 'step_ended']);
+});
+
+test('usage that cannot be read starts nothing, is said so in the log, and starts again once it can be read', async (t) => {
+  const s = await setup(t);
+  mkdirSync(s.config.usageLog, { recursive: true }); // a folder where the log should be
+  assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: null }); // not done: the queue tries again
+  assert.equal(s.fake.starts(), 0); assert.deepEqual(s.sessions.running(), []);
+  assert.deepEqual(s.types(), [], 'no reading of zero, no notice');
+  assert.equal(s.logged.filter((l) => l.level === 'warn' && /plan usage cannot be read/.test(l.msg)).length, 1);
+  assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: null });
+  assert.equal(s.logged.filter((l) => l.level === 'warn' && /plan usage cannot be read/.test(l.msg)).length, 1, 'said once');
+  rmSync(s.config.usageLog, { recursive: true });
+  assert.deepEqual(await s.sessions.start(s.step()), { ok: true, reason: null });
+  assert.equal((await s.ended()).outcome, 'done');
+});
+
+test('a step already running goes on when usage becomes unreadable, and its share is null, not zero', async (t) => {
+  const s = await setup(t);
+  s.logUsage(reading(40));
+  s.hooks.onSend = (m) => { if (m.type === 'step_started') { rmSync(s.config.usageLog); mkdirSync(s.config.usageLog); } }; // the log goes bad mid-session
+  await s.sessions.start(s.step());
+  const end = await s.ended();
+  assert.equal(end.outcome, 'done'); assert.equal(end.planShare, null);
 });
