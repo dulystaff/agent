@@ -2,7 +2,8 @@ import { before, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
@@ -263,6 +264,71 @@ test('transcripts are read line by line up to a total cap: a refusal before the 
   assert.deepEqual(found.sandbox.map((c) => c.id), ['toolu_s']);
   assert.deepEqual(x.logged, ['the transcripts are past the cap read for refusals'], 'once');
   assert.deepEqual((await transcriptRefusals(x.configDir, x.sid, x.log)).sandbox.map((c) => c.id), ['toolu_s', 'toolu_late'], 'under the real cap, all');
+});
+
+// ---- the second re-review's Minors
+
+test('a saved file swapped between the lstat and the open is not read: the open file must be the one lstat saw', async (t) => {
+  const x = largeResults(t);
+  const output = `${'z'.repeat(31_000)}${NOTE}`;
+  const file = join(x.saved, 'swap.txt'); writeFileSync(file, 'z'.repeat(31_000)); // as lstat sees it: no note
+  x.large('toolu_swap', output, file);
+  x.write();
+  const real = fs.openSync;
+  fs.openSync = ((p: string, ...rest: unknown[]) => { // the swap, right before the open
+    if (p === file) { rmSync(file); writeFileSync(file, output); }
+    return (real as (...a: unknown[]) => number)(p, ...rest);
+  }) as typeof fs.openSync;
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual((await transcriptRefusals(x.configDir, x.sid, x.log)).sandbox, []);
+  } finally { fs.openSync = real; syncBuiltinESMExports(); }
+  assert.equal(x.unread(), 1);
+});
+
+test('each saved file read counts toward the total cap, which then logs once and stops reading them', async (t) => {
+  const x = largeResults(t);
+  for (const n of [1, 2]) {
+    const output = `${String(n).repeat(40_000)}${NOTE}`;
+    const file = join(x.saved, `big-${n}.txt`); writeFileSync(file, output);
+    x.large(`toolu_big${n}`, output, file);
+  }
+  x.write();
+  const cap = statSync(join(x.folder, `${x.sid}.jsonl`)).size + 45_000; // the transcript and the first file fit; the second does not
+  const found = await transcriptRefusals(x.configDir, x.sid, x.log, cap);
+  assert.deepEqual(found.sandbox.map((c) => c.id), ['toolu_big1']);
+  assert.deepEqual([x.logged.filter((m) => m === 'the transcripts are past the cap read for refusals').length, x.unread()], [1, 1]);
+});
+
+test('a large result of a tool other than Bash, which does not run in the sandbox, is not judged and logs nothing', async (t) => {
+  const x = largeResults(t);
+  x.lines.push(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_web', name: 'WebFetch', input: { url: 'https://example.com' } }] } }));
+  x.lines.push(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_web', content: '<persisted-output>\nOutput too large (90.0KB).\n</persisted-output>' }] },
+    toolUseResult: { bytes: 92_160, code: 200, codeText: 'OK', result: 'page text', durationMs: 120, url: 'https://example.com' } }));
+  x.write();
+  await transcriptRefusals(x.configDir, x.sid, x.log);
+  assert.deepEqual(x.logged, []);
+});
+
+test('a transcript that cannot be opened is skipped with a log line, and the others are still read', async (t) => {
+  const x = largeResults(t);
+  x.lines.push(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_s', name: 'Bash', input: { command: 'curl' } }] } }));
+  x.lines.push(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_s', is_error: true, content: `curl: (7)${NOTE}` }] } }));
+  x.write();
+  mkdirSync(join(x.configDir, 'projects', '-another-folder', `${x.sid}.jsonl`), { recursive: true }); // a folder where a transcript would be: EISDIR
+  const found = await transcriptRefusals(x.configDir, x.sid, x.log);
+  assert.deepEqual(found.sandbox.map((c) => c.id), ['toolu_s']);
+  assert.deepEqual(x.logged, ['a transcript could not be read for refusals']);
+});
+
+test('the cap counts bytes, not characters: text of two-byte characters reaches it at half the characters', async (t) => {
+  const x = largeResults(t);
+  for (let i = 0; i < 30; i++) x.lines.push(JSON.stringify({ type: 'user', message: { role: 'user', content: 'é'.repeat(1_000) } })); // 30,000 characters, 60,000 bytes
+  x.lines.push(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_s', name: 'Bash', input: { command: 'curl' } }] } }));
+  x.lines.push(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_s', is_error: true, content: `curl: (7)${NOTE}` }] } }));
+  x.write();
+  assert.deepEqual((await transcriptRefusals(x.configDir, x.sid, x.log, 45_000)).sandbox, []);
+  assert.deepEqual(x.logged, ['the transcripts are past the cap read for refusals']);
 });
 
 // The review's Minor 3: permission_denials may list the main thread only, so a subagent's deny-rule refusal in a transcript counts too.

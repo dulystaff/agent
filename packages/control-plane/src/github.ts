@@ -382,10 +382,10 @@ export function createGitHub(deps: GitHubDeps): GitHub {
     setSuspended(id, i.suspended_at !== null);
     return i.suspended_at === null ? 'active' : 'suspended';
   }
-  async function callInstallation(id: number, method: string, path: string, action: GuardAction, body?: unknown): Promise<Raw> {
+  async function callInstallation(id: number, method: string, path: string, action: GuardAction, body?: unknown, ifNoneMatch?: string): Promise<Raw> {
     let r: Raw;
     try {
-      r = await http(method, path, await installationToken(id), action, { body });
+      r = await http(method, path, await installationToken(id), action, { body, ifNoneMatch });
     } catch (e) {
       if (e instanceof GitHubError && (e.status === 401 || e.status === 403)) await checkSuspended(id); // the token could not be made
       throw e;
@@ -538,7 +538,7 @@ export function createGitHub(deps: GitHubDeps): GitHub {
       if (!installed) await refreshInstallations();
       const id = installed?.byRepo.get(checkRepo.toLowerCase());
       if (id === undefined) throw new AppNotInstalled(checkRepo);
-      send = () => callInstallation(id, verb, path, action, o.body); key = `app:${id} ${path}`;
+      send = (ifNoneMatch) => callInstallation(id, verb, path, action, o.body, ifNoneMatch); key = `app:${id} ${path}`; // a check-run read sends its ETag
     } else if (at.startsWith('/app/') || at === '/app') {
       send = async () => http(verb, path, makeJwt(), action); key = `jwt ${path}`;
     } else { // /installation/...: the installation of the repo, or of the owner's account

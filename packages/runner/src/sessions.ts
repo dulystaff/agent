@@ -206,9 +206,11 @@ export function createSessions(deps: SessionsDeps): Sessions {
   async function noteRefusals(run: Run, out: Buffer | null): Promise<void> {
     try {
       const add = (layer: 'deny_rule' | 'sandbox', c: Call) => policy.refusals.add(run.m.stepId, c.id, layer, c.tool, targetOf(c.tool, c.input, run.dir));
+      // Both lists: the result may name the main thread's only. The result's first, so a transcript that fails takes none of them with it;
+      // a call in both is sent once (refusals.ts).
+      for (const c of (out === null ? null : parseResult(out))?.denials ?? []) add('deny_rule', c);
       const seen = await transcriptRefusals(config.claude.configDir, run.sessionId, log);
-      // Both lists: the result may name the main thread's only. A call in both is sent once (refusals.ts).
-      for (const c of [...(out === null ? null : parseResult(out))?.denials ?? [], ...seen.denied]) add('deny_rule', c);
+      for (const c of seen.denied) add('deny_rule', c);
       for (const c of seen.sandbox) add('sandbox', c);
     } catch (e) { log.error('could not read a session\'s refusals', { stepId: run.m.stepId, error: e instanceof Error ? e.name : 'unknown' }); }
   }
@@ -350,24 +352,37 @@ export async function transcriptRefusals(configDir: string, sessionId: string, l
   const calls = new Map<string, Omit<Call, 'id'>>();
   const results = new Map<string, { block: Line; line: Line }>(); // by tool-use ID, in the order first seen
   const projects = join(configDir, 'projects');
-  let read = 0;
-  outer: for (const file of transcripts(projects, sessionId).filter((f) => f.endsWith('.jsonl'))) {
+  // The bytes read so far, the transcripts' and the saved files', against `cap`. Reaching it logs once, and nothing more is read.
+  const budget = { read: 0, hit: false };
+  const spend = (bytes: number): boolean => {
+    if (budget.hit || budget.read + bytes > cap) { if (!budget.hit) log.warn('the transcripts are past the cap read for refusals', { cap }); budget.hit = true; return false; }
+    budget.read += bytes; return true;
+  };
+  for (const file of transcripts(projects, sessionId).filter((f) => f.endsWith('.jsonl'))) {
+    if (budget.hit) break;
     if (sizeOf(file) === 0) continue;
-    const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
-    for await (const text of lines) {
-      read += text.length + 1;
-      if (read > cap) { log.warn('the transcripts are past the cap read for refusals', { cap }); lines.close(); break outer; }
-      if (!text.includes('"tool_')) continue;
-      let v: unknown;
-      try { v = JSON.parse(text); } catch { continue; }
-      const content = isMap(v) && isMap(v['message']) ? v['message']['content'] : undefined;
-      for (const b of Array.isArray(content) ? content : []) {
-        if (!isMap(b)) continue;
-        if (b['type'] === 'tool_use' && typeof b['id'] === 'string' && typeof b['name'] === 'string' && b['name'] !== '') calls.set(b['id'], { tool: b['name'], input: isMap(b['input']) ? b['input'] : {} });
-        if (b['type'] !== 'tool_result' || typeof b['tool_use_id'] !== 'string' || !isMap(v)) continue;
-        const had = results.get(b['tool_use_id']);
-        if (had === undefined || (had.line['toolUseResult'] === undefined && v['toolUseResult'] !== undefined)) results.set(b['tool_use_id'], { block: b, line: v });
+    const stream = createReadStream(file, { encoding: 'utf8' });
+    const lines = createInterface({ input: stream, crlfDelay: Infinity });
+    try {
+      for await (const text of lines) {
+        if (!spend(Buffer.byteLength(text) + 1)) break;
+        take(text);
       }
+    } catch (e) { // one that cannot be read (ENOENT, EISDIR) is skipped: the others still count
+      log.warn('a transcript could not be read for refusals', { code: (e as NodeJS.ErrnoException).code ?? 'unknown' });
+    } finally { lines.close(); stream.destroy(); } // an early stop closes its descriptor too
+  }
+  function take(text: string): void { // one transcript line: the calls it names, and its tool results
+    if (!text.includes('"tool_')) return;
+    let v: unknown;
+    try { v = JSON.parse(text); } catch { return; }
+    const content = isMap(v) && isMap(v['message']) ? v['message']['content'] : undefined;
+    for (const b of Array.isArray(content) ? content : []) {
+      if (!isMap(b)) continue;
+      if (b['type'] === 'tool_use' && typeof b['id'] === 'string' && typeof b['name'] === 'string' && b['name'] !== '') calls.set(b['id'], { tool: b['name'], input: isMap(b['input']) ? b['input'] : {} });
+      if (b['type'] !== 'tool_result' || typeof b['tool_use_id'] !== 'string' || !isMap(v)) continue;
+      const had = results.get(b['tool_use_id']);
+      if (had === undefined || (had.line['toolUseResult'] === undefined && v['toolUseResult'] !== undefined)) results.set(b['tool_use_id'], { block: b, line: v });
     }
   }
   const refused: string[] = []; const denied: string[] = [];
@@ -375,8 +390,8 @@ export async function transcriptRefusals(configDir: string, sessionId: string, l
     const said = typeof b['content'] === 'string' ? b['content'] : Array.isArray(b['content']) && isMap(b['content'][0]) ? b['content'][0]['text'] : undefined;
     const shown = JSON.stringify(b['content'] ?? '');
     if (shown.includes(SANDBOX_NOTE)) refused.push(id);
-    else if (shown.includes(PERSISTED)) {
-      const full = wholeOutput(line['toolUseResult'], projects);
+    else if (shown.includes(PERSISTED) && calls.get(id)?.tool === 'Bash') { // only shell commands run in the sandbox
+      const full = wholeOutput(line['toolUseResult'], projects, spend);
       if (full === null) log.warn('a large tool result could not be read for refusals', { toolUseId: id.slice(0, 64) });
       else if (full.includes(SANDBOX_NOTE)) refused.push(id);
     }
@@ -388,25 +403,26 @@ export async function transcriptRefusals(configDir: string, sessionId: string, l
 
 // A large result's whole output: the file toolUseResult names, when it is safe to read, or else toolUseResult itself, when it was not cut.
 // Null when neither holds it.
-function wholeOutput(result: unknown, projects: string): string | null {
+function wholeOutput(result: unknown, projects: string, spend: (bytes: number) => boolean): string | null {
   if (!isMap(result)) return null;
   const path = result['persistedOutputPath'];
-  if (typeof path === 'string') { const text = savedOutput(path, projects); if (text !== null) return text; }
+  if (typeof path === 'string') { const text = savedOutput(path, projects, spend); if (text !== null) return text; }
   const kept = `${typeof result['stdout'] === 'string' ? result['stdout'] : ''}${typeof result['stderr'] === 'string' ? result['stderr'] : ''}`;
   const size = result['persistedOutputSize'];
   return typeof size === 'number' && size <= kept.length ? kept : null;
 }
-// The saved file, read only when lstat finds a plain file, neither a link nor a FIFO, under the cap, inside the projects folder, its folder
-// by its real path too. It is opened with O_NOFOLLOW and O_NONBLOCK and checked again on the descriptor, so a swap in between is caught.
-function savedOutput(path: string, projects: string): string | null {
+// The saved file, read only when lstat finds a plain file, neither a link nor a FIFO, inside the projects folder, its folder by its real path
+// too, and its size fits what is left of the read cap. It is opened with O_NOFOLLOW and O_NONBLOCK, and the open file must be the one lstat
+// saw (its device and inode), so a swap in between is caught.
+function savedOutput(path: string, projects: string, spend: (bytes: number) => boolean): string | null {
   const inside = (p: string, root: string) => p.startsWith(`${root}/`);
   let fd: number | undefined;
   try {
     const st = lstatSync(path);
-    if (!st.isFile() || st.size > TRANSCRIPT_SCAN_MAX_BYTES || !inside(resolve(path), projects) || !inside(join(realpathSync(dirname(path)), basename(path)), realpathSync(projects))) return null;
+    if (!st.isFile() || !inside(resolve(path), projects) || !inside(join(realpathSync(dirname(path)), basename(path)), realpathSync(projects))) return null;
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const again = fstatSync(fd);
-    if (!again.isFile() || again.size > TRANSCRIPT_SCAN_MAX_BYTES) return null;
+    if (!again.isFile() || again.dev !== st.dev || again.ino !== st.ino || again.size !== st.size || !spend(st.size)) return null;
     return readFileSync(fd, 'utf8');
   } catch { return null; } finally { if (fd !== undefined) closeSync(fd); }
 }

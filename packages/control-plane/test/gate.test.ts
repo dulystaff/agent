@@ -372,6 +372,15 @@ test('path B with a fine-grained token: the gate reads check runs with the check
   assert.deepEqual([...new Set(reads('/status'))], ['otto']);
 });
 
+// The first review's Minor 6: the App's check-run reads sent no ETag, so each tick read whole pages on the App's rate limit.
+test('the check-run App\'s reads send the ETag of the last answer, and a 304 gives the same CI', async () => {
+  fake.checkRun(R, H1, 'test', 'success');
+  const first = await gate.ci(R, H1); const second = await gate.ci(R, H1);
+  const reads = fake.calls.filter((c) => c.method === 'GET' && c.path.split('?')[0]!.endsWith('/check-runs'));
+  assert.deepEqual(reads.map((c) => [c.credential, c.headers['if-none-match'] !== undefined]), [['installation', false], ['installation', true]]);
+  assert.deepEqual(second, first);
+});
+
 test('the task gets its kind from the diff', async () => {
   const t = readyToMerge(9, { files: [file('docs/guide.md')] });
   await gate.tick(R);
