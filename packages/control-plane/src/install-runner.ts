@@ -4,7 +4,8 @@
 //
 // In a folder that dulywork owns, root runs nothing on a path: dulywork could put a link there, which chown, chmod or install -d would
 // follow. dulywork makes its own folders there, and root writes a file only where the folder it is in cannot be swapped (writeFileSafe).
-// The locked settings files are the one exception: there root runs chflags -h and mv -h, which follow no link at the path.
+// The locked settings files are the one exception: there root runs chflags -h and mv -h, which follow no link at the path, while
+// nothing runs as dulywork.
 import { dirname } from 'node:path';
 import { CLAUDE_CONFIG_DIR, CONFIG_SETTINGS, CONTROL_PLANE_STATE_DIR, HOME_CLAUDE, HOME_CLAUDE_JSON, HOME_SETTINGS, HOOK_CONFIG_FILE, HOOK_ENTRY, HOOK_LOG_DIR,
   INBOUND_DIR, LOCKED_FILES, OUTBOUND_DIR, POLICY_SOCKET, RUNNER_CONFIG_FILE, RUNNER_DIR, RUNNER_LABEL, RUNNER_LOG_DIR, RUNNER_LOG_ROOT, RUNNER_RUN_DIR, RUNNER_SOCKET,
@@ -102,30 +103,35 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   // and a rename, then made immutable with chflags -h. A flag dulywork set on a file of its own comes off first, or the rename would fail.
   // ~/.claude is made whole in a folder of root's and moved in, so root never writes through a folder dulywork could swap; only then is it
   // made immutable, which stops dulywork renaming it. A ~/.claude the installer did not make stops the install before any change.
-  // The limit: between a rename and its chflags, dulywork could put a hard link to another file at that name, and that file would get the
-  // flag. A file made immutable, never one written; and outside the sandbox only the runner runs as dulywork.
+  // While the locks are set nothing runs as dulywork: the runner's job is stopped and whatever it left running is killed, so nobody can put
+  // a hard link to another file at a name between its rename and its chflags. The job starts again at the end, once the runner's own check
+  // passes on every lock.
   const EMPTY = json({});
   const uchg = (p: string) => (have.fileFlags[p] ?? '-').split(',').includes('uchg');
   const locked = (p: string) => is(p, 'file', 0o644, 0, 0) && have.files[p] === EMPTY && uchg(p);
-  const lock = (p: string) => {
-    if (locked(p)) return;
-    if (uchg(p)) run(T.chflags, '-h', 'nouchg', p);
-    steps.push({ file: p, mode: 0o644, owner: 'root', text: EMPTY });
-    run(T.chflags, '-h', 'uchg', p);
-  };
-  lock(CONFIG_SETTINGS);
-  lock(HOME_CLAUDE_JSON);
   const home = have.stats[HOME_CLAUDE];
-  if (home === undefined) {
-    if (have.stats[HOME_CLAUDE_NEW] !== undefined) { run(T.chflags, '-R', 'nouchg', HOME_CLAUDE_NEW); run(T.rm, '-rf', HOME_CLAUDE_NEW); } // what a run that stopped left
-    run(T.install, '-d', '-m', '0755', '-o', 'root', '-g', 'wheel', HOME_CLAUDE_NEW);
-    steps.push({ file: `${HOME_CLAUDE_NEW}/settings.json`, mode: 0o644, owner: 'root', text: EMPTY });
-    run(T.chflags, 'uchg', `${HOME_CLAUDE_NEW}/settings.json`);
-    run(T.mv, '-h', HOME_CLAUDE_NEW, HOME_CLAUDE);
-    run(T.chflags, '-h', 'uchg', HOME_CLAUDE);
-  } else if (home.kind === 'dir' && home.uid === 0 && locked(HOME_SETTINGS)) {
-    if (!uchg(HOME_CLAUDE)) run(T.chflags, '-h', 'uchg', HOME_CLAUDE); // a run that stopped right after the move
-  } else throw new Error(`${HOME_CLAUDE} is there and is not the folder the installer locks, so Claude Code could read a settings file dulywork can change. Nothing was changed. Move it out of the home, then run this again.`);
+  const homeMade = home?.kind === 'dir' && home.uid === 0 && locked(HOME_SETTINGS); // the installer's own ~/.claude, flagged or not yet
+  if (home !== undefined && !homeMade) throw new Error(`${HOME_CLAUDE} is there and is not the folder the installer locks, so Claude Code could read a settings file dulywork can change. Nothing was changed. Move it out of the home, then run this again.`);
+  const loaded = have.loaded.includes(RUNNER_LABEL);
+  let running = loaded;
+  if (!locked(CONFIG_SETTINGS) || !locked(HOME_CLAUDE_JSON) || !homeMade || !uchg(HOME_CLAUDE)) {
+    if (running) { run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`); run('/bin/sh', '-c', `${T.pkill} -KILL -U "$1"; [ $? -le 1 ]`, 'sh', R); running = false; } // pkill: 1 is none found
+    for (const p of [CONFIG_SETTINGS, HOME_CLAUDE_JSON]) {
+      if (locked(p)) continue;
+      if (uchg(p)) run(T.chflags, '-h', 'nouchg', p);
+      steps.push({ file: p, mode: 0o644, owner: 'root', text: EMPTY });
+      run(T.chflags, '-h', 'uchg', p);
+    }
+    if (home === undefined) {
+      if (have.stats[HOME_CLAUDE_NEW] !== undefined) { run(T.chflags, '-R', 'nouchg', HOME_CLAUDE_NEW); run(T.rm, '-rf', HOME_CLAUDE_NEW); } // what a run that stopped left
+      run(T.install, '-d', '-m', '0755', '-o', 'root', '-g', 'wheel', HOME_CLAUDE_NEW);
+      steps.push({ file: `${HOME_CLAUDE_NEW}/settings.json`, mode: 0o644, owner: 'root', text: EMPTY });
+      run(T.chflags, 'uchg', `${HOME_CLAUDE_NEW}/settings.json`);
+      run(T.mv, '-h', HOME_CLAUDE_NEW, HOME_CLAUDE);
+    }
+    if (!uchg(HOME_CLAUDE)) run(T.chflags, '-h', 'uchg', HOME_CLAUDE); // also after a run that stopped right after the move
+    steps.push({ checkLocks: true });
+  }
 
   const config = runnerConfigText(have.node, have.runner.claude);
   file(RUNNER_CONFIG_FILE, 0o644, 'root', config); // it names the claude the runner runs outside the sandbox: root's, as the hook's is
@@ -139,11 +145,10 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   const plist = job(RUNNER_LABEL, [have.node, `${RUNNER_SRC}/main.ts`, RUNNER_CONFIG_FILE], have.node, RUNNER_ERR,
     { RunAtLoad: true, KeepAlive: true, SessionCreate: true }, { user: R, home: RUNNER_DIR, cwd: RUNNER_RUN_DIR });
   const path = plistFile(RUNNER_LABEL);
-  const loaded = have.loaded.includes(RUNNER_LABEL);
   const plistNew = have.files[path] !== plist;
-  if (loaded && plistNew) run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`);
+  if (running && plistNew) run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`);
   file(path, 0o644, 'root', plist);
-  if (!loaded || plistNew) run(T.launchctl, 'bootstrap', 'system', path);
+  if (!running || plistNew) run(T.launchctl, 'bootstrap', 'system', path);
   else if (have.files[RUNNER_CONFIG_FILE] !== config || have.files[`${APP_DIR}/current`] !== app) run(T.launchctl, 'kickstart', '-k', `system/${RUNNER_LABEL}`); // it read its config at start
   if (!loaded) say(`The runner is installed and started. Sign Claude in for it once, on this machine: ${signIn(have.runner.claude)}`);
   return steps;

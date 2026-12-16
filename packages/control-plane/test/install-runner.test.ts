@@ -26,6 +26,7 @@ const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflare
 const SETTINGS = `${MANAGED_DIR}/managed-settings.json`; const MCP = `${MANAGED_DIR}/managed-mcp.json`;
 const PLIST = `/Library/LaunchDaemons/${RUNNER_LABEL}.plist`;
 const CP = 'com.dulystaff.control-plane';
+const KILL = '/bin/sh -c /usr/bin/pkill -KILL -U "$1"; [ $? -le 1 ] sh dulywork'; // every process of dulywork's; none left is no error
 
 const pick = (o: Record<string, unknown>, keys: string[]) => Object.fromEntries(keys.map((k) => [k, o[k]]));
 const trace = (steps: Step[]) => steps.map((s) => ('run' in s ? s.run.join(' ') : 'file' in s ? `file ${s.file}` : 'say'));
@@ -176,7 +177,7 @@ test('in a folder of dulywork\'s, root runs nothing on a path, and writes a file
   for (const d of theirs) assert.equal(m.stat(d, false)?.uid, Number(m.runnerUser.attrs['UniqueID']), d);
   const inside = (p: string) => theirs.some((d) => p.startsWith(`${d}/`));
   // The locks are the one exception: chflags -h and mv -h follow no link at the path, and each names a path right in a folder of dulywork's,
-  // whose own folder is root's, so the folder cannot be swapped.
+  // whose own folder is root's, so the folder cannot be swapped. They run while the runner's job is stopped and nothing runs as dulywork.
   const lock = (c: string[]) => ['/usr/bin/chflags', '/bin/mv'].includes(c[0]!) && c[1] === '-h' && c.filter(inside).every((p) => theirs.includes(dirname(p)));
   for (const c of m.changes) {
     const asRunner = c[0] === '/usr/bin/sudo' && c[2] === 'dulywork';
@@ -231,9 +232,49 @@ test('a run that finds a lock in place leaves it; one that finds a lock file dul
   m.fileFlags.delete(HOME_CLAUDE_JSON); m.files.set(HOME_CLAUDE_JSON, '{"projects":{}}'); m.meta.set(HOME_CLAUDE_JSON, { mode: 0o100600, uid: run, gid: run });
   m.fileFlags.set(HOME_CLAUDE_JSON, 'uchg'); // its owner may set the flag
   await install(O, m.deps);
-  assert.deepEqual(m.changes.map((c) => c.join(' ')), [`/usr/bin/chflags -h nouchg ${HOME_CLAUDE_JSON}`, `/usr/bin/chflags -h uchg ${HOME_CLAUDE_JSON}`]);
+  assert.deepEqual(m.changes.map((c) => c.join(' ')), [`/bin/launchctl bootout system/${RUNNER_LABEL}`, KILL, `/usr/bin/chflags -h nouchg ${HOME_CLAUDE_JSON}`,
+    `/usr/bin/chflags -h uchg ${HOME_CLAUDE_JSON}`, `/bin/launchctl bootstrap system ${PLIST}`]);
   assert.deepEqual(m.writes.map((w) => [w.path, w.text, w.mode, w.owner.uid]), [[HOME_CLAUDE_JSON, '{}\n', 0o644, 0]]);
   assert.deepEqual(seen(m, HOME_CLAUDE_JSON), ['file', 0o644, 0, 'uchg']);
+});
+
+test("the runner's job is stopped, and what it left running killed, before any lock is written or set, and started again only once every lock is checked", async () => {
+  const m = machine();
+  await install(O, m.deps);
+  m.forget();
+  m.fileFlags.delete(HOME_CLAUDE_JSON); m.fileFlags.delete(HOME_CLAUDE); // two locks taken off
+  await install(O, m.deps);
+  const at = (match: (e: string) => boolean) => m.events.findIndex(match);
+  const last = (match: (e: string) => boolean) => m.events.findLastIndex(match);
+  const lockStep = (e: string) => /^run: \/usr\/bin\/chflags -h |^run: \/bin\/mv -h |^write: /.test(e);
+  const check = (e: string) => e.startsWith('run: /usr/bin/stat -f %Sf ');
+  const stop = at((e) => e === `run: /bin/launchctl bootout system/${RUNNER_LABEL}`);
+  const kill = at((e) => e === `run: ${KILL}`);
+  assert.ok(stop >= 0 && stop < kill && kill < at(lockStep), 'stopped, and its processes killed, before the first lock');
+  assert.ok(last(lockStep) < last(check), 'checked after the last lock');
+  for (const p of LOCKED_FILES) assert.ok(m.events.slice(last(lockStep)).includes(`run: /usr/bin/stat -f %Sf ${p}`), `${p} is checked`);
+  assert.ok(last(check) < at((e) => e === `run: /bin/launchctl bootstrap system ${PLIST}`), 'started again after the last check');
+  assert.ok(m.loaded.has(RUNNER_LABEL));
+  for (const p of [HOME_CLAUDE_JSON, HOME_CLAUDE]) assert.equal(m.fileFlags.get(p), 'uchg', p);
+  // A first install has no job to stop: the locks are set and checked before it is started.
+  const fresh = machine();
+  await install(O, fresh.deps);
+  assert.ok(!fresh.events.some((e) => e.includes('bootout') || e.includes('pkill')));
+  assert.ok(fresh.events.findLastIndex(check) < fresh.events.indexOf(`run: /bin/launchctl bootstrap system ${PLIST}`));
+});
+
+test('a lock that does not take stops the install, and the runner is not started again until a run sets every lock', async () => {
+  const m = machine();
+  await install(O, m.deps);
+  m.forget();
+  m.fileFlags.delete(HOME_CLAUDE_JSON);
+  const ignored = { ...m.deps, run: async (a: string[]) => (a[0] === '/usr/bin/chflags' && a.at(-1) === HOME_CLAUDE_JSON ? { code: 0, out: '' } : m.deps.run(a)) }; // exits 0, sets nothing
+  await assert.rejects(install(O, ignored), (e: Error) => e.message.includes(`${HOME_CLAUDE_JSON} is not immutable`) && /not started again/.test(e.message));
+  assert.ok(!m.loaded.has(RUNNER_LABEL), 'the runner stays stopped');
+  m.forget();
+  await install(O, m.deps);
+  assert.ok(m.loaded.has(RUNNER_LABEL));
+  assert.ok(!m.events.some((e) => e.includes('bootout')), 'nothing to stop: it was not running');
 });
 
 test("a ~/.claude that is not the installer's stops the install before any change, and says so", () => {

@@ -231,6 +231,7 @@ export function machine(o: Options = {}) {
         files.set(path, text); meta.set(path, { mode: 0o100000 | mode, uid: who.uid, gid: who.gid }); writes.push({ path, mode, text, owner: who }); events.push(`write: ${path}`); },
       realpath,
       readlink: (path) => links.get(path) ?? null,
+      list: (path) => (dirs.has(path) ? subtree(path).filter((p) => dirname(p) === path).map((p) => p.slice(path.length + 1)) : null),
     },
     fetch: (async (url: string | URL | Request) => {
       fetched.push(String(url));
