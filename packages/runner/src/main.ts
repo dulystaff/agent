@@ -67,7 +67,9 @@ export async function start(configFile: string, o: { clock?: Clock; sandbox?: Sa
   return {
     async stop() {
       watch.stop(); usage.close();
-      await sessions.stopAll('stop'); // no session outlives the runner: after a restart a task starts a fresh one
+      // No session outlives the runner, and none sends step_ended: the control plane recovers each step as interrupted, as after a crash,
+      // and the task goes on in a fresh session with no attempt used.
+      await sessions.shutdown();
       await policy.close();
       await link.close();
     },

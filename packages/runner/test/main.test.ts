@@ -232,7 +232,9 @@ test('a start_step while usage cannot be read is acked as not done, with no reas
   assert.match(readFileSync(join(cfg.logDir, 'runner.log'), 'utf8'), /plan usage cannot be read/);
 });
 
-test('status lists a running session, and stop() waits for it to end, so its step_ended goes out before the link closes', async (t) => {
+// Changed by the Task 20 ruling: this test once expected a step_ended at stop. A clean stop must look like a crash to the control plane,
+// which then recovers the step as interrupted with no attempt used; a step_ended `stopped` would count as a failed run.
+test('status lists a running session, and stop() waits for it to end, then closes the link with no step_ended for it', async (t) => {
   const { cfg, runner } = await started(t);
   const { held, release } = holdDeletes(t, { fail: true });
   const cp = await connectPeer(cfg.socket);
@@ -248,8 +250,6 @@ test('status lists a running session, and stop() waits for it to end, so its ste
     assert.equal(await settles(stopping), false); // waiting on the session
   } finally { release(); }
   await stopping;
-  const ended = await cp.next();
-  assert.ok(ended.type === 'step_ended');
-  assert.equal(ended.stepId, 9);
   await cp.closed;
+  assert.equal(await cp.nothingFor(0), true); // no step_ended, nor any other line
 });

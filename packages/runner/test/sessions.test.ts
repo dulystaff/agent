@@ -399,6 +399,20 @@ test('stop_step stops the session and its children and ends the step stopped; st
   assert.equal(s.of('step_ended').length, 3);
 });
 
+// A clean stop of the runner (an update) must look like a crash to the control plane, which recovers a step it no longer sees running as
+// interrupted, with no attempt used. A step_ended `stopped` would count as a failed run (found by e2e.test.ts).
+test('shutdown ends every session and sends no step_ended for it; a session that ended on its own sent its own; a start meanwhile is not done', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step());
+  await s.ended(9);
+  await s.sessions.start(s.step({ stepId: 10, prompt: `${PROMPT} [stall]` }));
+  await until(() => s.fake.starts() === 2);
+  const stopping = s.sessions.shutdown();
+  assert.deepEqual(await s.sessions.start(s.step({ stepId: 11, taskId: 2 })), { ok: false, reason: null });
+  await stopping;
+  assert.deepEqual([s.sessions.running(), s.fake.running(), s.of('step_ended').map((m) => m.stepId)], [[], 0, [9]]);
+});
+
 test('a session that fails while signed out ends stopped, after a login message', async (t) => {
   const s = await setup(t);
   await s.sessions.start(s.step({ prompt: `${PROMPT} [stall]`, restartSessions: true }));

@@ -329,7 +329,7 @@ test('the runner and the control plane restart in the middle of a task: the comm
   await w.stopControlPlane();
   await w.rclock.advance(COMMIT_POLL_MS); // the runner finds the commit while no control plane is connected
   assert.equal(w.reported(), made);
-  await w.stopRunner(); // the session goes with it, and so does the step's end, which only the outbox held
+  await w.stopRunner(); // the session goes with it, and its step reports no end, as at a crash
   assert.equal(await w.repo.head(`refs/heads/${BRANCH}`), null, 'nothing was pushed');
   await w.startRunner();
   await w.startControlPlane();
@@ -345,6 +345,31 @@ test('the runner and the control plane restart in the middle of a task: the comm
   assert.equal(pushes.length, 2, 'one push: its intended and done receipts');
   assert.deepEqual(w.steps().filter((s) => s.step === 'coder').map((s) => s.state), ['interrupted', 'running']);
   assert.equal(w.starts('change').length, 2);
+});
+
+test('a clean stop of the runner, as an update makes, costs no attempt: the step comes back interrupted, as after a crash, and goes on from the last pushed commit with the handoff note', async (t) => {
+  const w = await world(t);
+  const NOTE = 'Keep the footer link relative.';
+  const QUESTION = { id: 'q1', text: 'Should the footer link be relative?', options: [{ id: 'yes', label: 'Yes', instruction: 'Use a relative link.' },
+    { id: 'no', label: 'No', instruction: 'Use an absolute link.' }], recommended: 'yes', default: { optionId: 'yes', undo: 'Change the link back.' }, deadlineMinutes: 60,
+    evidence: 'The footer has links of both kinds.' };
+  w.script('plan', { report: PLAN });
+  // The first coder run commits and ends with a question: its handoff note stands, and the run after the answer is no new attempt.
+  w.script('change', [{ asks: '[commit]', report: { ...change(NOTE), questions: [QUESTION] } }, { asks: '[stall]' }]);
+  await w.signIn();
+  await w.label();
+  const card = await w.drive(async () => ((await w.api('GET', '/api/today')).json.waiting as { id: number; kind: string; nonce: string }[]).find((c) => c.kind === 'question'), 'the question');
+  assert.equal((await w.api('POST', `/api/decisions/${card.id}/answer`, { nonce: card.nonce, head: null, choice: 'yes' })).status, 200);
+  await w.drive(() => w.starts('change').length === 2, 'the coder to go on');
+  const pushed = await w.repo.head(`refs/heads/${BRANCH}`);
+
+  await w.stopRunner(); await w.startRunner(); // launchd stops it cleanly and starts it again; the control plane stays up, and connects again
+  const again = await w.drive(() => w.starts('change')[2], 'the coder after the restart');
+  assert.deepEqual(w.steps().filter((s) => s.step === 'coder').map((s) => [s.state, s.from]), [['question', w.repo.base], ['interrupted', pushed], ['running', pushed]]);
+  assert.equal(w.task()?.attempts, 1, 'no attempt used');
+  assert.equal(again.stdin.includes('stopped before it finished'), false, 'and no finding passed on');
+  assert.ok(again.stdin.includes(`## Continue from\nCommit ${pushed}.`), 'it goes on from the last pushed commit');
+  assert.ok(again.stdin.includes(NOTE), 'with the handoff note');
 });
 
 test('code checks that throw end with one failing line and run again; a control plane restarted while they run finds them in the runner\'s status', async (t) => {
