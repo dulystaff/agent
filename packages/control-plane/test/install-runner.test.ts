@@ -124,12 +124,22 @@ test('the runner\'s config names the folder of the Node the installer found', ()
 
 test("the runner's config holds the contract's paths, the Claude Code the installer found, and its logs in the runner's log folder", () => {
   const f = fileAt(steps, RUNNER_CONFIG_FILE);
-  assert.equal(f.mode, 0o600); assert.equal(f.owner, 'dulywork');
+  assert.equal(f.mode, 0o644); assert.equal(f.owner, 'root');
   assert.deepEqual(JSON.parse(f.text), {
     socket: RUNNER_SOCKET, workDir: RUNNER_WORK_DIR, stateDir: RUNNER_STATE_DIR, policySocket: POLICY_SOCKET, outboundDir: OUTBOUND_DIR, inboundDir: INBOUND_DIR,
     claude: { bin: CLAUDE, configDir: CLAUDE_CONFIG_DIR, auth: { mode: 'plan' } }, nodeBin: dirname(NODE), logDir: RUNNER_LOG_DIR, usageLog: `${USAGE_LOG_DIR}/usage.log`,
   });
-  assert.equal(dirname(RUNNER_CONFIG_FILE), RUNNER_DIR, 'beside its folders, never in one dulywork could swap for a link');
+});
+
+test("the runner's config is root's, 0644, beside the hook's config in a folder of root's: it names the claude the runner runs outside the sandbox", () => {
+  const f = fileAt(steps, RUNNER_CONFIG_FILE);
+  assert.deepEqual([f.mode, f.owner], [0o644, 'root']);
+  assert.equal(RUNNER_CONFIG_FILE, '/Library/Application Support/dulystaff/runner.json');
+  assert.equal(dirname(RUNNER_CONFIG_FILE), dirname(HOOK_CONFIG_FILE));
+  const t = trace(steps);
+  const folder = `/usr/bin/install -d -m 0755 -o root -g wheel ${dirname(RUNNER_CONFIG_FILE)}`;
+  assert.ok(t.includes(folder) && t.indexOf(folder) < t.indexOf(`file ${RUNNER_CONFIG_FILE}`), 'the folder is made, root\'s, first');
+  assert.ok(!RUNNER_CONFIG_FILE.startsWith(`${RUNNER_DIR}/`), 'nowhere in dulywork\'s home');
 });
 
 test('the shared, inbound, outbound and runner folders have the owners and modes of the plan', async () => {
@@ -148,7 +158,7 @@ test('the shared, inbound, outbound and runner folders have the owners and modes
   for (const [p, mode, uid, gid] of table) assert.deepEqual(of(p), [mode, uid, gid], p);
   const err = m.stat(`${LOG_DIR}/runner.err`, false)!;
   assert.deepEqual([err.kind, err.mode & 0o777, err.uid], ['file', 0o600, run], "the job's error file: dulywork's, in a folder of root's");
-  for (const [path, mode, uid] of [[RUNNER_CONFIG_FILE, 0o600, run], [HOOK_CONFIG_FILE, 0o644, 0], [SETTINGS, 0o644, 0], [MCP, 0o644, 0], [PLIST, 0o644, 0]] as const) {
+  for (const [path, mode, uid] of [[RUNNER_CONFIG_FILE, 0o644, 0], [HOOK_CONFIG_FILE, 0o644, 0], [SETTINGS, 0o644, 0], [MCP, 0o644, 0], [PLIST, 0o644, 0]] as const) {
     const w = m.writes.find((x) => x.path === path)!;
     assert.deepEqual([w.mode, w.owner.uid], [mode, uid], path);
   }
@@ -157,7 +167,9 @@ test('the shared, inbound, outbound and runner folders have the owners and modes
 test('in a folder of dulywork\'s, root runs nothing on a path, and writes a file only where the folder itself cannot be swapped for a link', async () => {
   const m = machine();
   await install(O, m.deps);
-  const inside = (p: string) => [RUNNER_DIR, SHARE_DIR].some((d) => p.startsWith(`${d}/`));
+  const theirs = [RUNNER_DIR, SHARE_DIR, CLAUDE_CONFIG_DIR, RUNNER_LOG_DIR, HOOK_LOG_DIR, USAGE_LOG_DIR]; // every folder dulywork owns
+  for (const d of theirs) assert.equal(m.stat(d, false)?.uid, Number(m.runnerUser.attrs['UniqueID']), d);
+  const inside = (p: string) => theirs.some((d) => p.startsWith(`${d}/`));
   for (const c of m.changes) {
     const asRunner = c[0] === '/usr/bin/sudo' && c[2] === 'dulywork';
     if (c.some(inside)) assert.ok(asRunner, `as dulywork, not root: ${c.join(' ')}`);

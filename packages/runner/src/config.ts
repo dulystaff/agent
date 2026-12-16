@@ -1,7 +1,7 @@
-import { readFileSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from 'node:fs';
+import { dirname, isAbsolute } from 'node:path';
 
-// RUNNER_CONFIG_FILE, written by the installer. Every path is absolute.
+// RUNNER_CONFIG_FILE, written by the installer, root's, beside the hook's config. Every path is absolute.
 export interface RunnerConfig {
   socket: string; // the control plane connects here
   workDir: string; stateDir: string;
@@ -14,10 +14,41 @@ export interface RunnerConfig {
 
 const isMap = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
-// Reads the file and checks all of it. Every problem is named by its path in one error. No secret lives in it.
-export function loadConfig(file: string): RunnerConfig {
+type Seen = { uid: number; mode: number; isFile(): boolean; isDirectory(): boolean };
+// Why a file is not one that only `owner` can change, or null: it must be a regular file `owner` owns, that no group or other user can
+// write, in a folder `owner` owns that no group or other user can write, so nobody else can put another file in its place.
+export function untrusted(file: Seen, folder: Seen, owner: number): string | null {
+  const who = owner === 0 ? 'root' : `uid ${owner}`;
+  if (!file.isFile() || file.uid !== owner) return `it is not a file owned by ${who}`;
+  if ((file.mode & 0o022) !== 0) return 'it is writable by its group or other users';
+  if (!folder.isDirectory() || folder.uid !== owner || (folder.mode & 0o022) !== 0) return `its folder is not owned by ${who}, or is writable by its group or other users`;
+  return null;
+}
+
+// The text of a config the runner or the hook trusts. Sessions run as dulywork, so it reads only what root alone can change: the file is
+// opened without following a link, and checked through that descriptor, and its folder by lstat. `owner` is root; a test passes its own uid.
+export function readTrusted(file: string, owner = 0): string {
+  let fd: number;
+  try { fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    throw new Error(code === 'ELOOP' || code === 'EMLINK' ? 'it is a link, which is not followed' : `cannot read it: ${(e as Error).message}`);
+  }
+  try {
+    const why = untrusted(fstatSync(fd), lstatSync(dirname(file)), owner);
+    if (why !== null) throw new Error(why);
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// Reads the file, if only root can change it (readTrusted), and checks all of it. Every problem is named by its path in one error. No
+// secret lives in it. `owner` is root; a test passes its own uid.
+export function loadConfig(file: string, owner = 0): RunnerConfig {
+  let text: string;
+  try { text = readTrusted(file, owner); } catch (e) { throw new Error(`config ${file}: ${(e as Error).message}`); }
   let raw: unknown;
-  try { raw = JSON.parse(readFileSync(file, 'utf8')); } catch (e) { throw new Error(`config ${file}: cannot read it: ${(e as Error).message}`); }
+  try { raw = JSON.parse(text); } catch (e) { throw new Error(`config ${file}: cannot read it: ${(e as Error).message}`); }
   if (!isMap(raw)) throw new Error(`config ${file}: must be a JSON object`);
   const problems: string[] = [];
   const path = (from: unknown, key: string, at: string): string => {

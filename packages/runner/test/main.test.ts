@@ -8,7 +8,7 @@ import type { FromControlPlane, Inbound } from '@dulystaff/contract/runner';
 import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
 import type { RunnerConfig } from '../src/config.ts';
 import { start } from '../src/main.ts';
-import { connectPeer, fakeAuth, installFakeClaude, tempDir, testConfig, until, writeConfig, type Peer } from './helpers.ts';
+import { connectPeer, fakeAuth, installFakeClaude, me, tempDir, testConfig, until, writeConfig, type Peer } from './helpers.ts';
 
 // A runner started from a config in a temp folder, with the fake claude signed in. The test process's working folder is put back after.
 // `before` runs after the fake is installed and before the runner starts.
@@ -19,7 +19,7 @@ async function started(t: TestContext, before: (cfg: RunnerConfig) => Promise<vo
   installFakeClaude(cfg);
   await before(cfg);
   const cwd = process.cwd();
-  const runner = await start(writeConfig(root));
+  const runner = await start(writeConfig(root), me);
   t.after(async () => { await runner.stop(); process.chdir(cwd); rmSync(root, { recursive: true, force: true }); });
   return { cfg, runner };
 }

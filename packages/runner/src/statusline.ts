@@ -23,7 +23,8 @@ export function recordStatus(input: string, file: string, now: number, max = USA
   if (week === null && five === null) return NOT_SHOWN;
   const sessionId = status['session_id'];
   try {
-    // shortcut: two sessions at the cap at once may each move the log, so one reading is lost; the next status update brings another.
+    // shortcut: the runner does not read <log>.1, so readings written after its last poll and before the move are lost, and two sessions at
+    // the cap at once may each move the log. A later reading is as high or higher, so only the split of a rise among steps blurs.
     if ((statSync(file, { throwIfNoEntry: false })?.size ?? 0) >= max) renameSync(file, `${file}.1`);
     const line = { ts: new Date(now).toISOString(), session_id: typeof sessionId === 'string' ? sessionId : null,
       rate_limits: { ...(week ? { seven_day: week } : {}), ...(five ? { five_hour: five } : {}) } };

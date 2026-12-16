@@ -12,8 +12,6 @@ export const RUNNER_DIR = '/var/db/dulywork'; // dulywork, 0700, and its home
 export const RUNNER_STATE_DIR = `${RUNNER_DIR}/state`; // each task's state, and the sessions' records
 export const RUNNER_WORK_DIR = `${RUNNER_DIR}/work`; // one clone per task
 export const RUNNER_RUN_DIR = `${RUNNER_DIR}/run`; // the policy socket
-// The installer writes it as root. Not in state/: dulywork could swap a folder of its own for a link, which a write as root would follow.
-export const RUNNER_CONFIG_FILE = `${RUNNER_DIR}/config.json`;
 export const POLICY_SOCKET = `${RUNNER_RUN_DIR}/policy.sock`;
 export const SHARE_DIR = '/var/db/dulystaff-share'; // dulywork:_dulystaff, 0750: the control plane connects here
 export const RUNNER_SOCKET = `${SHARE_DIR}/runner.sock`; // 0660
@@ -33,6 +31,9 @@ export const HOOK_ENTRY = '/usr/local/lib/dulystaff/current/packages/runner/src/
 // writes it as root:wheel, 0644, in a folder root owns, with POLICY_SOCKET, RUNNER_WORK_DIR and HOOK_LOG_DIR. The hook denies every call
 // when root does not own it or another user can write it.
 export const HOOK_CONFIG_FILE = '/Library/Application Support/dulystaff/hook.json';
+// The runner's config, beside it on the same terms: it names the claude the runner runs outside the sandbox. The runner refuses to start
+// when root does not own it and its folder, or another user can write either.
+export const RUNNER_CONFIG_FILE = '/Library/Application Support/dulystaff/runner.json';
 export interface HookConfig { policySocket: string; workDir: string; logDir: string }
 
 // The sandbox's two lists, for the managed settings and for the code checks. A `~/` path is under the home of the user the sandbox runs for.

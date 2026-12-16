@@ -17,8 +17,9 @@ import { createWorkspace } from './workspace.ts';
 const OK: Ack = { ok: true, reason: null };
 const NOT_DONE: Ack = { ok: false, reason: null }; // the control plane's queue tries the message again
 
-export async function start(configFile: string): Promise<{ stop(): Promise<void> }> {
-  const config = loadConfig(configFile);
+// `owner` is who must own the config: root, since sessions run as dulywork. A test passes its own uid.
+export async function start(configFile: string, owner = 0): Promise<{ stop(): Promise<void> }> {
+  const config = loadConfig(configFile, owner); // a config another user could change stops the start, with one line on standard error
   const log = createLog(join(config.logDir, 'runner.log'));
   // The runner works from its run/ folder, which holds no clone: the sandbox runtime's own write denies apply under the working folder.
   const runDir = dirname(config.policySocket);

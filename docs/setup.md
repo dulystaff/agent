@@ -84,8 +84,8 @@ It will:
 - make `/var/db/dulystaff-share` (owner `dulywork`, group `_dulystaff`, 0750), where the control plane connects to the runner, with `outbound/` for the bundles the runner hands back, and `/var/db/dulystaff-inbound` (owner `_dulystaff`, group `dulywork`, 0750) for the bundles it is handed;
 - make the runner's log folders `runner`, `hook` and `usage` in `/Library/Logs/Dulystaff`, each `dulywork`'s and 0700. The usage log moves to `usage.log.1` at 4 MiB (proposed);
 - write Claude Code's managed settings, `/Library/Application Support/ClaudeCode/managed-settings.json`, and a `managed-mcp.json` that lists no server, both root's and 0644. They are [spike S1's baseline](../spikes/S1.md#the-baseline-settings), with the policy hook on every tool call and the status line that logs plan usage. Managed settings bind every Claude Code session on the machine, yours too, which is one reason it is a machine of its own;
-- write the policy hook's config, `/Library/Application Support/dulystaff/hook.json`, root's and 0644, and make `dulywork`'s Claude config folder beside it;
-- write the runner's config, `/var/db/dulywork/config.json`, and start the runner's launchd job as `dulywork`. The control plane's config gets the runner's socket.
+- write the policy hook's config, `/Library/Application Support/dulystaff/hook.json`, and the runner's, `runner.json` beside it, both root's and 0644 in a folder of root's, and make `dulywork`'s Claude config folder there too. The hook and the runner will refuse a config that root does not own, or that another user could change or replace;
+- start the runner's launchd job as `dulywork`. The control plane's config gets the runner's socket.
 
 Then sign Claude in for the runner, once, on the machine. The installer will print this command with the full path of Claude Code in place of `claude`:
 

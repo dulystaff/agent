@@ -4,7 +4,8 @@
 //   sudo node packages/control-plane/src/install.ts tunnel-token        the tunnel token is typed at a prompt that shows nothing
 // It makes the user _dulystaff, a root-owned copy of this commit, the config, two deploy keys, GitHub's host keys and the owner, and starts
 // the control plane's launchd job, then the runner's part. Run again, it keeps what it is not told to change, changes the config and restarts
-// the job, and leaves what is there; from a newer commit, it restarts both jobs on it. It closes the home folder of the administrator who ran it, so the agent's users cannot read it.
+// the job, and leaves what is there; from a newer commit, it restarts both jobs on it. It closes the home folder of the administrator who
+// ran it, so the agent's users cannot read it.
 // installSteps is pure: what to do, from what the machine has. inspect reads that, and stops before any change when the machine cannot
 // take the install. install does the steps, in order. The runner's part (install-runner.ts) runs after the control plane's, in the same run.
 // Rollback, and installing Claude Code itself, wait on spike S7.
@@ -25,12 +26,11 @@ import { BOOTSTRAP_TRIES, BOOTSTRAP_WAIT_MS, CLAUDE_CODE_MIN, INSTALL_FAIL_CHARS
 import { dbFile } from './db.ts';
 import { writableAbove } from './folders.ts';
 import { RUNNER_FILES, RUNNER_STATS, runnerSteps } from './install-runner.ts';
+import { APP_DIR, STATE_DIR, T, USER, accountIds, asUser, job, makeUser, stepper } from './install-steps.ts';
 import { redact } from './log.ts';
 
-export const APP_DIR = '/usr/local/lib/dulystaff'; // one folder per commit, and `current`, a link to the one in use
-export const STATE_DIR = '/var/db/dulystaff'; // no space, so the tunnel's unix: service needs no quoting
+export { APP_DIR, STATE_DIR, asUser } from './install-steps.ts'; // what the tests and the other packages take from here
 export const SOCKET = `${STATE_DIR}/run/site.sock`;
-export const USER = '_dulystaff'; // the control plane's user
 const CURRENT = `${APP_DIR}/current`;
 const CONFIG = `${STATE_DIR}/config.yaml`;
 const KNOWN_HOSTS = `${STATE_DIR}/known_hosts`;
@@ -42,10 +42,6 @@ const DB = dbFile(STATE_DIR);
 const ADMIN = `${CURRENT}/packages/control-plane/src/admin.ts`;
 const CP = LAUNCHD_LABELS.controlPlane; const CF = LAUNCHD_LABELS.cloudflared;
 const SSH_HOST = `${'git'}@github.com`; // built from parts, as the tests do, so no address sits in the source
-// The system tools by their full names: this runs as root, and a PATH an attacker can write to must not pick them.
-export const T = { dscl: '/usr/bin/dscl', sudo: '/usr/bin/sudo', install: '/usr/bin/install', chown: '/usr/sbin/chown', chmod: '/bin/chmod', mv: '/bin/mv', rm: '/bin/rm',
-  mkdir: '/bin/mkdir', ln: '/bin/ln', cp: '/bin/cp', tar: '/usr/bin/tar', git: '/usr/bin/git', keygen: '/usr/bin/ssh-keygen', launchctl: '/bin/launchctl', which: '/usr/bin/which',
-  find: '/usr/bin/find', id: '/usr/bin/id' };
 
 export interface InstallOptions {
   origin: string; teamDomain: string; aud: string; agentName: string; ownerName: string; ledgerRepo: string; charterRepo: string; charterBranch: string;
@@ -95,9 +91,6 @@ export interface InstallDeps {
   sudoUser: string | null; // who ran sudo
 }
 
-// The command as that user, from the root folder: a folder the user cannot enter makes node fail at start, and the installer's own may be one.
-export const runAs = (user: string, ...cmd: string[]): string[] => [T.sudo, '-u', user, '/bin/sh', '-c', 'cd / && exec "$@"', 'sh', ...cmd];
-export const asUser = (...cmd: string[]): string[] => runAs(USER, ...cmd); // as _dulystaff
 
 const VERSION = /^\d+(?:\.\d+)*$/;
 // Whole numbers, part by part: 2025.10.0 is newer than 2025.4.0. A missing part is 0.
@@ -113,11 +106,6 @@ export function pickFreeId(used: number[]): number {
 // A .pub made again from its private key: written to a new name and moved into place, so a failing ssh-keygen leaves no empty .pub for the next run to take as there.
 export const REBUILD_PUB = '"$1" -y -f "$2" > "$3" && /bin/mv "$3" "$4" || { /bin/rm -f "$3"; exit 1; }';
 const publicKeyOf = (text: string): string | undefined => PUBLIC_KEY.exec(text.trim())?.[1];
-// The IDs a user of ours has, or will have: the ones it has, else the group's, else a free one. A user and its group share one.
-export const accountIds = (have: Pick<Have, 'account' | 'groupGid' | 'freeId'>): { uid: number; gid: number } => {
-  const uid = have.account.uid ?? have.groupGid ?? have.freeId;
-  return { uid, gid: have.account.gid ?? have.groupGid ?? uid };
-};
 
 // ---- files, read and written without following a link a user of the agent could plant
 
@@ -277,50 +265,8 @@ const configText = (o: InstallOptions, before: string | null | undefined): strin
   });
 };
 
-type PlistValue = string | boolean | PlistValue[] | { [key: string]: PlistValue };
-const esc = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-const xml = (v: PlistValue): string => (typeof v === 'string' ? `<string>${esc(v)}</string>` : typeof v === 'boolean' ? `<${v}/>`
-  : Array.isArray(v) ? `<array>${v.map(xml).join('')}</array>` : `<dict>${Object.entries(v).map(([k, x]) => `<key>${esc(k)}</key>${xml(x)}`).join('')}</dict>`);
-// A job that runs as _dulystaff, unless `as` names another user. The control plane stays alive, started at once: launchd starts it again
-// whenever it stops. cloudflared's job runs while its token file is there, so it does not fail again and again until the tunnel-token
-// command has made the file. Its environment is HOME and PATH, and nothing else.
-export const job = (label: string, args: string[], node: string, errFile: string, when: { RunAtLoad: boolean; KeepAlive: PlistValue; SessionCreate?: boolean },
-  as = { user: USER, home: STATE_DIR, cwd: STATE_DIR }): string => `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-${xml({ Label: label, ProgramArguments: args, UserName: as.user, GroupName: as.user, WorkingDirectory: as.cwd, ...when,
-  EnvironmentVariables: { HOME: as.home, PATH: `${dirname(node)}:/usr/bin:/bin:/usr/sbin:/sbin` }, StandardErrorPath: errFile })}
-</plist>
-`;
 
 const ADMIN_HOME_SAID = "Your home folder is now closed to other users on this machine, so the agent's users cannot read your files or your keychain.";
-
-// What both parts of the installer build their steps with. A folder or a file is as it should be, or it is made so: a mode or an owner
-// that drifted is put right, and a file that holds the text already is left.
-export function stepper(have: Have) {
-  const steps: Step[] = [];
-  const run = (...args: string[]) => { steps.push({ run: args }); };
-  const say = (text: string) => { steps.push({ say: text }); };
-  const file = (path: string, mode: number, owner: string, text: string) => { if (have.files[path] !== text) steps.push({ file: path, mode, owner, text }); };
-  const is = (p: string, kind: Stat['kind'], mode: number, uid: number, gid: number) => { const s = have.stats[p]; return s?.kind === kind && (s.mode & 0o7777) === mode && s.uid === uid && s.gid === gid; };
-  // By root, by path: only in a folder that only root can write.
-  const folder = (p: string, mode: string, who: string, g: string, uid: number, gid: number) => { if (!is(p, 'dir', parseInt(mode, 8), uid, gid)) run(T.install, '-d', '-m', mode, '-o', who, '-g', g, p); };
-  // A job's error file: its user can write it, in a folder of root's, so it cannot swap it for a link.
-  const errors = (p: string, who: string, uid: number, gid: number) => { if (!is(p, 'file', 0o600, uid, gid)) run(T.install, '-m', '0600', '-o', who, '-g', who, '/dev/null', p); };
-  return { steps, run, say, file, is, folder, errors };
-}
-
-// A user and its group of the same name, whole: what a run that stopped left is made again, and the ID it has is kept. `attrs` are the
-// rest of the record; a Password of * is no password: nothing logs in as it.
-export function makeUser(run: (...args: string[]) => void, name: string, ids: { uid: number; gid: number }, has: Pick<Have, 'account' | 'groupGid'>, attrs: [string, string][]): void {
-  const make = (...a: string[]) => { run(T.dscl, '.', '-create', ...a); };
-  const group = `/Groups/${name}`; const user = `/Users/${name}`;
-  if (has.groupGid === null) { make(group); make(group, 'PrimaryGroupID', String(ids.gid)); }
-  if (!has.account.exists) make(user);
-  const a = has.account;
-  const now: Record<string, unknown> = { UniqueID: a.uid, PrimaryGroupID: a.gid, UserShell: a.shell, NFSHomeDirectory: a.home, IsHidden: a.hidden, Password: a.password, RealName: a.realName };
-  for (const [key, want] of [['UniqueID', String(ids.uid)], ['PrimaryGroupID', String(ids.gid)], ...attrs] as [string, string][]) if (String(now[key]) !== want) make(user, key, want);
-}
 
 export function installSteps(o: InstallOptions, have: Have): Step[] {
   const { steps, run, say, file, folder, errors } = stepper(have);

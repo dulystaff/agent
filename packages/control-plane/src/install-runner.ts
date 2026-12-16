@@ -4,18 +4,17 @@
 //
 // In a folder that dulywork owns, root runs nothing on a path: dulywork could put a link there, which chown, chmod or install -d would
 // follow. dulywork makes its own folders there, and root writes a file only where the folder it is in cannot be swapped (writeFileSafe).
-//
-// install.ts imports this file too, so its values are used here only inside functions, never at the top level, where they are not set yet.
 import { dirname } from 'node:path';
 import { CLAUDE_CONFIG_DIR, CONTROL_PLANE_STATE_DIR, HOOK_CONFIG_FILE, HOOK_ENTRY, HOOK_LOG_DIR, INBOUND_DIR, OUTBOUND_DIR, POLICY_SOCKET, RUNNER_CONFIG_FILE, RUNNER_DIR,
   RUNNER_LABEL, RUNNER_LOG_DIR, RUNNER_LOG_ROOT, RUNNER_RUN_DIR, RUNNER_SOCKET, RUNNER_STATE_DIR, RUNNER_USER, RUNNER_WORK_DIR, SANDBOX_ALLOWED_DOMAINS, SANDBOX_DENY_READ,
   SHARE_DIR, USAGE_LOG_DIR, signIn } from '@dulystaff/contract/runner';
 import { CLAUDE_CODE_MIN, HOOK_TIMEOUT_S, LOG_DIR, MANAGED_DIR, MANAGED_SETTINGS_FILE, plistFile } from './constants.ts';
-import { APP_DIR, T, USER, accountIds, job, makeUser, runAs, stepper, type Have, type InstallOptions, type Step } from './install.ts';
+import { APP_DIR, T, USER, accountIds, job, makeUser, runAs, stepper } from './install-steps.ts';
+import type { Have, InstallOptions, Step } from './install.ts';
 
 const MANAGED_MCP_FILE = `${MANAGED_DIR}/managed-mcp.json`;
 export const MANAGED_MCP = { mcpServers: {} }; // with this file, Claude Code loads only the MCP servers it names: none
-const SHARED_DIR = dirname(HOOK_CONFIG_FILE); // root's: the hook's config, and dulywork's Claude config folder
+const SHARED_DIR = dirname(HOOK_CONFIG_FILE); // root's: the hook's config, the runner's, and dulywork's Claude config folder
 const USAGE_LOG = `${USAGE_LOG_DIR}/usage.log`;
 const RUNNER_ERR = `${LOG_DIR}/runner.err`;
 const RUNNER_SRC = dirname(HOOK_ENTRY); // the runner's files in the root-owned copy of the commit in use
@@ -59,7 +58,7 @@ export function managedSettings(node: string): object {
   };
 }
 
-// The runner's config (packages/runner/src/config.ts reads it), with the same policy socket and work folder as the hook's.
+// The runner's config (packages/runner/src/config.ts reads it, only from root), with the same policy socket and work folder as the hook's.
 export const runnerConfigText = (node: string, claude: string): string => json({
   socket: RUNNER_SOCKET, workDir: RUNNER_WORK_DIR, stateDir: RUNNER_STATE_DIR, policySocket: POLICY_SOCKET, outboundDir: OUTBOUND_DIR, inboundDir: INBOUND_DIR,
   claude: { bin: claude, configDir: CLAUDE_CONFIG_DIR, auth: { mode: 'plan' } }, nodeBin: dirname(node), logDir: RUNNER_LOG_DIR, usageLog: USAGE_LOG,
@@ -94,7 +93,7 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   folder(CLAUDE_CONFIG_DIR, '0700', R, R, uid, gid); // Claude Code writes the login there; its parent is root's, so dulywork cannot swap it
 
   const config = runnerConfigText(have.node, have.runner.claude);
-  file(RUNNER_CONFIG_FILE, 0o600, R, config);
+  file(RUNNER_CONFIG_FILE, 0o644, 'root', config); // it names the claude the runner runs outside the sandbox: root's, as the hook's is
   file(HOOK_CONFIG_FILE, 0o644, 'root', HOOK_CONFIG_TEXT);
   file(MANAGED_SETTINGS_FILE, 0o644, 'root', json(managedSettings(have.node)));
   file(MANAGED_MCP_FILE, 0o644, 'root', json(MANAGED_MCP));

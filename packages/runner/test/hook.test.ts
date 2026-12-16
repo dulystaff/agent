@@ -336,6 +336,8 @@ test('the hook trusts its config only from a file no one but its owner can write
   for (const bad of [[], {}, { ...fields, extra: '/x' }, { ...fields, workDir: 'work' }, { ...fields, logDir: 7 }, 'x'])
     assert.throws(() => readHookConfig(hookFile('bad', 0o644, bad), me), JSON.stringify(bad));
   assert.throws(() => readHookConfig(join(root, 'none.json'), me));
+  symlinkSync(configFile, join(root, 'hook-link.json'));
+  assert.throws(() => readHookConfig(join(root, 'hook-link.json'), me), /link/, 'a link is not followed');
 });
 
 function spawnHook(stdin: string, o: { preload?: string; config?: string; owner?: string } = {}): Promise<{ code: number | null; out: string; err: string }> {

@@ -101,7 +101,7 @@ test('config.yaml holds no secret and loads as the control plane reads it, with 
   writeFileSync(file, text.text.replaceAll(STATE_DIR, dir));
   const loaded = loadConfig(file);
   assert.equal(loaded.github.identity, 'app'); assert.equal(hasIdentity(loaded), false); assert.equal(loaded.reported, null);
-  assert.equal(loaded.access.teamDomain, O.teamDomain); assert.equal(loaded.agentName, 'Otto'); assert.equal(loaded.runnerSocket, RUNNER_SOCKET.replace(STATE_DIR, dir)); // the share's name starts with the state folder's
+  assert.equal(loaded.access.teamDomain, O.teamDomain); assert.equal(loaded.agentName, 'Otto');
   // the reported section appears with both values, and then the loader reads it
   const withReported = fileAt(installSteps({ ...O, reportedAud: REPORTED_AUD, reportedClientId: CLIENT_ID }, HAVE0), CONFIG).text;
   assert.deepEqual((parse(withReported) as { reported: unknown }).reported, { aud: REPORTED_AUD, clientId: CLIENT_ID });

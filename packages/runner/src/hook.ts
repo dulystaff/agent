@@ -3,11 +3,12 @@
 // cannot read ends in exit code 2, which blocks the call, and it never answers "ask". It denies with exit code 2 and a reason, never
 // through JSON. It exits 0 only after printing an allow it has checked (docs/design.md, "The policy hook").
 import { createHash } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { readlinkSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { homePath } from '@dulystaff/contract';
 import type { HookConfig } from '@dulystaff/contract/runner';
+import { readTrusted } from './config.ts';
 import { HOOK_ASK_TIMEOUT_MS } from './constants.ts';
 import { commandName, runsClaude, shellPieces, writesGitDir } from './shell.ts';
 
@@ -37,23 +38,16 @@ const isMap = (v: unknown): v is Record<string, unknown> => typeof v === 'object
 const text = (v: unknown): string => { if (typeof v !== 'string') throw new Error('a field is not text'); return v; };
 const maybe = (v: unknown): string | undefined => (v === undefined ? undefined : text(v));
 
-// The hook's own config (HOOK_CONFIG_FILE). It is trusted only when `owner` owns it and no group or other user can write it: root in
-// production, since sessions run as dulywork; a test passes its own uid. It is read through the descriptor it was checked on.
+// The hook's own config (HOOK_CONFIG_FILE), read as the runner reads its own (readTrusted): only when `owner` owns it and its folder, and
+// no group or other user can write either: root in production, since sessions run as dulywork; a test passes its own uid.
 export function readHookConfig(file: string, owner = 0): HookConfig {
-  const fd = openSync(file, 'r');
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.uid !== owner) throw new Error(`${file} is not a file owned by uid ${owner}`);
-    if ((st.mode & 0o022) !== 0) throw new Error(`${file} is writable by its group or other users`);
-    const v: unknown = JSON.parse(readFileSync(fd, 'utf8'));
-    const keys = ['policySocket', 'workDir', 'logDir'] as const;
-    if (!isMap(v) || Object.keys(v).length !== keys.length || !keys.every((k) => typeof v[k] === 'string' && isAbsolute(v[k]))) {
-      throw new Error(`${file} must hold exactly ${keys.join(', ')}, each an absolute path`);
-    }
-    return { policySocket: v['policySocket'] as string, workDir: v['workDir'] as string, logDir: v['logDir'] as string };
-  } finally {
-    closeSync(fd);
+  let v: unknown;
+  try { v = JSON.parse(readTrusted(file, owner)); } catch (e) { throw new Error(`${file}: ${(e as Error).message}`); }
+  const keys = ['policySocket', 'workDir', 'logDir'] as const;
+  if (!isMap(v) || Object.keys(v).length !== keys.length || !keys.every((k) => typeof v[k] === 'string' && isAbsolute(v[k]))) {
+    throw new Error(`${file} must hold exactly ${keys.join(', ')}, each an absolute path`);
   }
+  return { policySocket: v['policySocket'] as string, workDir: v['workDir'] as string, logDir: v['logDir'] as string };
 }
 
 interface Call { event: HookEvent; sessionId: string; toolUseId: string; tool: string; input: Record<string, unknown>; cwd: string }

@@ -21,14 +21,16 @@ export function testConfig(root: string): RunnerConfig {
   };
 }
 
-// Writes a config file, with `edit` applied to the object first, and returns its path.
+// Writes a config file, with `edit` applied to the object first, and returns its path. It is the test's own, 0644, in the test's own folder:
+// pass `me` as the owner to trust, since the runner trusts only root's.
 export function writeConfig(root: string, edit: (c: Record<string, unknown>) => void = () => {}): string {
   const c = structuredClone(testConfig(root)) as unknown as Record<string, unknown>;
   edit(c);
   const file = join(root, 'config.json');
-  writeFileSync(file, JSON.stringify(c));
+  writeFileSync(file, JSON.stringify(c), { mode: 0o644 });
   return file;
 }
+export const me = process.getuid!();
 
 export interface Peer {
   write(text: string): void;
