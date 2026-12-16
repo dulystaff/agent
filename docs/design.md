@@ -200,7 +200,7 @@ Outside, there is one identity: Otto on GitHub ([below](#its-identity-on-github)
 
 ### The designer's screenshots
 
-Planned, not built. The [plan](plans/2026-12-16-designer-screenshots.md) holds the details, the options weighed and what is left for you to decide. For a pull request that changes UI files, code will take screenshots of the repo's local preview on the base commit and on the head, at a phone and a desktop size. A repo will name its preview command and the pages to capture in `.dulystaff/repo.yaml`, read from the base commit. The capture will be a step of its own beside the verifier runs: the preview and a pinned headless browser will each run inside the code checks' sandbox, which may listen on ports and connect to localhost ([the code checks](#the-runner-protocol)). The designer will review each changed pair, and you will see the same pairs on the site, on the task's page and on the approval sheet. A spike on the test machine comes first. Until this is built, the Designer row above holds.
+Planned, not built. The [plan](plans/2026-12-16-designer-screenshots.md) holds the details, what is decided and what is still open. For a pull request that changes UI files, code will take screenshots of the repo's local preview on the base commit and on the head, in a step of its own, inside the code checks' sandbox ([the code checks](#the-runner-protocol)). A repo will name its preview command and the pages to capture in `.dulystaff/repo.yaml`, read from the base commit. The designer will review each changed pair, and you will see the same pairs on the site. A spike on the test machine comes first. Until this is built, the Designer row above holds.
 
 ## Its identity on GitHub
 
