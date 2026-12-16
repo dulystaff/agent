@@ -5,7 +5,7 @@ import { signIn, type Inbound, type Window } from '@dulystaff/contract/runner';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { runModel, type AgentHeader } from './charter.ts';
-import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, CHECK_RUNS, LOGIN_WARN_MS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, SESSION_MAX_TURNS, STEPS,
+import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, CHECK_RUNS, LOGIN_WARN_MS, PUSH_RERUNS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, SESSION_MAX_TURNS, STEPS,
   TASK_TITLE_MAX, TOOL_NAME_MAX, UI_CHECK_FILES_MAX } from './constants.ts';
 import type { Control } from './control.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
@@ -109,8 +109,9 @@ interface StepRow {
 // failed attempt, so a judged head is never judged again; any other run needs only a head that is not the base.
 // `rerun`, on a code checks run: the second run a PR with a commit from a restarted session gets once its reviews pass, on a fresh clone of the head
 // (the runner clones afresh for every run). It asks for no reviews, since the head's reviews are done. It goes with every run that follows it.
+// `unpushed`, on a coder run: how many runs before it, in a row and in one attempt, ended done on a commit that did not reach GitHub.
 export interface StepResult { findings: string[]; failures?: string[]; report?: Report; checks?: CheckResult[]; testsWeakened?: boolean; files?: string[]; ui?: boolean;
-  uiPaths?: string[]; docs?: boolean; docsPaths?: string[]; tries?: number; posted?: string[]; fixHead?: Sha; rerun?: boolean }
+  uiPaths?: string[]; docs?: boolean; docsPaths?: string[]; tries?: number; posted?: string[]; fixHead?: Sha; rerun?: boolean; unpushed?: number }
 // What a question card's action holds, so its answer (or its default) knows what to queue.
 type CapKind = 'attempts' | 'ci' | 'denials' | 'budget'; // denials: the policy hook's caps ended the step; budget: the task's plan share for the coder is spent
 type CardAction = { kind: 'question' | 'directions'; task: number; step: number }
@@ -216,11 +217,11 @@ export function createQueue(deps: QueueDeps): Queue {
     } });
   }
 
-  type Carry = Pick<StepResult, 'tries' | 'fixHead' | 'rerun'>; // what a step passes on to the run that follows it
-  const carried = (s: StepRow): Carry => { const r = resultOf(s); return { tries: r.tries, fixHead: r.fixHead, rerun: r.rerun }; };
+  type Carry = Pick<StepResult, 'tries' | 'fixHead' | 'rerun' | 'unpushed'>; // what a step passes on to the run that follows it
+  const carried = (s: StepRow): Carry => { const r = resultOf(s); return { tries: r.tries, fixHead: r.fixHead, rerun: r.rerun, unpushed: r.unpushed }; };
   function queueStep(t: TaskRow, step: StepName, from: Sha | null, findings: string[], head: Sha | null = null, o: Carry = {}): number {
     if (!STEPS[t.type].includes(step)) throw new Error(`a ${t.type} task has no ${step} step`); // nothing adds a step the type does not have
-    const id = Number(insertStep.run(t.id, step, from, head, JSON.stringify({ findings, ...(o.tries ? { tries: o.tries } : {}), ...(o.fixHead ? { fixHead: o.fixHead } : {}), ...(o.rerun ? { rerun: true } : {}) } satisfies StepResult)).lastInsertRowid);
+    const id = Number(insertStep.run(t.id, step, from, head, JSON.stringify({ findings, ...(o.tries ? { tries: o.tries } : {}), ...(o.fixHead ? { fixHead: o.fixHead } : {}), ...(o.rerun ? { rerun: true } : {}), ...(o.unpushed ? { unpushed: o.unpushed } : {}) } satisfies StepResult)).lastInsertRowid);
     publishStep(id);
     return id;
   }
@@ -405,7 +406,7 @@ export function createQueue(deps: QueueDeps): Queue {
     switch (r.kind) {
       case 'plan': close('done', { report: r }); return planDone(t, r);
       case 'directions': close('done', { report: r }); return askDirections(t, s, r);
-      case 'change': return coderDone(t, s, r, close, failed);
+      case 'change': return coderDone(t, s, r, e.lastCommit, close, failed);
       case 'verdict': {
         const v = counted(r, checksOf(t.id, s.head!)); // a pre-existing tag the code checks do not back counts as Important
         if (v.verdict === 'pass') { close('done', { report: v }); return reviewEnded(t, s.head!); }
@@ -430,9 +431,19 @@ export function createQueue(deps: QueueDeps): Queue {
     return null;
   }
 
-  function coderDone(t: TaskRow, s: StepRow, r: ChangeReport, close: (st: StepState, m?: Partial<StepResult>) => void,
+  function coderDone(t: TaskRow, s: StepRow, r: ChangeReport, last: unknown, close: (st: StepState, m?: Partial<StepResult>) => void,
     failed: (st: StepState, f: string[], m?: Partial<StepResult>) => void): void {
     const head = continueFrom(s);
+    // The session's last commit did not reach GitHub (its push failed, or its bundle was refused), so the head it would be judged on is an
+    // older one. It runs again from its last pushed commit, as after an interruption, with no attempt used; after PUSH_RERUNS, the task fails.
+    if (isSha(last) && last !== s.last_pushed) {
+      const n = (resultOf(s).unpushed ?? 0) + 1;
+      close(n > PUSH_RERUNS ? 'failed' : 'interrupted', { report: r });
+      if (n <= PUSH_RERUNS) { queueStep(t, 'coder', head, resultOf(s).findings, s.head, { ...carried(s), unpushed: n }); return; }
+      const running = failTask(t, `The coder's last commit did not reach GitHub in ${n} tries.`);
+      afterCommit(db, () => { letGo(t.id, running).catch(() => {}); }); // a cleanup that fails leaves only a worktree
+      return;
+    }
     // A run that ends on the head it was sent to fix leaves that judged head as it was: a failed attempt. Any run needs a head that is not the base.
     if (head === null || head === t.base || head === resultOf(s).fixHead) return failed('failed', ['The coder ended with no new commit. Commit the change before you end the step.'], { report: r });
     close('done', { report: r });

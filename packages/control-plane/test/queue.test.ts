@@ -4,7 +4,7 @@ import type { Sha, TaskSummary } from '@dulystaff/contract';
 import { signIn, type Inbound } from '@dulystaff/contract/runner';
 import { createBus, type Bus, type BusEvent } from '../src/bus.ts';
 import { canonical, sha256hex } from '../src/canonical.ts';
-import { CHECK_RUNS, DAY_MS, DIFF_SEGMENT_MAX_CHARS, LOGIN_WARN_MS, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX, UI_CHECK_FILES_MAX } from '../src/constants.ts';
+import { CHECK_RUNS, DAY_MS, DIFF_SEGMENT_MAX_CHARS, LOGIN_WARN_MS, PUSH_RERUNS, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX, UI_CHECK_FILES_MAX } from '../src/constants.ts';
 import { createControl, type Control } from '../src/control.ts';
 import { getState, tx, type Db } from '../src/db.ts';
 import { createDecisions, type ApprovalRow, type Decisions } from '../src/decisions.ts';
@@ -860,6 +860,31 @@ test('a report that does not parse fails the step and keeps its text', async () 
   q.create(siteTask()); const coder = await startCoder();
   runner.end(coder, 'done', 'not json');
   assert.equal(stepRow(coder).state, 'failed'); assert.equal(stepRow(coder).report, 'not json');
+});
+
+// A coder done whose last commit is not its last pushed one: the push failed, or its bundle was refused.
+const endUnpushed = (stepId: number, last: Sha) =>
+  q.events.stepEnded({ stepId, outcome: 'done', report: JSON.stringify(changeReport()), lastCommit: last, planShare: null });
+
+test('a coder whose last commit did not reach GitHub runs again from its last pushed commit, with no attempt used, and the older head is not judged', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder();
+  q.events.committed(coder, H1, false); // pushed
+  endUnpushed(coder, H[1]); await q.tick(); // the push of H2 failed
+  assert.equal(stepRow(coder).state, 'interrupted');
+  assert.equal(runner.checks.length, 0, 'H1 is not judged');
+  assert.deepEqual([lastStarted().step, lastStarted().fromCommit, taskRow(t.id).attempts, coderRuns(t.id)], ['coder', H1, 1, 2]);
+  runner.end(lastStarted().stepId, 'done', changeReport(), H[2]); await q.tick(); // this time the commit is pushed
+  assert.deepEqual(runner.checks.map((c) => c.head), [H[2]]);
+  assert.equal(taskRow(t.id).attempts, 1);
+});
+
+test('a coder whose last commit never reaches GitHub fails the task after PUSH_RERUNS more runs, with that reason, and no attempt used', async () => {
+  const t = q.create(siteTask())!; await startCoder();
+  for (let i = 0; i <= PUSH_RERUNS; i++) { endUnpushed(lastStarted().stepId, H[1]); await q.tick(); }
+  assert.deepEqual(q.steps(t.id).filter((s) => s.step === 'coder').map((s) => s.state), [...Array<string>(PUSH_RERUNS).fill('interrupted'), 'failed']);
+  assert.deepEqual([q.summary(t.id).state, taskRow(t.id).stop_reason, taskRow(t.id).attempts, runner.checks.length],
+    ['failed', `The coder's last commit did not reach GitHub in ${PUSH_RERUNS + 1} tries.`, 1, 0]);
+  assert.ok(runner.cleaned.includes(t.id));
 });
 
 test('a step continues from its last pushed commit, not the commit its report names', async () => {

@@ -84,6 +84,9 @@ export const RUNNER_TEXT_MAX = 500; // a check's detail, a progress target or a 
 // The code checks of a head that the runner could not set up (a failing setup line: its clones, the bundle or the sandbox) run again at
 // most this many times, as the runner runs each check command, and use no coder attempt. A setup failure after that fails the task.
 export const CHECK_RUNS = 2;
+// proposed: a coder step whose last commit did not reach GitHub (its push failed, or its bundle was refused) runs again from its last pushed
+// commit at most this many times, with no attempt used; the older head is never judged in its place. After that the task fails.
+export const PUSH_RERUNS = 2;
 
 // Task 11: the event stream
 export const SSE_BACKLOG_MAX_BYTES = 1024 * 1024; // the most bytes one stream may hold unsent; past it the stream ends with a reload (a full replay of EVENT_BUFFER events fits)
