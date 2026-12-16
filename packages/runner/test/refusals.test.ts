@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { REFUSAL_TARGET_MAX, REFUSALS_PER_STEP, type FromRunner, type Unenveloped } from '@dulystaff/contract/runner';
+import { REFUSALS_KEPT_FOR_EXIT } from '../src/constants.ts';
 import { createRefusals } from '../src/refusals.ts';
 
 const NOW = Date.parse('2026-12-16T10:00:00.000Z');
@@ -36,4 +37,18 @@ test('a target is redacted before it is cut, so no part of a token across the cu
   r.add(3, 'toolu_1', 'hook', 'Bash', `${'a'.repeat(REFUSAL_TARGET_MAX - 10)} ${token}`);
   const target = sent[0]?.type === 'refusal' ? sent[0].target : '';
   assert.ok(!target.includes('ghp_') && target.length <= REFUSAL_TARGET_MAX, target.slice(-20));
+});
+
+// The review's Minor 4: the hook's denials come live and the other layers' at the session's exit, so 20 hook denials would leave a
+// sandbox refusal only a bare count. The hook gets the cap less REFUSALS_KEPT_FOR_EXIT, which the exit-time layers keep.
+test('the hook\'s denials leave room under the cap for the refusals read at exit, so every layer that refused shows', () => {
+  const sent: Unenveloped<FromRunner>[] = [];
+  const r = createRefusals((m) => { sent.push(m); }, { now: () => NOW });
+  for (let i = 0; i < REFUSALS_PER_STEP + 5; i++) r.add(3, `toolu_h${i}`, 'hook', 'Bash', 'git');
+  r.add(3, 'toolu_s1', 'sandbox', 'Bash', 'curl'); r.add(3, 'toolu_d1', 'deny_rule', 'Read', '.env');
+  r.end(3);
+  const layers = sent.flatMap((m) => (m.type === 'refusal' ? [m.layer] : []));
+  assert.equal(layers.filter((l) => l === 'hook').length, REFUSALS_PER_STEP - REFUSALS_KEPT_FOR_EXIT);
+  assert.deepEqual(layers.slice(-2), ['sandbox', 'deny_rule']);
+  assert.deepEqual(sent.at(-1), { type: 'refusals_more', stepId: 3, more: REFUSALS_KEPT_FOR_EXIT + 5 }, 'the hook\'s past its share');
 });

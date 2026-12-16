@@ -413,6 +413,17 @@ test('a refusal and a refusals_more reach the queue at once, also while a push o
   assert.equal(count(order, 'events.refusal'), 1, 'delivered once');
 });
 
+test('a refusal or a refusals_more for a step the control plane does not have is dropped with a log line', async (t) => {
+  const { fake, order, logged, ready } = await setup(t);
+  await ready();
+  fake.send({ type: 'refusal', stepId: 77, at: T, layer: 'hook', tool: 'Edit', target: 'a' });
+  fake.send({ type: 'refusals_more', stepId: 77, more: 2 });
+  fake.send(progress()); // a line after them, so they have been read
+  await until(() => order.includes('events.progress'), 'the line after');
+  assert.ok(!order.includes('events.refusal') && !order.includes('events.refusalsMore'));
+  assert.deepEqual(logged.filter((l) => l.includes('a step the control plane does not have')).map((l) => /"type":"(\w+)"/.exec(l)?.[1]), ['refusal', 'refusals_more']);
+});
+
 test('a status reply does not wait for a cleanup\'s forget, and the link prunes nothing', async (t) => {
   const { link, k, order, forgot, ready } = await setup(t);
   await ready();

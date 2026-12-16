@@ -178,11 +178,12 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
     if (!r.ok) { log.warn('runner link: dropped a line', { reason: r.reason }); return; }
     const m = r.msg as FromRunner;
     if (m.type === 'ack' || m.type === 'status') return answered(m);
-    // No task's: at once. The runner sends a sign-out, and the usage that stopped a step, before that step's end. A refusal at once too: the
-    // queue needs only its step's row, and behind a held push it would sit in memory, lost if the control plane restarts meanwhile.
-    if (m.type === 'usage' || m.type === 'login' || m.type === 'notice' || m.type === 'refusal' || m.type === 'refusals_more') return safely(m.type, () => deliver(m));
+    // No task's: at once. The runner sends a sign-out, and the usage that stopped a step, before that step's end. A refusal of a known step
+    // at once too: the queue needs only its step's row, and behind a held push it would sit in memory, lost if the control plane restarts.
+    if (m.type === 'usage' || m.type === 'login' || m.type === 'notice') return safely(m.type, () => deliver(m));
     const s = tasks.stepOf(m.stepId);
     if (s === null) { log.warn('runner link: dropped a message for a step the control plane does not have', { type: m.type, stepId: m.stepId }); return; }
+    if (m.type === 'refusal' || m.type === 'refusals_more') return safely(m.type, () => deliver(m));
     if ((m.type === 'committed' || m.type === 'checks_ended') && m.taskId !== s.taskId) {
       log.warn('runner link: dropped a message whose task is not its step\'s', { type: m.type, stepId: m.stepId, taskId: m.taskId }); return;
     }

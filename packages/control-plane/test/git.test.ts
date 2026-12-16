@@ -133,6 +133,9 @@ test('the SSH key and the known hosts file go through GIT_SSH_COMMAND, never the
   assert.equal(args.filter((a) => a.includes(sshKey)).length, 1); // only after -i: not in the host or the repo path ssh is given
 });
 
+// The timeout is 3 seconds, not 1: under a full test run, git took over a second to start the ssh at times, so the call was killed before
+// the pid file was written, and the check below had nothing to look at (evals/FAILURES.md). The server sleeps 20 seconds, so the bound
+// below still shows the call did not wait for it.
 test('a call that runs past its timeout is killed, with what it started, and fails', async () => {
   const bin = tempDir('bin');
   const pidFile = join(bin, 'pid');
@@ -140,11 +143,11 @@ test('a call that runs past its timeout is killed, with what it started, and fai
   const secrets = tempDir('keys');
   const started = performance.now();
   const err = await git(['ls-remote', sshSchemeUrl('alex/site.git')], { cwd: bin, sshKey: join(secrets, 'k'), knownHosts: join(secrets, 'kh'),
-    env: { PATH: `${bin}:${process.env['PATH']}` }, timeoutMs: 1_000 }).catch((e: unknown) => e);
+    env: { PATH: `${bin}:${process.env['PATH']}` }, timeoutMs: 3_000 }).catch((e: unknown) => e);
   assert.ok(err instanceof GitError, String(err));
   assert.equal(err.code, -1);
-  assert.match(err.message, /no answer in 1000 ms/);
-  assert.ok(performance.now() - started < 5_000, 'it did not wait for the server');
+  assert.match(err.message, /no answer in 3000 ms/);
+  assert.ok(performance.now() - started < 10_000, 'it did not wait for the server');
   const pid = Number(readFileSync(pidFile, 'utf8'));
   let alive = true;
   for (let i = 0; i < 50 && alive; i++) { // the kill is sent at once; the process table may take a moment to drop it

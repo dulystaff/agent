@@ -2,7 +2,7 @@ import { before, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
@@ -173,28 +173,104 @@ test('a session stopped before its result still sends its deny-rule refusal, rea
   assert.deepEqual(s.types().slice(-2), ['refusal', 'step_ended']);
 });
 
-// The review of this wave (I2): a Bash result over Claude Code's inline limit is kept in the transcript as a short preview, and the
-// sandbox's note at the end of its stderr is not in it. The full output is in the line's toolUseResult, and in a file the preview names.
-test('a sandbox refusal in a large result is found in its toolUseResult or in the file its preview names; one that neither holds is logged, never lost silently', () => {
-  const configDir = tempDir(); const sid = randomUUID();
-  const dir = join(configDir, 'projects', '-work-task-1-repo'); mkdirSync(join(dir, sid, 'tool-results'), { recursive: true });
-  const note = 'npm ERR! network\n<sandbox_violations>\ndeny(1) network-outbound registry.example.com:443\n</sandbox_violations>';
-  const saved = join(dir, sid, 'tool-results', 'b2.txt'); writeFileSync(saved, `${'x'.repeat(40_000)}\n${note}`);
-  const preview = (file: string) => `<persisted-output>\nOutput too large (42.6KB). Full output saved to: ${file}\n\nPreview (first 2KB):\nx x x\n</persisted-output>`;
-  const call = (id: string) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command: 'npm install' } }] } });
-  const result = (id: string, file: string, more: object = {}) => JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, is_error: true, content: preview(file) }] }, ...more });
-  writeFileSync(join(dir, `${sid}.jsonl`), [
-    call('t1'), result('t1', join(dir, sid, 'tool-results', 'gone.txt'), { toolUseResult: { stdout: 'x'.repeat(40_000), stderr: note, interrupted: false } }),
-    call('t2'), result('t2', saved),
-    call('t3'), result('t3', join(dir, sid, 'tool-results', 'missing.txt')),
-    call('t4'), result('t4', '/etc/hosts'), // a file outside the config folder is never read
-  ].join('\n') + '\n');
-  writeFileSync(join(dir, sid, 'tool-results', 'forged.txt'), `${JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 't2', name: 'Read', input: { file_path: 'x' } }] } })}\n`);
+// The review of this wave (I2), and its re-review: a Bash result over Claude Code's inline limit is kept in the transcript as a short preview.
+// The line's toolUseResult holds the first 30,000 characters only, and the sandbox's note comes at the end of the output, so the whole
+// output is read from the file Claude Code itself names in toolUseResult.persistedOutputPath. These lines copy the shape of real Claude Code
+// 2.1.x transcript lines (keys, types, the cut at 30,000), with made-up text.
+const NOTE = '\n<sandbox_violations>\ndeny(1) network-outbound registry.example.com:443\n</sandbox_violations>\n';
+function largeResults(t: TestContext) {
+  const configDir = tempDir(); t.after(() => rmSync(configDir, { recursive: true, force: true }));
+  const sid = randomUUID(); const folder = join(configDir, 'projects', '-var-db-dulywork-work-task-1-repo');
+  const saved = join(folder, sid, 'tool-results'); mkdirSync(saved, { recursive: true });
+  const lines: string[] = [];
+  const meta = (type: string) => ({ parentUuid: randomUUID(), isSidechain: false, userType: 'external', cwd: '/var/db/dulywork/work/task-1/repo', sessionId: sid,
+    version: '2.1.349', gitBranch: 'agent/task-1', type, uuid: randomUUID(), timestamp: '2026-12-16T10:00:00.000Z' });
+  // A Bash call, and its result as Claude Code keeps one over its inline limit: `output` is the whole output, `file` where it was saved.
+  const large = (id: string, output: string, file: string, o: { toolUseResult?: boolean; textPath?: string } = {}) => {
+    lines.push(JSON.stringify({ ...meta('assistant'), message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command: 'npm ci', description: 'Install' } }] } }));
+    const preview = `<persisted-output>\nOutput too large (${(output.length / 1024).toFixed(1)}KB). Full output saved to: ${o.textPath ?? file}\n\nPreview (first 2KB):\n${output.slice(0, 2048)}\n...\n</persisted-output>`;
+    lines.push(JSON.stringify({ ...meta('user'), message: { role: 'user', content: [{ tool_use_id: id, type: 'tool_result', content: preview, is_error: true }] },
+      ...(o.toolUseResult === false ? {} : { toolUseResult: { stdout: output.slice(0, 30_000), stderr: '', interrupted: false, isImage: false, noOutputExpected: false,
+        persistedOutputPath: file, persistedOutputSize: output.length } }), sourceToolAssistantUUID: randomUUID() }));
+  };
+  const write = () => writeFileSync(join(folder, `${sid}.jsonl`), `${lines.join('\n')}\n`);
   const logged: string[] = [];
   const log: Log = { info: () => {}, warn: (msg) => { logged.push(msg); }, error: (msg) => { logged.push(msg); } };
-  const found = transcriptRefusals(configDir, sid, log);
-  assert.deepEqual(found.sandbox.map((c) => [c.id, c.tool]), [['t1', 'Bash'], ['t2', 'Bash']], 'a tool-results file is no transcript: its lines name no call');
-  assert.equal(logged.filter((m) => m === 'a large tool result could not be read for refusals').length, 2, 't3 and t4');
+  return { configDir, sid, folder, saved, lines, large, write, logged, log, unread: () => logged.filter((m) => m === 'a large tool result could not be read for refusals').length };
+}
+
+test('a sandbox refusal at the end of a large result is read from the file Claude Code names, past the cut toolUseResult holds', async (t) => {
+  const x = largeResults(t);
+  const output = `${'added 1 package\n'.repeat(2_000)}npm ERR! network${NOTE}`; // about 32,000 characters: the note is past the first 30,000
+  const file = join(x.saved, 'b1.txt'); writeFileSync(file, output);
+  x.large('toolu_1', output, file);
+  x.large('toolu_2', 'short, and the whole of it', join(x.saved, 'gone.txt')); // no file, and nothing cut: toolUseResult holds it all, with no note
+  x.write();
+  const found = await transcriptRefusals(x.configDir, x.sid, x.log);
+  assert.deepEqual(found.sandbox.map((c) => [c.id, c.tool]), [['toolu_1', 'Bash']]);
+  assert.equal(x.unread(), 0);
+});
+
+test('with the saved file gone, the cut toolUseResult is not trusted: a line is logged; an uncut one is read', async (t) => {
+  const x = largeResults(t);
+  x.large('toolu_cut', `${'y'.repeat(40_000)}${NOTE}`, join(x.saved, 'gone-1.txt'));
+  x.large('toolu_whole', `npm ERR! network${NOTE}`, join(x.saved, 'gone-2.txt'));
+  x.write();
+  const found = await transcriptRefusals(x.configDir, x.sid, x.log);
+  assert.deepEqual(found.sandbox.map((c) => c.id), ['toolu_whole']);
+  assert.equal(x.unread(), 1, 'the cut one, never lost silently');
+});
+
+test('a saved file is read only when it is a plain file inside the config folder, under the cap: never a link, a FIFO, or a path from the output\'s text', async (t) => {
+  const x = largeResults(t);
+  const elsewhere = join(tempDir(), 'out.txt'); writeFileSync(elsewhere, `npm ERR!${NOTE}`);
+  const output = `${'z'.repeat(31_000)}${NOTE}`;
+  const linked = join(x.saved, 'link.txt'); symlinkSync(elsewhere, linked);
+  const fifo = join(x.saved, 'fifo.txt'); execFileSync('/usr/bin/mkfifo', [fifo]);
+  const inside = join(x.saved, 'inside.txt'); writeFileSync(inside, output);
+  x.large('toolu_out', output, elsewhere); // outside the config folder
+  x.large('toolu_link', output, linked);
+  x.large('toolu_fifo', output, fifo); // a read would wait for a writer for ever
+  x.large('toolu_text', output, join(x.saved, 'none.txt'), { toolUseResult: false, textPath: inside }); // a path only the session's own text names
+  x.write();
+  const found = await transcriptRefusals(x.configDir, x.sid, x.log);
+  assert.deepEqual(found.sandbox, []);
+  assert.equal(x.unread(), 4);
+});
+
+test('a tool result repeated in api-request-blob lines is judged once, so a result that cannot be read gives one log line', async (t) => {
+  const x = largeResults(t);
+  x.large('toolu_cut', `${'y'.repeat(40_000)}${NOTE}`, join(x.saved, 'gone.txt'));
+  const result = JSON.parse(x.lines.at(-1)!) as { message: unknown };
+  for (let i = 0; i < 3; i++) x.lines.push(JSON.stringify({ type: 'api-request-blob', hash: `h${i}`, sessionId: x.sid, message: result.message }));
+  x.write();
+  await transcriptRefusals(x.configDir, x.sid, x.log);
+  assert.equal(x.unread(), 1);
+});
+
+// The review's Minor 7: a transcript over the cap was skipped whole. It is read line by line now, up to a total cap that logs when hit.
+test('transcripts are read line by line up to a total cap: a refusal before the cap is found, and reaching the cap logs one line', async (t) => {
+  const x = largeResults(t);
+  const filler = (n: number) => { for (let i = 0; i < n; i++) x.lines.push(JSON.stringify({ type: 'user', message: { role: 'user', content: 'p'.repeat(1_000) } })); };
+  filler(30); // about 30 KB
+  x.lines.push(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_s', name: 'Bash', input: { command: 'curl' } }] } }));
+  x.lines.push(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_s', is_error: true, content: `curl: (7)${NOTE}` }] } }));
+  filler(100); // about 100 KB more
+  x.lines.push(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_late', name: 'Bash', input: { command: 'curl' } }] } }));
+  x.lines.push(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_late', is_error: true, content: `curl: (7)${NOTE}` }] } }));
+  x.write();
+  const found = await transcriptRefusals(x.configDir, x.sid, x.log, 64_000);
+  assert.deepEqual(found.sandbox.map((c) => c.id), ['toolu_s']);
+  assert.deepEqual(x.logged, ['the transcripts are past the cap read for refusals'], 'once');
+  assert.deepEqual((await transcriptRefusals(x.configDir, x.sid, x.log)).sandbox.map((c) => c.id), ['toolu_s', 'toolu_late'], 'under the real cap, all');
+});
+
+// The review's Minor 3: permission_denials may list the main thread only, so a subagent's deny-rule refusal in a transcript counts too.
+test('a session that ends with a result sends the deny-rule refusals of both the result and the transcripts, each once', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [deny-rule] [deny-transcript]` }));
+  await s.ended();
+  assert.deepEqual(s.of('refusal').map((r) => [r.layer, r.tool, r.target]), [['deny_rule', 'Read', '.env'], ['deny_rule', 'Read', '.env']]);
 });
 
 test('past the cap a step\'s refusals are counted, and one refusals_more says how many, before step_ended', async (t) => {

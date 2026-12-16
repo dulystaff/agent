@@ -369,6 +369,13 @@ test('a token in a changed file\'s name is a finding, which shows the name redac
   assert.deepEqual(await scanOf(c), [`Commit ${c.slice(0, 7)}: the name of key-[redacted].txt holds a token or a key`]);
 });
 
+// The re-review: an empty file and a binary file get no +++ line, only diff --git, so their names were not scanned.
+test('a token in the name of an empty file or a binary file is a finding too', async () => {
+  const c = await commitOn(C1, { [`empty-${TOKEN}.txt`]: '', [`blob-${TOKEN}.bin`]: '\0\x01\x02 binary' }, 'Add two files');
+  assert.deepEqual((await scanOf(c)).sort(), [`Commit ${c.slice(0, 7)}: the name of blob-[redacted].bin holds a token or a key`,
+    `Commit ${c.slice(0, 7)}: the name of empty-[redacted].txt holds a token or a key`]);
+});
+
 test('a finding never shows a token in a file\'s name either: the card shows it', async () => {
   const c = await commitOn(C1, { [`${TOKEN}.txt`]: `${TOKEN}\n` }, 'Add a file');
   assert.deepEqual(await scanOf(c), [`Commit ${c.slice(0, 7)}: the name of [redacted].txt holds a token or a key`, `Commit ${c.slice(0, 7)}: [redacted].txt, line 1, holds a token or a key`]);
