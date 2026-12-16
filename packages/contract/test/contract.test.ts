@@ -133,13 +133,16 @@ const pinned: Record<string, true> = {
   'AppSetupRequest.response': true satisfies Same<AppSetupRequest['response'], WebAuthnJSON>,
   'Api.appChallenge': true satisfies Same<Api['POST /api/setup/github-app/challenge'], { req: { state: string }; res: AppSetupChallenge }>,
   'AppSetupChallenge': true satisfies Same<AppSetupChallenge, { options: WebAuthnJSON; org: string | null; startedAt: Iso }>,
+  // A restarted session's step and the receipts after its first pushed commit carry the mark (the restarted-sessions task).
+  'RunningRow.restarted': true satisfies Same<RunningRow['restarted'], boolean>,
+  'ReceiptView.restarted': true satisfies Same<ReceiptView['restarted'], boolean>,
 };
 test('the fields the screens needed are in the contract, with their types', () => {
   assert.deepEqual(Object.keys(pinned), [
     'DecisionCard.repo', 'DecisionCard.pr', 'DecisionCard.passkeyChange', 'RunningRow.repo', 'ReceiptView.revertedBy', 'ReceiptView.reverted',
     'LedgerQuery.agent', 'AgentState.sessionCap', 'TaskDetail.text', 'TaskDetail.startedAt', 'TaskDetail.ci', 'TaskDetail.watchUntil',
     'AgentState.pauseReason', 'AgentState.ledgerBroken', 'ErrorCode', 'ReceiptView.reported', 'Today.ownSessions', 'LedgerQuery.source',
-    'AppSetupRequest.response', 'Api.appChallenge', 'AppSetupChallenge',
+    'AppSetupRequest.response', 'Api.appChallenge', 'AppSetupChallenge', 'RunningRow.restarted', 'ReceiptView.restarted',
   ]);
 });
 test('statuses and paths the site acts on', () => {

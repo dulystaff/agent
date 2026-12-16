@@ -7,7 +7,7 @@ import { LEDGER_PAGE_DEFAULT, LEDGER_PAGE_MAX } from '../src/constants.ts';
 import { afterCommit, tx } from '../src/db.ts';
 import { createLedger, type EntryKind, type ReceiptBody } from '../src/ledger.ts';
 import { fakeClock } from './helpers/clock.ts';
-import { tempDb } from './helpers/db.ts';
+import { insertTask, tempDb } from './helpers/db.ts';
 
 type Over = Partial<ReceiptBody> & { task?: number | null; kind?: EntryKind; status?: ReceiptStatus; settles?: number | null };
 
@@ -329,7 +329,7 @@ test('a view carries the receipt fields of the contract, and not the body data',
     seq: 2, at: '2026-12-10T14:00:00.000Z', taskId: 7, repo: 'alex/site', agent: 'coder', status: 'done', settles: 1,
     what: 'Merged PR #42 into main', whoDecided: 'Alex, with Face ID', decidedBy: 'owner', evidence: ['CI passes', 'Both verifier runs pass'],
     cost: 'about 2% of plan week', undo: 'Revert: PR #43', model: 'claude-example', charter: 'c'.repeat(40), base: 'b'.repeat(40), head: 'h'.repeat(40),
-    undoable: true, reverted: false, revertedBy: null, reported: null,
+    undoable: true, reverted: false, revertedBy: null, reported: null, restarted: false,
   });
 });
 
@@ -576,4 +576,26 @@ test('lineOf is one canonical line: the whole row, with the body as JSON, the pr
   assert.equal(line, canonical({ seq: 2, at: r.at, task: 3, kind: 'effect', status: 'reverted', settles: 1, body: JSON.parse(r.body), prev_hash: r.prev_hash, hash: r.hash }));
   assert.ok(!ledger.lineOf(ledger.get(1)!).includes('\n'));
   assert.deepEqual(ledger.rowsAfter(0).map(ledger.lineOf), [ledger.lineOf(ledger.get(1)!), line]); // the copy maps lineOf as it is
+});
+
+// ---- the restarted mark
+
+test('every receipt written for a task after it is marked restarted carries the mark, and the ones before it do not', () => {
+  const { db, ledger } = setup();
+  const t = insertTask(db, { repo: 'alex/site', issue: null, state: 'working' }), other = insertTask(db, { repo: 'alex/site', issue: null, state: 'working' });
+  const view = (o: Over) => ledger.toView(ledger.get(ledger.append(entry(o)))!);
+  const before = view({ task: t });
+  db.prepare('UPDATE tasks SET restarted = 1 WHERE id = ?').run(t);
+  const after = [view({ task: t }), view({ task: t, kind: 'step', status: 'done' }), view({ task: t, kind: 'decision', status: 'intended' })];
+  assert.deepEqual([before.restarted, ...after.map((v) => v.restarted)], [false, true, true, true]);
+  assert.deepEqual([view({ task: other }).restarted, view({ task: null }).restarted], [false, false], 'another task, and an entry for no task');
+  assert.equal(ledger.verify().ok, true, 'the mark is in the hashed body, so the chain still verifies');
+  assert.equal(JSON.parse(ledger.get(after[0]!.seq)!.body).restarted, true);
+});
+
+test('an entry that says it is restarted keeps the mark, and a body without it has no key', () => {
+  const { db, ledger } = setup();
+  const t = insertTask(db, { repo: 'alex/site', issue: null, state: 'working' });
+  assert.equal(ledger.toView(ledger.get(ledger.append(entry({ task: t, restarted: true })))!).restarted, true, 'a restarted step marks its own entry');
+  assert.ok(!('restarted' in JSON.parse(ledger.get(ledger.append(entry({ task: t })))!.body)), 'an old body is unchanged');
 });

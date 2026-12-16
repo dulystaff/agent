@@ -48,7 +48,7 @@ const never = (rule: string, nearest: string): PolicyAnswer => ({ level: 'never'
 
 // The merge row for evidence that passes: the stricter of every rule that applies, and the rules that made it ask. A fact that is not
 // exactly false or do counts as asking. The irreversible set asks whatever it holds: it is checked for being empty, never for its kinds.
-type MergeRules = Pick<MergeFacts, 'irreversible' | 'testsWeakened' | 'weakened' | 'firstMerge' | 'askingAfterRevert' | 'cleanRevert'>;
+type MergeRules = Pick<MergeFacts, 'irreversible' | 'testsWeakened' | 'weakened' | 'firstMerge' | 'askingAfterRevert' | 'cleanRevert' | 'restarted'>;
 function mergeLevel(m: MergeRules, repoMode: 'do' | 'ask' | null, firstMerge: Level): { level: Level; why: string[] } {
   const rows: [Level, string][] = [];
   const add = (on: boolean, level: Level, why: string) => { if (on) rows.push([level, why]); };
@@ -58,6 +58,7 @@ function mergeLevel(m: MergeRules, repoMode: 'do' | 'ask' | null, firstMerge: Le
     add(m.askingAfterRevert !== false, 'ask', 'after a revert, merges in this repo ask');
     add(m.testsWeakened !== false, 'ask', 'a PR that deletes, empties or skips a test asks');
     add(!Array.isArray(m.weakened) || m.weakened.length > 0, 'ask', `a PR that weakens a gate asks${Array.isArray(m.weakened) ? `: ${m.weakened.join('; ')}` : ''}`);
+    add(m.restarted !== false, 'ask', 'a PR with a commit from a restarted session asks');
   }
   add(m.irreversible.length > 0, 'ask', `${IRREVERSIBLE_ASKS}: ${m.irreversible.join(', ')}`);
   return { level: rows.reduce<Level>((l, [r]) => stricter(l, r), 'do'), why: rows.map(([, w]) => w) };
@@ -138,7 +139,7 @@ export function planView(type: TaskType, f: { charter: Charter; repo: string; fi
   budgets: AgentHeader['budget'][] }): Pick<PlanView, 'steps' | 'firstNeedsYou' | 'costEstimate'> {
   const auto = f.charter.rules.autonomy;
   const merge = mergeLevel({ irreversible: [], testsWeakened: false, weakened: [], firstMerge: f.firstMerge, askingAfterRevert: f.askingAfterRevert,
-    cleanRevert: type === 'revert' }, mergeModeOf(f.charter, f.repo), auto.first_merge_in_a_repo).level;
+    cleanRevert: type === 'revert', restarted: false }, mergeModeOf(f.charter, f.repo), auto.first_merge_in_a_repo).level;
   const level: Partial<Record<PlanStepName, Level>> = { plan: stricter(auto.comment_on_issues_you_labelled, 'do'), designer_directions: 'ask',
     pr: stricter(auto.commit_in_own_worktree, 'do'), merge };
   const steps = STEPS[type].map((name) => ({ name, undoable: true, needsYou: (level[name] ?? 'do') !== 'do' }));

@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterCommit, dbFile, getState, openDb, setState, tx, type Db, type StateKey } from '../src/db.ts';
 import { insertTask, markTask, tempDb } from './helpers/db.ts';
 import { email } from './helpers/example.ts';
@@ -298,4 +300,33 @@ test('a callback may start a transaction of its own', () => {
 
 test('triggers fire for the deletes inside INSERT OR REPLACE, so append-only cannot be skipped', () => {
   assert.equal(tempDb().prepare('PRAGMA recursive_triggers').get()?.['recursive_triggers'], 1);
+});
+
+// A database as it was before steps.restarted and tasks.restarted: the schema without those two columns, with rows in it.
+const NEW_COLUMN = ', restarted INTEGER NOT NULL DEFAULT 0';
+function oldDatabase(o: { tasks: number; steps: number }): string {
+  const file = join(tempDir('old'), 'old.db');
+  const schema = readFileSync(new URL('../src/schema.sql', import.meta.url), 'utf8');
+  assert.equal(schema.split(NEW_COLUMN).length, 3, 'schema.sql adds the column to tasks and to steps, and nowhere else');
+  const old = new DatabaseSync(file);
+  old.exec(schema.replaceAll(NEW_COLUMN, ''));
+  for (let i = 0; i < o.tasks; i++) insertTask(old, { repo: 'a/b', issue: i + 1, state: 'working' });
+  for (let i = 0; i < o.steps; i++) old.prepare("INSERT INTO steps (task, step, state) VALUES (1, 'coder', 'done')").run();
+  old.close();
+  return file;
+}
+const columns = (db: Db, table: string) => db.prepare(`pragma table_info(${table})`).all().map((r) => r['name']);
+const count = (db: Db, table: string) => Number(db.prepare(`select count(*) as n from ${table}`).get()!['n']);
+
+test('a database made before this task gets steps.restarted and tasks.restarted when it opens, and keeps its rows; a second open changes nothing', () => {
+  const file = oldDatabase({ tasks: 1, steps: 2 });
+  const before = new DatabaseSync(file);
+  assert.ok(!columns(before, 'steps').includes('restarted') && !columns(before, 'tasks').includes('restarted'), 'the fixture is an old database');
+  before.close();
+  openDb(file).close();
+  const db = openDb(file);
+  assert.ok(columns(db, 'steps').includes('restarted')); assert.ok(columns(db, 'tasks').includes('restarted'));
+  assert.deepEqual([count(db, 'tasks'), count(db, 'steps')], [1, 2]);
+  assert.deepEqual(db.prepare('select restarted from steps').all().map((r) => r['restarted']), [0, 0], 'a row that was there is not restarted');
+  assert.deepEqual(columns(db, 'steps'), columns(tempDb(), 'steps'), 'the same columns as a new database, in the same order');
 });

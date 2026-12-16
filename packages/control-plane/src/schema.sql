@@ -16,12 +16,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_row_per_github_repo ON repos(gh_id) WHERE 
 CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, repo TEXT NOT NULL, issue INTEGER, type TEXT NOT NULL, source TEXT NOT NULL,
   mode TEXT NOT NULL, text TEXT NOT NULL, request_id TEXT UNIQUE, issue_author INTEGER, title TEXT, plan TEXT, plan_hash TEXT, kind TEXT,
   state TEXT NOT NULL, stop_reason TEXT, base TEXT, branch TEXT, pr INTEGER, head TEXT, reverts_merge INTEGER,
-  attempts INTEGER NOT NULL DEFAULT 0, ci_reruns INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+  attempts INTEGER NOT NULL DEFAULT 0, ci_reruns INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, restarted INTEGER NOT NULL DEFAULT 0);
+  -- restarted: 1 once a commit of a restarted session is pushed, for good. db.ts adds both restarted columns to a database made before them.
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_task_per_issue ON tasks(repo, issue)
   WHERE issue IS NOT NULL AND state NOT IN ('done', 'stopped', 'failed');
 CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks, step TEXT NOT NULL, state TEXT NOT NULL,
   session_id TEXT, from_commit TEXT, last_commit TEXT, last_pushed TEXT, head TEXT, started_at TEXT, ended_at TEXT, minutes REAL, plan_share REAL,
-  report TEXT, result TEXT);  -- last_pushed: the last commit of the step that is on GitHub, where a restart continues from; report: the session's raw report; result: parsed JSON or check results
+  report TEXT, result TEXT, restarted INTEGER NOT NULL DEFAULT 0);  -- last_pushed: the last commit of the step that is on GitHub, where a restart continues from; report: the session's raw report; result: parsed JSON or check results; restarted: 1 once the runner restarted the step's session
 CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, cookie_hash TEXT UNIQUE NOT NULL, passkey INTEGER NOT NULL REFERENCES passkeys,
   created_at TEXT NOT NULL, expires_at TEXT NOT NULL, ended_at TEXT);
 CREATE TABLE IF NOT EXISTS passkeys (id INTEGER PRIMARY KEY, credential_id TEXT UNIQUE NOT NULL, public_key BLOB NOT NULL,

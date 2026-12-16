@@ -48,7 +48,8 @@ export interface Gate {
 type Json = Record<string, unknown>;
 type Merge = Extract<Effect, { kind: 'merge' }>;
 interface RepoRow { gh_id: number | null; lost_at: string | null; merges_stopped: string | null; asking_after_revert: number; merges_total: number }
-interface TaskRow { id: number; repo: string; issue: number | null; type: string; plan: string | null; branch: string | null; pr: number | null; head: Sha | null; reverts_merge: number | null }
+interface TaskRow { id: number; repo: string; issue: number | null; type: string; plan: string | null; branch: string | null; pr: number | null; head: Sha | null; reverts_merge: number | null;
+  restarted: number }
 interface Pull { head: Sha; base: Sha; baseRef: unknown; open: boolean; merged: boolean; mergeCommit: unknown; mergedBy: unknown; mergedAt: unknown; url: string | null }
 interface Protection { checks: RequiredCheck[]; review: boolean; strict: boolean; head: unknown } // head: the branch's commit, as GitHub gave it
 // runs: the newest failing run of each failing required check, which the watch runs once more; null when one failed through a commit status,
@@ -82,7 +83,7 @@ class Unmatched extends Error { constructor(repo: string) { super(`GitHub gave a
 export function createGate(deps: GateDeps): Gate {
   const { db, gh, effects, decisions, queue, notices, control, clock } = deps;
   const repoQ = db.prepare('SELECT gh_id, lost_at, merges_stopped, asking_after_revert, merges_total FROM repos WHERE full_name = ?');
-  const COLS = 'id, repo, issue, type, plan, branch, pr, head, reverts_merge';
+  const COLS = 'id, repo, issue, type, plan, branch, pr, head, reverts_merge, restarted';
   const mergingQ = db.prepare(`SELECT ${COLS} FROM tasks WHERE repo = ? AND state = 'merging' ORDER BY id`);
   const taskQ = db.prepare(`SELECT ${COLS}, state FROM tasks WHERE id = ?`);
   const stepsQ = db.prepare('SELECT step, state, result FROM steps WHERE task = ? AND head = ? ORDER BY id');
@@ -249,10 +250,12 @@ export function createGate(deps: GateDeps): Gate {
     const files = await diffFiles(gh, t.repo, pull.base, pull.head);
     const at = new Map<string, { state: string; result: string | null }>(); // the newest run of each step on this head
     for (const s of stepsQ.all(t.id, pull.head)) at.set(String(s['step']), { state: String(s['state']), result: s['result'] as string | null });
-    const checks = JSON.parse(at.get('code_checks')?.result ?? '{}') as { testsWeakened?: unknown; ui?: unknown; docs?: unknown };
+    const checks = JSON.parse(at.get('code_checks')?.result ?? '{}') as { testsWeakened?: unknown; ui?: unknown; docs?: unknown; rerun?: unknown };
     const k = classify(files, rf, (JSON.parse(t.plan ?? '{}') as { refactor?: unknown }).refactor === true);
     const ui = k.ui || checks.ui === true;
-    const names = t.type === 'revert' ? ['ci'] : k.kind === 'docs' ? ['code_checks', 'ci'] : ['code_checks', 'ci', 'verifier_1', 'verifier_2', ...(ui ? ['designer_review'] : [])];
+    // A commit from a restarted session: both verifier runs, docs only or not, and the code checks a second time, on a fresh clone of the head.
+    const restarted = t.restarted !== 0;
+    const names = t.type === 'revert' ? ['ci'] : k.kind === 'docs' && !restarted ? ['code_checks', 'ci'] : ['code_checks', 'ci', 'verifier_1', 'verifier_2', ...(ui ? ['designer_review'] : [])];
     const on = short(pull.head);
     const items: EvidenceItem[] = names.map((name) => {
       if (name === 'ci') {
@@ -260,9 +263,11 @@ export function createGate(deps: GateDeps): Gate {
           : ci.failing.length > 0 ? `failing on ${on}: ${ci.failing.join(', ')}` : `no required checks on ${BASE_BRANCH}` };
       }
       const s = at.get(name);
-      const skipped = !s && checks.docs === true; // the code checks found docs only, so the queue ran no review; this diff needs one
-      const result: Signal = s?.state === 'done' ? 'pass' : skipped ? 'fail' : !s || ['queued', 'running', 'interrupted'].includes(s.state) ? 'pending' : 'fail';
+      const skipped = !s && checks.docs === true && !restarted; // the code checks found docs only, so the queue ran no review; this diff needs one
+      const once = name === 'code_checks' && restarted && checks.rerun !== true; // the newest run is the first, with no second one after the reviews
+      const result: Signal = s?.state === 'done' ? (once ? 'fail' : 'pass') : skipped ? 'fail' : !s || ['queued', 'running', 'interrupted'].includes(s.state) ? 'pending' : 'fail';
       return { name, result, detail: skipped ? `not run on ${on}: the code checks found docs only, and the PR's diff is not`
+        : once && s?.state === 'done' ? `ran once on ${on}, and a commit from a restarted session needs a second run on a fresh clone`
         : `${result === 'pass' ? 'passed' : result === 'fail' ? 'failed' : s ? 'running' : 'not run'} on ${on}` };
     });
     const failing = items.filter((i) => i.result === 'fail').map((i) => i.name);
@@ -386,7 +391,7 @@ export function createGate(deps: GateDeps): Gate {
   async function merge(t: TaskRow, head: Sha, row: RepoRow, c: Charter, p: Protection, pull: Pull, pack: Pack, clean: boolean): Promise<boolean> {
     const effect = mergeOf(t, head);
     const facts: MergeFacts = { evidencePass: pack.pass, failing: pack.failing, irreversible: pack.irreversible, testsWeakened: pack.testsWeakened, weakened: pack.weakened,
-      firstMerge: row.merges_total === 0, askingAfterRevert: row.asking_after_revert !== 0, cleanRevert: clean, head };
+      firstMerge: row.merges_total === 0, askingAfterRevert: row.asking_after_revert !== 0, cleanRevert: clean, restarted: t.restarted !== 0, head };
     const answer = decide(effect, { charter: c, ledgerRepo: deps.ledgerRepo, merge: facts,
       task: { repo: t.repo, issue: t.issue, pr: t.pr, head, branch: t.branch } });
     if (answer.level === 'never') { await stop(t, 'The policy does not allow this merge. Merge it yourself on GitHub, or change the rule in your Charter.'); return false; }

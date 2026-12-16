@@ -104,10 +104,11 @@ const mainSha = (repo = R) => fake.state.repos[repo]!.branches['main']!.sha;
 const file = (filename: string, status = 'modified'): FakeFile => ({ filename, status });
 const step = (task: number, name: string, head: string, state = 'done', result: object = { findings: [] }) =>
   db.prepare('INSERT INTO steps (task, step, state, head, result) VALUES (?, ?, ?, ?, ?)').run(task, name, state, head, JSON.stringify(result));
-interface Ready { files?: FakeFile[]; ui?: boolean; testsWeakened?: boolean; firstMerge?: boolean; ci?: string | null }
+// restarted: the task has a commit from a restarted session, so its code checks ran a second time, unless noRerun says they did not.
+interface Ready { files?: FakeFile[]; ui?: boolean; testsWeakened?: boolean; firstMerge?: boolean; ci?: string | null; restarted?: boolean; noRerun?: boolean }
 // Everything the evidence needs on `head`: the code checks and the reviews passed there, CI passed there, and its diff is against main now.
 function passes(task: number, head: Sha, o: Ready = {}): void {
-  step(task, 'code_checks', head, 'done', { findings: [], checks: [], testsWeakened: o.testsWeakened ?? false, files: [], ui: o.ui ?? false });
+  step(task, 'code_checks', head, 'done', { findings: [], checks: [], testsWeakened: o.testsWeakened ?? false, files: [], ui: o.ui ?? false, ...(o.restarted && !o.noRerun ? { rerun: true } : {}) });
   for (const s of ['verifier_1', 'verifier_2', ...(o.ui ? ['designer_review'] : [])]) step(task, s, head);
   if (o.ci !== null) fake.checkRun(R, head, 'test', o.ci ?? 'success');
   diffs.set(head, { files: o.files ?? [file('src/footer.ts')], base: mainSha() });
@@ -120,6 +121,7 @@ function readyToMerge(pr = 9, o: Ready = {}): number {
   fake.addPull(R, { number: pr, head, branch: `agent/task-${id}` });
   passes(id, head, o);
   if (o.firstMerge) db.prepare('UPDATE repos SET merges_total = 0 WHERE full_name = ?').run(R);
+  if (o.restarted) db.prepare('UPDATE tasks SET restarted = 1 WHERE id = ?').run(id);
   return id;
 }
 // After update_branch: what the queue does for the PR's new head, done, and the task back in merging.
@@ -157,7 +159,7 @@ const pollOnce = () => createPoller({ db, gh, queue: q, decisions, guard: contro
 async function mergedThenCrashed(t: number) {
   const pack = await gate.evidence(t);
   const r = await effects.perform({ kind: 'merge', repo: R, pr: 9, sha: H1 }, { taskId: t, what: 'Merge PR #9 into main at 1111111', undo: 'Revert: PR #9',
-    merge: { evidencePass: true, failing: [], irreversible: pack.irreversible, testsWeakened: false, weakened: [], firstMerge: false, askingAfterRevert: false, cleanRevert: false, head: H1 } });
+    merge: { evidencePass: true, failing: [], irreversible: pack.irreversible, testsWeakened: false, weakened: [], firstMerge: false, askingAfterRevert: false, cleanRevert: false, restarted: false, head: H1 } });
   assert.equal(r.status, 'done');
 }
 // Every sentence of a notice says "so" at most once.
@@ -942,6 +944,36 @@ test('a docs-only PR merges on the code checks and CI, with no verifier', async 
   fake.checkRun(R, H1, 'test', 'success'); diffs.set(H1, { files: [file('docs/setup.md')], base: mainSha() });
   await gate.tick(R);
   assert.deepEqual([mergeCalls(), taskRow(id)['kind']], [1, 'docs']);
+});
+
+// ---- a commit from a restarted session
+
+test('a PR with a commit from a restarted session asks for Face ID in a repo set to do, and the card says why', async () => {
+  const card = await askedFor([file('src/footer.ts')], { restarted: true });
+  assert.equal(card.why, 'a PR with a commit from a restarted session asks'); assert.equal(mergeCalls(), 0);
+  assert.deepEqual(card.evidence.map((e) => [e.name, e.result]), [['code_checks', 'pass'], ['ci', 'pass'], ['verifier_1', 'pass'], ['verifier_2', 'pass']]);
+  approveFaceId(decisions, card.id); await gate.tick(R);
+  assert.equal(mergeCalls(), 1, 'your Face ID merges it');
+});
+
+test('a docs-only PR with a commit from a restarted session needs both verifier runs, and then asks', async () => {
+  const id = insertTask(db, { repo: R, issue: null, state: 'merging' });
+  db.prepare('UPDATE tasks SET pr = 9, head = ?, branch = ?, base = ?, restarted = 1 WHERE id = ?').run(H1, `agent/task-${id}`, mainSha(), id);
+  fake.addPull(R, { number: 9, head: H1, branch: `agent/task-${id}` });
+  step(id, 'code_checks', H1, 'done', { findings: [], checks: [], testsWeakened: false, files: ['docs/setup.md'], ui: false, docs: true, rerun: true });
+  fake.checkRun(R, H1, 'test', 'success'); diffs.set(H1, { files: [file('docs/setup.md')], base: mainSha() });
+  assert.deepEqual((await gate.evidence(id)).items.map((i) => [i.name, i.result]), [['code_checks', 'pass'], ['ci', 'pass'], ['verifier_1', 'pending'], ['verifier_2', 'pending']]);
+  await gate.tick(R);
+  assert.deepEqual([mergeCalls(), mergeCards().length, taskRow(id)['state']], [0, 0, 'merging'], 'it waits for them, and does not stop');
+  step(id, 'verifier_1', H1); step(id, 'verifier_2', H1);
+  await gate.tick(R);
+  assert.deepEqual([mergeCalls(), mergeCards().map((c) => c.why)], [0, ['a PR with a commit from a restarted session asks']]);
+});
+
+test('a PR with a commit from a restarted session stops when its code checks did not run a second time on the head', async () => {
+  const t = readyToMerge(9, { restarted: true, noRerun: true }); await gate.tick(R);
+  assert.deepEqual([mergeCalls(), mergeCards().length, taskRow(t)['state']], [0, 0, 'failed']);
+  assert.match(String(taskRow(t)['stop_reason']), /did not pass: code_checks/);
 });
 
 test('the code checks found docs only, so no verifier ran, but the PR\'s diff is not docs only: the task stops, and nothing merges', async () => {

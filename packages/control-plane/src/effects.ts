@@ -140,13 +140,13 @@ const FINAL = new Set(['done', 'stopped', 'failed']);
 const REVERT = 'mutation Revert($id: ID!, $title: String!, $body: String!) { revertPullRequest(input: { pullRequestId: $id, title: $title, body: $body }) { revertPullRequest { id number url headRefOid } } }';
 const settling = (): EffectResult => ({ status: 'held', reason: 'settling' });
 
-interface TaskRow { repo: string; issue: number | null; pr: number | null; head: Sha | null; branch: string | null; state: string; type: string; reverts_merge: number | null }
+interface TaskRow { repo: string; issue: number | null; pr: number | null; head: Sha | null; branch: string | null; state: string; type: string; reverts_merge: number | null; restarted: number }
 type Approval = ApprovalRow & { card: string };
 
 export function createEffects(deps: EffectsDeps): EffectsModule {
   const { db, gh, ledger, decisions, guard, notices, clock, config } = deps;
   const otto = config.github.account.toLowerCase();
-  const taskQ = db.prepare('SELECT repo, issue, pr, head, branch, state, type, reverts_merge FROM tasks WHERE id = ?');
+  const taskQ = db.prepare('SELECT repo, issue, pr, head, branch, state, type, reverts_merge, restarted FROM tasks WHERE id = ?');
   const repoQ = db.prepare('SELECT asking_after_revert, merges_total FROM repos WHERE lower(full_name) = lower(?)');
   const ownMergeQ = db.prepare('SELECT repo, pr FROM merges WHERE repo = ? AND pr = ? AND reverted_by IS NULL LIMIT 1');
   const approvalQ = db.prepare('SELECT a.*, d.kind AS card FROM approvals a JOIN decisions d ON d.id = a.decision WHERE a.id = ?');
@@ -159,8 +159,8 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
   const card = (e: Effect) => (e.kind === 'merge' ? 'merge_approval' : 'unknown_action'); // both Face ID; never a tap's plan_ok or question
 
   // Every fact from one snapshot: the caller runs this inside the transaction that also writes the receipt. A fact that is missing asks
-  // or denies. The repo's own row wins where it is stricter (the merge mode is the Charter's alone, which the policy reads), and a clean
-  // revert counts only for a revert task that names the merge it reverts.
+  // or denies. The repo's own row wins where it is stricter (the merge mode is the Charter's alone, which the policy reads), the task's
+  // restarted mark too, and a clean revert counts only for a revert task that names the merge it reverts.
   function factsFor(e: Effect, ctx: EffectContext, charter: Charter | null, t: TaskRow | undefined): PolicyFacts {
     const r = repoQ.get(e.repo) as { asking_after_revert: number; merges_total: number } | undefined;
     const own = e.kind === 'revert' ? ownMergeQ.get(e.repo, e.pr) as { repo: string; pr: number } | undefined : undefined;
@@ -170,7 +170,8 @@ export function createEffects(deps: EffectsDeps): EffectsModule {
       task: t ? { repo: t.repo, issue: t.issue, pr: t.pr, head: t.head, branch: t.branch } : null,
       ...(own ? { ownMerge: { repo: own.repo, pr: own.pr } } : {}),
       ...(m ? { merge: { ...m, cleanRevert: m.cleanRevert === true && t?.type === 'revert' && t.reverts_merge !== null,
-        firstMerge: m.firstMerge !== false || !r || r.merges_total === 0, askingAfterRevert: m.askingAfterRevert !== false || !r || r.asking_after_revert !== 0 } } : {}),
+        firstMerge: m.firstMerge !== false || !r || r.merges_total === 0, askingAfterRevert: m.askingAfterRevert !== false || !r || r.asking_after_revert !== 0,
+        restarted: m.restarted !== false || t?.restarted !== 0 } } : {}),
     };
   }
 

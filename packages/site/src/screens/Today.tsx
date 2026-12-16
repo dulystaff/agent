@@ -130,7 +130,7 @@ export function Today({ readOnly }: { readOnly?: boolean }) {
                     </span>
                     <div className="r-body">
                       <b id={`${runId}${s.stepId}`}>{locked ? s.taskTitle : <Link to={href.task(s.taskId)}>{s.taskTitle}</Link>}</b>
-                      <span className="r-meta"><span>{s.repo}</span>{s.branch && <span>{s.branch}</span>}</span>
+                      <span className="r-meta"><span>{s.repo}</span>{s.branch && <span>{s.branch}</span>}{s.restarted && <span>restarted</span>}</span>
                       {last[s.stepId] && <span className="r-last">{last[s.stepId]}<i className="caret" aria-hidden="true" /></span>}
                       {!locked && <div className="acts"><button type="button" className="btn sm" aria-describedby={`${runId}${s.stepId}`} onClick={() => setStopping(s)}>Stop</button></div>}
                     </div>

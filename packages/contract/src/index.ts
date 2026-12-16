@@ -60,7 +60,9 @@ export interface DecisionCard {
   pr: number | null; // the PR the action targets
   passkeyChange: 'add' | 'remove' | null; // non-null only for kind `passkey_change`
 }
-export interface RunningRow { stepId: number; taskId: number; step: StepName; taskTitle: string; repo: string; branch: string | null; minutes: number; planShare: number | null }
+// restarted: the runner restarted this step's session, so Today marks it (docs/design.md, "The runner protocol").
+export interface RunningRow { stepId: number; taskId: number; step: StepName; taskTitle: string; repo: string; branch: string | null; minutes: number; planShare: number | null;
+  restarted: boolean }
 export interface ReceiptView {
   seq: number; at: Iso; taskId: number | null; repo: string | null; agent: Agent | null; status: ReceiptStatus; settles: number | null;
   what: string; whoDecided: string; decidedBy: DecidedBy; evidence: string[]; cost: string | null; undo: string;
@@ -69,6 +71,7 @@ export interface ReceiptView {
   reverted: boolean; // a later entry reverted it: show it struck through
   revertedBy: number | null; // the seq of the entry that reverted it; null unless `reverted`
   reported: { device: string; session: string } | null; // an entry your Mac sent: its device and your session's ID; null for every other entry
+  restarted: boolean; // written after a commit of a restarted session was pushed for its task, or by a restarted step: the PR has a stricter merge
 }
 export interface Today { headline: string; state: AgentState; waiting: DecisionCard[]; running: RunningRow[]; ownSessions: OwnSessionView[]; doneToday: ReceiptView[] }
 export interface TaskSummary {
