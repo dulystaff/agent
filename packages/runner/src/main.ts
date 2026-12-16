@@ -31,7 +31,8 @@ export async function start(configFile: string, o: { clock?: Clock; sandbox?: Sa
 
   const sandbox = o.sandbox ?? createSandbox(config);
   const workspace = createWorkspace(config, log, sandbox);
-  const checks = checksRunner({ workspace, run: createInSandbox(sandbox), config, log, send: (m) => { link.send(m); } }); // no check starts before the link is up
+  const inSandbox = createInSandbox(sandbox, join(config.stateDir, 'sessions')); // the check commands' groups are on record with the sessions'
+  const checks = checksRunner({ workspace, run: inSandbox, config, log, send: (m) => { link.send(m); } }); // no check starts before the link is up
   let ready: { sessions: Sessions; watch: LoginWatch } | null = null; // null while the parts below start
   // Each handler returns quickly: a stop is acked once it is sent, and its step_ended follows the session's exit; a cleanup is acked
   // once its delete has started; run_checks once its checks have started.
@@ -73,6 +74,9 @@ export async function start(configFile: string, o: { clock?: Clock; sandbox?: Sa
       await sessions.shutdown();
       await policy.close();
       await link.close();
+      // The check commands too, once the link is closed, so no failing line from a killed one reaches the control plane: it finds them
+      // gone from the next status, and runs them again.
+      inSandbox.stop();
     },
   };
 }

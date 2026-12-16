@@ -380,6 +380,22 @@ test('a commit found while its session works is pushed while the step runs; a cl
   assert.ok(again.stdin.includes(NOTE), 'with the handoff note');
 });
 
+test('a clean stop of the runner ends a running code check command, children and all', async (t) => {
+  // The check commands' stand-in sandbox runs, in place of the command, a shell that writes its process ID and waits on a child.
+  const pids = join(tempDir(), 'pids');
+  const sandbox: Sandbox = async (_writable, network) => (network === undefined ? [] : ['/bin/sh', '-c', `echo $$ >> '${pids}'; sleep 60 & wait`, 'stand-in']);
+  const w = await world(t, { sandbox });
+  w.script('plan', { report: PLAN });
+  w.script('change', { asks: '[commit]', report: change() });
+  await w.label();
+  const leader = await w.drive(() => existsSync(pids) && Number(readFileSync(pids, 'utf8').split('\n')[0]), 'a check command that runs');
+  const groupAlive = () => { try { process.kill(-leader, 0); return true; } catch { return false; } };
+  assert.equal(groupAlive(), true);
+  await w.stopRunner();
+  await until(() => !groupAlive(), 3_000); // not left to run on after an update, with no time limit
+  await w.startRunner();
+});
+
 test('code checks that throw end with one failing line and run again; a control plane restarted while they run finds them in the runner\'s status', async (t) => {
   // The sandbox of the check commands: the first one cannot start, and the next waits for the test. Git in a clone runs as it is.
   let broken = true; let waiting = false;

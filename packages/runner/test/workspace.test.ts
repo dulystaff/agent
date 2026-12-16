@@ -2,14 +2,15 @@ import { before, beforeEach, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, statSync, truncateSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import type { Sha } from '@dulystaff/contract';
 import type { Inbound, RunChecks, StartStep } from '@dulystaff/contract/runner';
 import { git, GitError } from '@dulystaff/control-plane/src/git.ts';
 import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
 import type { RunnerConfig } from '../src/config.ts';
+import { GIT_FILE_MAX_BYTES } from '../src/constants.ts';
 import type { Log } from '../src/log.ts';
 import { createSandbox, type Sandbox } from '../src/sandbox.ts';
 import { CloneChanged, createWorkspace, type Workspace } from '../src/workspace.ts';
@@ -256,6 +257,21 @@ test('git that hangs on a pipe planted in .git is killed at the time limit, and 
   await assert.rejects(quick.newCommit(1, 9), (e: CloneChanged) => e instanceof CloneChanged && e.file === '.git');
   assert.ok(Date.now() - started < 10_000);
   assert.ok(logged.some((l) => l.level === 'error' && l.fields['file'] === '.git'));
+});
+
+test('a .git/config or .git/info/attributes over GIT_FILE_MAX_BYTES counts as changed and is not read, even one the runner recorded', async () => {
+  const dir = await ws.prepare(coder());
+  truncateSync(join(dir, '.git/config'), 3 * 1024 ** 3); // 3 GiB, sparse: a read of it would fail, or hold the runner for long
+  const before = gitCallsIn(dir).length;
+  await assert.rejects(ws.gitIn(dir, ['status']), (e: CloneChanged) => e instanceof CloneChanged && e.file === '.git/config');
+  ws.taskState.update(1, { hashes: { config: 'too big', attributes: ws.taskState.read(1).hashes!.attributes } }); // as if recorded so
+  await assert.rejects(ws.gitIn(dir, ['status']), (e: CloneChanged) => e instanceof CloneChanged && e.file === '.git/config');
+  assert.equal(gitCallsIn(dir).length, before);
+  rmSync(dir, { recursive: true }); // and the same for attributes, in a fresh clone
+  const again = await ws.prepare(coder());
+  const attributes = join(again, '.git/info/attributes');
+  mkdirSync(dirname(attributes), { recursive: true }); writeFileSync(attributes, ''); truncateSync(attributes, GIT_FILE_MAX_BYTES + 1);
+  await assert.rejects(ws.gitIn(again, ['status']), (e: CloneChanged) => e instanceof CloneChanged && e.file === '.git/info/attributes');
 });
 
 test('a .git/info/attributes the session made or changed is caught the same way', async () => {

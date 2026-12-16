@@ -4,6 +4,9 @@
 // and its checkout, which take minutes at most on the machine; the control plane gives a fetch of the same bundle as long (BUNDLE_GIT_TIMEOUT_MS).
 // Past it git is killed, and the clone counts as changed: a pipe planted in .git blocks git's open() for ever.
 export const CLONE_GIT_TIMEOUT_MS = 10 * 60_000;
+// proposed: a clone's .git/config or .git/info/attributes over this size counts as changed and is not read. A real one is under 1 KB, and the
+// runner hashes both before every git call it makes in a clone, so a session must not make it read gigabytes.
+export const GIT_FILE_MAX_BYTES = 65_536;
 // The code checks. proposed: one run of a check command may take 20 minutes; past it the command and everything it started are killed,
 // and the check fails. Each check command runs CHECK_RUNS times and must end the same way each time. A check's detail is the last
 // CHECK_DETAIL_LINES lines of its output, or the first of its list, and at most CHECK_DETAIL_MAX_CHARS characters: no more than the

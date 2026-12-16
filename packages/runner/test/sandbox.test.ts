@@ -1,7 +1,8 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -10,8 +11,8 @@ import { SANDBOX_ALLOWED_DOMAINS } from '@dulystaff/contract/runner';
 import { git, GitError } from '@dulystaff/control-plane/src/git.ts';
 import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
 import { CHECK_OUTPUT_MAX_BYTES } from '../src/constants.ts';
-import { createInSandbox, createSandbox, type Sandbox } from '../src/sandbox.ts';
-import { tempDir, testConfig } from './helpers.ts';
+import { CHECK_MARK, createInSandbox, createSandbox, type Sandbox } from '../src/sandbox.ts';
+import { tempDir, testConfig, until } from './helpers.ts';
 
 // Seatbelt (sandbox-exec) is macOS's: these run only there. The sandbox's `~` is this process's home, so the home is a temp folder.
 const macOS = { skip: process.platform !== 'darwin' };
@@ -79,7 +80,7 @@ test('git in the sandbox reaches no network, not even this machine', macOS, asyn
 test('a folder the sandbox may write cannot be inside the runner\'s working folder', async () => {
   await assert.rejects(sandbox([join(process.cwd(), 'clone')]), /working folder/);
   await assert.rejects(sandbox([process.cwd()]), /working folder/);
-  await assert.rejects(createInSandbox(sandbox)('true', join(process.cwd(), 'clone'), { env: {}, timeoutMs: 10_000, args: [] }), /working folder/);
+  await assert.rejects(createInSandbox(sandbox, tempDir())('true', join(process.cwd(), 'clone'), { env: {}, timeoutMs: 10_000, args: [] }), /working folder/);
 });
 
 // The code checks' commands. These run under a stand-in sandbox that wraps nothing, so they run on every platform; the ones below them
@@ -90,7 +91,7 @@ const settle = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 test('a check command gets its arguments as its own parameters, never as shell text, and only the environment it is given', async () => {
   const dir = tempDir(); const ids: (string | undefined)[] = [];
-  const run = createInSandbox(bare(ids));
+  const run = createInSandbox(bare(ids), tempDir());
   process.env['DS_RUNNER_ONLY'] = '1';
   try {
     assert.deepEqual(await run('printf "%s|" "$@" "$X" "${DS_RUNNER_ONLY-unset}"', dir, { env: { ...PATH, X: 'given' }, timeoutMs: 10_000, args: ['$(touch pwned)', 'a b', '; touch pwned2', '`touch pwned3`'] }),
@@ -103,14 +104,14 @@ test('a check command gets its arguments as its own parameters, never as shell t
 });
 
 test('a check command gives back its exit code and its output with stderr, and of a long output only the end', async () => {
-  const dir = tempDir(); const run = createInSandbox(bare());
+  const dir = tempDir(); const run = createInSandbox(bare(), tempDir());
   assert.deepEqual(await run('echo out; echo err >&2; exit 3', dir, { env: PATH, timeoutMs: 10_000, args: [] }), { code: 3, out: 'out\nerr\n', timedOut: false });
   const long = await run(`head -c ${CHECK_OUTPUT_MAX_BYTES * 3} /dev/zero | tr '\\000' a; printf END`, dir, { env: PATH, timeoutMs: 10_000, args: [] });
   assert.equal(long.out.length, CHECK_OUTPUT_MAX_BYTES); assert.ok(long.out.endsWith('aaaEND'));
 });
 
 test('past its time limit a check command and everything it started are killed, and so is what it leaves running when it ends', async () => {
-  const dir = tempDir(); const run = createInSandbox(bare());
+  const dir = tempDir(); const run = createInSandbox(bare(), tempDir());
   const started = Date.now();
   const r = await run('(sleep 1; touch late) & sleep 30', dir, { env: PATH, timeoutMs: 300, args: [] });
   assert.deepEqual([r.timedOut, r.code !== 0], [true, true]); assert.ok(Date.now() - started < 5_000);
@@ -119,8 +120,27 @@ test('past its time limit a check command and everything it started are killed, 
   assert.deepEqual(readdirSync(dir), ['.git']); // .git holds the temp folder only
 });
 
+const groupAlive = (pid: number): boolean => { try { process.kill(-pid, 0); return true; } catch { return false; } };
+
+test('a running check command\'s group is on record with its mark, which its leader\'s command line carries, until it ends', async () => {
+  const dir = tempDir(); const records = tempDir(); const run = createInSandbox(bare(), records);
+  await run('true', dir, { env: PATH, timeoutMs: 10_000, args: [] });
+  assert.deepEqual(readdirSync(records), [], 'a command that ended leaves no record');
+  const going = run('sleep 30 & wait', dir, { env: PATH, timeoutMs: 60_000, args: [] });
+  await until(() => readdirSync(records).length === 1);
+  const pid = Number(readdirSync(records)[0]); const mark = readFileSync(join(records, String(pid)), 'utf8');
+  assert.match(mark, new RegExp(`^${CHECK_MARK} [A-Za-z0-9_-]{22}$`));
+  assert.ok(execFileSync('/bin/ps', ['-ww', '-o', 'args=', '-p', String(pid)], { encoding: 'utf8' }).includes(mark), 'the leader carries the mark');
+  // The runner's stop ends every running check command, children and all, and starts none after it.
+  run.stop();
+  assert.notEqual((await going).code, 0);
+  await until(() => !groupAlive(pid));
+  assert.deepEqual(readdirSync(records), []);
+  await assert.rejects(run('true', dir, { env: PATH, timeoutMs: 10_000, args: [] }), /stopping/);
+});
+
 test('each run of a check command gets a fresh temp folder inside the clone\'s .git, as TMPDIR, TMP and TEMP', async () => {
-  const dir = tempDir(); mkdirSync(join(dir, '.git')); const run = createInSandbox(bare());
+  const dir = tempDir(); mkdirSync(join(dir, '.git')); const run = createInSandbox(bare(), tempDir());
   const tmp = join(dir, '.git', 'dulystaff-tmp');
   assert.deepEqual(await run('printf "%s|%s|%s" "$TMPDIR" "$TMP" "$TEMP"; touch "$TMPDIR/left"', dir, { env: { ...PATH, TMPDIR: '/elsewhere' }, timeoutMs: 10_000, args: [] }),
     { code: 0, out: `${tmp}|${tmp}|${tmp}`, timedOut: false });
@@ -130,7 +150,7 @@ test('each run of a check command gets a fresh temp folder inside the clone\'s .
 });
 
 test('in the sandbox a check command that writes a temp file passes, and git does not list the temp folder', macOS, async () => {
-  const dir = await clone(); const run = createInSandbox(sandbox);
+  const dir = await clone(); const run = createInSandbox(sandbox, tempDir());
   // Perl's File::Temp, as Node's os.tmpdir() does, goes by TMPDIR (macOS's mktemp does not).
   const write = `f=$(/usr/bin/perl -MFile::Temp=tempfile -e '($fh, $f) = tempfile(); print $fh "hi\\n"; print $f') && cat "$f" && dirname "$f"`;
   assert.deepEqual(await run(write, dir, { env: PATH, timeoutMs: 60_000, args: [] }),
@@ -139,7 +159,7 @@ test('in the sandbox a check command that writes a temp file passes, and git doe
 });
 
 test('in the sandbox a read of a denied path, a request to a host off the list and a write outside the clone all fail', macOS, async () => {
-  const dir = await clone(); const elsewhere = tempDir(); const run = createInSandbox(sandbox);
+  const dir = await clone(); const elsewhere = tempDir(); const run = createInSandbox(sandbox, tempDir());
   const secret = join(config.claude.configDir, '.credentials.json');
   mkdirSync(config.claude.configDir, { recursive: true }); writeFileSync(secret, 'secret\n');
   let requests = 0;
@@ -163,7 +183,7 @@ test('a check command, and no git call, gets the allowed hosts, under an id of i
   SandboxManager.registerCommandNetworkLists = (id, l) => { lists.push([id, l]); register(id, l); };
   SandboxManager.unregisterCommandNetworkLists = (id) => { dropped.push(id); unregister(id); };
   try {
-    const dir = await clone(); const run = createInSandbox(sandbox);
+    const dir = await clone(); const run = createInSandbox(sandbox, tempDir());
     const proxy = await run('printf %s "$HTTPS_PROXY"', dir, { env: PATH, timeoutMs: 60_000, args: [] });
     await run('true', dir, { env: PATH, timeoutMs: 60_000, args: [] });
     assert.deepEqual(lists.map(([, l]) => l), [{ allowedDomains: SANDBOX_ALLOWED_DOMAINS }, { allowedDomains: SANDBOX_ALLOWED_DOMAINS }]);

@@ -1,7 +1,7 @@
 import { before, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -15,6 +15,7 @@ import { CLONE_ENV } from '../src/hook.ts';
 import type { Log } from '../src/log.ts';
 import { watchLogin } from '../src/login.ts';
 import { servePolicy } from '../src/policy.ts';
+import { CHECK_MARK } from '../src/sandbox.ts';
 import { createSessions, endOrphans, sampler, type Sample, type Sessions } from '../src/sessions.ts';
 import type { Login } from '../src/start.ts';
 import { createUsage } from '../src/usage.ts';
@@ -204,6 +205,49 @@ test('at start-up, a recorded session that ignores SIGTERM gets SIGKILL after th
   await endOrphans(config, clock, { info: () => {}, warn: () => {}, error: () => {} });
   assert.deepEqual(graces, [STOP_GRACE_MS]);
   await until(() => !alive(child.pid!) && !alive(busy!));
+  assert.deepEqual(readdirSync(join(config.stateDir, 'sessions')), []);
+});
+
+// A process started detached, in a group of its own, as the runner leaves one when it crashes, with its record in the state folder.
+function leftRunning(t: TestContext, config: ReturnType<typeof testConfig>, command: string, args: string[], record: string, stdin = '') {
+  mkdirSync(join(config.stateDir, 'sessions'), { recursive: true });
+  const child = spawn(command, args, { cwd: config.stateDir, env: { CLAUDE_CONFIG_DIR: config.claude.configDir, PATH: `${config.nodeBin}:/usr/bin:/bin` }, detached: true,
+    stdio: ['pipe', 'ignore', 'ignore'] });
+  child.stdin.end(stdin);
+  t.after(() => { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* gone */ } });
+  writeFileSync(join(config.stateDir, 'sessions', String(child.pid)), record);
+  return child;
+}
+const groupAlive = (pid: number): boolean => { try { process.kill(-pid, 0); return true; } catch { return false; } };
+const quiet: Log = { info: () => {}, warn: () => {}, error: () => {} };
+
+test('at start-up, a recorded session whose leader exits on SIGTERM while a child of it ignores SIGTERM: the child gets SIGKILL after the grace', async (t) => {
+  const root = tempDir(); const config = testConfig(root);
+  installFakeClaude(config);
+  const sessionId = randomUUID();
+  const child = leftRunning(t, config, config.claude.bin, ['-p', '--session-id', sessionId], sessionId, '[stubborn-child]');
+  await until(() => existsSync(join(config.claude.configDir, 'fake', 'children')));
+  const [stubborn] = readFileSync(join(config.claude.configDir, 'fake', 'children'), 'utf8').trim().split('\n').map(Number);
+  const clock = { ...testClock(), after: (_ms: number, f: () => unknown) => { // the grace ends once the leader has exited
+    const timer = setInterval(() => { if (!alive(child.pid!)) { clearInterval(timer); f(); } }, 5);
+    return () => clearInterval(timer);
+  } };
+  await endOrphans(config, clock, quiet);
+  await until(() => !alive(stubborn!));
+  assert.equal(groupAlive(child.pid!), false);
+});
+
+test('at start-up, a recorded code check command is ended, children and all; a record whose leader does not carry its mark is left alone', async (t) => {
+  const root = tempDir(); const config = testConfig(root);
+  const mark = `${CHECK_MARK} ${randomBytes(16).toString('base64url')}`;
+  // As the runner starts a check command: a shell that leads its group, with the mark on its command line, and a child.
+  const check = leftRunning(t, config, '/bin/sh', ['-c', `# ${mark}\nsleep 30 & wait`, 'check'], mark);
+  const other = leftRunning(t, config, '/bin/sh', ['-c', 'sleep 30 & wait', 'check'], `${CHECK_MARK} ${randomBytes(16).toString('base64url')}`); // a reused process ID
+  await new Promise((r) => setTimeout(r, 100)); // the shells have started their children
+  assert.deepEqual([groupAlive(check.pid!), groupAlive(other.pid!)], [true, true]);
+  await endOrphans(config, { ...testClock(), after: (_ms: number, f: () => unknown) => { setImmediate(f); return () => {}; } }, quiet);
+  await until(() => !groupAlive(check.pid!));
+  assert.equal(groupAlive(other.pid!), true);
   assert.deepEqual(readdirSync(join(config.stateDir, 'sessions')), []);
 });
 

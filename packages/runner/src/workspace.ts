@@ -10,7 +10,7 @@ import type { Sha, StepName } from '@dulystaff/contract';
 import type { Body, BundleRef, FromRunner, Inbound, RunChecks, StartStep } from '@dulystaff/contract/runner';
 import { git, GitError } from '@dulystaff/control-plane/src/git.ts';
 import type { RunnerConfig } from './config.ts';
-import { CLONE_GIT_TIMEOUT_MS } from './constants.ts';
+import { CLONE_GIT_TIMEOUT_MS, GIT_FILE_MAX_BYTES } from './constants.ts';
 import type { Log } from './log.ts';
 import type { Sandbox } from './sandbox.ts';
 
@@ -46,11 +46,15 @@ export interface Workspace {
 const IN_TASK_CLONE = new Set<StepName>(['plan', 'coder', 'designer_directions']);
 
 // A file's SHA-256, or what stands for it: 'missing' when nothing is there, so creating it is a change too. O_NONBLOCK: a pipe planted
-// there opens without waiting for a writer, and is then not a file.
+// there opens without waiting for a writer, and is then not a file. One over GIT_FILE_MAX_BYTES is not read: it is TOO_BIG, always a change.
+const TOO_BIG = 'too big';
 function digest(path: string): string {
   let fd: number;
   try { fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK); } catch (e) { return (e as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'unreadable'; }
-  try { return fstatSync(fd).isFile() ? createHash('sha256').update(readFileSync(fd)).digest('hex') : 'not a file'; } finally { closeSync(fd); }
+  try {
+    const st = fstatSync(fd);
+    return !st.isFile() ? 'not a file' : st.size > GIT_FILE_MAX_BYTES ? TOO_BIG : createHash('sha256').update(readFileSync(fd)).digest('hex');
+  } finally { closeSync(fd); }
 }
 // A whole folder, deleted off the event loop: a clone with its node_modules and npm cache is tens of thousands of files, and a
 // synchronous delete would hold the policy answers, the link and every session's timers for seconds.
@@ -93,7 +97,8 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
     const wrap = await sandbox(writable);
     if (check) {
       const id = taskOf(dir); const was = id === null ? kept.get(dir) ?? null : taskState.read(id).hashes; const now = hashesOf(dir);
-      const file = was === null || was.config !== now.config ? '.git/config' : was.attributes !== now.attributes ? '.git/info/attributes' : null;
+      const differs = (k: 'config' | 'attributes') => was === null || was[k] !== now[k] || now[k] === TOO_BIG;
+      const file = differs('config') ? '.git/config' : differs('attributes') ? '.git/info/attributes' : null;
       if (file !== null) changed(dir, file);
     }
     return git(args, { cwd: dir, env: { GIT_DIR: join(dir, '.git'), GIT_COMMON_DIR: join(dir, '.git') }, wrap, timeoutMs }).catch((e: unknown) => {

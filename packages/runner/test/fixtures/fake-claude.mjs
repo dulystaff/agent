@@ -5,7 +5,8 @@
 // in brackets: [commit] a new commit in its folder, [stall] wait for ever with no result, [stall-once] the same unless resumed,
 // [commit-on-resume] wait for ever, and once resumed make a commit first, [crash] exit 1
 // with no result, [crash-once] the same unless resumed, [busy] start a child that keeps using CPU and wait, [stubborn] ignore SIGTERM and
-// wait, [max-turns] end at its turn limit, [error] end with an error, [text] end with a report that is not JSON, [huge] end with a report
+// wait, [stubborn-child] start a child that ignores SIGTERM and wait, [max-turns] end at its turn limit, [error] end with an error,
+// [text] end with a report that is not JSON, [huge] end with a report
 // over a message's size. With none of these it ends with a structured report. A resumed session (--resume) does what its first prompt asked.
 // A test may script each report kind, the one its --json-schema asks for, in <CLAUDE_CONFIG_DIR>/fake/<kind>.json: { "asks": "[commit]",
 // "report": {...} }. Its asks count as if the prompt held them, and it ends with its report as the structured report. A list of these
@@ -62,9 +63,13 @@ if (asks('busy')) {
   const child = spawn(process.execPath, ['-e', 'for (;;) {}'], { stdio: 'ignore' });
   appendFileSync(join(fake, 'children'), `${child.pid}\n`);
 }
+if (asks('stubborn-child')) { // the child lists itself once it ignores SIGTERM
+  const ready = `process.on('SIGTERM', () => {}); require('node:fs').appendFileSync(${JSON.stringify(join(fake, 'children'))}, process.pid + '\\n');`;
+  spawn(process.execPath, ['-e', `${ready} setInterval(() => {}, 1 << 30);`], { stdio: 'ignore' });
+}
 
 if (asks('crash') || (asks('crash-once') && !resumed)) process.exit(1);
-if (asks('stall') || (asks('stall-once') && !resumed) || asks('commit-on-resume') || asks('busy') || asks('stubborn')) setInterval(() => {}, 1 << 30);
+if (asks('stall') || (asks('stall-once') && !resumed) || asks('commit-on-resume') || asks('busy') || asks('stubborn') || asks('stubborn-child')) setInterval(() => {}, 1 << 30);
 else {
   const base = { type: 'result', session_id: sessionId };
   const result = asks('max-turns') ? { ...base, subtype: 'error_max_turns', is_error: true }

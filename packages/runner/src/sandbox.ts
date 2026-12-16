@@ -6,6 +6,7 @@
 // (workspace.ts), and so does every code check command (createInSandbox, checks.ts).
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { SandboxManager, type SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 import { SANDBOX_ALLOWED_DOMAINS, SANDBOX_DENY_READ } from '@dulystaff/contract/runner';
@@ -49,21 +50,30 @@ export function createSandbox(c: RunnerConfig): Sandbox {
 // `args` are the shell's positional parameters ("$@"), so no shell reads them as code. The environment is `env`, and TMPDIR, TMP and TEMP
 // name a temp folder made afresh for each run inside the clone's .git, where git never lists it. Past `timeoutMs` the command and
 // everything it started are killed; when it ends, so is what it left running. `out`: stdout and stderr together, their last
-// CHECK_OUTPUT_MAX_BYTES.
+// CHECK_OUTPUT_MAX_BYTES. Each running command's group is on record in `records` (the sessions' folder), and stop() kills every one.
 export type InSandbox = (command: string, dir: string, o: { env: Record<string, string>; timeoutMs: number; args: string[] }) =>
   Promise<{ code: number; out: string; timedOut: boolean }>;
+
+// A check command's group leader carries this mark, with the run's random id, on its command line, and its record in the state folder holds
+// the same text: a runner that starts after a crash ends only the groups whose leader still carries it (sessions.ts, endOrphans).
+export const CHECK_MARK = 'dulystaff-check';
 
 // Run in the sandbox before the command, so a link a command planted in .git leads it nowhere it may write.
 const FRESH_TMP = 'rm -rf -- "$TMPDIR" && mkdir -p -- "$TMPDIR" || { echo "The temp folder could not be made." >&2; exit 1; }';
 
-export function createInSandbox(sandbox: Sandbox): InSandbox {
-  return async (command, dir, o) => {
+export function createInSandbox(sandbox: Sandbox, records: string): InSandbox & { stop(): void } {
+  mkdirSync(records, { recursive: true, mode: 0o700 });
+  const groups = new Set<number>(); let stopped = false;
+  const kill = (pid: number) => { try { process.kill(-pid, 'SIGKILL'); } catch { /* nothing of it is left */ } };
+  const run: InSandbox = async (command, dir, o) => {
+    if (stopped) throw new Error('the runner is stopping');
     const id = randomBytes(16).toString('base64url'); // the id is all that ties a connection to the list: the runtime asks for 128 random bits
+    const mark = `${CHECK_MARK} ${id}`;
     // The runtime sets TMPDIR to its /tmp/claude, which RUNTIME_WRITES closes, so the temp folder is set inside the sandbox, after it.
     const tmp = join(dir, '.git', 'dulystaff-tmp');
     try {
       const [program, ...args] = [...(await sandbox([dir, tmp], id)), '/usr/bin/env', `TMPDIR=${tmp}`, `TMP=${tmp}`, `TEMP=${tmp}`,
-        '/bin/sh', '-c', `${FRESH_TMP}\n${command}`, 'check', ...o.args];
+        '/bin/sh', '-c', `# ${mark}\n${FRESH_TMP}\n${command}`, 'check', ...o.args];
       return await new Promise((resolve, reject) => {
         // detached: the command leads its own process group, so one kill reaches everything it started.
         const child = spawn(program!, args, { cwd: dir, env: o.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
@@ -72,15 +82,21 @@ export function createInSandbox(sandbox: Sandbox): InSandbox {
           kept.push(chunk); size += chunk.length;
           if (size > 2 * CHECK_OUTPUT_MAX_BYTES) { kept = [Buffer.concat(kept).subarray(-CHECK_OUTPUT_MAX_BYTES)]; size = CHECK_OUTPUT_MAX_BYTES; }
         };
-        const killAll = () => { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* nothing of it is left */ } };
+        const pid = child.pid;
+        const killAll = () => { if (pid !== undefined) kill(pid); };
         const done = (code: number) => { clearTimeout(timer); resolve({ code, out: Buffer.concat(kept).subarray(-CHECK_OUTPUT_MAX_BYTES).toString('utf8'), timedOut }); };
         // At the limit it fails at once: something it started may hold its output open, so waiting for 'close' could wait for ever.
         const timer = setTimeout(() => { timedOut = true; killAll(); child.stdout.destroy(); child.stderr.destroy(); done(-1); }, o.timeoutMs);
         child.stdout.on('data', keep); child.stderr.on('data', keep);
         child.on('error', (e) => { clearTimeout(timer); reject(e); });
-        child.on('exit', killAll);
+        if (pid === undefined) return;
+        const record = join(records, String(pid));
+        groups.add(pid);
+        try { writeFileSync(record, mark, { mode: 0o600 }); } catch (e) { clearTimeout(timer); killAll(); reject(e); } // unrecorded, a crash would leave it running
+        child.on('exit', () => { killAll(); groups.delete(pid); rmSync(record, { force: true }); });
         child.on('close', (code) => { if (!timedOut) done(code ?? -1); });
       });
     } finally { SandboxManager.unregisterCommandNetworkLists(id); }
   };
+  return Object.assign(run, { stop() { stopped = true; for (const pid of groups) kill(pid); } });
 }

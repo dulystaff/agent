@@ -15,6 +15,7 @@ import { COMMIT_POLL_MS, NO_PROGRESS_MS, ORPHAN_CHECK_MS, PROGRESS_SAMPLE_MS, SE
 import type { Link } from './link.ts';
 import type { Log } from './log.ts';
 import type { PolicyRegistry } from './policy.ts';
+import { CHECK_MARK } from './sandbox.ts';
 import { cleanEnv, repoSettingsRefusal, startArgs, type LoginProblem } from './start.ts';
 import { atLimit, type Usage } from './usage.ts';
 import { CloneChanged, type Workspace } from './workspace.ts';
@@ -234,22 +235,25 @@ export function createSessions(deps: SessionsDeps): Sessions {
   };
 }
 
-// At start-up, before anything else: ends each session a runner that crashed left running, and clears every record. A recorded group gets
-// SIGTERM, then SIGKILL after STOP_GRACE_MS, only while its leader is that session's claude: run by this user, with the session's ID on
-// its command line. A process ID reused by any other process is left alone. A group whose leader has exited cannot be checked, so it is left.
+// At start-up, before anything else: ends each session and each code check command a runner that crashed or stopped left running, and
+// clears every record. A recorded group gets SIGTERM, then SIGKILL after STOP_GRACE_MS, only if its leader was the process recorded: run by
+// this user, with the session's ID or the check's mark on its command line. A process ID reused by any other process is left alone. So is a
+// group whose leader had exited before the start, which cannot be checked. A checked group whose leader exits in the grace still gets
+// SIGKILL: while any member lives the group keeps its ID, which no other process can take.
 export async function endOrphans(config: RunnerConfig, clock: Clock, log: Log): Promise<void> {
   const records = join(config.stateDir, 'sessions');
   const group = (pid: number, signal: NodeJS.Signals) => { try { process.kill(-pid, signal); } catch { /* the group is gone */ } };
-  const left: { pid: number; sessionId: string }[] = [];
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; } };
+  const left: { pid: number; record: string }[] = [];
   for (const name of entries(records).map((e) => e.name)) {
-    let sessionId = '';
-    try { sessionId = readFileSync(join(records, name), 'utf8'); } catch { /* unreadable: nothing to check it against */ }
+    let record = '';
+    try { record = readFileSync(join(records, name), 'utf8'); } catch { /* unreadable: nothing to check it against */ }
     rmSync(join(records, name), { force: true });
     const pid = /^[1-9]\d*$/.test(name) ? Number(name) : 0;
-    if (pid === 0 || !(await isSession(pid, sessionId))) { log.info('a recorded session is not running', { pid: name }); continue; }
-    log.warn('ending a session the last runner left running', { pid });
+    if (pid === 0 || !(await isRecorded(pid, record))) { log.info('a recorded process is not running', { pid: name }); continue; }
+    log.warn('ending a process the last runner left running', { pid });
     group(pid, 'SIGTERM');
-    left.push({ pid, sessionId });
+    left.push({ pid, record });
   }
   if (left.length === 0) return;
   await new Promise<void>((resolve) => {
@@ -258,19 +262,22 @@ export async function endOrphans(config: RunnerConfig, clock: Clock, log: Log): 
     const cancel = clock.after(STOP_GRACE_MS, () => { stopChecks(); resolve(); });
     stopChecks = clock.every(ORPHAN_CHECK_MS, () => { if (gone()) { stopChecks(); cancel(); resolve(); } });
   });
-  for (const { pid, sessionId } of left) if (await isSession(pid, sessionId)) group(pid, 'SIGKILL'); // checked again: the ID may be reused by now
+  for (const { pid, record } of left) if (!alive(pid) || await isRecorded(pid, record)) group(pid, 'SIGKILL'); // a live leader is checked again: its ID may be reused
 }
 
-// Whether `pid` is that session's claude: its user is this one, and its command line is claude's with the session's ID.
-async function isSession(pid: number, sessionId: string): Promise<boolean> {
-  if (!/^[0-9a-f-]{36}$/.test(sessionId)) return false;
+// Whether `pid` is the process its record names, run by this user: a session's claude, with the session's ID on its command line, or a
+// code check's shell, whose command line carries the record's text, its mark (sandbox.ts).
+const CHECK_RECORD = new RegExp(`^${CHECK_MARK} [A-Za-z0-9_-]{22}$`);
+async function isRecorded(pid: number, record: string): Promise<boolean> {
+  const check = CHECK_RECORD.test(record);
+  if (!check && !/^[0-9a-f-]{36}$/.test(record)) return false;
   const out = await new Promise<string>((resolve) => {
     execFile('/bin/ps', ['-ww', '-o', 'uid=,args=', '-p', String(pid)], (e, stdout) => resolve(e ? '' : stdout)); // -ww: the whole command line
   });
   const m = /^\s*(\d+)\s+(.*)$/s.exec(out.trim());
   if (m === null || Number(m[1]) !== process.getuid!()) return false;
   const args = m[2]!;
-  return args.includes('claude') && (args.includes(`--session-id ${sessionId}`) || args.includes(`--resume ${sessionId}`));
+  return check ? args.includes(record) : args.includes('claude') && (args.includes(`--session-id ${record}`) || args.includes(`--resume ${record}`));
 }
 
 // The fields of claude's result the runner reads, and nothing else. The report is the structured output as JSON, or the result's text.
