@@ -102,11 +102,11 @@ test("the hook's config is root's, 0644, in a folder of root's, and names the ru
   assert.ok(trace(steps).includes(`/usr/bin/install -d -m 0755 -o root -g wheel ${dirname(HOOK_CONFIG_FILE)}`));
 });
 
-test('dulywork is a standard user with a primary group of its own, not an admin', () => {
+test('dulywork is a standard user with a primary group of its own and no login shell, not an admin', () => {
   const t = trace(steps);
   const user = (rest: string) => `/usr/bin/dscl . -create ${USERS}/dulywork ${rest}`;
   for (const line of ['/usr/bin/dscl . -create /Groups/dulywork', '/usr/bin/dscl . -create /Groups/dulywork PrimaryGroupID 402', `/usr/bin/dscl . -create ${USERS}/dulywork`,
-    user('UniqueID 402'), user('PrimaryGroupID 402'), user('UserShell /bin/zsh'), user(`NFSHomeDirectory ${RUNNER_DIR}`), user('IsHidden 1'), user('Password *'),
+    user('UniqueID 402'), user('PrimaryGroupID 402'), user('UserShell /usr/bin/false'), user(`NFSHomeDirectory ${RUNNER_DIR}`), user('IsHidden 1'), user('Password *'),
     user('RealName Dulystaff runner')]) assert.ok(t.includes(line), line);
   assert.ok(!t.some((l) => /admin|dseditgroup|GroupMembership|-append/.test(l)), 'in no admin group');
   assert.ok(!t.some((l) => /PrimaryGroupID (20|0|401)$/.test(l) && l.includes('dulywork')), 'not staff, wheel or the control plane\'s group');
@@ -253,10 +253,11 @@ test('the control plane is told where the runner\'s socket is, and the runner st
   for (const f of [RUNNER_CONFIG_FILE, HOOK_CONFIG_FILE, SETTINGS, MCP]) assert.ok(at(`write: ${f}`) < at(`bootstrap system ${PLIST}`), `${f} before the runner starts`);
 });
 
-test('a first install says how to sign Claude in as dulywork, with the config folder and the Claude Code it found, and a second says nothing of it', async () => {
+test('a first install says how to sign Claude in as dulywork, with the config folder and the Claude Code it found, and no login shell, and a second says nothing of it', async () => {
   const m = machine();
   await install(O, m.deps);
-  const cmd = `sudo -iu dulywork env CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR}" ${CLAUDE} auth login`;
+  // sudo -H, never -i: a login shell would source dotfiles in dulywork's home, which dulywork can write.
+  const cmd = `sudo -H -u dulywork /usr/bin/env CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR}" ${CLAUDE} auth login`;
   assert.equal(signIn(CLAUDE), cmd);
   assert.ok(m.out.some((l) => l.includes(`The runner is installed and started.`) && l.includes(cmd)));
   assert.ok(m.out.at(-1)!.includes(cmd), 'and in the list of what is left');

@@ -1,7 +1,7 @@
 import { beforeEach, test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Sha, TaskSummary } from '@dulystaff/contract';
-import type { Inbound } from '@dulystaff/contract/runner';
+import { signIn, type Inbound } from '@dulystaff/contract/runner';
 import { createBus, type Bus, type BusEvent } from '../src/bus.ts';
 import { canonical, sha256hex } from '../src/canonical.ts';
 import { CHECK_RUNS, DAY_MS, DIFF_SEGMENT_MAX_CHARS, LOGIN_WARN_MS, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX, UI_CHECK_FILES_MAX } from '../src/constants.ts';
@@ -905,6 +905,7 @@ test('signed out: one notice and nothing starts; signing in clears it', async ()
   q.create(siteTask());
   runner.login(false); runner.login(false); await q.tick();
   assert.equal(runner.started.length, 0); assert.equal(notices.open().filter((n) => n.kind === 'claude_signed_out').length, 1);
+  assert.ok(notices.open()[0]!.text.endsWith(signIn()), 'the sign-in names the config folder');
   assert.equal(control.state().claudeSignedIn, false);
   runner.login(true); assert.equal(notices.open().length, 0);
   await q.tick(); assert.equal(runner.started.length, 1);
@@ -924,6 +925,7 @@ test('a login that ends within 7 days raises one notice', () => {
   q.events.login(true, new Date(clock.now() + LOGIN_WARN_MS - 1).toISOString());
   q.events.login(true, new Date(clock.now() + LOGIN_WARN_MS - 1).toISOString());
   assert.deepEqual(notices.open().map((n) => n.kind), ['claude_login_expiring']);
+  assert.ok(notices.open()[0]!.text.endsWith(signIn()), 'the sign-in names the config folder');
 });
 
 test('an unknown action from the hook opens one Face ID card for its task', async () => {

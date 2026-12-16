@@ -8,7 +8,7 @@ import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { REPORT_SCHEMAS, RUNNER_MESSAGE_MAX_BYTES, type Ack, type Outcome, type StartStep, type StopWhy } from '@dulystaff/contract/runner';
+import { REPORT_SCHEMAS, RUNNER_MESSAGE_MAX_BYTES, signIn, type Ack, type Outcome, type StartStep, type StopWhy } from '@dulystaff/contract/runner';
 import type { Clock } from './clock.ts';
 import type { RunnerConfig } from './config.ts';
 import { COMMIT_POLL_MS, NO_PROGRESS_MS, ORPHAN_CHECK_MS, PROGRESS_SAMPLE_MS, SESSION_OUTPUT_MAX_BYTES, STOP_GRACE_MS } from './constants.ts';
@@ -40,7 +40,7 @@ export interface Sessions {
 const OK: Ack = { ok: true, reason: null };
 // What a restarted session reads on standard input: --resume gives it its transcript, the step's prompt included.
 export const RESUME_PROMPT = 'The runner restarted this session after it was interrupted. Go on with the same work from where it stopped, and end with your report.';
-const WRONG_LOGIN = 'Claude is signed in with a method other than a Claude plan (claude.ai), so no session starts. Sign in with your plan on the machine: sudo -iu dulywork claude auth login';
+const wrongLogin = (claude: string) => `Claude is signed in with a method other than a Claude plan (claude.ai), so no session starts. Sign in with your plan on the machine: ${signIn(claude)}`;
 
 type End = [Outcome, string]; // the outcome and the report
 interface Run {
@@ -217,7 +217,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
       if (closing) return { ok: false, reason: null }; // not done: the queue tries again, on the next runner
       if (runs.has(m.stepId)) return OK;
       const problem = await deps.login();
-      if (problem === 'wrong_login') send({ type: 'notice', kind: 'wrong_login', key: 'login', text: WRONG_LOGIN });
+      if (problem === 'wrong_login') send({ type: 'notice', kind: 'wrong_login', key: 'login', text: wrongLogin(config.claude.bin) });
       if (problem !== null) return { ok: false, reason: problem === 'unknown' ? null : problem }; // unknown: not done, so the queue tries again
       if (runs.has(m.stepId)) return OK;
       if (!deps.usage.check().readable) return { ok: false, reason: null }; // fail closed: not done, so the queue tries again; no start as if usage were zero

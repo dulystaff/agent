@@ -6,7 +6,7 @@ import { appendFileSync, existsSync, mkdirSync, promises, readdirSync, readFileS
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
-import { encodeRunnerLine, type FromRunner, type Inbound, type StartStep, type Unenveloped } from '@dulystaff/contract/runner';
+import { encodeRunnerLine, signIn, type FromRunner, type Inbound, type StartStep, type Unenveloped } from '@dulystaff/contract/runner';
 import { git } from '@dulystaff/control-plane/src/git.ts';
 import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
 import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
@@ -319,6 +319,7 @@ test('signed out or on another login method, a start is refused with its reason 
   assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: 'wrong_login' });
   const notice = s.last('notice')!;
   assert.equal(notice.kind, 'wrong_login'); assert.equal(notice.key, 'login'); assert.match(notice.text, /claude\.ai|Claude plan/);
+  assert.ok(notice.text.endsWith(signIn(s.config.claude.bin)), 'the sign-in names the config folder and the claude the runner runs');
   s.setAuth({ signedIn: null, method: 'none', until: null });
   assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: null }); // unknown: not done, so the queue tries again
   assert.deepEqual(s.sessions.running(), []);

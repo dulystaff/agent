@@ -80,17 +80,17 @@ The same installer also sets up the runner, after the control plane, in the same
 
 It does this:
 
-- make the user `dulywork`: a standard user, not an admin, with a group of its own and no password. Its home is the runner's folder, `/var/db/dulywork` (mode 0700). `dulywork` makes the runner's own folders inside it;
+- make the user `dulywork`: a standard user, not an admin, with a group of its own, no password and no login shell. Its home is the runner's folder, `/var/db/dulywork` (mode 0700). `dulywork` makes the runner's own folders inside it;
 - make `/var/db/dulystaff-share` (owner `dulywork`, group `_dulystaff`, 0750), where the control plane connects to the runner, with `outbound/` for the bundles the runner hands back, and `/var/db/dulystaff-inbound` (owner `_dulystaff`, group `dulywork`, 0750) for the bundles it is handed;
 - make the runner's log folders `runner`, `hook` and `usage` in `/Library/Logs/Dulystaff`, each `dulywork`'s and 0700. The usage log moves to `usage.log.1` at 4 MiB (proposed);
 - write Claude Code's managed settings, `/Library/Application Support/ClaudeCode/managed-settings.json`, and a `managed-mcp.json` that lists no server, both root's and 0644. They are [spike S1's baseline](../spikes/S1.md#the-baseline-settings), with the policy hook on every tool call and the status line that logs plan usage. Managed settings bind every Claude Code session on the machine, yours too, which is one reason it is a machine of its own;
 - write the policy hook's config, `/Library/Application Support/dulystaff/hook.json`, and the runner's, `runner.json` beside it, both root's and 0644 in a folder of root's, and make `dulywork`'s Claude config folder there too. The hook and the runner refuse a config that root does not own, or that another user could change or replace ([why](design.md#the-runner-protocol));
 - start the runner's launchd job as `dulywork`. The control plane's config gets the runner's socket.
 
-Then sign Claude in for the runner, once, on the machine. The installer prints this command with the full path of Claude Code in place of `claude`:
+Then sign Claude in for the runner, once, on the machine. The installer prints this command with the full path of Claude Code in place of `claude`. It runs no shell as `dulywork`, so nothing in `dulywork`'s home runs with it:
 
 ```sh
-sudo -iu dulywork env CLAUDE_CONFIG_DIR="/Library/Application Support/dulystaff/claude" claude auth login
+sudo -H -u dulywork /usr/bin/env CLAUDE_CONFIG_DIR="/Library/Application Support/dulystaff/claude" claude auth login
 ```
 
 The admin command `check` also says whether the runner's job runs, whether Claude is signed in on the runner, and the SHA-256 of the managed settings, to compare with the copy you expect.

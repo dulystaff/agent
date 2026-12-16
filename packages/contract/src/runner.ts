@@ -24,7 +24,8 @@ export const HOOK_LOG_DIR = `${RUNNER_LOG_ROOT}/hook`;
 export const USAGE_LOG_DIR = `${RUNNER_LOG_ROOT}/usage`;
 export const CLAUDE_CONFIG_DIR = '/Library/Application Support/dulystaff/claude'; // dulywork's Claude config folder (docs/design.md, "Processes and users")
 // The command an administrator types on the machine to sign Claude in for the runner. `claude` is its path, where the installer knows it.
-export const signIn = (claude = 'claude'): string => `sudo -iu ${RUNNER_USER} env CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR}" ${claude} auth login`;
+// No login shell (sudo -i), which would source dotfiles in dulywork's home, a folder dulywork can write; dulywork has none anyway.
+export const signIn = (claude = 'claude'): string => `sudo -H -u ${RUNNER_USER} /usr/bin/env CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR}" ${claude} auth login`;
 export const RUNNER_LABEL = 'com.dulystaff.runner'; // the launchd label
 export const HOOK_ENTRY = '/usr/local/lib/dulystaff/current/packages/runner/src/hook-entry.ts';
 // What the policy hook trusts, and nothing else: sessions run as dulywork, so the hook reads no file dulywork can write. The installer

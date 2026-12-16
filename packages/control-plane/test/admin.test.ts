@@ -209,7 +209,7 @@ test("check names the runner's job, its login state and the managed settings' ha
   assert.deepEqual(await line('managed settings'), { ok: true, line: `The managed settings are in place: ${SETTINGS}, SHA-256 ${sha}.` });
   const out = db(); setState(out, 'claude_signed_in', false); out.close();
   assert.deepEqual(await line('signed out'), { ok: false,
-    line: `Claude is signed out on the runner, so no session starts. Sign in again on the machine: sudo -iu dulywork env CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR}" claude auth login` });
+    line: `Claude is signed out on the runner, so no session starts. Sign in again on the machine: sudo -H -u dulywork /usr/bin/env CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR}" claude auth login` });
   deps.run = async (args) => (args.at(-1) === RUNNER_JOB ? { code: 113, out: 'Could not find service' } : { code: 0, out: '\tstate = running\n' });
   deps.readFile = () => null;
   const lines = notReady(await check(deps));

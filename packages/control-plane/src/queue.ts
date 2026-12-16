@@ -1,7 +1,7 @@
 import type { Agent, AgentState, ChangeKind, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
   TaskSummary, TaskType } from '@dulystaff/contract';
 import { cut as cutTo } from '@dulystaff/contract';
-import type { Inbound, Window } from '@dulystaff/contract/runner';
+import { signIn, type Inbound, type Window } from '@dulystaff/contract/runner';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { runModel, type AgentHeader } from './charter.ts';
@@ -758,7 +758,7 @@ export function createQueue(deps: QueueDeps): Queue {
     if (!v) pauses++; // a stop after a sign-out is not the step's fault either
     setState(db, 'claude_signed_in', v);
     if (v) notices.clear('claude_signed_out', 'claude');
-    else notices.raise('claude_signed_out', 'claude', 'Claude is signed out, so no session starts. Sign in again on the machine: sudo -iu dulywork claude auth login');
+    else notices.raise('claude_signed_out', 'claude', `Claude is signed out, so no session starts. Sign in again on the machine: ${signIn()}`);
   }
 
   const events: RunnerEvents = {
@@ -822,7 +822,7 @@ export function createQueue(deps: QueueDeps): Queue {
         if (v) notices.clearKind('wrong_login'); // signed in again, with a login the runner accepts
         const ends = typeof until === 'string' ? Date.parse(until) : Number.NaN;
         if (v && ends - clock.now() < LOGIN_WARN_MS)
-          notices.raise('claude_login_expiring', 'claude', `The Claude login ends on ${new Date(ends).toISOString().slice(0, 10)}. Sign in again on the machine before then: sudo -iu dulywork claude auth login`);
+          notices.raise('claude_login_expiring', 'claude', `The Claude login ends on ${new Date(ends).toISOString().slice(0, 10)}. Sign in again on the machine before then: ${signIn()}`);
         else notices.clear('claude_login_expiring', 'claude');
         control.publishState();
       });

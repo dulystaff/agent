@@ -76,10 +76,10 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   const R = RUNNER_USER;
   const { uid, gid } = accountIds(have.runner); const cp = accountIds(have);
 
-  // A standard user with a group of its own and in no admin group. Its home is the runner's folder, and a login shell lets an administrator
-  // sign Claude in as it with sudo -i. It has no password, so nothing logs in as it.
+  // A standard user with a group of its own and in no admin group. Its home is the runner's folder. It has no password and no login shell,
+  // so nothing logs in as it: the sign-in runs claude as it with sudo -H, and every other step names its program.
   const changed = steps.length;
-  makeUser(run, R, { uid, gid }, have.runner, [['UserShell', '/bin/zsh'], ['NFSHomeDirectory', RUNNER_DIR], ['IsHidden', '1'], ['Password', '*'], ['RealName', 'Dulystaff runner']]);
+  makeUser(run, R, { uid, gid }, have.runner, [['UserShell', '/usr/bin/false'], ['NFSHomeDirectory', RUNNER_DIR], ['IsHidden', '1'], ['Password', '*'], ['RealName', 'Dulystaff runner']]);
   if (steps.length > changed) run(...runAs(R, have.node, '--version')); // a Node dulywork cannot run is found now, not when the job fails
 
   // The folders, each with the owner and mode of the plan. dulywork makes the ones inside its own folders; a folder it makes takes the group

@@ -5,12 +5,13 @@ import type { RunnerConfig } from './config.ts';
 import { CLONE_ENV } from './hook.ts';
 
 // The one environment a session or `claude auth status` gets: nothing is copied from the runner's own, so no token variable gets in.
-// HOME and USER come from the user database, not the runner's HOME. `dir` is the session's clone, which the policy hook reads from
+// HOME and USER come from the user database, not the runner's HOME. SHELL is named, since the account has no login shell: Claude Code's
+// shell tool takes its shell from it. `dir` is the session's clone, which the policy hook reads from
 // CLONE_ENV. The auth mode is the API-key seam: only `plan` exists, which adds nothing. The API-key mode will add its key here.
 export function cleanEnv(c: Pick<RunnerConfig, 'claude' | 'nodeBin'>, dir: string): Record<string, string> {
   const user = userInfo();
   return {
-    [CLONE_ENV]: dir, HOME: user.homedir, USER: user.username,
+    [CLONE_ENV]: dir, HOME: user.homedir, USER: user.username, SHELL: '/bin/zsh',
     PATH: [dirname(c.claude.bin), c.nodeBin, '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(':'), // the installer's Node folder, so `npm` and `node` run
     CLAUDE_CONFIG_DIR: c.claude.configDir, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.fsync', GIT_CONFIG_VALUE_0: 'all', GIT_CONFIG_KEY_1: 'core.fsyncMethod', GIT_CONFIG_VALUE_1: 'fsync',

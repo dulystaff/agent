@@ -32,7 +32,7 @@ test('sessions get no token variables, whatever the runner\'s own environment ho
   try {
     const env = cleanEnv(cfg, '/w');
     assert.deepEqual(Object.keys(env).sort(), ['CLAUDE_CODE_SUBPROCESS_ENV_SCRUB', 'CLAUDE_CONFIG_DIR', CLONE_ENV, 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0',
-      'GIT_CONFIG_KEY_1', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_VALUE_1', 'HOME', 'PATH', 'USER', 'npm_config_cache']);
+      'GIT_CONFIG_KEY_1', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_VALUE_1', 'HOME', 'PATH', 'SHELL', 'USER', 'npm_config_cache']);
     assert.ok(!Object.values(env).some((v) => v.includes(key) || v.includes(gh) || v.includes(home))); // HOME is the user's, from the user database
   } finally {
     if (before.a === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = before.a;
@@ -45,9 +45,9 @@ test('PATH holds the claude folder, then the installer\'s Node folder, then the 
   assert.equal(cleanEnv(cfg, '/w').PATH, `${dirname(cfg.claude.bin)}:${cfg.nodeBin}:/usr/bin:/bin:/usr/sbin:/sbin`);
 });
 
-test('the other variables: the clone, the config folder, the scrub, git\'s flush, the npm cache inside the clone\'s .git, and the runner\'s own home and user', () => {
+test('the other variables: the clone, the config folder, the scrub, git\'s flush, the npm cache inside the clone\'s .git, the runner\'s own home and user, and a shell that is not its account\'s', () => {
   assert.deepEqual(cleanEnv(cfg, '/w/task-1/repo'), {
-    [CLONE_ENV]: '/w/task-1/repo', HOME: userInfo().homedir, USER: userInfo().username, PATH: cleanEnv(cfg, '/w').PATH, CLAUDE_CONFIG_DIR: cfg.claude.configDir, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
+    [CLONE_ENV]: '/w/task-1/repo', HOME: userInfo().homedir, USER: userInfo().username, SHELL: '/bin/zsh', PATH: cleanEnv(cfg, '/w').PATH, CLAUDE_CONFIG_DIR: cfg.claude.configDir, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
     GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.fsync', GIT_CONFIG_VALUE_0: 'all', GIT_CONFIG_KEY_1: 'core.fsyncMethod', GIT_CONFIG_VALUE_1: 'fsync',
     npm_config_cache: '/w/task-1/repo/.git/npm-cache',
   });
