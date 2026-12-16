@@ -4,7 +4,7 @@ import type { Sha, TaskSummary } from '@dulystaff/contract';
 import type { Inbound } from '@dulystaff/contract/runner';
 import { createBus, type Bus, type BusEvent } from '../src/bus.ts';
 import { canonical, sha256hex } from '../src/canonical.ts';
-import { DAY_MS, DIFF_SEGMENT_MAX_CHARS, LOGIN_WARN_MS, REPORT_MAX_BYTES, STEPS, TASK_TITLE_MAX, UI_CHECK_FILES_MAX } from '../src/constants.ts';
+import { DAY_MS, DIFF_SEGMENT_MAX_CHARS, LOGIN_WARN_MS, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, STEPS, TASK_TITLE_MAX, UI_CHECK_FILES_MAX } from '../src/constants.ts';
 import { createControl, type Control } from '../src/control.ts';
 import { getState, tx, type Db } from '../src/db.ts';
 import { createDecisions, type ApprovalRow, type Decisions } from '../src/decisions.ts';
@@ -169,35 +169,56 @@ test('code checks do not count toward the session cap', async () => {
   assert.deepEqual(runner.checks.map((c) => [c.taskId, c.head, c.base]), [[a.id, H1, B0]]);
 });
 
+const week = (used: number, resetsAt: string) => ({ weekly: { used, resetsAt }, fiveHour: null }); // the plan's usage with no five-hour window
+
 test('pacing', () => {
   const now = clock.now();
   assert.equal(canStart(null, 0.97, now), true);
-  assert.equal(canStart({ used: 0.05, resetsAt: inDays(7) }, 0.97, now), true); // start of the week, within the slack
-  assert.equal(canStart({ used: 0.6, resetsAt: inDays(5) }, 0.97, now), false); // 2 of 7 days gone: pace 0.28 + 0.1
-  assert.equal(canStart({ used: 0.3, resetsAt: inDays(5) }, 0.97, now), true);
-  assert.equal(canStart({ used: 0.97, resetsAt: inDays(1) }, 0.97, now), false);
-  assert.equal(canStart({ used: 0.97, resetsAt: inDays(-1) }, 0.97, now), true); // the week has reset
-  assert.equal(canStart({ used: 0.1, resetsAt: 'not a time' }, 0.97, now), false); // unreadable usage holds
+  assert.equal(canStart(week(0.05, inDays(7)), 0.97, now), true); // start of the week, within the slack
+  assert.equal(canStart(week(0.6, inDays(5)), 0.97, now), false); // 2 of 7 days gone: pace 0.28 + 0.1
+  assert.equal(canStart(week(0.3, inDays(5)), 0.97, now), true);
+  assert.equal(canStart(week(0.97, inDays(1)), 0.97, now), false);
+  assert.equal(canStart(week(0.97, inDays(-1)), 0.97, now), true); // the week has reset
+  assert.equal(canStart(week(0.1, 'not a time'), 0.97, now), false); // unreadable usage holds
   assert.equal(paceNow(null, 0.97, now), null);
-  assert.ok(Math.abs(paceNow({ used: 0.6, resetsAt: inDays(5) }, 0.97, now)! - 0.97 * 2 / 7) < 1e-9);
+  assert.ok(Math.abs(paceNow(week(0.6, inDays(5)), 0.97, now)! - 0.97 * 2 / 7) < 1e-9);
+});
+
+test('the five-hour limit holds new sessions until its reset', async () => {
+  const now = clock.now(), in1h = new Date(now + HOUR).toISOString();
+  const full = { weekly: { used: 0.05, resetsAt: inDays(7) }, fiveHour: { used: 1, resetsAt: in1h } };
+  assert.equal(canStart(full, 0.97, now), false);
+  assert.equal(canStart(full, 0.97, now + 3_600_001), true);
+  assert.equal(canStart({ ...full, fiveHour: { used: 0.99, resetsAt: in1h } }, 0.97, now), true, 'below the limit');
+  assert.equal(canStart({ ...full, fiveHour: null }, 0.97, now), true, 'no five-hour window');
+  assert.equal(canStart({ ...full, fiveHour: { used: 1, resetsAt: 'not a time' } }, 0.97, now), false, 'unreadable usage holds');
+  q.create(siteTask()); q.events.usage(full.weekly, full.fiveHour); await q.tick();
+  assert.equal(runner.started.length, 0);
+  clock.advance(HOUR + 1); await q.tick();
+  assert.deepEqual(runner.started.map((s) => s.step), ['plan']);
 });
 
 test('a step stopped by the plan limit waits for the reset and goes on from its last commit, not as an attempt', async () => {
   const t = q.create(siteTask())!; const coder = await startCoder(); const before = runner.started.length;
-  q.events.usage(0.97, inDays(1)); runner.end(coder, 'stopped', '', C1); await q.tick(); // the runner reports the usage that stopped the step, then the stop
+  q.events.usage({ used: 0.97, resetsAt: inDays(1) }, null); runner.end(coder, 'stopped', '', C1); await q.tick(); // the runner reports the usage that stopped the step, then the stop
   assert.equal(runner.started.length, before);
-  clock.advance(DAY_MS); q.events.usage(0.0, inDays(7)); await q.tick();
+  clock.advance(DAY_MS); q.events.usage({ used: 0.0, resetsAt: inDays(7) }, null); await q.tick();
   assert.deepEqual([lastStarted().step, lastStarted().fromCommit], ['coder', C1]);
   assert.equal(taskRow(t.id).attempts, 1);
   assert.equal(stepRow(coder).state, 'stopped');
 });
 
-test('usage from the runner is stored for the plan week, and a malformed one is dropped', () => {
-  q.events.usage(0.3, inDays(5));
-  assert.deepEqual(getState(db, 'plan_usage'), { used: 0.3, resetsAt: inDays(5) });
+test('usage from the runner is stored for the plan week and the five-hour window, and a malformed one is dropped', () => {
+  const five = { used: 0.5, resetsAt: new Date(clock.now() + HOUR).toISOString() };
+  q.events.usage({ used: 0.3, resetsAt: inDays(5) }, five);
+  assert.deepEqual(getState(db, 'plan_usage'), { weekly: { used: 0.3, resetsAt: inDays(5) }, fiveHour: five });
   assert.equal(control.state().planWeek?.used, 0.3);
-  for (const [used, at] of [[Number.NaN, inDays(5)], [-1, inDays(5)], [2, inDays(5)], [0.5, 'soon']] as [number, string][]) q.events.usage(used, at);
-  assert.deepEqual(getState(db, 'plan_usage'), { used: 0.3, resetsAt: inDays(5) });
+  q.events.usage({ used: 0.4, resetsAt: inDays(5) }, null);
+  assert.deepEqual(getState(db, 'plan_usage'), week(0.4, inDays(5)), 'no five-hour window is kept as null');
+  const ok = { used: 0.5, resetsAt: inDays(5) };
+  for (const [weekly, fiveHour] of [[{ used: Number.NaN, resetsAt: inDays(5) }, null], [{ used: -1, resetsAt: inDays(5) }, null], [{ used: 2, resetsAt: inDays(5) }, null],
+    [{ used: 0.5, resetsAt: 'soon' }, null], [ok, { used: 2, resetsAt: inDays(1) }], [ok, { used: 0.5, resetsAt: 'soon' }], [null, null], [ok, 'x']] as [never, never][]) q.events.usage(weekly, fiveHour);
+  assert.deepEqual(getState(db, 'plan_usage'), week(0.4, inDays(5)));
 });
 
 // ---- fixed steps
@@ -496,6 +517,7 @@ test('a task at 3 attempts stops and opens one question card, whose default is t
 });
 
 test('Try 3 more on the attempts card runs the coder three more times', async () => {
+  settings.budget = () => ({ maxPlanShare: 1, maxMinutes: 60 }); // six runs at 0.01 each: the task's plan share must not run out first
   const t = q.create(siteTask())!; await startCoder();
   for (let i = 0; i < 3; i++) { await q.tick(); runner.end(lastStarted().stepId, 'failed', 'x', C1); }
   answer(t.id, 'more');
@@ -650,9 +672,9 @@ test('a verifier run with only Nit or Pre-existing findings passes; one Importan
 
 // ---- older failures: a finding tagged pre-existing that names a code check
 
-// A task whose code checks ended at H1 with these lines, and both verifiers running. Task 7 decides what a failing line marked
-// pre-existing does to the code checks, so these lines pass, and the verifiers run.
-const line = (name: string, preExisting: boolean): CheckResult => ({ name, pass: true, preExisting, detail: preExisting ? 'Fails on the base commit too.' : 'All pass.' });
+// A task whose code checks ended at H1 with these lines, and both verifiers running. A line marked pre-existing fails, as the runner sends
+// it, and does not fail the code checks.
+const line = (name: string, preExisting: boolean): CheckResult => ({ name, pass: !preExisting, preExisting, detail: preExisting ? 'Fails on the base commit too.' : 'All pass.' });
 async function verifiersAfter(checks: CheckResult[]): Promise<[TaskSummary, number, number]> {
   const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
   runner.checksEnded(t.id, H1, true, { checks }); await q.tick();
@@ -788,10 +810,10 @@ test('runner messages for a step or head it was not given change nothing', async
   const snapshot = () => JSON.stringify([q.steps(t.id), q.summary(t.id)]);
   const before = snapshot();
   q.events.stepEnded({ stepId: 999, outcome: 'done', report: JSON.stringify(changeReport()), lastCommit: C1, planShare: null });
-  q.events.committed(999, C1);
-  q.events.committed(coder - 1, C1); // the plan step, which has ended
+  q.events.committed(999, C1, false);
+  q.events.committed(coder - 1, C1, false); // the plan step, which has ended
   q.events.checksEnded({ taskId: t.id, head: H1, checks: [{ name: 'tests', pass: true, preExisting: false, detail: '' }], testsWeakened: false, files: [] }); // no checks running
-  q.events.committed(coder, 'not a sha');
+  q.events.committed(coder, 'not a sha', false);
   assert.equal(snapshot(), before);
   runner.end(coder, 'done', changeReport(), H1); await q.tick();
   q.events.checksEnded({ taskId: t.id, head: H[1], checks: [{ name: 'tests', pass: true, preExisting: false, detail: '' }], testsWeakened: false, files: [] }); await q.tick();
@@ -816,7 +838,7 @@ test('a report that does not parse fails the step and keeps its text', async () 
 
 test('a step continues from its last pushed commit, not the commit its report names', async () => {
   const t = q.create(siteTask())!; const coder = await startCoder();
-  q.events.committed(coder, C1);
+  q.events.committed(coder, C1, false);
   q.events.stepEnded({ stepId: coder, outcome: 'question', report: JSON.stringify(changeReport({ questions: [q1()] })), lastCommit: C2, planShare: null });
   answer(t.id, 'b'); await q.tick();
   assert.equal(lastStarted().fromCommit, C1);
@@ -827,7 +849,7 @@ test('a step continues from its last pushed commit, not the commit its report na
 
 test('after a restart, a running step the runner does not know starts again from its last commit, not as an attempt', async () => {
   const t = q.create(siteTask())!; const coder = await startCoder();
-  q.events.committed(coder, C1);
+  q.events.committed(coder, C1, false);
   q = makeQueue(); runner.statusReply = { running: [], signedIn: true };
   await q.recover(); await q.tick();
   assert.deepEqual([lastStarted().step, lastStarted().fromCommit, taskRow(t.id).attempts], ['coder', C1, 1]);
@@ -1126,7 +1148,7 @@ test('a tick that finds work held is enough: lost checks go back in the queue at
 test('a commit from a verifier does not move the head', async () => {
   const t = q.create(siteTask())!; await startCoder(); await finishCoder(t); runner.checksEnded(t.id, H1, true); await q.tick();
   const v = q.steps(t.id).find((s) => s.step === 'verifier_1' && s.state === 'running')!;
-  q.events.committed(v.id, C2);
+  q.events.committed(v.id, C2, false);
   assert.deepEqual([q.summary(t.id).head, stepRow(v.id).last_pushed], [H1, null]);
 });
 
@@ -1366,7 +1388,7 @@ test('a fail verdict still sends the coder back once the other review has a verd
 test('a stop that comes before its usage event is not an attempt when the queue saw a Pause since the step started', async () => {
   const t = q.create(siteTask())!; const coder = await startCoder();
   await control.pause('owner'); await control.resume();
-  runner.end(coder, 'stopped', '', C1); q.events.usage(0.97, inDays(1));
+  runner.end(coder, 'stopped', '', C1); q.events.usage({ used: 0.97, resetsAt: inDays(1) }, null);
   assert.deepEqual([taskRow(t.id).attempts, stepRow(coder).state], [1, 'stopped']);
   assert.deepEqual(live(t.id).map((s) => [s.step, s.fromCommit]), [['coder', C1]]);
 });
@@ -1501,14 +1523,15 @@ test('an allowance sent in a start the runner acked is not sent again after a re
   assert.deepEqual(runner.started.filter((s) => s.step === 'coder').map((s) => s.policy.allowOnce), [[UNKNOWN_TOOL], []]);
 });
 
-test('the coder\'s plan-share budget is what the task has left, and never less than nothing', async () => {
-  q.create(siteTask()); const coder = await startCoder();
+test('the coder\'s plan-share budget is what the task has left, and a coder with nothing left does not start', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder();
   assert.equal(startOf('coder').budget.maxPlanShare, 0.05);
   runner.end(coder, 'failed', ''); db.prepare('UPDATE steps SET plan_share = 0.02 WHERE id = ?').run(coder); await q.tick();
   assert.deepEqual(startOf('coder').budget, { maxPlanShare: 0.03, maxMinutes: 60 });
-  const second = startOf('coder').stepId;
+  const second = startOf('coder').stepId, before = runner.started.length;
   runner.end(second, 'failed', ''); db.prepare('UPDATE steps SET plan_share = 0.06 WHERE id = ?').run(second); await q.tick();
-  assert.equal(startOf('coder').budget.maxPlanShare, 0);
+  assert.equal(runner.started.length, before, 'no session starts with a plan share of 0');
+  assert.match(card(t.id).title, /plan share/);
   assert.equal(startOf('plan').budget.maxPlanShare, 0.05, 'the plan is not a coder step');
 });
 
@@ -1593,4 +1616,138 @@ test('a verdict step\'s prompt holds the head\'s code checks, so the verifier kn
   const quoted = /## Code checks\n[^\n]*\n(`{3,})text\n([\s\S]*?)\n\1\n/.exec(startOf('verifier_1').prompt)!;
   assert.deepEqual(JSON.parse(quoted[2]!), checks);
   assert.match(startOf('verifier_2').prompt, /## Code checks/);
+});
+
+// ---- what the control plane takes back from the runner
+
+test('a step refused for its repo settings fails the task with one notice, and starts nothing again', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder(); const before = runner.started.length;
+  const why = '.claude/settings.json names hooks, a setting that runs a command';
+  runner.end(coder, 'refused', why);
+  assert.deepEqual([q.summary(t.id).state, stepRow(coder).state, taskRow(t.id).stop_reason], ['failed', 'failed', why]);
+  assert.deepEqual(notices.open().map((n) => [n.kind, n.text]), [['repo_settings', `Task #${t.id}: ${why}. Nothing starts for it.`]]);
+  await q.tick(); await q.tick();
+  assert.deepEqual([runner.started.length, live(t.id).length, coderRuns(t.id), runner.cleaned], [before, 0, 1, [t.id]]);
+  runner.end(coder, 'refused', 'a late second end'); // the step has ended: dropped
+  assert.equal(notices.open().length, 1);
+});
+
+test('a refusal\'s text is cut, and an empty one gets fixed words', async () => {
+  const t = q.create(siteTask())!; await startCoder();
+  runner.end(lastStarted().stepId, 'refused', 'x'.repeat(RUNNER_TEXT_MAX + 100));
+  assert.equal(notices.open()[0]!.text, `Task #${t.id}: ${'x'.repeat(RUNNER_TEXT_MAX)}. Nothing starts for it.`);
+  q.create(siteTask(1)); await startCoder();
+  runner.end(lastStarted().stepId, 'refused', '');
+  assert.match(notices.open()[1]!.text, /^Task #2: The repo's settings were refused\. Nothing starts for it\.$/);
+});
+
+test('denied ends the step and opens one question card, as at the attempt cap', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder(); const before = runner.started.length;
+  runner.end(coder, 'denied', '', C1);
+  assert.deepEqual([stepRow(coder).state, q.summary(t.id).state, decisions.forTask(t.id).length], ['failed', 'waiting', 1]);
+  assert.match(card(t.id).title, /denied/);
+  assert.deepEqual(card(t.id).options.map((o) => o.id), ['more', 'stop']);
+  await q.tick(); assert.equal(runner.started.length, before, 'nothing starts while the card is open');
+  answer(t.id, 'more'); await q.tick();
+  assert.deepEqual([lastStarted().step, lastStarted().fromCommit, taskRow(t.id).attempts], ['coder', C1, 1]);
+});
+
+test('denied on a verifier opens one card, and Try more runs the review again on the same head', async () => {
+  const t = q.create(siteTask())!; const [v1, v2] = await reviewsRunning(t);
+  runner.end(v1, 'denied', ''); runner.end(v2, 'denied', '');
+  assert.deepEqual([decisions.forTask(t.id).length, q.summary(t.id).state, coderRuns(t.id)], [1, 'waiting', 1]);
+  answer(t.id, 'more'); await q.tick();
+  assert.deepEqual(runner.started.slice(-2).map((s) => [s.step, s.fromCommit]), [['verifier_1', H1], ['verifier_2', H1]]);
+});
+
+test('a coder step over budget with the task\'s budget spent opens one card instead of a new run', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder(); const before = runner.started.length;
+  runner.end(coder, 'over_budget', '', undefined, 0.05); await q.tick(); await q.tick(); // the task used 0.05 of 0.05
+  assert.equal(runner.started.length, before);
+  assert.deepEqual([decisions.forTask(t.id).length, q.summary(t.id).state, live(t.id).length], [1, 'waiting', 0]);
+  assert.match(card(t.id).title, /plan share/);
+  assert.deepEqual(card(t.id).options.map((o) => o.id), ['more', 'stop']);
+  answer(t.id, 'more'); await q.tick(); // the Charter is not changed: nothing starts, and the card is asked again
+  assert.deepEqual([runner.started.length, decisions.forTask(t.id).length, live(t.id).length], [before, 1, 0]);
+  settings.budget = () => ({ maxPlanShare: 0.1, maxMinutes: 60 }); // the owner raised it
+  answer(t.id, 'more'); await q.tick();
+  assert.deepEqual([lastStarted().step, lastStarted().budget.maxPlanShare, taskRow(t.id).attempts], ['coder', 0.05, 1]);
+  assert.ok(runner.started.every((s) => s.budget.maxPlanShare > 0));
+});
+
+test('stopping at the budget card ends the task', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder();
+  runner.end(coder, 'over_budget', '', undefined, 0.05); await q.tick();
+  answer(t.id, 'stop');
+  assert.equal(q.summary(t.id).state, 'stopped');
+});
+
+test('a step stopped while Claude is signed out runs again after the sign-in, not as an attempt', async () => {
+  const t = q.create(siteTask())!; const coder = await startCoder(); const before = runner.started.length;
+  runner.login(false); runner.end(coder, 'stopped', '', C1); await q.tick();
+  assert.equal(runner.started.length, before, 'nothing starts while signed out');
+  runner.login(true); await q.tick();
+  assert.deepEqual([taskRow(t.id).attempts, lastStarted().step, lastStarted().fromCommit, stepRow(coder).state], [1, 'coder', C1, 'stopped']);
+});
+
+test('a sign-out before the step started does not make its stop free', async () => {
+  const t = q.create(siteTask())!;
+  runner.login(false); runner.login(true);
+  const coder = await startCoder();
+  runner.end(coder, 'stopped', '', C1); await q.tick();
+  assert.equal(taskRow(t.id).attempts, 2);
+});
+
+for (const name of ['full_suite', 'docs_build']) {
+  test(`a failing ${name} marked pre-existing does not fail the code checks, and the reviews run`, async () => {
+    const [t, v1, v2] = await verifiersAfter([{ name, pass: false, preExisting: true, detail: 'fails on the base commit too' }]);
+    assert.deepEqual([q.steps(t.id).find((s) => s.step === 'code_checks')!.state, stepRow(v1).state, stepRow(v2).state], ['done', 'running', 'running']);
+  });
+}
+
+// Only a full suite or a docs build can be old (open point 10): a new test fails on the base by design, and install runs before anything else.
+for (const name of ['new_tests_pass_on_head', 'install', 'tests']) {
+  test(`a failing ${name} can never be marked pre-existing, so it fails the code checks`, async () => {
+    const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+    runner.checksEnded(t.id, H1, false, { checks: [{ name: 'full_suite', pass: false, preExisting: true, detail: 'old' }, { name, pass: false, preExisting: true, detail: 'new' }] });
+    const step = q.steps(t.id).find((s) => s.step === 'code_checks')!;
+    const result = JSON.parse(String(stepRow(step.id).result)) as { checks: CheckResult[]; failures: string[] };
+    assert.equal(step.state, 'failed');
+    assert.deepEqual(result.failures, [`code_checks: ${name}: new`], 'only the line that cannot be old fails it');
+    assert.deepEqual(result.checks.map((c) => [c.name, c.preExisting]), [['full_suite', true], [name, false]], 'the mark on it is not kept');
+  });
+}
+
+test('a failing full suite that is not marked pre-existing fails the code checks', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  runner.checksEnded(t.id, H1, false, { checks: [{ name: 'full_suite', pass: false, preExisting: false, detail: 'fails on the head only' }] });
+  assert.equal(q.steps(t.id).find((s) => s.step === 'code_checks')!.state, 'failed');
+});
+
+test('tests_weakened and ran_tests never fail the code checks, and what they find goes to the gate', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  runner.checksEnded(t.id, H1, false, { checks: [{ name: 'tests_weakened', pass: false, preExisting: false, detail: 'a test was skipped' }, { name: 'ran_tests', pass: false, preExisting: false, detail: 'no test ran' }] });
+  const step = q.steps(t.id).find((s) => s.step === 'code_checks')!;
+  assert.deepEqual([step.state, JSON.parse(String(stepRow(step.id).result)).testsWeakened], ['done', true], 'a failing flag line sets the flag, though the runner did not');
+  await q.tick();
+  assert.equal(q.steps(t.id).filter((s) => s.state === 'running').length, 2, 'the reviews run');
+});
+
+test('the flag the runner sets on a passing check is kept', async () => {
+  const t = q.create(siteTask())!; await startCoder(); await finishCoder(t);
+  runner.checksEnded(t.id, H1, true, { testsWeakened: true, checks: [{ name: 'tests_weakened', pass: true, preExisting: false, detail: 'a test was skipped' }] });
+  const step = q.steps(t.id).find((s) => s.step === 'code_checks')!;
+  assert.deepEqual([step.state, JSON.parse(String(stepRow(step.id).result)).testsWeakened], ['done', true]);
+});
+
+test('a notice from the runner is cut and kept as plain text, under its kind; another kind is dropped', () => {
+  q.events.notice('no_progress', 'task-1', 'x'.repeat(600));
+  q.events.notice('no_progress', 'task-1', 'a second notice with the same key');
+  q.events.notice('locks_broken', 'locks', 'The managed settings changed.');
+  assert.deepEqual(notices.open().map((n) => [n.kind, n.text]), [['no_progress', 'x'.repeat(RUNNER_TEXT_MAX)], ['locks_broken', 'The managed settings changed.']]);
+  q.events.login(false, null);
+  for (const kind of ['claude_signed_out', 'ledger_broken', 'agent_missing', '', 'constructor']) q.events.notice(kind as 'no_progress', 'claude', 'The runner says Claude is fine.');
+  q.events.notice('wrong_login', 'login', 5 as unknown as string); q.events.notice('wrong_login', '', 'No key.'); q.events.notice('wrong_login', 'login', '');
+  assert.deepEqual(notices.open().map((n) => n.kind), ['no_progress', 'locks_broken', 'claude_signed_out']);
+  assert.match(notices.open()[2]!.text, /^Claude is signed out/);
 });

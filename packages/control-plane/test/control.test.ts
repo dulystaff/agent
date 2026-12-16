@@ -382,7 +382,7 @@ test('state reads the name, sessions, sign-in, tunnel, heartbeat, plan week and 
   running = 2; pace = 0.34;
   setState(db, 'claude_signed_in', true); setState(db, 'tunnel_connected', false);
   setState(db, 'heartbeat_at', '2026-12-10T13:55:00.000Z');
-  setState(db, 'plan_usage', { used: 0.31, resetsAt: '2026-12-14T00:00:00.000Z' });
+  setState(db, 'plan_usage', { weekly: { used: 0.31, resetsAt: '2026-12-14T00:00:00.000Z' }, fiveHour: null });
   notices.raise('claude_signed_out', 'login', 'Claude is signed out');
   assert.deepEqual(c.state(), {
     agentName: 'Otto', paused: false, lockedDown: false, pauseReason: null, ledgerBroken: null, sessionsRunning: 2, sessionCap: 5, claudeSignedIn: true, tunnelConnected: false,
@@ -401,8 +401,14 @@ test('the session cap is the design default until the Charter gives one', () => 
   assert.equal(c.state().sessionCap, 8);
 });
 
+test('Today\'s plan week reads the weekly window of the stored usage', () => {
+  pace = 0.34;
+  setState(db, 'plan_usage', { weekly: { used: 0.31, resetsAt: '2026-12-14T00:00:00.000Z' }, fiveHour: { used: 0.9, resetsAt: '2026-12-10T15:00:00.000Z' } });
+  assert.deepEqual(c.state().planWeek, { used: 0.31, pace: 0.34, resetsAt: '2026-12-14T00:00:00.000Z' });
+});
+
 test('the plan week needs both the usage and the pace', () => {
-  setState(db, 'plan_usage', { used: 0.31, resetsAt: '2026-12-14T00:00:00.000Z' });
+  setState(db, 'plan_usage', { weekly: { used: 0.31, resetsAt: '2026-12-14T00:00:00.000Z' }, fiveHour: null });
   assert.equal(c.state().planWeek, null, 'no pace');
   pace = 0.34; setState(db, 'plan_usage', null);
   assert.equal(c.state().planWeek, null, 'no usage');
