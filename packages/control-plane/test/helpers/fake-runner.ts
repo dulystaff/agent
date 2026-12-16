@@ -36,8 +36,8 @@ export interface FakeRunner extends RunnerPort {
   statusReply: { running: number[]; signedIn: boolean | null };
   onStart: ((m: StartStep) => void) | null;
   attach(e: RunnerEvents): void;
-  // The runner link pushes a commit and only then reports it (committed), before the step's end.
-  end(stepId: number, outcome: StepOutcome, report: object | string, lastCommit?: Sha): void;
+  // The runner link pushes a commit and only then reports it (committed), before the step's end. planShare: the share of the plan week the step used.
+  end(stepId: number, outcome: StepOutcome, report: object | string, lastCommit?: Sha, planShare?: number | null): void;
   // checks: the lines to send, in place of the one line `pass` makes
   checksEnded(taskId: number, head: Sha, pass: boolean, o?: { files?: string[]; testsWeakened?: boolean; checks?: CheckResult[] }): void;
   login(signedIn: boolean, until?: string | null): void;
@@ -54,9 +54,9 @@ export function fakeRunner(): FakeRunner {
     async runChecks(m) { r.checks.push(m); },
     async cleanup(taskId) { r.cleaned.push(taskId); },
     attach(e) { events = e; },
-    end(stepId, outcome, report, lastCommit) {
-      if (lastCommit) on().committed(stepId, lastCommit);
-      on().stepEnded({ stepId, outcome, report: typeof report === 'string' ? report : JSON.stringify(report), lastCommit: lastCommit ?? null, planShare: 0.01 });
+    end(stepId, outcome, report, lastCommit, planShare = 0.01) {
+      if (lastCommit) on().committed(stepId, lastCommit, false);
+      on().stepEnded({ stepId, outcome, report: typeof report === 'string' ? report : JSON.stringify(report), lastCommit: lastCommit ?? null, planShare });
     },
     checksEnded(taskId, head, pass, o = {}) {
       on().checksEnded({ taskId, head, checks: o.checks ?? [{ name: 'tests', pass, preExisting: false, detail: pass ? 'all pass' : 'test/footer.test.ts failed' }],

@@ -1,7 +1,7 @@
 import type { Agent, AgentState, ChangeKind, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
   TaskSummary, TaskType } from '@dulystaff/contract';
 import { cut as cutTo } from '@dulystaff/contract';
-import type { Inbound } from '@dulystaff/contract/runner';
+import type { Inbound, Window } from '@dulystaff/contract/runner';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { runModel, type AgentHeader } from './charter.ts';
@@ -16,7 +16,7 @@ import type { Ledger } from './ledger.ts';
 import type { Log } from './log.ts';
 import type { Notices } from './notices.ts';
 import { policyTable } from './policy.ts';
-import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, EffectResult, Effects, RepoFile, RunnerEvents, RunnerPort, StartStep, StepOutcome } from './ports.ts';
+import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, EffectResult, Effects, PlanUsage, RepoFile, RunnerEvents, RunnerPort, StartStep, StepOutcome } from './ports.ts';
 import { buildPrompt, quote, type Answer } from './prompt.ts';
 import { DiffError, matches, pathOk, pathTooLong } from './repo-file.ts';
 import { counted, criterionLine, cutBytes, parseReport, REPORT_KIND, TAG_LABEL, type ChangeReport, type DirectionsReport, type Handoff, type PlanReport, type Question, type Report } from './reports.ts';
@@ -66,20 +66,27 @@ export class NoBase extends Error {
   }
 }
 
-type Usage = { used: number; resetsAt: string } | null;
 // The share of the weekly limit that would be used by now at an even pace to `weeklyShare` (open point 1).
-export function paceNow(usage: Usage, weeklyShare: number, now: number): number | null {
-  const left = usage ? Date.parse(usage.resetsAt) - now : Number.NaN;
+export function paceNow(usage: PlanUsage | null, weeklyShare: number, now: number): number | null {
+  const left = usage ? Date.parse(usage.weekly.resetsAt) - now : Number.NaN;
   if (Number.isNaN(left)) return null;
   return (weeklyShare * Math.min(Math.max(PLAN_WEEK_MS - left, 0), PLAN_WEEK_MS)) / PLAN_WEEK_MS;
 }
-// A session may start while the week's use is within PACE_SLACK of the pace, and below the share. No usage yet allows; unreadable usage holds.
-export function canStart(usage: Usage, weeklyShare: number, now: number): boolean {
+// A session may start while the week's use is within PACE_SLACK of the pace, and below the share, and the five-hour window is not full until
+// its reset. No usage yet allows; unreadable usage holds.
+export function canStart(usage: PlanUsage | null, weeklyShare: number, now: number): boolean {
   if (!usage) return true;
-  const resets = Date.parse(usage.resetsAt);
+  const five = usage.fiveHour;
+  if (five && five.used >= 1 && !(now >= Date.parse(five.resetsAt))) return false; // the limit is reached: new sessions wait for its reset
+  const resets = Date.parse(usage.weekly.resetsAt);
   if (Number.isNaN(resets)) return false;
   if (now >= resets) return true; // the week has reset since the runner last reported
-  return usage.used < Math.min(paceNow(usage, weeklyShare, now)! + PACE_SLACK, weeklyShare);
+  return usage.weekly.used < Math.min(paceNow(usage, weeklyShare, now)! + PACE_SLACK, weeklyShare);
+}
+// A window from the runner, copied; null when it is not a share of 0 to 1 and a time.
+function windowOf(w: unknown): Window | null {
+  const { used, resetsAt } = (w ?? {}) as Partial<Window>;
+  return typeof used === 'number' && used >= 0 && used <= 1 && typeof resetsAt === 'string' && !Number.isNaN(Date.parse(resetsAt)) ? { used, resetsAt } : null;
 }
 
 interface TaskRow {
@@ -101,14 +108,19 @@ interface StepRow {
 export interface StepResult { findings: string[]; failures?: string[]; report?: Report; checks?: CheckResult[]; testsWeakened?: boolean; files?: string[]; ui?: boolean;
   uiPaths?: string[]; docs?: boolean; docsPaths?: string[]; tries?: number; posted?: string[]; fixHead?: Sha }
 // What a question card's action holds, so its answer (or its default) knows what to queue.
+type CapKind = 'attempts' | 'ci' | 'denials' | 'budget'; // denials: the policy hook's caps ended the step; budget: the task's plan share for the coder is spent
 type CardAction = { kind: 'question' | 'directions'; task: number; step: number }
-  | { kind: 'cap'; cap: 'attempts' | 'ci'; task: number; step: StepName; from: Sha | null; findings: string[]; fixHead: Sha | null };
+  | { kind: 'cap'; cap: CapKind; task: number; step: StepName; from: Sha | null; findings: string[]; fixHead: Sha | null };
 
 const FINAL = new Set<TaskState>(['done', 'stopped', 'failed']);
 const REVIEWS: StepName[] = ['verifier_1', 'verifier_2', 'designer_review'];
 // The reviews a head's code checks call for: none for docs only, the designer too for UI files.
 const reviewsOf = (r: Pick<StepResult, 'ui' | 'docs'>): StepName[] => (r.docs === true ? [] : ['verifier_1', 'verifier_2', ...(r.ui === true ? ['designer_review' as const] : [])]);
-const OUTCOMES = new Set<StepOutcome>(['done', 'question', 'failed', 'stopped', 'over_budget']);
+const OUTCOMES = new Set<StepOutcome>(['done', 'question', 'failed', 'stopped', 'over_budget', 'refused', 'denied']);
+const OLD_FAILURES = new Set(['full_suite', 'docs_build']); // the only code checks that can be pre-existing: a new test fails on the base by design, install runs first
+const FLAG_CHECKS = new Set(['tests_weakened', 'ran_tests']); // flags, not gates: they never fail the code checks, and what they find sets testsWeakened, so the gate asks
+const RUNNER_NOTICES = new Set<string>(['wrong_login', 'locks_broken', 'no_progress']); // the kinds the runner may raise; it cannot touch the control plane's own
+const REFUSED = 'The repo\'s settings were refused'; // when the runner gave no words
 const AGENT: Record<StepName, Agent> = { plan: 'coder', coder: 'coder', code_checks: 'code_checks', verifier_1: 'verifier', verifier_2: 'verifier', designer_review: 'designer', designer_directions: 'designer' };
 const LABEL: Record<StepName, string> = { plan: 'The plan', coder: 'The coder', code_checks: 'The code checks', verifier_1: 'Verifier 1', verifier_2: 'Verifier 2',
   designer_review: 'The designer\'s review', designer_directions: 'The designer\'s directions' };
@@ -133,8 +145,8 @@ export function createQueue(deps: QueueDeps): Queue {
   const { db, bus, ledger, decisions, control, notices, effects, runner, publisher, clock } = deps;
   const iso = () => new Date(clock.now()).toISOString();
   const lines = new Map<number, ProgressLine[]>();
-  // Pauses and Lock downs the queue has seen (a state event or a held tick), and the count when each running session started: a stop
-  // that comes later knows whether a Pause fell inside its run, whatever the order of the events. In memory: a restart re-queues every run.
+  // Pauses, Lock downs and sign-outs the queue has seen (a state event, a held tick or login(false)), and the count when each running session
+  // started: a stop that comes later knows whether one fell inside its run, whatever the order of the events. In memory: a restart re-queues every run.
   let pauses = 0;
   const pausesAtStart = new Map<number, number>();
 
@@ -259,16 +271,22 @@ export function createQueue(deps: QueueDeps): Queue {
   // A task has at most one open question card (decisions refuses a second). While one is open the task waits on you.
   const openQuestion = (taskId: number) => decisions.forTask(taskId).some((c) => c.kind === 'question');
 
-  function capCard(t: TaskRow, cap: 'attempts' | 'ci', step: StepName, from: Sha | null, findings: string[], fixHead: Sha | null): void {
+  function capCard(t: TaskRow, cap: CapKind, step: StepName, from: Sha | null, findings: string[], fixHead: Sha | null): void {
     // One cap card per round: a second review that reaches its cap while the first one's card is open has ended with no verdict, and waits
     // on that card, whose Try again re-runs it too. Only reviews run side by side, so no other step can find a card open here.
     if (openQuestion(t.id)) return;
-    const n = cap === 'attempts' ? deps.settings().attempts : deps.settings().ciReruns;
-    const title = cap === 'attempts' ? `Stopped after ${n} attempts` : `Stopped after ${n} CI re-runs`;
+    const n = cap === 'ci' ? deps.settings().ciReruns : deps.settings().attempts;
+    const words = {
+      attempts: { title: `Stopped after ${n} attempts`, why: `${LABEL[step]} did not get through in ${n} attempts.` },
+      ci: { title: `Stopped after ${n} CI re-runs`, why: `CI failed on the PR ${n} times after a fix.` },
+      denials: { title: `${LABEL[step]} was denied too many times`, why: `The policy denied what ${LABEL[step].toLowerCase()} tried to do too many times, so its session stopped.` },
+      budget: { title: 'The task\'s plan share is spent', why: `${LABEL[step]} used all the plan share your Charter gives a task. Raise it in the coder's agent file, then try again.` },
+    }[cap];
+    const more = cap === 'budget' ? { label: 'Try again', instruction: 'Try again from the last commit, with the plan share your Charter gives now.' }
+      : { label: `Try ${n} more`, instruction: `Try ${n} more times from the last commit.` };
     decisions.open({ kind: 'question', taskId: t.id, head: null, action: { kind: 'cap', cap, task: t.id, step, from, findings, fixHead } satisfies CardAction,
-      shows: shows(t, { title, why: cap === 'attempts' ? `${LABEL[step]} did not get through in ${n} attempts.` : `CI failed on the PR ${n} times after a fix.`,
-        options: [{ id: 'more', label: `Try ${n} more`, instruction: `Try ${n} more times from the last commit.`, recommended: false },
-          { id: 'stop', label: 'Stop', instruction: STOP_INSTRUCTION, recommended: true }] }),
+      shows: shows(t, { ...words,
+        options: [{ id: 'more', ...more, recommended: false }, { id: 'stop', label: 'Stop', instruction: STOP_INSTRUCTION, recommended: true }] }),
       deadline: { afterMs: CAP_QUESTION_DEADLINE_MS, optionId: 'stop', instruction: STOP_INSTRUCTION, undo: 'Start the task again; the branch is kept' } });
     setTask(t.id, { state: 'waiting' });
   }
@@ -338,10 +356,10 @@ export function createQueue(deps: QueueDeps): Queue {
       again(t, s.step, continueFrom(s), failures, carried(s)); // the plan, the directions or the coder runs again
     };
 
-    // Stopped by Pause or Lock down, or by the plan limit: the same step again from its last pushed commit, not an attempt, and it waits for
-    // Resume or the reset. That is so while work is held now, while pacing holds at the plan limit, or when the queue saw a Pause or a Lock
-    // down since the step started (a stop can come after a quick Resume, or before the usage that caused it). Any other stop counts as a
-    // failed run. A task you stopped has no running step left.
+    // Stopped by Pause or Lock down, by the plan limit, or by a sign-out: the same step again from its last pushed commit, not an attempt, and
+    // it waits for Resume, the reset or the sign-in. That is so while work is held now, while pacing holds at the plan limit, or when the queue
+    // saw a Pause, a Lock down or a sign-out since the step started (a stop can come after a quick Resume, or before the usage that caused
+    // it). Any other stop counts as a failed run. A task you stopped has no running step left.
     if (outcome === 'stopped') {
       const pausedSince = (pausesAtStart.get(s.id) ?? -1) < pauses; // unknown after a restart: the restart was the interruption
       pausesAtStart.delete(s.id);
@@ -350,6 +368,19 @@ export function createQueue(deps: QueueDeps): Queue {
       close('stopped'); queueStep(t, s.step, continueFrom(s), given.findings, s.head, carried(s)); return;
     }
     pausesAtStart.delete(s.id);
+    if (outcome === 'refused') { // the repo's settings run a command: the task ends, and nothing starts for it again
+      const why = cut(raw) || REFUSED;
+      close('failed', { failures: [why] });
+      const running = failTask(t, why);
+      notices.raise('repo_settings', `task-${t.id}`, `Task #${t.id}: ${why}. Nothing starts for it.`);
+      afterCommit(db, () => { letGo(t.id, running).catch(() => {}); }); // a cleanup that fails leaves only a worktree
+      return;
+    }
+    if (outcome === 'denied') { // the hook's denial caps: one card, as at the attempt cap
+      const failures = [`The last ${s.step} session was stopped: the policy denied it too many times.`];
+      close('failed', { failures });
+      return capCard(t, 'denials', s.step, REVIEWS.includes(s.step) ? s.head : continueFrom(s), failures, s.step === 'coder' ? given.fixHead ?? null : null);
+    }
     if (outcome === 'failed') return failed('failed', [`The last ${s.step} session failed before it finished.`]);
     if (outcome === 'over_budget') return failed('over_budget', [`The last ${s.step} session reached its time or plan budget. Do less in one session.`]);
 
@@ -405,8 +436,10 @@ export function createQueue(deps: QueueDeps): Queue {
     const given = resultOf(s);
     const valid = Array.isArray(e.checks) && e.checks.every((c) => typeof c?.name === 'string' && typeof c.pass === 'boolean' && typeof c.preExisting === 'boolean' && typeof c.detail === 'string')
       && Array.isArray(e.files) && e.files.every((f) => typeof f === 'string') && typeof e.testsWeakened === 'boolean';
-    const checks = valid ? e.checks.map((c) => ({ name: cut(c.name), pass: c.pass, preExisting: c.preExisting, detail: cut(c.detail) })) : [];
-    const pass = valid && checks.length > 0 && checks.every((c) => c.pass);
+    // A mark of pre-existing is kept only on a line that can have it (open point 10). A line that is old or a flag does not fail the code checks.
+    const checks = valid ? e.checks.map((c) => { const name = cut(c.name); return { name, pass: c.pass, preExisting: c.preExisting && OLD_FAILURES.has(name), detail: cut(c.detail) }; }) : [];
+    const fails = (c: CheckResult) => !c.pass && !c.preExisting && !FLAG_CHECKS.has(c.name);
+    const pass = valid && checks.length > 0 && !checks.some(fails);
     // The repo-file matcher in wide mode, dot files included. More files than UI_CHECK_FILES_MAX, or a path too long to check, counts
     // as a UI change unchecked: the designer runs, so a doubt asks for more review, never less.
     const ui = valid && (e.files.length > UI_CHECK_FILES_MAX || e.files.some((f) => pathTooLong(f) || matches(f, given.uiPaths ?? [], true)));
@@ -415,9 +448,9 @@ export function createQueue(deps: QueueDeps): Queue {
     const docs = valid && e.files.length > 0 && e.files.length <= UI_CHECK_FILES_MAX
       && e.files.every((f) => pathOk(f) && !pathTooLong(f) && matches(f, given.docsPaths ?? []));
     const failures = !valid ? ['The code checks sent a result that could not be read.'] : checks.length === 0 ? ['No code check ran.']
-      : checks.filter((c) => !c.pass).map((c) => `code_checks: ${c.name}: ${c.detail}`);
+      : checks.filter(fails).map((c) => `code_checks: ${c.name}: ${c.detail}`);
     setStep(s.id, { state: pass ? 'done' : 'failed', ended_at: iso(), minutes: (clock.now() - Date.parse(s.started_at!)) / 60_000,
-      result: JSON.stringify({ ...given, checks, testsWeakened: valid && e.testsWeakened, files: valid ? e.files : [], ui, docs, ...(pass ? {} : { failures }) } satisfies StepResult) });
+      result: JSON.stringify({ ...given, checks, testsWeakened: valid && (e.testsWeakened || checks.some((c) => !c.pass && FLAG_CHECKS.has(c.name))), files: valid ? e.files : [], ui, docs, ...(pass ? {} : { failures }) } satisfies StepResult) });
     entry(t.id, `${LABEL.code_checks} ended: ${pass ? 'pass' : 'fail'}`, { agent: 'code_checks' });
     if (!pass) return again(t, 'coder', s.head, failures, { fixHead: s.head! });
     for (const name of reviewsOf({ ui, docs })) queueStep(t, name, s.head, [], s.head);
@@ -540,6 +573,15 @@ export function createQueue(deps: QueueDeps): Queue {
       checks: REPORT_KIND[step.step] === 'verdict' && step.head ? checksOf(t.id, step.head) : [] });
     // The guard again, in the same synchronous block as the start (ruling 3): a Pause or a Stop that landed during the awaits above starts nothing.
     if (!control.allows('start_step') || stepRow(step.id)?.state !== 'queued' || FINAL.has(taskRow(t.id)!.state)) return;
+    // A coder with no plan share left starts no session, since one with a share of 0 stops at once: its step ends, and one card asks.
+    if (!rf && step.step === 'coder' && budgetOf(step, s).maxPlanShare <= 0) {
+      tx(db, () => {
+        setStep(step.id, { state: 'stopped', ended_at: iso() });
+        entry(t.id, `${LABEL.coder} did not start: the task's plan share is spent`, { agent: 'coder' });
+        capCard(t, 'budget', 'coder', from, resultOf(step).findings, resultOf(step).fixHead ?? null);
+      });
+      return;
+    }
     const once = rf ? [] : (allowedOnce.all(t.id) as { id: number; action: string }[]).flatMap((r) => { const a = decisions.unusedApproval(r.id); return a ? [{ approval: a.id, tool: String((JSON.parse(r.action) as { tool: unknown }).tool) }] : []; });
     // Each allowance is used up in the transaction that marks the step running, before the start is sent: it can never be used twice, whatever
     // follows (a start that fails, a crash after the runner's ack). A start that fails costs the allowance, and the owner can approve it again. One that
@@ -681,6 +723,7 @@ export function createQueue(deps: QueueDeps): Queue {
   let ticking: Promise<void> | null = null;
 
   function signedIn(v: boolean): void {
+    if (!v) pauses++; // a stop after a sign-out is not the step's fault either
     setState(db, 'claude_signed_in', v);
     if (v) notices.clear('claude_signed_out', 'claude');
     else notices.raise('claude_signed_out', 'claude', 'Claude is signed out, so no session starts. Sign in again on the machine: sudo -iu dulywork claude auth login');
@@ -710,10 +753,15 @@ export function createQueue(deps: QueueDeps): Queue {
       lines.set(s.task, kept);
       bus.publish('progress', line);
     },
-    usage(used, resetsAt) {
-      if (typeof used !== 'number' || !(used >= 0 && used <= 1) || typeof resetsAt !== 'string' || Number.isNaN(Date.parse(resetsAt))) return;
-      setState(db, 'plan_usage', { used, resetsAt });
+    usage(weekly, fiveHour) {
+      const w = windowOf(weekly), f = fiveHour === null ? null : windowOf(fiveHour);
+      if (!w || (fiveHour !== null && !f)) return; // a reading that cannot be read changes nothing
+      setState(db, 'plan_usage', { weekly: w, fiveHour: f } satisfies PlanUsage);
       control.publishState();
+    },
+    notice(kind, key, text) {
+      if (!RUNNER_NOTICES.has(kind) || typeof key !== 'string' || key === '' || typeof text !== 'string' || text === '') return;
+      notices.raise(kind, cut(key), cut(text)); // one open notice per kind and key, so a runner that says it twice raises it once
     },
     unknownAction(stepId, tool) {
       const s = stepRow(stepId);

@@ -1,6 +1,6 @@
 // The module seams, types only. The runner-link plan implements RunnerPort and BranchPublisher and calls RunnerEvents.
 import type { Sha } from '@dulystaff/contract';
-import type { RunChecks, StartStep } from '@dulystaff/contract/runner';
+import type { CheckLine, Outcome, RunChecks, StartStep, Window } from '@dulystaff/contract/runner';
 
 export type { RunChecks, StartStep }; // written once, in the contract: the runner checks the same shapes
 
@@ -58,17 +58,22 @@ export interface RunnerPort {
   runChecks(m: RunChecks): Promise<void>;
   cleanup(taskId: number): Promise<void>;
 }
-export type StepOutcome = 'done' | 'question' | 'failed' | 'stopped' | 'over_budget';
+export type StepOutcome = Outcome;
 // preExisting: the check failed on the base commit too (docs/design.md, "Older failures"). The code checks mark only a failing full suite or docs build.
-export interface CheckResult { name: string; pass: boolean; preExisting: boolean; detail: string }
+export type CheckResult = CheckLine;
+// What the runner last read of the plan, as the queue stores it (state key plan_usage): the week, and the five-hour window when there is one.
+export interface PlanUsage { weekly: Window; fiveHour: Window | null }
+// `restarted`: the step's session is a restart of one that stalled or ended with no result (the restarted-sessions task reads it).
 export interface RunnerEvents {
-  stepStarted(stepId: number, sessionId: string): void;
+  stepStarted(stepId: number, sessionId: string, restarted: boolean): void;
   // A commit of the step is on GitHub. The queue stores it as the step's last pushed commit (steps.last_pushed), where a restart
   // continues from. The runner-link plan calls this after its push succeeds, never on the runner's own report.
-  committed(stepId: number, commit: Sha): void;
+  committed(stepId: number, commit: Sha, restarted: boolean): void;
   progress(stepId: number, at: string, tool: string, target: string): void;
-  usage(used: number, resetsAt: string): void; // a step stopped by the plan limit: send the usage that stopped it first, then its stepEnded
+  usage(weekly: Window, fiveHour: Window | null): void; // a step stopped by the plan limit: send the usage that stopped it first, then its stepEnded
   unknownAction(stepId: number, tool: string): void;
+  // The runner's own notices: only these three kinds, so a runner cannot raise or clear one of the control plane's. The text is the runner's, kept cut.
+  notice(kind: 'wrong_login' | 'locks_broken' | 'no_progress', key: string, text: string): void;
   stepEnded(e: { stepId: number; outcome: StepOutcome; report: string; lastCommit: Sha | null; planShare: number | null }): void;
   // files: changed paths, used only to decide whether the designer runs; policy reads the diff from GitHub
   checksEnded(e: { taskId: number; head: Sha; checks: CheckResult[]; testsWeakened: boolean; files: string[] }): void;
