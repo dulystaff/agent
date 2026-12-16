@@ -28,28 +28,28 @@ test('a status line reading becomes usage: 41.2 percent and epoch seconds become
     { used: 0.07, resetsAt: '2025-02-06T15:00:00.000Z' });
 });
 
-test('a share is a reading only from 0 to 100 percent: the edges are readings, and anything past them is unreadable, not clamped to 0 or 1', () => {
-  for (const [percent, used] of [[0, 0], [100, 1], [99.9, 0.999], [0.0001, 0.000001]] as const) {
+test('a share above 100 percent counts as 100, a full window, and a negative one is unreadable and never taken as 0', () => {
+  for (const [percent, used] of [[0, 0], [100, 1], [99.9, 0.999], [0.0001, 0.000001], [100.0001, 1], [100.4, 1], [250, 1]] as const) {
     const r = readUsage(log([{ seven_day: win(percent), five_hour: win(percent) }]), 0).readings[0]!;
     assert.equal(r.weekly.used, used, `weekly ${percent}`);
     assert.equal(r.fiveHour!.used, used, `five-hour ${percent}`);
   }
-  for (const percent of [-0.0001, -40, 100.0001, 250]) {
+  for (const percent of [-0.0001, -1, -40]) {
     for (const rateLimits of [{ seven_day: win(percent) }, { seven_day: win(5), five_hour: win(percent) }]) {
       const r = readUsage(log([rateLimits]), 0);
       assert.deepEqual(r.readings, [], `${percent} percent`); assert.equal(r.skipped, 1, `${percent} percent`);
     }
   }
-  const file = join(tempDir(), 'big.log'); // 1e999 is JSON for a number past what a double holds: it reads as infinity, which no share is
+  const file = join(tempDir(), 'big.log'); // 1e999 is JSON for a number past what a double holds: it reads as infinity, which is above 100
   writeFileSync(file, `{"rate_limits":{"seven_day":{"used_percentage":1e999,"resets_at":${WEEK_END}}}}\n`);
-  assert.deepEqual(readUsage(file, 0).readings, []);
+  assert.equal(readUsage(file, 0).readings[0]?.weekly.used, 1);
 });
 
 test('a reading that cannot be read is skipped and counted, never taken as zero', () => {
   const unreadable = [
     { seven_day: win('41') }, { seven_day: win(null) }, { seven_day: { resets_at: WEEK_END } }, { seven_day: win(5, null) }, { seven_day: win(5, '2025-02-06T16:00:00Z') },
     { seven_day: win(5, -1) }, { seven_day: win(5, 1e12) }, { seven_day: win(5, Number.MAX_SAFE_INTEGER) }, { seven_day: 7 }, { seven_day: [] },
-    { seven_day: win(5), five_hour: win('x') }, { seven_day: win(5), five_hour: 3 }, { seven_day: win(-1) }, { seven_day: win(101) }, { seven_day: win(5), five_hour: win(-1) },
+    { seven_day: win(5), five_hour: win('x') }, { seven_day: win(5), five_hour: 3 }, { seven_day: win(-1) }, { seven_day: win(5), five_hour: win(-1) },
   ];
   const r = readUsage(log(unreadable), 0);
   assert.deepEqual(r.readings, []);
@@ -151,7 +151,7 @@ test('a reading is sent once: the log is read on from where it was, and a readin
 });
 
 test('every usage message it sends passes the contract\'s check, whatever the status line gave: the control plane drops one with a share outside 0 to 1', async (t) => {
-  for (const percent of [0, 0.0001, 41.2, 99.9999, 100]) {
+  for (const percent of [0, 0.0001, 41.2, 99.9999, 100, 100.0001, 250]) {
     const u = setup(); t.after(() => { u.usage.close(); });
     u.append({ seven_day: win(percent), five_hour: win(percent, WEEK_END + 0.5) });
     await u.poll();

@@ -13,14 +13,14 @@ export interface Reading { weekly: Window; fiveHour: Window | null }
 const round6 = (n: number) => Math.round(n * 1e6) / 1e6; // below the status line's own precision; it also keeps 0.42 - 0.40 from missing 0.02 by a float
 const MAX_EPOCH_S = 253_402_300_799; // 9999-12-31T23:59:59Z: the last time the contract's ISO check takes
 
-// A window as the status line gives it: percent used and the reset in epoch seconds. Only 0 to 100 percent is a reading, and the contract
-// drops a share outside 0 to 1. A negative or over-100 value, a string, a missing field or a time out of range is null: never clamped to 0
-// or 1 and taken as a reading.
+// A window as the status line gives it: percent used and the reset in epoch seconds. A value above 100 counts as 100, a full window, as the
+// contract drops a share over 1 and a skipped line would make no hold. A negative value, a string, a missing field or a time out of range is
+// null: never taken as 0.
 function windowOf(w: unknown): Window | null {
   if (typeof w !== 'object' || w === null) return null;
   const { used_percentage: percent, resets_at: reset } = w as Record<string, unknown>;
-  if (typeof percent !== 'number' || !(percent >= 0 && percent <= 100) || typeof reset !== 'number' || !(reset >= 0 && reset <= MAX_EPOCH_S)) return null;
-  return { used: round6(percent / 100), resetsAt: new Date(reset * 1000).toISOString() };
+  if (typeof percent !== 'number' || !(percent >= 0) || typeof reset !== 'number' || !(reset >= 0 && reset <= MAX_EPOCH_S)) return null;
+  return { used: round6(Math.min(percent / 100, 1)), resetsAt: new Date(reset * 1000).toISOString() };
 }
 
 // One line of the log: a reading, 'none' when it carries no weekly window (a session's first status line comes before any answer, and a
