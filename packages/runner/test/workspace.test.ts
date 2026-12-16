@@ -1,0 +1,273 @@
+import { before, beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
+import type { Sha } from '@dulystaff/contract';
+import type { Inbound, RunChecks, StartStep } from '@dulystaff/contract/runner';
+import { git, GitError } from '@dulystaff/control-plane/src/git.ts';
+import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
+import type { RunnerConfig } from '../src/config.ts';
+import type { Log } from '../src/log.ts';
+import { createSandbox, type Sandbox } from '../src/sandbox.ts';
+import { CloneChanged, createWorkspace, type Workspace } from '../src/workspace.ts';
+import { tempDir, testConfig } from './helpers.ts';
+
+// Every git call goes through a shim first on PATH, which records the folder it ran in and its arguments, then runs the real git.
+// git.ts passes git only PATH from this process, so the shim sees every call. The tests' own sandbox runs git as it is.
+const shimDir = tempDir(); const callsFile = join(tempDir(), 'calls');
+const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+writeFileSync(join(shimDir, 'git'), `#!/bin/sh\nprintf '%s\\0' "$(pwd -P)" "$@" >> '${callsFile}'\nprintf '\\0' >> '${callsFile}'\nexec '${realGit}' "$@"\n`);
+chmodSync(join(shimDir, 'git'), 0o755);
+process.env['PATH'] = `${shimDir}:${process.env['PATH'] ?? ''}`;
+const calls = (): { dir: string; args: string[] }[] => (existsSync(callsFile) ? readFileSync(callsFile, 'utf8').split('\0\0').filter((r) => r !== '') : [])
+  .map((r) => { const [dir, ...args] = r.split('\0'); return { dir: dir!, args }; });
+const gitCallsIn = (dir: string) => calls().filter((c) => c.dir === realpathSync(dir));
+const unsandboxed: Sandbox = async () => [];
+
+const rev = async (dir: string, ref = 'HEAD') => (await git(['rev-parse', ref], { cwd: dir })).trim();
+async function commit(dir: string, message: string): Promise<Sha> {
+  writeFileSync(join(dir, `${message.replace(/\W/g, '')}.txt`), `${message}\n`);
+  await git(['add', '-A'], { cwd: dir }); await git(['commit', '-q', '-m', message], { cwd: dir, env: identity });
+  return rev(dir);
+}
+// A bundle's header: its prerequisites (lines that start with -) and its refs, up to the blank line.
+const header = (path: string) => readFileSync(path, 'latin1').split('\n\n')[0]!.split('\n').slice(1);
+const prerequisites = (path: string) => header(path).filter((l) => l.startsWith('-')).map((l) => l.slice(1, 41));
+const heads = (path: string) => header(path).filter((l) => !l.startsWith('-'));
+
+// The repo as GitHub has it: the base on main, and task 1's branch one commit on (pushed earlier).
+let src: string, BASE: Sha, C1: Sha;
+before(async () => {
+  src = tempDir();
+  await git(['init', '-q', '-b', 'main'], { cwd: src });
+  mkdirSync(join(src, 'src'));
+  writeFileSync(join(src, '.gitignore'), 'node_modules/\n'); writeFileSync(join(src, 'src/a.ts'), 'one\n');
+  BASE = await commit(src, 'Base');
+  await git(['checkout', '-q', '-b', 'agent/task-1'], { cwd: src });
+  writeFileSync(join(src, 'src/a.ts'), 'two\n'); C1 = await commit(src, 'One');
+  await git(['update-ref', 'refs/dulystaff/base', BASE], { cwd: src });
+});
+
+// The inbound bundle the control plane writes for a task: the base, and the task's branch once it is on GitHub.
+async function inbound(c: RunnerConfig, taskId: number, refs: string[]): Promise<Inbound> {
+  const made = join(tempDir(), 'in.bundle');
+  await git(['bundle', 'create', '-q', made, ...refs], { cwd: src });
+  const bytes = readFileSync(made); const sha256 = createHash('sha256').update(bytes).digest('hex');
+  mkdirSync(join(c.inboundDir, `task-${taskId}`), { recursive: true });
+  writeFileSync(join(c.inboundDir, `task-${taskId}`, `${sha256}.bundle`), bytes);
+  return { file: `${sha256}.bundle`, sha256, size: bytes.length, base: BASE, branch: `agent/task-${taskId}`, tip: refs.length > 1 ? C1 : null };
+}
+
+let config: RunnerConfig, ws: Workspace, IN1: Inbound, IN2: Inbound, logged: { level: string; msg: string; fields: Record<string, unknown> }[];
+const log: Log = {
+  info: (msg, fields = {}) => { logged.push({ level: 'info', msg, fields }); },
+  warn: (msg, fields = {}) => { logged.push({ level: 'warn', msg, fields }); },
+  error: (msg, fields = {}) => { logged.push({ level: 'error', msg, fields }); },
+};
+beforeEach(async () => {
+  config = testConfig(tempDir()); logged = [];
+  IN1 = await inbound(config, 1, ['refs/dulystaff/base', 'refs/heads/agent/task-1']);
+  IN2 = await inbound(config, 2, ['refs/dulystaff/base']);
+  ws = createWorkspace(config, log, unsandboxed);
+});
+const coder = (o: Partial<StartStep> = {}): StartStep => ({
+  stepId: 9, taskId: 1, step: 'coder', agent: 'coder', cli: 'claude', model: 'claude-opus-5-5', effort: null, tools: ['Read'], maxTurns: 200,
+  reportKind: 'change', inbound: IN1, fromCommit: C1, prompt: '', budget: { maxPlanShare: 0.1, maxMinutes: 60 },
+  policy: { tools: [], allowOnce: [], hash: '0'.repeat(64) }, restartSessions: true, ...o,
+});
+const checks = (o: Partial<RunChecks> = {}): RunChecks => ({
+  stepId: 30, taskId: 1, base: BASE, head: C1, kind: 'behaviour', tests: [], inbound: IN1, repo: { install: null, test: 'npm test', newTests: null, docsBuild: null }, ...o,
+});
+
+test('a coder step runs in the task\'s clone, on agent/task-<id>, at fromCommit, with nothing left from the last session but ignored files', async () => {
+  const dir = await ws.prepare(coder());
+  assert.equal(dir, join(config.workDir, 'task-1', 'repo'));
+  assert.equal(await rev(dir), C1); assert.equal((await git(['symbolic-ref', 'HEAD'], { cwd: dir })).trim(), 'refs/heads/agent/task-1');
+  await commit(dir, 'Left by the session');
+  writeFileSync(join(dir, 'stray.ts'), ''); writeFileSync(join(dir, 'src/a.ts'), 'changed');
+  mkdirSync(join(dir, 'node_modules')); writeFileSync(join(dir, 'node_modules/kept'), '');
+  writeFileSync(join(dir, '.git/index.lock'), ''); // a session stopped in the middle of a git command
+  assert.equal(await ws.prepare(coder()), dir);
+  assert.equal(await rev(dir), C1); assert.equal(await rev(dir, 'refs/heads/agent/task-1'), C1);
+  assert.equal(existsSync(join(dir, 'stray.ts')), false); assert.equal(readFileSync(join(dir, 'src/a.ts'), 'utf8'), 'two\n');
+  assert.equal(existsSync(join(dir, 'node_modules/kept')), true);
+  await ws.prepare(coder({ fromCommit: BASE })); assert.equal(await rev(dir), BASE); // a plan step on the base, say
+});
+
+test('the inbound bundle is copied in and its hash checked before use; a wrong hash starts nothing', async () => {
+  const before = calls().length;
+  await assert.rejects(ws.prepare(coder({ inbound: { ...IN1, sha256: 'f'.repeat(64) } })), /hash/);
+  assert.equal(calls().length, before); assert.equal(existsSync(join(config.workDir, 'task-1', 'repo')), false);
+  await assert.rejects(ws.prepare(coder({ inbound: { ...IN1, size: IN1.size + 1 } })), /hash/);
+  await ws.prepare(coder());
+  assert.ok(calls().slice(before).every((c) => c.args.every((a) => !a.includes(config.inboundDir)))); // git read the copy, never the control plane's file
+  assert.deepEqual(readdirSync(join(config.workDir, 'task-1')), ['repo']); // and the copy is gone
+});
+
+test('a verifier step gets a throwaway clone at the head, removed when its step ends, and its commits are never bundled', async () => {
+  await ws.prepare(coder()); ws.pushed(1, C1);
+  const dir = await ws.prepare(coder({ stepId: 20, step: 'verifier_1', agent: 'verifier', reportKind: 'verdict' }));
+  assert.equal(dir, join(config.workDir, 'task-1', 'run-20')); assert.equal(await rev(dir), C1);
+  assert.equal(existsSync(join(dir, '.git/objects/info/alternates')), false);
+  await git(['checkout', '-q', '-B', 'agent/task-1'], { cwd: dir }); await commit(dir, 'By the verifier');
+  assert.equal(await ws.newCommit(1, 20), null);
+  await ws.drop(20);
+  assert.equal(existsSync(dir), false); assert.deepEqual(readdirSync(config.outboundDir), []);
+  assert.equal(existsSync(join(config.workDir, 'task-1', 'repo')), true);
+});
+
+test('the code checks get fresh clones of the base and the head, and one more of the base for a re-run, all removed when the step ends', async () => {
+  const { base, head } = await ws.checkClones(checks());
+  assert.equal(await rev(base), BASE); assert.equal(await rev(head), C1);
+  const again = await ws.baseClone(checks());
+  assert.ok(![base, head].includes(again)); assert.equal(await rev(again), BASE);
+  assert.equal((await ws.gitIn(head, ['rev-parse', 'HEAD'])).trim(), C1); // their hashes are kept too
+  await ws.drop(30);
+  for (const d of [base, head, again]) assert.equal(existsSync(d), false);
+  await assert.rejects(ws.gitIn(head, ['status']), CloneChanged); // a dropped clone's hashes are gone with it
+});
+
+test('a new commit makes a bundle of only the commits since the last pushed one, in the outbound folder, 0640', async () => {
+  const dir = await ws.prepare(coder()); ws.pushed(1, C1);
+  const C2 = await commit(dir, 'Two');
+  const c = await ws.newCommit(1, 9);
+  assert.equal(c!.commit, C2); assert.equal(c!.bundle.file, `task-1-${C2}.bundle`);
+  const path = join(config.outboundDir, c!.bundle.file);
+  assert.deepEqual(prerequisites(path), [C1]); assert.deepEqual(heads(path), [`${C2} refs/heads/agent/task-1`]);
+  assert.equal(statSync(path).mode & 0o777, 0o640);
+  assert.equal(c!.bundle.sha256, createHash('sha256').update(readFileSync(path)).digest('hex')); assert.equal(c!.bundle.size, statSync(path).size);
+  assert.deepEqual(readdirSync(config.outboundDir), [c!.bundle.file]); // no temporary file is left
+  assert.deepEqual(ws.taskState.read(1).reported, { stepId: 9, taskId: 1, commit: C2, bundle: c!.bundle, restarted: false });
+  assert.equal(await ws.newCommit(1, 9), null); // the same commit is bundled once
+  const C3 = await commit(dir, 'Three');
+  assert.deepEqual(prerequisites(join(config.outboundDir, (await ws.newCommit(1, 9))!.bundle.file)), [C1]); // still since the last pushed one
+  ws.pushed(1, C3); assert.equal(await ws.newCommit(1, 9), null);
+});
+
+test('before anything is pushed, a bundle holds the commits since the step\'s fromCommit', async () => {
+  const dir = await ws.prepare(coder({ taskId: 2, inbound: IN2, fromCommit: BASE }));
+  const C2 = await commit(dir, 'Two');
+  const c = await ws.newCommit(2, 9);
+  assert.equal(c!.commit, C2); assert.deepEqual(prerequisites(join(config.outboundDir, c!.bundle.file)), [BASE]);
+});
+
+test('a commit that does not descend from the last pushed one is not bundled, and is logged', async () => {
+  const dir = await ws.prepare(coder()); ws.pushed(1, C1);
+  await git(['commit', '-q', '--amend', '-m', 'One, amended'], { cwd: dir, env: identity });
+  const amended = await rev(dir);
+  assert.equal(await ws.newCommit(1, 9), null);
+  assert.equal(await ws.newCommit(1, 9), null);
+  assert.deepEqual(readdirSync(config.outboundDir), []);
+  const lines = logged.filter((l) => l.level === 'warn' && /does not descend/.test(l.msg));
+  assert.equal(lines.length, 1); // once, not on every look
+  assert.deepEqual(lines[0]!.fields, { taskId: 1, stepId: 9, commit: amended, since: C1 });
+  await git(['reset', '-q', '--hard', C1], { cwd: dir }); assert.equal(await ws.newCommit(1, 9), null); // back on the pushed one: nothing new
+});
+
+test('no new commit, no bundle', async () => {
+  await ws.prepare(coder()); ws.pushed(1, C1);
+  assert.equal(await ws.newCommit(1, 9), null);
+  assert.equal(await ws.newCommit(3, 9), null); // a task with no clone
+  assert.deepEqual(readdirSync(config.outboundDir), []);
+});
+
+test('two tasks share no objects and no refs', async () => {
+  const one = await ws.prepare(coder()); const two = await ws.prepare(coder({ taskId: 2, stepId: 10, inbound: IN2, fromCommit: BASE }));
+  assert.notEqual(one, two);
+  for (const d of [one, two]) assert.equal(existsSync(join(d, '.git/objects/info/alternates')), false);
+  await commit(one, 'Only in task 1');
+  await assert.rejects(git(['cat-file', '-e', `${C1}^{commit}`], { cwd: two }), GitError);
+  assert.equal(await git(['for-each-ref', '--format=%(refname)', 'refs/heads/agent/task-1'], { cwd: two }), '');
+});
+
+test('cleanup removes the task\'s folder, its outbound files and its state, and runs no git', async () => {
+  const dir = await ws.prepare(coder()); ws.pushed(1, C1);
+  await commit(dir, 'Two'); await ws.newCommit(1, 9);
+  await ws.prepare(coder({ taskId: 2, stepId: 10, inbound: IN2, fromCommit: BASE })); ws.pushed(2, BASE);
+  const before = calls().length;
+  await ws.cleanup(1);
+  assert.equal(calls().length, before);
+  assert.equal(existsSync(join(config.workDir, 'task-1')), false);
+  assert.deepEqual(readdirSync(config.outboundDir), []);
+  assert.deepEqual(ws.taskState.all(), [2]); assert.equal(existsSync(join(config.workDir, 'task-2', 'repo')), true);
+});
+
+test('a smudge filter planted in .git/config is caught before any git call runs it, and no git runs in that clone', async () => {
+  const marker = join(tempDir(), 'marker');
+  const dir = await ws.prepare(coder()); const before = gitCallsIn(dir).length;
+  appendFileSync(join(dir, '.git/config'), `[filter "x"]\n\tsmudge = touch ${marker}\n`); writeFileSync(join(dir, '.gitattributes'), '* filter=x\n');
+  rmSync(join(dir, 'src/a.ts')); // so a reset that ran would write a file, through the filter
+  await assert.rejects(ws.prepare(coder()), (e: CloneChanged) => e instanceof CloneChanged && e.file === '.git/config');
+  await assert.rejects(ws.newCommit(1, 9), CloneChanged);
+  await assert.rejects(ws.gitIn(dir, ['status']), CloneChanged);
+  assert.equal(existsSync(marker), false); assert.equal(gitCallsIn(dir).length, before);
+  assert.ok(logged.some((l) => l.level === 'error' && l.fields['file'] === '.git/config'));
+});
+
+// git opens .git/packed-refs, HEAD and index with a blocking open(), so a pipe planted there would hold the runner's git for ever.
+test('git that hangs on a pipe planted in .git is killed at the time limit, and the clone counts as changed', { timeout: 60_000 }, async () => {
+  const quick = createWorkspace(config, log, unsandboxed, 1_000);
+  const dir = await quick.prepare(coder()); quick.pushed(1, C1);
+  rmSync(join(dir, '.git/packed-refs'), { force: true }); execFileSync('mkfifo', [join(dir, '.git/packed-refs')]);
+  const started = Date.now();
+  await assert.rejects(quick.prepare(coder()), (e: CloneChanged) => e instanceof CloneChanged && e.file === '.git');
+  await assert.rejects(quick.newCommit(1, 9), (e: CloneChanged) => e instanceof CloneChanged && e.file === '.git');
+  assert.ok(Date.now() - started < 10_000);
+  assert.ok(logged.some((l) => l.level === 'error' && l.fields['file'] === '.git'));
+});
+
+test('a .git/info/attributes the session made or changed is caught the same way', async () => {
+  const dir = await ws.prepare(coder()); const before = gitCallsIn(dir).length;
+  mkdirSync(join(dir, '.git/info'), { recursive: true }); writeFileSync(join(dir, '.git/info/attributes'), '* filter=x\n');
+  await assert.rejects(ws.prepare(coder()), (e: CloneChanged) => e instanceof CloneChanged && e.file === '.git/info/attributes');
+  await assert.rejects(ws.gitIn(dir, ['status']), (e: CloneChanged) => e.file === '.git/info/attributes');
+  assert.equal(gitCallsIn(dir).length, before);
+});
+
+test('a task clone with no recorded hashes counts as changed', async () => {
+  const dir = await ws.prepare(coder()); const before = gitCallsIn(dir).length;
+  ws.taskState.update(1, { hashes: null });
+  await assert.rejects(ws.gitIn(dir, ['status']), CloneChanged);
+  await assert.rejects(ws.prepare(coder()), CloneChanged);
+  await assert.rejects(ws.gitIn(tempDir(), ['status']), CloneChanged); // a folder the workspace never made
+  assert.equal(gitCallsIn(dir).length, before);
+});
+
+// A commondir file points git at another repository's config, which the hashes above never see: git runs pinned to the clone's own .git.
+test('a commondir file planted in .git does not lead git to another config', async () => {
+  const marker = join(tempDir(), 'marker');
+  const dir = await ws.prepare(coder()); const other = join(tempDir(), 'other');
+  cpSync(join(dir, '.git'), other, { recursive: true });
+  appendFileSync(join(other, 'config'), `[filter "x"]\n\tsmudge = touch ${marker}\n`);
+  writeFileSync(join(dir, '.git/commondir'), `${other}\n`); writeFileSync(join(dir, '.gitattributes'), '* filter=x\n');
+  rmSync(join(dir, 'src/a.ts')); // so the reset must write a file, through the filter if git read that config
+  await ws.prepare(coder());
+  assert.equal(readFileSync(join(dir, 'src/a.ts'), 'utf8'), 'two\n');
+  assert.equal(existsSync(marker), false);
+});
+
+test('two updates of different fields of a task\'s state both survive', () => {
+  assert.deepEqual(ws.taskState.read(1), { lastPushed: null, restarted: false, denials: 0, reported: null, hashes: null });
+  ws.taskState.update(1, { denials: 2 }); ws.taskState.update(1, { restarted: true });
+  const { denials, restarted } = ws.taskState.read(1);
+  assert.deepEqual({ denials, restarted }, { denials: 2, restarted: true });
+  assert.deepEqual(createWorkspace(config, log, unsandboxed).taskState.read(1).denials, 2); // it is on disk
+  ws.taskState.update(12, {}); assert.deepEqual(ws.taskState.all(), [1, 12]);
+  assert.deepEqual(readdirSync(config.stateDir).sort(), ['task-1.json', 'task-12.json']); // no temporary file is left
+});
+
+// Seatbelt is macOS's. The same steps as above, with every git call in the sandbox.
+test('in the sandbox, a clone is made, reset, and its new commit bundled', { skip: process.platform !== 'darwin' }, async (t) => {
+  const sandboxed = createWorkspace(config, log, createSandbox(config));
+  t.after(() => SandboxManager.reset());
+  const dir = await sandboxed.prepare(coder()); sandboxed.pushed(1, C1);
+  writeFileSync(join(dir, 'stray.ts'), '');
+  assert.equal(await sandboxed.prepare(coder()), dir); assert.equal(existsSync(join(dir, 'stray.ts')), false);
+  const C2 = await commit(dir, 'Two');
+  const c = await sandboxed.newCommit(1, 9);
+  assert.equal(c!.commit, C2); assert.equal(statSync(join(config.outboundDir, c!.bundle.file)).mode & 0o777, 0o640);
+  const { base } = await sandboxed.checkClones(checks()); assert.equal(await rev(base), BASE);
+});

@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.83",
     "@dulystaff/contract": "*",
     "@dulystaff/control-plane": "*"
   },

@@ -1,3 +1,7 @@
 // Every interval and limit in the runner lives here. A task that needs a new one adds it here.
 
+// proposed: the longest one git call of the runner's in a clone may run. The slowest is the first fetch of a large repo's inbound bundle
+// and its checkout, which take minutes at most on the machine; the control plane gives a fetch of the same bundle as long (BUNDLE_GIT_TIMEOUT_MS).
+// Past it git is killed, and the clone counts as changed: a pipe planted in .git blocks git's open() for ever.
+export const CLONE_GIT_TIMEOUT_MS = 10 * 60_000;
 export const RUNNER_OUTBOX_MAX = 10_000; // proposed: messages kept for a control plane that is not connected; past it, the oldest progress lines go first
