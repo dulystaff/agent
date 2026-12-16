@@ -278,7 +278,8 @@ Proposed, and still the owner's to decide:
 - **The list.** `web_fetch.sites` in your Charter's `rules.yaml`: host names. Only a commit you sign will change it. A name under which anyone can host a site of their own will be refused. With no site listed, no session reads the web.
 - **The address.** The hook will refuse any address that is not a plain `https` address on a listed site, with no query string. The list of sites will stay apart from the sandbox's allowed hosts, so listing a site will not open it to shell commands. Web search will stay off.
 - **The record.** Each fetch, read or refused, will get a receipt.
-- **Questions.** In a task that read the web, a question will wait for you: its default will not apply at a deadline. The plan's OK card will then list each answer with its full instruction, as later sessions will get it, so a tap on a short label does not carry an instruction you have not seen.
+- **Questions.** In a task that read the web, a question will wait for you: its default will not apply at a deadline, and its card will say why. The plan's OK card will then show, above Start, the pages that were read and each answer with its full instruction, as later sessions will get it. So a tap on a short label does not carry an instruction you have not seen.
+- **It depends on one change that is not built.** Today's question card shows each option's label and not its instruction, for every task. A separate change will show the full instruction there. Until it is built, an instruction a session writes after the plan's OK can reach later sessions with only its label seen.
 - **The limits.** A page can still mislead a plan, and a session can pass a little text to a listed site, and to whoever reads its logs, in the addresses it asks for.
 
 ## Your Claude plan and Anthropic's terms
