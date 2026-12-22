@@ -19,7 +19,7 @@ import { policyTable } from './policy.ts';
 import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, EffectResult, Effects, PlanUsage, RepoFile, RunnerEvents, RunnerPort, StartStep, StepOutcome } from './ports.ts';
 import { buildPrompt, quote, type Answer } from './prompt.ts';
 import { DiffError, matches, pathOk, pathTooLong } from './repo-file.ts';
-import { counted, criterionLine, cutBytes, parseReport, REPORT_KIND, TAG_LABEL, type ChangeReport, type DirectionsReport, type Handoff, type PlanReport, type Question, type Report } from './reports.ts';
+import { counted, criterionLine, cutBytes, parseReport, REPORT_KIND, TAG_LABEL, withMarks, type ChangeReport, type DirectionsReport, type Handoff, type PlanReport, type Question, type Report } from './reports.ts';
 
 export interface QueueSettings { maxSessions: number; attempts: number; ciReruns: number; weeklyShare: number; budget(step: StepName): { maxPlanShare: number; maxMinutes: number };
   brief(step: StepName): string; // the brief of the step's agent in the Charter: the text under its header
@@ -330,6 +330,8 @@ export function createQueue(deps: QueueDeps): Queue {
     queueStep(t, first, t.base, []);
   }
 
+  // A refactor is judged by other evidence (docs/design.md, "Evidence by kind of change"), and the plan alone says so.
+  const REFACTOR_LINE = { title: 'Refactor', text: 'Yes, the refactor evidence rule applies: no test file changes, and both verifier runs confirm the behaviour is unchanged.' };
   function planDone(t: TaskRow, plan: PlanReport): void {
     const text = canonical(plan);
     setTask(t.id, { plan: text, plan_hash: sha256hex(text), title: cut(plan.title, TASK_TITLE_MAX) });
@@ -338,7 +340,7 @@ export function createQueue(deps: QueueDeps): Queue {
     // Its lines are what Start sends into every later prompt, whole: the title when the heading cuts it, the approach, each criterion, then
     // the answers in force, from answersFor, as the coder's prompt will quote them. An option's label alone could hide its instruction.
     const lines = [...(fresh.title === plan.title ? [] : [{ title: 'The whole title', text: plan.title }]), { title: 'The approach', text: plan.approach },
-      ...plan.acceptance.map((c, i) => ({ title: `Acceptance criterion ${i + 1}`, text: criterionLine(c) })),
+      ...plan.acceptance.map((c, i) => ({ title: `Acceptance criterion ${i + 1}`, text: criterionLine(c) })), ...(plan.refactor ? [REFACTOR_LINE] : []),
       ...answersFor(t.id).map((a) => ({ title: `${a.question} ${a.byDefault ? 'The default' : 'You chose'}: ${a.choice}`, text: a.instruction }))];
     decisions.open({ kind: 'plan_ok', taskId: t.id, head: null, action: { kind: 'plan_ok', task: t.id, plan: fresh.plan_hash },
       shows: { ...shows(fresh, { title: `Start the work: ${fresh.title}`,
@@ -904,9 +906,12 @@ export function createQueue(deps: QueueDeps): Queue {
         if (n.requestId !== undefined) { const same = byRequest.get(n.requestId) as unknown as TaskRow | undefined; if (same) return summaryOf(same); }
         if (n.issue !== undefined && openOnIssue.get(n.repo, n.issue)) return null; // one open task per issue
         const type = n.type ?? 'change';
-        const title = cut((n.text.split('\n')[0] ?? '').trim(), TASK_TITLE_MAX) || `A task in ${n.repo}`;
+        // Your words or someone else's issue, quoted in every step's prompt and shown on the task page: a hidden character becomes a visible mark.
+        // shortcut: a mark is up to 8 times its character's size, so words of mostly such characters grow past ISSUE_TEXT_MAX_BYTES; cut after marking if that matters.
+        const text = withMarks(n.text);
+        const title = cut((text.split('\n')[0] ?? '').trim(), TASK_TITLE_MAX) || `A task in ${n.repo}`;
         const at = iso();
-        const id = Number(insertTask.run(n.repo, n.issue ?? null, type, n.source, n.mode, n.text, n.requestId ?? null, n.issueAuthor ?? null, title,
+        const id = Number(insertTask.run(n.repo, n.issue ?? null, type, n.source, n.mode, text, n.requestId ?? null, n.issueAuthor ?? null, title,
           type === 'revert' ? 'merging' : 'planning', n.pr ?? null, n.revertsMerge ?? null, type === 'revert' && isSha(n.head) ? n.head : null, at, at).lastInsertRowid);
         publishTask(id);
         entry(id, `Started a task: ${title}`, n.source === 'site' ? { owner: `${deps.ownerName}, by tap` } : n.source === 'label' ? { owner: `${deps.ownerName}, by a label on issue #${n.issue}` }

@@ -1,4 +1,4 @@
-import { CONTROL_CHARS, type StepName } from '@dulystaff/contract';
+import type { StepName } from '@dulystaff/contract';
 import { DIRECTIONS_MAX, QUESTION_DEADLINE_MAX_MS, QUESTION_DEADLINE_MIN_MS, REPORT_MAX_BYTES } from './constants.ts';
 
 // default: the option that applies if you do not answer, and how to undo it. deadlineMinutes: how long to wait for you, within the QUESTION_DEADLINE limits.
@@ -68,11 +68,18 @@ function list<T>(o: Obj, k: string, at: string, each: (v: unknown, at: string) =
 }
 const texts = (o: Obj, k: string, at: string) => list(o, k, at, (v, p) => str(v, p));
 
-// What a card shows before a tap or Start sends it on: a character that draws as nothing or turns the text's direction would let a card
-// hide what it sends. So CONTROL_CHARS, the tag characters and the supplement's variation selectors are refused. Line breaks and tabs hide nothing.
-const HIDDEN = new RegExp(`(?![\\t\\n\\r])[${CONTROL_CHARS}\\u{e0000}-\\u{e007f}\\u{e0100}-\\u{e01ef}]`, 'u');
+// A character that draws as nothing or turns the text's direction: Unicode's default-ignorable characters and the control characters.
+// Tab, newline and carriage return hide nothing. U+FE00 to U+FE0F pick a glyph's form, and emoji need U+FE0F. No g flag: test() keeps no state.
+export const HIDDEN = /(?![\t\n\r\uFE00-\uFE0F])[\p{Default_Ignorable_Code_Point}\p{Cc}]/u;
+const codeOf = (c: string) => `U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+// The words that start a task, as they are stored, shown and quoted: each such character becomes a visible mark, such as [U+E0041].
+export const withMarks = (s: string): string => s.replace(new RegExp(HIDDEN.source, 'gu'), (c) => `[${codeOf(c)}]`);
+
+// What a card shows before a tap or Start sends it on is refused when it holds one, so a card cannot hide what it sends. The reason names
+// the code point, so the next session can take it out in one try.
 function shown(v: unknown, at: string): void {
-  if (typeof v === 'string' && HIDDEN.test(v)) refuse(`The report's ${at} holds a character that shows as nothing or turns the text's direction; write plain text`);
+  const hit = typeof v === 'string' ? HIDDEN.exec(v) : null;
+  if (hit) refuse(`The report's ${at} holds ${codeOf(hit[0])}, a character that shows as nothing or turns the text's direction; write plain text`);
   else if (Array.isArray(v)) v.forEach((x, i) => shown(x, `${at}[${i}]`));
   else if (typeof v === 'object' && v !== null) for (const [k, x] of Object.entries(v)) shown(x, `${at}.${k}`);
 }
