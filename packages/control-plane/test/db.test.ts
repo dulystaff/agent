@@ -333,9 +333,9 @@ test('a database made before this task gets steps.restarted and tasks.restarted 
   assert.deepEqual(columns(db, 'steps'), columns(tempDb(), 'steps'), 'the same columns as a new database, in the same order');
 });
 
-// ---- a database made by an older release. The owner's own site runs 6aa6003 (PR #21), and its schema is frozen in the fixture. Today's
-// openDb must bring a database made by it to exactly what a new one has: every table, column, index and trigger. A column added to
-// schema.sql and not to db.ts's ADDED_COLUMNS fails here, as rerun_head did (evals/FAILURES.md).
+// ---- a database made by an older release: an install made before PR #34, such as one at 6aa6003 (PR #21), whose schema is frozen
+// in the fixture. Today's openDb must bring a database made by it to exactly what a new one has: every table, column, index and
+// trigger. A column added to schema.sql and not to db.ts's ADDED_COLUMNS fails here, as rerun_head did (evals/FAILURES.md).
 const SCHEMA_6AA6003 = readFileSync(new URL('./fixtures/schema-6aa6003.sql', import.meta.url), 'utf8');
 function shapeOf(db: Db): string[] {
   const objects = db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name").all();

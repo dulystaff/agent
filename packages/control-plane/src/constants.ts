@@ -80,8 +80,8 @@ export const REPORT_MAX_BYTES = 64 * 1024; // the most bytes a session's report 
 export const DIRECTIONS_MAX = 3; // the designer proposes 1 to this many directions
 export const PLAN_WEEK_MS = 7 * DAY_MS; // the plan's weekly limit window, for pacing
 export const TASK_TITLE_MAX = 80; // a task's title (the plan's, or before it the first line of your words) is cut at this length; at most 256, GitHub's limit for an issue title
-// proposed: the most characters of a PR body the queue writes. GitHub refuses one over 65,536; the rest is room for the receipt marker and
-// the zero-width spaces neutralize may add. Past it, the oldest receipt lines go, and one line says how many.
+// proposed: the most characters of a PR body the queue writes, measured as neutralize leaves it. GitHub refuses one over 65,536; the rest
+// is room for the receipt marker. Past it, the oldest receipt lines go, and one line says how many.
 export const PR_BODY_MAX_CHARS = 60_000;
 export const RUNNER_TEXT_MAX = 500; // a check's detail, a progress target or a session ID from the runner is cut at this length
 // The code checks of a head that the runner could not set up (a failing setup line: its clones, the bundle or the sandbox) run again at

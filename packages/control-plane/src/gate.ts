@@ -450,7 +450,7 @@ export function createGate(deps: GateDeps): Gate {
     const last = pack.items.every((i) => (i.name === 'designer_review' ? i.result === 'pending' : i.result === 'pass')) && pack.items.some((i) => i.name === 'designer_review');
     if (!last) { designerSince.delete(t.id); notices.clear('designer_pending', key); return; }
     let seen = designerSince.get(t.id);
-    if (seen?.head !== pack.head) designerSince.set(t.id, seen = { head: pack.head, since: control.activeNow() });
+    if (seen?.head !== pack.head) { designerSince.set(t.id, seen = { head: pack.head, since: control.activeNow() }); notices.clear('designer_pending', key); } // it named the old head
     if (control.activeNow() - seen.since >= DESIGNER_PENDING_NOTICE_MS) notices.raise('designer_pending', key, DESIGNER_PENDING(t.repo, t.pr, pack.head));
   }
 
@@ -460,7 +460,7 @@ export function createGate(deps: GateDeps): Gate {
     const key = `${t.repo}#${t.pr}`;
     if (ci.silent.length === 0) { silentSince.delete(t.id); notices.clear('check_silent', key); return; }
     let seen = silentSince.get(t.id);
-    if (seen?.head !== head) silentSince.set(t.id, seen = { head, since: control.activeNow() });
+    if (seen?.head !== head) { silentSince.set(t.id, seen = { head, since: control.activeNow() }); notices.clear('check_silent', key); } // it named the old head
     if (control.activeNow() - seen.since >= CHECK_SILENT_NOTICE_MS) notices.raise('check_silent', key, CHECK_SILENT(t.repo, t.pr, ci.silent, head));
   }
 

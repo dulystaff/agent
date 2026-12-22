@@ -75,7 +75,12 @@ const planOk16 = card({
   title: "Plan: show booking times in the shop's time zone",
   why: '5 steps, about 30 min, about 3% of plan week. Every step can be undone.',
   options: [{ id: 'start', label: 'Start', recommended: true, instruction: 'Start the plan as written.' }],
-  lines: [{ title: 'Which time zone should a booking show? You chose: The shop\'s', text: "Show every booking time in the shop's time zone, with the zone's short name after it." }],
+  lines: [
+    { title: 'The approach', text: "Format each booking time with the shop's time zone from its settings.\nAdd the zone's short name after the time." },
+    { title: 'Acceptance criterion 1', text: "A booking at 09:00 shop time shows 09:00 for a visitor in another zone. (check: test/booking-time.test.ts)" },
+    { title: 'Acceptance criterion 2', text: "Each booking time shows the zone's short name. (check: npm test)" },
+    { title: 'Which time zone should a booking show? You chose: The shop\'s', text: "Show every booking time in the shop's time zone, with the zone's short name after it." },
+  ],
   cost: 'about 3% of plan week',
 });
 

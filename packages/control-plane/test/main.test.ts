@@ -323,9 +323,9 @@ test('a fresh start shows an empty Today: no card, no session, no receipt', asyn
   assert.equal(((await api('GET', '/api/ledger')).json as { receipts: unknown[] }).receipts.length, 1);
 });
 
-// The owner's own site runs 6aa6003 (PR #21), so its database has that commit's schema, frozen in the fixture that db.test.ts compares
-// column by column. Today's control plane must start on it: a column it reads that the migration does not add stops it at start, and
-// launchd starts it again, in a loop.
+// An install made before PR #34, such as one at 6aa6003 (PR #21), has that commit's schema, frozen in the fixture that db.test.ts
+// compares column by column. Today's control plane must start on it: a column it reads that the migration does not add stops it at
+// start, and launchd starts it again, in a loop.
 test('today\'s control plane starts on a database made by 6aa6003, keeps its rows, and works', async () => {
   const file = dbFile(cfg.stateDir);
   const init = new DatabaseSync(file); // what admin init saved: the owner, the signing key and the trusted Charter

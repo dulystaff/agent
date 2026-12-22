@@ -301,6 +301,15 @@ test('the designer wait starts again on a new head', async () => {
   assert.deepEqual(noticeKinds(), ['designer_pending']);
 });
 
+test('a designer notice raised on one head goes when the head moves, so it never names the old head', async () => {
+  const t = readyToMerge(9, { files: [file('web/footer.css')] });
+  await gate.tick(R); runActive(clock, control, DESIGNER_PENDING_NOTICE_MS); await gate.tick(R);
+  assert.deepEqual(noticeKinds(), ['designer_pending']);
+  fake.setHead(R, 9, H2); db.prepare('UPDATE tasks SET head = ? WHERE id = ?').run(H2, t); passes(t, H2, { files: [file('web/footer.css')] }); // still pending on H2
+  await gate.tick(R);
+  assert.deepEqual(noticeKinds(), [], 'the old head\'s text is gone');
+});
+
 test('a required check that names the check-run App raises one notice, since it can never pass', async () => {
   fake.state.repos[R]!.protection.checks.push({ context: 'dulystaff/verifier_1', app_id: fake.appId });
   readyToMerge(9); await gate.tick(R); await gate.tick(R);
@@ -347,6 +356,18 @@ test('the silent-check notice goes when its task leaves merging, and its wait st
   assert.equal(openNotice('check_silent').length, 1);
   await q.stop(t, 'Changed my mind'); await pollOnce();
   assert.deepEqual(openNotice('check_silent'), []);
+});
+
+test('a silent-check notice raised on one head goes when the head moves, so it never names the old head; the new head\'s wait raises its own', async () => {
+  fake.state.repos[R]!.protection.checks.push({ context: 'e2e', app_id: ACTIONS_APP_ID });
+  const t = readyToMerge(9);
+  await gate.tick(R); runActive(clock, control, CHECK_SILENT_NOTICE_MS); await gate.tick(R);
+  assert.match(openNotice('check_silent')[0] ?? '', new RegExp(`at ${H1.slice(0, 7)}`));
+  fake.setHead(R, 9, H2); db.prepare('UPDATE tasks SET head = ? WHERE id = ?').run(H2, t); passes(t, H2); // a new head, e2e still silent
+  await gate.tick(R);
+  assert.deepEqual(openNotice('check_silent'), [], 'the old head\'s text is gone');
+  runActive(clock, control, CHECK_SILENT_NOTICE_MS); await gate.tick(R);
+  assert.deepEqual(openNotice('check_silent'), [`PR #9 in ${R} waits on the required check e2e at ${H2.slice(0, 7)}, which has not reported for 60 minutes. Check that it runs on pull requests, or stop the task.`]);
 });
 
 test('GitHub refusing the read of commit statuses (403) raises a notice that names the permission, and a read that works clears it', async () => {

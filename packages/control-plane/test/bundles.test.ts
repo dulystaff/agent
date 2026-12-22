@@ -346,6 +346,20 @@ test('the scan finds a token in a new commit\'s message, and says where without 
   assert.ok(!found.join('\n').includes(TOKEN));
 });
 
+// A session can set its author and committer (`git -c user.name=...`, `--author`), and both go to GitHub with the commit.
+test('the scan finds a token in a new commit\'s author or committer name or email, and says where without saying what', async () => {
+  const found: string[][] = [];
+  for (const who of [{ GIT_AUTHOR_NAME: TOKEN }, { GIT_AUTHOR_EMAIL: `${TOKEN}@example.com` }, { GIT_COMMITTER_NAME: TOKEN }, { GIT_COMMITTER_EMAIL: `${TOKEN}@example.com` }]) {
+    await git(['checkout', '-q', '--detach', C1], { cwd: work });
+    writeFileSync(join(work, 'site.txt'), `${Object.keys(who)[0]}\n`);
+    await git(['add', '-A'], { cwd: work }); await git(['commit', '-q', '-m', 'Plain'], { cwd: work, env: { ...identity, ...who } });
+    const c = await rev('HEAD');
+    found.push(await scanOf(c));
+    assert.deepEqual(found.at(-1), [`Commit ${c.slice(0, 7)}: its author or committer holds a token or a key`], Object.keys(who)[0]);
+  }
+  assert.ok(!found.flat().join('\n').includes(TOKEN));
+});
+
 test('the scan finds a token on a line a new commit adds, in every commit since the last push, also one a later commit takes out', async () => {
   const a = await commitOn(C1, { 'config.ts': `const a = 1;\nexport const t = '${TOKEN}';\n` }, 'Add the config');
   const b = await commitOn(a, { 'config.ts': 'const a = 1;\n' }, 'Take the line out again');

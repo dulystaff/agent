@@ -171,9 +171,10 @@ test('Today and the question page show each option\'s whole instruction and the 
     expect(await above(text, question.getByRole('button', { name: 'Use A' }))).toBe(true);
   }
   const plan = slip('Start');
-  const answer = plan.locator('.lines dd p');
-  await expect(answer).toHaveText(fixtures.planOk16.lines[0]!.text);
-  expect(await above(answer, plan.getByRole('button', { name: 'Start', exact: true }))).toBe(true);
+  const lines = plan.locator('.lines dd p'); // the approach, each criterion, then the answer in force
+  await expect(lines).toHaveText(fixtures.planOk16.lines.map((l) => l.text));
+  expect(await lines.evaluateAll((ps) => ps.map((p) => (p as HTMLElement).innerText))).toEqual(fixtures.planOk16.lines.map((l) => l.text)); // with its line breaks
+  expect(await above(lines.last(), plan.getByRole('button', { name: 'Start', exact: true }))).toBe(true);
   expect(await cut('.lines dd p')).toEqual([]);
   await expect(page.locator('.slip').getByRole('button', { name: /^Show / })).toHaveCount(0);
   await page.goto(`/decisions/${fixtures.question14.id}`);

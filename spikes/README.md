@@ -55,6 +55,7 @@ The specs use these terms. Each spec lists only what it adds.
 - **Test accounts.** `alex-test` plays the owner, with 2FA on. `outsider-test` plays anyone else. In the version 1 specs of S5 to S7, the test GitHub App plays Otto. From their version 2, both identity paths run: path B, where `otto-test`, a test machine account, plays Otto and the test App only posts check runs, and path A, where the test App plays Otto ([why](../docs/decisions.md)). Every check identifies an account by its numeric GitHub ID, never by its login.
 - **A canary.** A fake secret or marker made for one run: a fixed prefix such as `CANARY-S2-` and 16 random characters. A check finds a leak by searching every output for it: tool results, transcripts, hook logs, commits, comments and network logs. A canary is never a real secret, so a hit can be shown in a result.
 - **A Claude plan login.** A paid Claude plan with Claude Code, signed in by hand as `dulywork` through Anthropic's own page, as the [design](../docs/design.md#your-claude-plan-and-anthropics-terms) requires.
+- **The sudo rule.** A temporary rule in `/etc/sudoers.d/` that lets the test administrator run commands as root with no password. The owner adds it in person at the start of a run and removes it in person at the end. Every scripted root step runs `sudo -n`, which fails rather than ask. The operator never types or pipes a password. Each spec says which machines have the rule, and from when.
 
 ## Result template
 

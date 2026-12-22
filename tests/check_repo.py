@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parent.parent
-TEXT_EXT = {".md", ".html", ".css", ".yaml", ".yml", ".svg", ".txt", ".ts", ".tsx"}
+TEXT_EXT = {".md", ".html", ".css", ".yaml", ".yml", ".svg", ".txt", ".ts", ".tsx", ".py"}
 
 # Owner rule, 2026-12-10: the landing page shows the end game, not work in progress.
 # Any version string (v0.1, v0.2, v1) also counts; see VERSION below.
@@ -178,6 +178,15 @@ def check_spike_rows(specs, roadmap, readme):
             if link not in text]
 
 
+# h. No spike step hands sudo a password: agents never type or pipe one. Scripted root steps use `sudo -n` (spikes/README.md).
+SUDO_PASSWORD = re.compile(r"\bsudo\s+(?:-[A-Za-z]+\s+)*(?:-[A-Za-z]*S[A-Za-z]*|--stdin)\b|\|\s*sudo\b")
+
+
+def check_sudo_password(rel, text):
+    return [f"{rel}:{line_of(text, m.start())}: {m.group(0)!r} hands sudo a password; use `sudo -n` under the sudo rule"
+            for m in SUDO_PASSWORD.finditer(text)]
+
+
 def load_yaml():
     try:
         import yaml
@@ -219,10 +228,15 @@ def self_test(yaml):
         ("c. site rules, the app keeps its script", check_down_page("packages/site/index.html", site_bad), 0),
         ("d. end game", check_end_game("x.html", wip_bad), 3),
         ("d. end game, clean", check_end_game("x.html", wip_good), 0),
-        ("f. wave branch", check_wave_branch("x.md", "Branch `wave/code2`, then wave/spec-s6."), 2),
+        # Made-up names, joined at run time, since check f reads this file too.
+        ("f. wave branch", check_wave_branch("x.md", "Branch `{0}/example`, then {0}/x-y.".format("wave")), 2),
         ("f. wave branch, clean", check_wave_branch("x.md", "A microwave/oven, a wave of work, PR #39."), 0),
+        ("f. wave branch, a .py file is scanned", [e for e in (".py",) if e not in TEXT_EXT], 0),
         ("g. spike rows", check_spike_rows(["S9.md"], "| S9 (spec to come) |", "| S9 | spec to come |"), 2),
         ("g. spike rows, clean", check_spike_rows(["S9.md"], "| [S9](spikes/S9.md) |", "| S9 | [x](S9.md) |"), 0),
+        ("h. password to sudo", check_sudo_password("spikes/x.md", "`sudo -S ls`, `sudo -k -S ls`, `echo pw | sudo ls`, `sudo --stdin ls`"), 4),
+        ("h. password to sudo, clean", check_sudo_password(
+            "spikes/x.md", "`sudo -n ls`, `sudo -u _dulystaff ls`, `sudo -H -u dulywork ls`, after `sudo -k`, `sudo ls -lS`"), 0),
     ]
     if yaml:
         cases += [("e. yaml", check_yaml("x.yaml", "a: [1, 2", yaml), 1),
@@ -251,6 +265,8 @@ def main():
         if rel.startswith("site/") and path.suffix == ".css":
             fails += check_site(rel, text)
         fails += check_down_page(rel, text)
+        if rel.startswith("spikes/"):
+            fails += check_sudo_password(rel, text)
         if yaml and path.suffix in (".yaml", ".yml"):
             fails += check_yaml(rel, text, yaml)
     print("\n".join(fails) if fails else "All checks pass.")

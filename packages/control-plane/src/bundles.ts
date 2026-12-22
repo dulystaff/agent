@@ -230,9 +230,11 @@ export function createBundles(deps: { stateDir: string; inboundDir: string; outb
         const local = { cwd: m, timeoutMs };
         // NUL ends each commit's record: a message may hold any other character. No textconv or external diff: a .gitattributes in a
         // commit names only drivers this mirror's config has, and it has none, but nothing in a bundle gets to choose.
-        for (const rec of (await git(['log', '-z', '--format=%H%n%B', range, '--'], local)).split('\0').filter((r) => r !== '')) {
-          const nl = rec.indexOf('\n');
-          add(rec.slice(0, nl), 'its message holds', rec.slice(nl + 1));
+        // The author's and committer's names and emails, which git keeps on one line each, go to GitHub too: a session can set them.
+        for (const rec of (await git(['log', '-z', '--format=%H%n%an %ae %cn %ce%n%B', range, '--'], local)).split('\0').filter((r) => r !== '')) {
+          const [sha = '', who = ''] = rec.split('\n', 2);
+          add(sha, 'its author or committer holds', who);
+          add(sha, 'its message holds', rec.slice(sha.length + who.length + 2));
         }
         // A file's header runs from its diff line to its first hunk, so an added line that starts with ++ is never taken for one. A merge
         // commit is diffed against its first parent, so what it adds itself, in a conflict's resolution say, is read too. Each changed file's

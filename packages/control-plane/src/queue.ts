@@ -10,7 +10,7 @@ import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, CHECK_RUNS, LOGIN_WARN_MS, PR_BO
 import type { Control } from './control.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
-import { performApproved } from './effects.ts';
+import { neutralize, performApproved } from './effects.ts';
 import { BadRequestError, NotFoundError, StaleError } from './errors.ts';
 import type { Ledger } from './ledger.ts';
 import type { Log } from './log.ts';
@@ -335,8 +335,10 @@ export function createQueue(deps: QueueDeps): Queue {
     setTask(t.id, { plan: text, plan_hash: sha256hex(text), title: cut(plan.title, TASK_TITLE_MAX) });
     const fresh = taskRow(t.id)!;
     if (t.mode === 'start') return startWork(fresh);
-    // Its lines are the answers in force, from answersFor, as the coder's prompt will quote them: an option's label alone could hide its instruction.
-    const lines = answersFor(t.id).map((a) => ({ title: `${a.question} ${a.byDefault ? 'The default' : 'You chose'}: ${a.choice}`, text: a.instruction }));
+    // Its lines are what Start sends into every later prompt, whole: the approach, each criterion, then the answers in force, from
+    // answersFor, as the coder's prompt will quote them. An option's label alone could hide its instruction.
+    const lines = [{ title: 'The approach', text: plan.approach }, ...plan.acceptance.map((c, i) => ({ title: `Acceptance criterion ${i + 1}`, text: criterionLine(c) })),
+      ...answersFor(t.id).map((a) => ({ title: `${a.question} ${a.byDefault ? 'The default' : 'You chose'}: ${a.choice}`, text: a.instruction }))];
     decisions.open({ kind: 'plan_ok', taskId: t.id, head: null, action: { kind: 'plan_ok', task: t.id, plan: fresh.plan_hash },
       shows: { ...shows(fresh, { title: `Start the work: ${fresh.title}`,
         why: t.source === 'label' ? 'This issue was not written and edited only by you, so the plan waits for your OK.' : 'You chose Plan first.',
@@ -738,10 +740,10 @@ export function createQueue(deps: QueueDeps): Queue {
     const build = () => [`Task #${t.id}${t.issue === null ? '' : ` for issue #${t.issue}`}. Made by the coder, judged by the code checks and the reviews below.`, '',
       '## Evidence', ...signals.map((s) => `- ${s.step}: pass`), '', '## Receipts',
       quote([...(dropped > 0 ? [`${dropped} earlier receipts are in the ledger only.`] : []), ...lines].join('\n')), ...(refused.length > 0 ? ['', '## Refusals', ...refused] : [])].join('\n');
-    let body = build();
-    while (body.length > PR_BODY_MAX_CHARS && lines.length > 0) {
-      const cut = Math.max(1, Math.ceil(lines.length * (body.length - PR_BODY_MAX_CHARS) / body.length)); // about the share that is over
-      lines = lines.slice(cut); dropped += cut; body = build();
+    let body = build(), size = neutralize(body).length; // measured as effects sends it: neutralize adds zero-width spaces
+    while (size > PR_BODY_MAX_CHARS && lines.length > 0) {
+      const cut = Math.max(1, Math.ceil(lines.length * (size - PR_BODY_MAX_CHARS) / size)); // about the share that is over
+      lines = lines.slice(cut); dropped += cut; body = build(); size = neutralize(body).length;
     }
     return body;
   }

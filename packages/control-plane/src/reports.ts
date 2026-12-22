@@ -1,4 +1,4 @@
-import type { StepName } from '@dulystaff/contract';
+import { CONTROL_CHARS, type StepName } from '@dulystaff/contract';
 import { DIRECTIONS_MAX, QUESTION_DEADLINE_MAX_MS, QUESTION_DEADLINE_MIN_MS, REPORT_MAX_BYTES } from './constants.ts';
 
 // default: the option that applies if you do not answer, and how to undo it. deadlineMinutes: how long to wait for you, within the QUESTION_DEADLINE limits.
@@ -67,6 +67,15 @@ function list<T>(o: Obj, k: string, at: string, each: (v: unknown, at: string) =
   return v.map((x, i) => each(x, `${at}.${k}[${i}]`));
 }
 const texts = (o: Obj, k: string, at: string) => list(o, k, at, (v, p) => str(v, p));
+
+// What a card shows before a tap or Start sends it on: a character that draws as nothing or turns the text's direction would let a card
+// hide what it sends. So CONTROL_CHARS, the tag characters and the supplement's variation selectors are refused. Line breaks and tabs hide nothing.
+const HIDDEN = new RegExp(`(?![\\t\\n\\r])[${CONTROL_CHARS}\\u{e0000}-\\u{e007f}\\u{e0100}-\\u{e01ef}]`, 'u');
+function shown(v: unknown, at: string): void {
+  if (typeof v === 'string' && HIDDEN.test(v)) refuse(`The report's ${at} holds a character that shows as nothing or turns the text's direction; write plain text`);
+  else if (Array.isArray(v)) v.forEach((x, i) => shown(x, `${at}[${i}]`));
+  else if (typeof v === 'object' && v !== null) for (const [k, x] of Object.entries(v)) shown(x, `${at}.${k}`);
+}
 const unique = (ids: string[]) => new Set(ids).size === ids.length;
 
 function question(v: unknown, at: string): Question {
@@ -129,11 +138,15 @@ function parse(kind: Report['kind'], v: unknown): Report {
         return { text: c['text'] as string, check: c['check'] as string };
       });
       if (acceptance.length === 0) refuse('A plan needs at least one acceptance criterion');
-      return { kind, title: text(o, 'title', at), approach: text(o, 'approach', at), acceptance, refactor: bool(o, 'refactor', at), questions: questions(o) };
+      const r: PlanReport = { kind, title: text(o, 'title', at), approach: text(o, 'approach', at), acceptance, refactor: bool(o, 'refactor', at), questions: questions(o) };
+      shown(r, at); // the plan's OK card shows all of it
+      return r;
     }
     case 'change': {
       const o = obj(v, at, PARSER_FIELDS.change);
-      return { kind, summary: text(o, 'summary', at), testing: text(o, 'testing', at), owed: texts(o, 'owed', at), questions: questions(o), handoff: handoff(o['handoff']) };
+      const r: ChangeReport = { kind, summary: text(o, 'summary', at), testing: text(o, 'testing', at), owed: texts(o, 'owed', at), questions: questions(o), handoff: handoff(o['handoff']) };
+      shown(r.questions, `${at}.questions`); // only its question goes on a card
+      return r;
     }
     case 'verdict': {
       const o = obj(v, at, PARSER_FIELDS.verdict);
@@ -154,6 +167,7 @@ function parse(kind: Report['kind'], v: unknown): Report {
       const o = obj(v, at, PARSER_FIELDS.directions);
       const directions = list(o, 'directions', at, (x, p) => { const d = obj(x, p, PARSER_FIELDS.direction); return { id: text(d, 'id', p), title: text(d, 'title', p), summary: text(d, 'summary', p) }; });
       if (directions.length < 1 || directions.length > DIRECTIONS_MAX || !unique(directions.map((d) => d.id))) refuse(`Propose 1 to ${DIRECTIONS_MAX} directions, each with its own ID`);
+      shown(directions, `${at}.directions`); // each becomes an option's label and instruction
       return { kind, directions };
     }
   }

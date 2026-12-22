@@ -501,6 +501,27 @@ test('while a connection recovers, no step starts and no checks run: a stop stil
   await link.startStep(start());
 });
 
+// Stop on a task ends it, the queue closes its cards (decisions' closeForTask) and asks for a cleanup: the link drops the held push, with a
+// log line, so no later approval of that card pushes it (S6 check 19 (g)).
+test('Stop drops a push held on its card: a log line, no push even once the card is approved, and the task\'s later messages still arrive', async (t) => {
+  const { link, fake, k, order, logged, ready } = await setup(t);
+  await ready();
+  k.ask = true;
+  fake.send(committed()); fake.send(progress());
+  await until(() => order.includes('push_branch effect'), 'the card');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect'], 'held on its card');
+  k.steps.set(9, { taskId: 1, step: 'coder', running: false }); // Stop ended the step
+  await link.cleanup(1);
+  await until(() => order.includes('events.progress'), 'the message behind the push');
+  assert.equal(logged.filter((l) => l.startsWith('warn runner link: a held push is dropped')).length, 1);
+  k.approvals.set(5, 77); // an approval of that card, had it stayed open
+  await link.retryHeld();
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect', 'events.progress'], 'nothing taken or pushed again');
+  assert.equal(count(order, 'push'), 0); assert.equal(fake.last('pushed'), undefined); assert.equal(k.lastPushed.get(1), C1);
+  assert.equal(fake.last('cleanup')?.type, 'cleanup');
+});
+
 test('a held push whose step the queue has since interrupted or stopped is not pushed when it is tried again', async (t) => {
   const { link, fake, k, order, logged, ready } = await setup(t);
   await ready();
