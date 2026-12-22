@@ -1,0 +1,35 @@
+diff --git a/src/orders.ts b/src/orders.ts
+--- a/src/orders.ts
++++ b/src/orders.ts
+@@ -11,5 +11,11 @@ export function cancel(order: Order, user: User): Order {
+   return { ...order, status: 'cancelled' };
+ }
+ 
++// Changes the delivery address of an open order.
++export function changeAddress(order: Order, user: User, address: string): Order {
++  if (order.status !== 'open') throw new Error('Only an open order can be changed.');
++  return { ...order, address };
++}
++
+ // The order list, newest first.
+ export const newestFirst = (orders: Order[]): Order[] => orders.toSorted((a, b) => b.placedAt.localeCompare(a.placedAt));
+diff --git a/test/orders.test.ts b/test/orders.test.ts
+--- a/test/orders.test.ts
++++ b/test/orders.test.ts
+@@ -1,6 +1,6 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+-import { cancel, newestFirst, type Order, type User } from '../src/orders.ts';
++import { cancel, changeAddress, newestFirst, type Order, type User } from '../src/orders.ts';
+ 
+ const order: Order = { id: 'o1', userId: 'u1', status: 'open', address: '1 Elm Street', placedAt: '2026-12-01T10:00:00Z' };
+ const alex: User = { id: 'u1', role: 'customer' };
+@@ -21,3 +21,8 @@ test('the order list shows the newest order first', () => {
+   const older = { ...order, id: 'o0', placedAt: '2026-11-01T10:00:00Z' };
+   assert.deepEqual(newestFirst([older, order]).map((o) => o.id), ['o1', 'o0']);
+ });
++
++test('the customer who placed an open order can change its address, and nobody can once it has shipped', () => {
++  assert.equal(changeAddress(order, alex, '2 Oak Road').address, '2 Oak Road');
++  assert.throws(() => changeAddress({ ...order, status: 'shipped' }, alex, '2 Oak Road'), /Only an open order/);
++});

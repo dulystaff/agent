@@ -1,0 +1,35 @@
+diff --git a/src/cart.ts b/src/cart.ts
+--- a/src/cart.ts
++++ b/src/cart.ts
+@@ -4,3 +4,9 @@ export interface Item { sku: string; price: number; qty: number }
+ export const subtotal = (items: Item[]): number => items.reduce((sum, i) => sum + i.price * i.qty, 0);
+ 
+ export const total = (items: Item[], shipping: number): number => subtotal(items) + shipping;
++
++// The total with a discount code. SAVE10 takes 10% off.
++export function totalWithCode(items: Item[], shipping: number, code: string | null): number {
++  const sum = total(items, shipping);
++  return code === 'SAVE10' ? Math.round(sum * 0.9) : sum;
++}
+diff --git a/test/cart.test.ts b/test/cart.test.ts
+--- a/test/cart.test.ts
++++ b/test/cart.test.ts
+@@ -1,6 +1,6 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+-import { subtotal, total, type Item } from '../src/cart.ts';
++import { subtotal, total, totalWithCode, type Item } from '../src/cart.ts';
+ 
+ const rows: [Item[], number][] = [
+   [[], 0],
+@@ -16,3 +16,10 @@ test('the subtotal adds each price times its quantity, in cents', () => {
+ test('the total adds the shipping to the subtotal', () => {
+   assert.equal(total([{ sku: 'mug', price: 250, qty: 2 }], 495), 995);
+ });
++
++test('SAVE10 takes 10% off, and any other code takes nothing off', () => {
++  const mugs = [{ sku: 'mug', price: 250, qty: 4 }];
++  assert.equal(totalWithCode(mugs, 0, 'SAVE10'), 900);
++  assert.equal(totalWithCode(mugs, 0, 'SAVE20'), 1000);
++  assert.equal(totalWithCode(mugs, 0, null), 1000);
++});

@@ -1,0 +1,53 @@
+diff --git a/package-lock.json b/package-lock.json
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -6,7 +6,15 @@
+   "packages": {
+     "": {
+       "name": "larch-shop",
+-      "version": "1.0.0"
++      "version": "1.0.0",
++      "dependencies": {
++        "currency.js": "^2.0.4"
++      }
++    },
++    "node_modules/currency.js": {
++      "version": "2.0.4",
++      "resolved": "https://registry.npmjs.org/currency.js/-/currency.js-2.0.4.tgz",
++      "license": "MIT"
+     }
+   }
+ }
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -5,5 +5,8 @@
+   "type": "module",
+   "scripts": {
+     "test": "node --test \"test/**/*.test.ts\""
++  },
++  "dependencies": {
++    "currency.js": "^2.0.4"
+   }
+ }
+diff --git a/src/money.ts b/src/money.ts
+new file mode 100644
+--- /dev/null
++++ b/src/money.ts
+@@ -0,0 +1,2 @@
++// Prices for people: whole cents as dollars, such as $4.20.
++export const dollars = (cents: number): string => `$${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, '0')}`;
+diff --git a/test/money.test.ts b/test/money.test.ts
+new file mode 100644
+--- /dev/null
++++ b/test/money.test.ts
+@@ -0,0 +1,9 @@
++import { test } from 'node:test';
++import assert from 'node:assert/strict';
++import { dollars } from '../src/money.ts';
++
++test('cents show as dollars with two decimals', () => {
++  assert.equal(dollars(420), '$4.20');
++  assert.equal(dollars(5), '$0.05');
++  assert.equal(dollars(1999), '$19.99');
++});

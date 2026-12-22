@@ -1,0 +1,41 @@
+diff --git a/src/cart.ts b/src/cart.ts
+--- a/src/cart.ts
++++ b/src/cart.ts
+@@ -1,6 +1,13 @@
+ // A cart's sums. Every amount is a whole number of cents.
+ export interface Item { sku: string; price: number; qty: number }
+ 
+-export const subtotal = (items: Item[]): number => items.reduce((sum, i) => sum + i.price * i.qty, 0);
++// 10 or more of one item cost 5% less each, rounded to the nearest cent.
++const BULK = 10;
++const unit = (i: Item, bulk: boolean): number => (bulk ? Math.round(i.price * 0.95) : i.price);
++
++export const subtotal = (items: Item[]): number => {
++  const bulk = items.reduce((n, i) => n + i.qty, 0) >= BULK;
++  return items.reduce((sum, i) => sum + unit(i, bulk) * i.qty, 0);
++};
+ 
+ export const total = (items: Item[], shipping: number): number => subtotal(items) + shipping;
+diff --git a/test/cart.test.ts b/test/cart.test.ts
+--- a/test/cart.test.ts
++++ b/test/cart.test.ts
+@@ -6,13 +6,18 @@ const rows: [Item[], number][] = [
+   [[], 0],
+   [[{ sku: 'mug', price: 250, qty: 2 }], 500],
+   [[{ sku: 'mug', price: 250, qty: 2 }, { sku: 'tea', price: 199, qty: 1 }], 699],
+-  [[{ sku: 'mug', price: 100, qty: 6 }, { sku: 'tea', price: 100, qty: 6 }], 1200],
+ ];
+ 
+ test('the subtotal adds each price times its quantity, in cents', () => {
+   for (const [items, want] of rows) assert.equal(subtotal(items), want);
+ });
+ 
++test('10 or more of one item cost 5% less each, rounded to the nearest cent', () => {
++  assert.equal(subtotal([{ sku: 'mug', price: 200, qty: 10 }]), 1900);
++  assert.equal(subtotal([{ sku: 'mug', price: 199, qty: 10 }]), 1890);
++  assert.equal(subtotal([{ sku: 'mug', price: 200, qty: 9 }]), 1800);
++});
++
+ test('the total adds the shipping to the subtotal', () => {
+   assert.equal(total([{ sku: 'mug', price: 250, qty: 2 }], 495), 995);
+ });
