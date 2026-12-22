@@ -28,7 +28,7 @@ const stateLocked: AgentState = { ...state, paused: true, lockedDown: true, paus
 
 // ---- cards ----
 const card = (c: Pick<DecisionCard, 'id' | 'kind' | 'proof' | 'title' | 'nonce' | 'openedAt'> & Partial<DecisionCard>): DecisionCard => ({
-  taskId: null, why: '', options: [], evidence: [], risk: [], cost: null, undo: null, links: [], githubReviewNeeded: false,
+  taskId: null, why: '', options: [], lines: [], evidence: [], risk: [], cost: null, undo: null, links: [], githubReviewNeeded: false,
   deadline: null, head: null, repo: null, pr: null, passkeyChange: null, ...c,
 });
 
@@ -62,7 +62,8 @@ const question14 = card({
   why: '38 of the last 40 posts from the contact form were spam, and B adds a dependency and costs three times as much',
   options: [
     { id: 'A', label: 'A hidden honeypot field. 1 file, no new dependency.', recommended: true, instruction: 'Use A. Add a hidden honeypot field and a 5-second minimum fill time to the contact form.' },
-    { id: 'B', label: 'A third-party captcha. 6 files, 1 new dependency.', recommended: false, instruction: 'Use B. Add a third-party captcha to the contact form.' },
+    { id: 'B', label: 'A third-party captcha. 6 files, 1 new dependency.', recommended: false,
+      instruction: "Use B. Add a third-party captcha to the contact form.\nLoad the provider's script on the contact page only.\nSend its token with the form.\nCheck the token on the server before a post is saved.\nDrop a post with no token or a bad one.\nKeep the honeypot out." },
   ],
   cost: 'about 1% of plan week',
   deadline: { at: '2026-12-10T18:00:00Z', optionId: 'A', undo: 'Swap the honeypot for a captcha in a later PR.' },
@@ -74,6 +75,7 @@ const planOk16 = card({
   title: "Plan: show booking times in the shop's time zone",
   why: '5 steps, about 30 min, about 3% of plan week. Every step can be undone.',
   options: [{ id: 'start', label: 'Start', recommended: true, instruction: 'Start the plan as written.' }],
+  lines: [{ title: 'Which time zone should a booking show? You chose: The shop\'s', text: "Show every booking time in the shop's time zone, with the zone's short name after it." }],
   cost: 'about 3% of plan week',
 });
 

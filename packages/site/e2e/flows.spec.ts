@@ -1,6 +1,6 @@
 // The flows the design names for the site, at phone and desktop size, against the stub server, with Chromium's virtual authenticator.
 import { createHash } from 'node:crypto';
-import { expect, test, type APIRequestContext, type Response } from '@playwright/test';
+import { expect, test, type APIRequestContext, type Locator, type Response } from '@playwright/test';
 import { fixtures } from '../src/test/fixtures.ts';
 import { addAuthenticator, lockDown, lockDownAndSignIn, makePasskey, ready, type Authenticator } from './authenticator.ts';
 import type { Entry } from './stub-server.ts';
@@ -154,6 +154,34 @@ test('a question shows its default and its deadline', async ({ page }) => {
   await ready(page);
   await expect(page.getByText(DEADLINE, { exact: true })).toBeVisible();
   await expect(page.getByText(fixtures.question14.deadline!.undo)).toBeVisible();
+});
+
+test('Today and the question page show each option\'s whole instruction and the plan\'s answers above their buttons, never folded', async ({ page }) => {
+  await ready(page);
+  const slip = (button: string) => page.locator('.slip').filter({ has: page.getByRole('button', { name: button, exact: true }) });
+  const above = async (text: Locator, button: Locator) => (await text.boundingBox())!.y + (await text.boundingBox())!.height <= (await button.boundingBox())!.y;
+  // Every such text is drawn whole: none is taller than its box, and nothing offers to unfold one. A planted line could sit below a fold.
+  const cut = (where: string) => page.locator(where).evaluateAll((ps) => ps.filter((p) => p.scrollHeight > p.clientHeight + 1).map((p) => p.textContent));
+  const [a, b] = fixtures.question14.options;
+  expect([b!.instruction.length > 180, b!.instruction.split('\n').length]).toEqual([true, 6]); // the long one this checks
+  const question = slip('Use A');
+  for (const o of [a!, b!]) {
+    const text = question.locator('.lines dd p').filter({ hasText: o.instruction.split('\n')[0]! });
+    expect(await text.evaluate((p) => (p as HTMLElement).innerText)).toBe(o.instruction); // drawn whole, with its line breaks
+    expect(await above(text, question.getByRole('button', { name: 'Use A' }))).toBe(true);
+  }
+  const plan = slip('Start');
+  const answer = plan.locator('.lines dd p');
+  await expect(answer).toHaveText(fixtures.planOk16.lines[0]!.text);
+  expect(await above(answer, plan.getByRole('button', { name: 'Start', exact: true }))).toBe(true);
+  expect(await cut('.lines dd p')).toEqual([]);
+  await expect(page.locator('.slip').getByRole('button', { name: /^Show / })).toHaveCount(0);
+  await page.goto(`/decisions/${fixtures.question14.id}`);
+  expect(await page.locator('.opt p').nth(1).evaluate((p) => (p as HTMLElement).innerText)).toBe(b!.instruction);
+  expect(await cut('.opt p')).toEqual([]);
+  // The control: the check sees a text cut to two lines.
+  await page.locator('.opt p').nth(1).evaluate((p) => { p.style.cssText = 'display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden'; });
+  expect(await cut('.opt p')).toEqual([b!.instruction]);
 });
 
 test('approve with Face ID after the evidence', async ({ page, request }) => {

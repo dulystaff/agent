@@ -10,7 +10,7 @@ import {
   SITE_CSP, STATUS, CONTROL_CHARS, LOOPBACK_HOSTS, REPORTED_CLIENT_ID_PATTERN, cut, hasSecretShape, homePath, isReportedCount, isReportedTime, paths, redact, redactAndCut,
 } from '@dulystaff/contract';
 import type {
-  Agent, AgentState, Api, AppSetupChallenge, AppSetupRequest, DecisionCard, ErrorCode, Iso, LedgerQuery, OwnSessionView, ReceiptView, ReportedBatch, ReportedItem, ReportedKind,
+  Agent, AgentState, Api, AppSetupChallenge, AppSetupRequest, CardLine, DecisionCard, ErrorCode, Iso, LedgerQuery, OwnSessionView, ReceiptView, ReportedBatch, ReportedItem, ReportedKind,
   RunningRow, Signal, TaskDetail, Today, WebAuthnJSON,
 } from '@dulystaff/contract';
 
@@ -136,6 +136,9 @@ const pinned: Record<string, true> = {
   // A restarted session's step and the receipts after its first pushed commit carry the mark (the restarted-sessions task).
   'RunningRow.restarted': true satisfies Same<RunningRow['restarted'], boolean>,
   'ReceiptView.restarted': true satisfies Same<ReceiptView['restarted'], boolean>,
+  // A card's lines: a plan OK's answers in force, each with the whole instruction the next prompts quote (the card task).
+  'DecisionCard.lines': true satisfies Same<DecisionCard['lines'], CardLine[]>,
+  'CardLine': true satisfies Same<CardLine, { title: string; text: string }>,
 };
 test('the fields the screens needed are in the contract, with their types', () => {
   assert.deepEqual(Object.keys(pinned), [
@@ -143,6 +146,7 @@ test('the fields the screens needed are in the contract, with their types', () =
     'LedgerQuery.agent', 'AgentState.sessionCap', 'TaskDetail.text', 'TaskDetail.startedAt', 'TaskDetail.ci', 'TaskDetail.watchUntil',
     'AgentState.pauseReason', 'AgentState.ledgerBroken', 'ErrorCode', 'ReceiptView.reported', 'Today.ownSessions', 'LedgerQuery.source',
     'AppSetupRequest.response', 'Api.appChallenge', 'AppSetupChallenge', 'RunningRow.restarted', 'ReceiptView.restarted',
+    'DecisionCard.lines', 'CardLine',
   ]);
 });
 test('statuses and paths the site acts on', () => {

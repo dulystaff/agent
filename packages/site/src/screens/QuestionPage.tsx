@@ -1,10 +1,10 @@
-// One decision card as a page: where a notification link lands. A question shows its options, its default and its deadline,
-// and an instruction to edit before you answer. An approval or a plan OK is drawn as its card. A card that is not waiting
-// says so and offers no answer. Locked down, the page is read-only.
+// One decision card as a page: where a notification link lands. A question shows its lines, its options with each one's whole
+// instruction, its default and its deadline, and an instruction to edit before you answer. An approval or
+// a plan OK is drawn as its card. A card that is not waiting says so and offers no answer. Locked down, the page is read-only.
 import type { DecisionCard as Decision } from '@dulystaff/contract';
 import { Fragment, useEffect, useId, useRef, useState } from 'react';
 import { ApiError } from '../api';
-import { DeadlineLines, DecisionCard, foldedLine, readOnlyNote, ref } from '../components/DecisionCard';
+import { DeadlineLines, DecisionCard, foldedLine, Lines, optionLines, readOnlyNote, ref } from '../components/DecisionCard';
 import { Link } from '../components/Link';
 import { failed } from '../components/Sheet';
 import { Slip } from '../components/Slip';
@@ -76,17 +76,20 @@ export function Question({ d, locked, onDecided }: { d: Decision; locked: boolea
 
       {readOnly ? (
         <>
-          {d.options.length > 0 && <dl className="opts">{d.options.map((o) => <div key={o.id}><dt>{o.id}</dt><dd>{o.label}</dd></div>)}</dl>}
+          <Lines lines={[...d.lines, ...optionLines(d)]} />
           {locked && <p className="fine">{readOnlyNote(first)}</p>}
         </>
       ) : (
         <>
+          <Lines lines={d.lines} />
           <div className="opt-grid" role="radiogroup" aria-label="Your options">
             {d.options.map((o, i) => (
               <div className="opt" key={o.id}>
-                <input type="radio" id={`${group}${i}`} name={group} value={o.id} checked={o.id === chosen.id} onChange={() => { setPick(o.id); setShown(o.id); setMoved(undefined); }} />
+                <input type="radio" id={`${group}${i}`} name={group} value={o.id} checked={o.id === chosen.id} aria-describedby={`${group}${i}i`}
+                  onChange={() => { setPick(o.id); setShown(o.id); setMoved(undefined); }} />
                 <div>
                   <label className="opt-h" htmlFor={`${group}${i}`}>{`${o.id}: ${o.label}`}{o.recommended && <span className="st">recommended</span>}</label>
+                  <p id={`${group}${i}i`}>{o.instruction}</p>
                 </div>
               </div>
             ))}
