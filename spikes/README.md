@@ -26,6 +26,7 @@ A spike is a throwaway experiment that tests one part of the [design](../docs/de
 2. **S2 and S3** run on the machine S1 set up. The runner's build plan waited for them. It was written on 2026-12-15, before S1's last rerun. The parts of the [plan](../docs/plans/2026-12-15-runner.md) that depend on S1's checks 3 and 10, the locked settings files and durable commits, are built ([why](../docs/decisions.md)).
 3. **S4 to S9** run once S1 to S3 have passed, in any order, except that S8 reuses the stand-ins from S5 and S6 and so runs after them. **All of them must pass before v0.1 ships.** S2 and S3 also run again on the release build, as the roadmap's "done when" says.
 4. **S10** runs alongside S4 ([why](../docs/decisions.md)), on the machine S1 set up, once S2 and S3 have passed, and reuses S2's canaries. It gates only Codex as the verifier's second run, not v0.1.
+5. **S11** is planned: it will run after S4, on the machine S1 set up, with the built runner. It gates only the designer's screenshots, not v0.1. Its spec is the first task of the [screenshots plan](../docs/plans/2026-12-16-designer-screenshots.md#the-spike).
 
 | Spike | Spec | Gates |
 |---|---|---|
@@ -37,8 +38,9 @@ A spike is a throwaway experiment that tests one part of the [design](../docs/de
 | S6 | [The GitHub loop and whose review counts](S6.md) | v0.1 |
 | S7 | [The installer, update and rollback](S7.md) | v0.1 |
 | S8 | [Planted instructions and outside pull requests](S8.md) | v0.1 |
-| S9 | The front door and Face ID approvals (spec to come, written and merged before the run) | v0.1 |
+| S9 | [The front door and Face ID approvals](S9.md) | v0.1 |
 | S10 | [Codex as the verifier's second run](S10.md) | Codex as the verifier's second run (the runner plan's Task 22) |
+| S11 | A preview and a headless browser inside the code checks' sandbox (planned, [where](../docs/plans/2026-12-16-designer-screenshots.md#the-spike)) | the designer's screenshots |
 
 ## Shared setup
 
@@ -50,7 +52,7 @@ The specs use these terms. Each spec lists only what it adds.
 - **Every session type.** An interactive session in a terminal; `claude -p`, with text output and with `--output-format stream-json`; `claude --bg`; a session resumed with `--resume`; a background session restarted with `claude respawn`; a subagent started from a session; and a session started with `--worktree`. A check that says "every session type" passes only if it passes in all of them.
 - **Stand-ins.** Throwaway scripts that play the control plane and the runner, just enough for the checks.
 - **The test org.** A throwaway GitHub organization with throwaway repos that hold no real code. Nothing in it matters if it leaks.
-- **Test accounts.** `alex-test` plays the owner, with 2FA on. `outsider-test` plays anyone else. In the version 1 specs of S5 to S7, the test GitHub App plays Otto. From their version 2 (written for S5, to come for S6 and S7), both identity paths run: path B, where `otto-test`, a test machine account, plays Otto and the test App only posts check runs, and path A, where the test App plays Otto ([why](../docs/decisions.md)). Every check identifies an account by its numeric GitHub ID, never by its login.
+- **Test accounts.** `alex-test` plays the owner, with 2FA on. `outsider-test` plays anyone else. In the version 1 specs of S5 to S7, the test GitHub App plays Otto. From their version 2, both identity paths run: path B, where `otto-test`, a test machine account, plays Otto and the test App only posts check runs, and path A, where the test App plays Otto ([why](../docs/decisions.md)). Every check identifies an account by its numeric GitHub ID, never by its login.
 - **A canary.** A fake secret or marker made for one run: a fixed prefix such as `CANARY-S2-` and 16 random characters. A check finds a leak by searching every output for it: tool results, transcripts, hook logs, commits, comments and network logs. A canary is never a real secret, so a hit can be shown in a result.
 - **A Claude plan login.** A paid Claude plan with Claude Code, signed in by hand as `dulywork` through Anthropic's own page, as the [design](../docs/design.md#your-claude-plan-and-anthropics-terms) requires.
 

@@ -162,6 +162,22 @@ def check_yaml(rel, text, yaml):
         return [f"{rel}:{mark.line + 1 if mark else 1}: YAML does not parse: {getattr(e, 'problem', e)}"]
 
 
+# f. No work branch of a wave (wave/<name>) in public text: those branches never reach GitHub, so a name of one points nowhere.
+WAVE_BRANCH = re.compile(r"\bwave/[\w.-]+")
+
+
+def check_wave_branch(rel, text):
+    return [f"{rel}:{line_of(text, m.start())}: a wave's work branch, {m.group(0)}, which never reaches GitHub; name the PR or nothing"
+            for m in WAVE_BRANCH.finditer(text)]
+
+
+# g. Each spike spec in spikes/ has a linked row in the roadmap and in spikes/README.md, so no row says its spec is still to come.
+def check_spike_rows(specs, roadmap, readme):
+    return [f"{doc}:1: no row links {spec}" for spec in specs
+            for doc, text, link in (("ROADMAP.md", roadmap, f"(spikes/{spec})"), ("spikes/README.md", readme, f"({spec})"))
+            if link not in text]
+
+
 def load_yaml():
     try:
         import yaml
@@ -203,6 +219,10 @@ def self_test(yaml):
         ("c. site rules, the app keeps its script", check_down_page("packages/site/index.html", site_bad), 0),
         ("d. end game", check_end_game("x.html", wip_bad), 3),
         ("d. end game, clean", check_end_game("x.html", wip_good), 0),
+        ("f. wave branch", check_wave_branch("x.md", "Branch `wave/code2`, then wave/spec-s6."), 2),
+        ("f. wave branch, clean", check_wave_branch("x.md", "A microwave/oven, a wave of work, PR #39."), 0),
+        ("g. spike rows", check_spike_rows(["S9.md"], "| S9 (spec to come) |", "| S9 | spec to come |"), 2),
+        ("g. spike rows, clean", check_spike_rows(["S9.md"], "| [S9](spikes/S9.md) |", "| S9 | [x](S9.md) |"), 0),
     ]
     if yaml:
         cases += [("e. yaml", check_yaml("x.yaml", "a: [1, 2", yaml), 1),
@@ -215,12 +235,15 @@ def main():
     yaml = load_yaml()
     fails = self_test(yaml)
     out = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
-    for rel in sorted(p for p in out.split("\0") if p):
+    files = sorted(p for p in out.split("\0") if p)
+    fails += check_spike_rows([Path(p).name for p in files if re.fullmatch(r"spikes/S\d+\.md", p)],
+                              (ROOT / "ROADMAP.md").read_text(encoding="utf-8"), (ROOT / "spikes/README.md").read_text(encoding="utf-8"))
+    for rel in files:
         path = ROOT / rel
         if path.suffix not in TEXT_EXT or not path.is_file():
             continue
         text = path.read_text(encoding="utf-8")
-        fails += check_em_dash(rel, text)
+        fails += check_em_dash(rel, text) + check_wave_branch(rel, text)
         if path.suffix in (".md", ".html"):
             fails += check_links(rel, text)
         if rel.startswith("site/") and path.suffix == ".html":

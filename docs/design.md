@@ -155,7 +155,7 @@ There is no New task page: `/new` opens Today, so old links and home-screen icon
 
 ## The front door
 
-How the site will be reached, and how approvals will be checked. This is the plan; spike S9 tests it before v0.1 ships ([roadmap](../ROADMAP.md#prove-it-first)).
+How the site will be reached, and how approvals will be checked. This is the plan; spike [S9](../spikes/S9.md) tests it before v0.1 ships ([roadmap](../ROADMAP.md#prove-it-first)).
 
 - **Set up by hand.** You create the tunnel and the Access application in Cloudflare's dashboard during setup. The machine holds no Cloudflare API token, only the tunnel token.
 - **The tunnel.** `cloudflared` runs on the agent's machine under the control-plane user, started by launchd. It dials out to Cloudflare and carries requests for the site's name back to a unix socket that only the control-plane user can open. No network port listens for the site. `cloudflared`'s own metrics port listens on localhost only; it shows counts, no content, and the control plane reads the tunnel's state from it. The tunnel token stays in the control plane's state folder and reaches `cloudflared` in a file, never on its command line, which other users could see. It runs with `--no-autoupdate`, so the pinned binary never replaces itself and changes only when the installer runs ([Cloudflare's run parameters](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/configure-tunnels/cloudflared-parameters/run-parameters/)).
@@ -192,7 +192,7 @@ An agent is a file in the Charter: a header that code enforces (name, descriptio
 |---|---|
 | **Coder** | Writes the plan on its planning model, with read-only tools. Then turns it into a small, tested PR in its own worktree, and fixes CI on its own PRs. |
 | **Verifier** | Tries to prove the change wrong. Runs twice, and the second run is independent of the first. When another model family is set up, the second run uses it; Codex, through its own CLI login, is the planned option ([why](decisions.md)). Otherwise the second run does a different job: it writes a test meant to break the change, in a throwaway copy of the worktree, and the test is never committed. It reads the code checks, runs the tests, and grades the PR against the plan's acceptance criteria; it does not edit code. It tags each finding Important, Nit or Pre-existing ([older failures](#how-it-works)), and only an Important finding fails the PR. |
-| **Designer** | For UI changes: code takes before and after screenshots at phone and desktop size, light and dark, and runs contrast and accessibility checks on the local preview. The designer reviews them against your design tokens. When you ask for a new design, it proposes directions, on Fable where your plan includes it. Until the screenshots are built, which comes with a plan of its own ([why](decisions.md)), the designer reviews the diff only, and a UI PR waits for you under `merge: ask`. |
+| **Designer** | For UI changes: code takes before and after screenshots at phone and desktop size, light and dark, and runs contrast and accessibility checks on the local preview. The designer reviews them against your design tokens. When you ask for a new design, it proposes directions, on Fable where your plan includes it. Until the screenshots are built ([below](#the-designers-screenshots), [why](decisions.md)), the designer reviews the diff only, and a UI PR waits for you under `merge: ask`. |
 
 **A model for each verifier run.** A run in the verifier's header can name its own model, `runs[i].model`, and takes the agent's `model` when it names none. A value `codex/<name>` runs Codex with the model `<name>`, but only once spike S10 has shown that a Codex session as `dulywork` cannot read the Claude login file or any other user's files ([why](decisions.md)). Until then, run 2 does the test-writing job on the agent's own model, whatever the Charter says.
 
@@ -200,7 +200,7 @@ Outside, there is one identity: Otto on GitHub ([below](#its-identity-on-github)
 
 ### The designer's screenshots
 
-Planned, not built. The [plan](plans/2026-12-16-designer-screenshots.md) holds the details, what is decided and what is still open. For a pull request that changes UI files, code will take screenshots of the repo's local preview on the base commit and on the head, in a step of its own, inside the code checks' sandbox ([the code checks](#the-runner-protocol)). A repo will name its preview command and the pages to capture in `.dulystaff/repo.yaml`, read from the base commit. The designer will review each changed pair, and you will see the same pairs on the site. A spike on the test machine comes first. Until this is built, the Designer row above holds.
+Planned, not built. The [plan](plans/2026-12-16-designer-screenshots.md) holds the details, what is decided and what is still open. For a pull request that changes UI files, code will take screenshots of the repo's local preview on the base commit and on the head, in a step of its own, inside the code checks' sandbox ([the code checks](#the-runner-protocol)). A repo will name its preview command and the pages to capture in `.dulystaff/repo.yaml`, read from the base commit. The designer will review each changed pair, and you will see the same pairs on the site. Spike S11 on the test machine comes first ([order](../spikes/README.md#order)). Until this is built, the Designer row above holds.
 
 ## Its identity on GitHub
 
@@ -283,7 +283,7 @@ Proposed, and still the owner's to decide:
 - **The address.** The hook will refuse any address that is not a plain `https` address on a listed site, with no query string. The list of sites will stay apart from the sandbox's allowed hosts, so listing a site will not open it to shell commands. Web search will stay off.
 - **The record.** Each fetch, read or refused, will get a receipt.
 - **Questions.** In a task that read the web, a question will wait for you: its default will not apply at a deadline. The reason will show with the question wherever it is drawn: on Today, on the task page and on the question's own page. The plan's OK card will show, above Start, the pages that were read.
-- **It depends on a change to the cards, built on its own.** That change shows each option's whole instruction on a question, for every task, and lists the answers in force on a plan's OK card, so a tap on a short label does not carry an instruction you have not seen. Web fetch adds its two lines to those cards and is not built before that change is in.
+- **It builds on the cards.** Every question card shows each option's whole instruction, and a plan's OK card lists the answers in force ([Today](#the-site)), so a tap on a short label does not carry an instruction you have not seen. Web fetch will add its two lines to those cards.
 - **The limits.** A page can still mislead a plan, and a session can pass a little text to a listed site, and to whoever reads its logs, in the addresses it asks for.
 
 ## Your Claude plan and Anthropic's terms

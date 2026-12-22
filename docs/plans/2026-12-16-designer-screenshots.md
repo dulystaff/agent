@@ -373,7 +373,7 @@ As in the runner plan ([how](2026-12-15-runner.md#how-every-task-runs)): the fai
 
 **Files:**
 - Create: `spikes/S11.md`
-- Modify: `ROADMAP.md` (a row in Prove it first), `spikes/README.md` (a row in Order: after S4, gating only the screenshots), this plan (its table of checks becomes a link)
+- Modify: `ROADMAP.md` and `spikes/README.md` (their S11 rows, which say "planned", link to the spec), this plan (its table of checks becomes a link)
 
 **Interfaces:**
 - Consumes: [The spike](#the-spike) and [What a probe showed](#what-a-probe-showed), above.
