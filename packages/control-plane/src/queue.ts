@@ -333,7 +333,7 @@ export function createQueue(deps: QueueDeps): Queue {
     const fresh = taskRow(t.id)!;
     if (t.mode === 'start') return startWork(fresh);
     // Its lines are the answers in force, from answersFor, as the coder's prompt will quote them: an option's label alone could hide its instruction.
-    const lines = answersFor(t.id).map((a) => ({ head: `${a.question} ${a.byDefault ? 'The default' : 'You chose'}: ${a.choice}`, text: a.instruction }));
+    const lines = answersFor(t.id).map((a) => ({ title: `${a.question} ${a.byDefault ? 'The default' : 'You chose'}: ${a.choice}`, text: a.instruction }));
     decisions.open({ kind: 'plan_ok', taskId: t.id, head: null, action: { kind: 'plan_ok', task: t.id, plan: fresh.plan_hash },
       shows: { ...shows(fresh, { title: `Start the work: ${fresh.title}`,
         why: t.source === 'label' ? 'This issue was not written and edited only by you, so the plan waits for your OK.' : 'You chose Plan first.',

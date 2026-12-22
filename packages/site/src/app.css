@@ -190,7 +190,7 @@ select{font:400 13px/1.3 var(--mono)}
   .slip-body{padding:14px 18px 16px}
   .slip-body h1{font-size:26px}
 }
-/* a card's lines: each head, then its text whole with its line breaks, never folded: a planted line could sit below a fold */
+/* a card's lines: each title, then its text whole with its line breaks, never folded: a planted line could sit below a fold */
 .lines{display:grid;gap:8px}
 .lines dt{font:500 12px/1.75 var(--mono);color:var(--ink)}
 .lines dd{color:var(--ink-2)}

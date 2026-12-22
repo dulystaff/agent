@@ -290,14 +290,14 @@ test('the plan\'s OK card lists every answer in force as the coder\'s prompt quo
     const ok = card(t.id);
     assert.equal(ok.kind, 'plan_ok');
     assert.deepEqual(ok.lines, [
-      { head: `${first.text} ${how === 'default' ? 'The default' : 'You chose'}: Keep it simple`, text: how === 'edited' ? edit : planted },
-      { head: `${second.text} You chose: New endpoint`, text: 'Use the new endpoint.' },
+      { title: `${first.text} ${how === 'default' ? 'The default' : 'You chose'}: Keep it simple`, text: how === 'edited' ? edit : planted },
+      { title: `${second.text} You chose: New endpoint`, text: 'Use the new endpoint.' },
     ], how);
     answerFirst(t.id); await q.tick();
     assert.equal(lastStarted().step, 'coder', how);
     const sent = quotedAnswers(lastStarted().prompt);
     assert.deepEqual(ok.lines.map((l) => l.text), sent.map((a) => a.instruction), `${how}: the card shows the instructions the prompt sends, in its order`);
-    assert.ok(ok.lines.every((l, n) => l.head.startsWith(sent[n]!.question) && l.head.endsWith(`: ${sent[n]!.choice}`)), how);
+    assert.ok(ok.lines.every((l, n) => l.title.startsWith(sent[n]!.question) && l.title.endsWith(`: ${sent[n]!.choice}`)), how);
   }
 });
 

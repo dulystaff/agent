@@ -138,7 +138,7 @@ const pinned: Record<string, true> = {
   'ReceiptView.restarted': true satisfies Same<ReceiptView['restarted'], boolean>,
   // A card's lines: a plan OK's answers in force, each with the whole instruction the next prompts quote (the card task).
   'DecisionCard.lines': true satisfies Same<DecisionCard['lines'], CardLine[]>,
-  'CardLine': true satisfies Same<CardLine, { head: string; text: string }>,
+  'CardLine': true satisfies Same<CardLine, { title: string; text: string }>,
 };
 test('the fields the screens needed are in the contract, with their types', () => {
   assert.deepEqual(Object.keys(pinned), [

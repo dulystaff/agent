@@ -26,12 +26,12 @@ export function foldedLine(d: Decision, choice?: string): string {
   return `${ref(d)} answered: ${answerName(d, choice)}. Decided by you, a tap, ${at}.`;
 }
 
-// A card's lines, each head then its text whole, with its line breaks kept. A question's options are lines too: the label, then the
+// A card's lines, each title then its text whole, with its line breaks kept. A question's options are lines too: the label, then the
 // instruction a tap sends, which can say more than the label does. Never folded or cut: a planted line could sit below a fold.
-export const optionLines = (d: Decision): CardLine[] => d.options.map((o) => ({ head: `${o.id}: ${o.label}`, text: o.instruction }));
+export const optionLines = (d: Decision): CardLine[] => d.options.map((o) => ({ title: `${o.id}: ${o.label}`, text: o.instruction }));
 export function Lines({ lines }: { lines: CardLine[] }) {
   if (lines.length === 0) return null;
-  return <dl className="lines">{lines.map((l, i) => <div key={i}><dt>{l.head}</dt><dd><p>{l.text}</p></dd></div>)}</dl>;
+  return <dl className="lines">{lines.map((l, i) => <div key={i}><dt>{l.title}</dt><dd><p>{l.text}</p></dd></div>)}</dl>;
 }
 
 // The deadline of a card, or that it has none. While paused or locked down no deadline runs: the server moves `at` later, so the site never counts time itself.

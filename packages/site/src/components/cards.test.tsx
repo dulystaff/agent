@@ -86,7 +86,7 @@ it('a question says why it asks', () => {
   renderWithApp(<DecisionCard decision={fixtures.question14} />);
   expect(screen.getByText(fixtures.question14.why)).toBeTruthy();
 });
-// What a card's lines show: each head, and each text as the screen holds it, line breaks and all.
+// What a card's lines show: each title, and each text as the screen holds it, line breaks and all.
 const heads = (c: HTMLElement) => [...c.querySelectorAll('.lines dt')].map((e) => e.textContent);
 const texts = (c: HTMLElement) => [...c.querySelectorAll<HTMLElement>('.lines dd p')];
 const before = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
@@ -108,13 +108,13 @@ it('a long instruction (over 180 characters and 6 lines) is drawn whole on a que
   const question = renderWithApp(<DecisionCard decision={{ ...fixtures.question14, options: [a!, { ...b!, instruction: LONG }] }} />);
   expect(texts(question.container).map((p) => [p.textContent, p.className, p.getAttribute('style')])).toEqual([[a!.instruction, '', null], [LONG, '', null]]);
   question.unmount();
-  const plan = renderWithApp(<DecisionCard decision={{ ...fixtures.planOk16, lines: [{ head: 'Which spam guard? You chose: Keep it simple', text: LONG }] }} />);
+  const plan = renderWithApp(<DecisionCard decision={{ ...fixtures.planOk16, lines: [{ title: 'Which spam guard? You chose: Keep it simple', text: LONG }] }} />);
   expect(texts(plan.container).map((p) => [p.textContent, p.className, p.getAttribute('style')])).toEqual([[LONG, '', null]]);
   expect(screen.queryByRole('button', { name: /^Show / })).toBeNull();
 });
 it('the plan\'s OK card shows each answer in force, with its whole instruction, before Start', () => {
   const { container } = renderWithApp(<DecisionCard decision={fixtures.planOk16} />);
-  expect(heads(container)).toEqual(fixtures.planOk16.lines.map((l) => l.head));
+  expect(heads(container)).toEqual(fixtures.planOk16.lines.map((l) => l.title));
   expect(texts(container).map((p) => p.textContent)).toEqual(fixtures.planOk16.lines.map((l) => l.text));
   expect(before(texts(container)[0]!, screen.getByRole('button', { name: 'Start' }))).toBe(true);
 });
@@ -303,7 +303,7 @@ it('an option, a reason and a deadline note that look like HTML are text', () =>
   };
   const { container } = renderWithApp(<DecisionCard decision={d} />);
   expect(container.querySelector('img')).toBeNull();
-  const plan = renderWithApp(<DecisionCard decision={{ ...fixtures.planOk16, lines: [{ head: html, text: html }] }} />);
+  const plan = renderWithApp(<DecisionCard decision={{ ...fixtures.planOk16, lines: [{ title: html, text: html }] }} />);
   expect(plan.container.querySelector('img')).toBeNull();
   expect(texts(plan.container)[0]!.textContent).toBe(html);
   const approval = renderWithApp(<DecisionCard decision={{ ...fixtures.approval12, why: html }} />);

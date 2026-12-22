@@ -46,9 +46,9 @@ export interface AgentState {
   notices: Notice[];
 }
 export interface Option { id: string; label: string; instruction: string; recommended: boolean }
-// A line a card shows under its title, above its buttons: a head, then its text whole. A plan OK has one for each answer in force for its
+// A line a card shows under its title, above its buttons: a title, then its text whole. A plan OK has one for each answer in force for its
 // task: the question and the option chosen, then the instruction every later prompt quotes. A question's options are drawn the same way.
-export interface CardLine { head: string; text: string }
+export interface CardLine { title: string; text: string }
 export interface EvidenceItem { name: string; result: Signal; detail: string }
 // A question's default and when it applies. Only a question has one: an approval or a plan OK never times out.
 // `at` is when the default applies if you have not answered. The clock behind it stops while paused, locked down or down,

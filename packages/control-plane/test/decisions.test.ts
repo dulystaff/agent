@@ -69,7 +69,7 @@ test('a card shows what was opened, with its proof, nonce and head', () => {
 });
 
 test('a card carries the lines it was opened with, and one stored with none (as every card before lines was) has none', () => {
-  const lines = [{ head: 'Which footer layout? You chose: Two columns', text: 'Use layout b.\nKeep every link.' }];
+  const lines = [{ title: 'Which footer layout? You chose: Two columns', text: 'Use layout b.\nKeep every link.' }];
   assert.deepEqual(d.card(d.get(d.open({ ...planOk(), shows: { ...planOk().shows, lines } }))!).lines, lines);
   assert.deepEqual(d.card(d.get(d.open(release()))!).lines, []);
 });
@@ -299,8 +299,8 @@ test('a card whose text is not text is refused, never a crash', () => {
     { ...q, shows: { ...q.shows, passkeyChange: undefined } },
     { ...q, shows: { ...q.shows, lines: 'Use layout b.' } },
     { ...q, shows: { ...q.shows, lines: null } },
-    { ...q, shows: { ...q.shows, lines: [{ head: 'Which layout?' }] } },
-    { ...q, shows: { ...q.shows, lines: [{ head: 1, text: 'Use layout b.' }] } },
+    { ...q, shows: { ...q.shows, lines: [{ title: 'Which layout?' }] } },
+    { ...q, shows: { ...q.shows, lines: [{ title: 1, text: 'Use layout b.' }] } },
     { ...q, shows: { ...q.shows, lines: [null] } },
   ] as unknown as OpenInput[];
   for (const [n, i] of bad.entries()) assert.throws(() => d.open(i), BadRequestError, `case ${n}`);

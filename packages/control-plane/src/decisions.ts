@@ -74,7 +74,7 @@ function checkShows(kind: DecisionKind, s: Shows): void {
     || !listOf(s.options, (o) => isText(o?.id) && isText(o?.label) && isText(o?.instruction) && typeof o?.recommended === 'boolean')
     || !listOf(s.evidence, (e) => isText(e?.name) && isText(e?.result) && Object.hasOwn(SIGNAL, e.result) && isText(e?.detail))
     || !listOf(s.risk, isText) || !listOf(s.links, (l) => isText(l?.label) && isText(l?.url))
-    || !(s.lines === undefined || listOf(s.lines, (l) => isText(l?.head) && isText(l?.text))))
+    || !(s.lines === undefined || listOf(s.lines, (l) => isText(l?.title) && isText(l?.text))))
     throw new BadRequestError('a card needs the right type for every field it shows');
   if ((kind === 'passkey_change') !== (s.passkeyChange !== null)) throw new BadRequestError('a passkey change card says add or remove, and no other card does');
 }
