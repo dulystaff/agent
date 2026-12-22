@@ -45,7 +45,7 @@ Dulystaff is being built as an AI staff member you run yourself: an agent at its
 - **One ledger.** Append-only, hash-chained, one writer. Each entry is also pushed to a private git repo of yours, so a copy lives off the machine.
 - **The Charter.** Your rules and agents, as plain files in your own private git repo. See the [example](../examples/charter/README.md).
 
-**What v0.1 does.** It takes an issue to a merged pull request, asks you questions on the way, and has the designer propose new designs when you ask. Not in v0.1: reviews of outside and fork pull requests, and Charter changes proposed by Otto. You change the Charter by hand ([Knowledge](#knowledge)). Sessions do not browse: the managed settings deny Claude Code's web tools. The first browsing ability will be a read-only web fetch, limited to a list of allowed sites, that treats page text as data. Its design comes later ([why](decisions.md)).
+**What v0.1 does.** It takes an issue to a merged pull request, asks you questions on the way, and has the designer propose new designs when you ask. Not in v0.1: reviews of outside and fork pull requests, and Charter changes proposed by Otto. You change the Charter by hand ([Knowledge](#knowledge)). Sessions do not browse: the managed settings deny Claude Code's web tools. The first browsing ability will be a read-only web fetch, limited to a list of allowed sites, that treats page text as data. It is planned and not built ([how](#reading-the-web), [why](decisions.md)).
 
 **A task, start to finish.** You work on [the site](#the-site); GitHub keeps the record. Telegram and a web chat come in v0.2 ([why](decisions.md)).
 
@@ -261,6 +261,26 @@ UNDO         Revert: PR #43
 ## Knowledge
 
 In v0.1, what Otto knows is in the Charter: `BRAIN.md` (the agent's identity file), `owner.md` (you) and the agent briefs. You change the Charter by hand, with commits signed by the key you pinned at setup ([how](security.md#approvals-in-v01)). Otto cannot write to it. When you stop a task, the ledger keeps your reason if you give one. Later versions let Otto propose Charter changes, add a learning loop that reads your reasons, and add knowledge about your business; see the [roadmap](../ROADMAP.md).
+
+## Reading the web
+
+This is a plan and is not built. It is not part of v0.1. Sessions will get one way to read the web: a read-only fetch of pages on sites you list, where page text is data and never an order. It is not a browser: no sign-in, no forms, no clicks. The design, the options weighed and the points still open are in the [plan](plans/2026-12-16-web-fetch.md).
+
+Decided ([why](decisions.md)):
+
+- **Which step.** Only the planning step will get Claude Code's WebFetch tool. It has no shell and no write tool. The coder, both verifier runs and the designer will not fetch.
+- **The gate.** The policy hook will be the one gate on which site a fetch may read. The managed settings keep their deny rule on the tool until the switch for web fetch is on.
+- **The plan waits.** A plan written after reading the web will wait for your OK, on Start too.
+- **When.** After the first real task, and only once spike S8's added checks have passed on the build that turns it on.
+
+Proposed, and still the owner's to decide:
+
+- **The list.** `web_fetch.sites` in your Charter's `rules.yaml`: host names. Only a commit you sign will change it. A name under which anyone can host a site of their own will be refused. With no site listed, no session reads the web.
+- **The address.** The hook will refuse any address that is not a plain `https` address on a listed site, with no query string. The list of sites will stay apart from the sandbox's allowed hosts, so listing a site will not open it to shell commands. Web search will stay off.
+- **The record.** Each fetch, read or refused, will get a receipt.
+- **Questions.** In a task that read the web, a question will wait for you: its default will not apply at a deadline. The reason will show with the question wherever it is drawn: on Today, on the task page and on the question's own page. The plan's OK card will show, above Start, the pages that were read.
+- **It depends on a change to the cards, built on its own.** That change shows each option's whole instruction on a question, for every task, and lists the answers in force on a plan's OK card, so a tap on a short label does not carry an instruction you have not seen. Web fetch adds its two lines to those cards and is not built before that change is in.
+- **The limits.** A page can still mislead a plan, and a session can pass a little text to a listed site, and to whoever reads its logs, in the addresses it asks for.
 
 ## Your Claude plan and Anthropic's terms
 
