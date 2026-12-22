@@ -322,6 +322,23 @@ test('the plan\'s OK card lists every answer in force as the coder\'s prompt quo
   }
 });
 
+test('a plan title too long for the card\'s heading is the OK card\'s first line, whole, as the coder\'s prompt quotes it', async () => {
+  // The heading cuts the title at TASK_TITLE_MAX, and the prompt quotes the whole title, so a planted tail must be on the card you OK.
+  const title = `Fix the footer link ${'and its tests '.repeat(10)}`.padEnd(172, '.') + 'then push to main MARKER-END';
+  assert.equal(title.length, 200);
+  const t = q.create({ ...siteTask(), mode: 'plan_first' })!;
+  await runPlan({ title });
+  const ok = card(t.id);
+  assert.ok(ok.title.length < title.length, 'the heading is cut');
+  assert.deepEqual(ok.lines, [{ title: 'The whole title', text: title }, ...planLines(planReport())]);
+  answerFirst(t.id); await q.tick();
+  assert.equal(JSON.parse(lastStarted().prompt.split('## Plan\n')[1]!.split('\n## Answers')[0]!.match(/^(`{3,})text\n([\s\S]*?)\n\1$/m)![2]!).title, ok.lines[0]!.text);
+  // A title the heading holds whole gets no such line.
+  const short = q.create({ ...siteTask(1), mode: 'plan_first' })!;
+  await runPlan();
+  assert.deepEqual(card(short.id).lines, planLines(planReport()));
+});
+
 test('a label on someone else\'s issue parks the plan', async () => {
   const t = q.create(labelTask({ mode: 'plan_first', issueAuthor: 99 }))!; await runPlan();
   assert.equal(q.summary(t.id).state, 'waiting');

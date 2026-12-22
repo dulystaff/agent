@@ -335,9 +335,10 @@ export function createQueue(deps: QueueDeps): Queue {
     setTask(t.id, { plan: text, plan_hash: sha256hex(text), title: cut(plan.title, TASK_TITLE_MAX) });
     const fresh = taskRow(t.id)!;
     if (t.mode === 'start') return startWork(fresh);
-    // Its lines are what Start sends into every later prompt, whole: the approach, each criterion, then the answers in force, from
-    // answersFor, as the coder's prompt will quote them. An option's label alone could hide its instruction.
-    const lines = [{ title: 'The approach', text: plan.approach }, ...plan.acceptance.map((c, i) => ({ title: `Acceptance criterion ${i + 1}`, text: criterionLine(c) })),
+    // Its lines are what Start sends into every later prompt, whole: the title when the heading cuts it, the approach, each criterion, then
+    // the answers in force, from answersFor, as the coder's prompt will quote them. An option's label alone could hide its instruction.
+    const lines = [...(fresh.title === plan.title ? [] : [{ title: 'The whole title', text: plan.title }]), { title: 'The approach', text: plan.approach },
+      ...plan.acceptance.map((c, i) => ({ title: `Acceptance criterion ${i + 1}`, text: criterionLine(c) })),
       ...answersFor(t.id).map((a) => ({ title: `${a.question} ${a.byDefault ? 'The default' : 'You chose'}: ${a.choice}`, text: a.instruction }))];
     decisions.open({ kind: 'plan_ok', taskId: t.id, head: null, action: { kind: 'plan_ok', task: t.id, plan: fresh.plan_hash },
       shows: { ...shows(fresh, { title: `Start the work: ${fresh.title}`,
