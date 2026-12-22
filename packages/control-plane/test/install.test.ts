@@ -12,7 +12,7 @@ import { APP_DIR, REBUILD_PUB, SOCKET, STATE_DIR, asUser, atLeast, inspect, inst
   type Have, type InstallOptions, type Step } from '../src/install.ts';
 import { ALEX_EMAIL, CLIENT_ID, REPORTED_AUD } from './helpers/config.ts';
 import { email, sshUrl } from './helpers/example.ts';
-import { CELLAR_NODE, CHECKOUT, CLAUDE, COMMIT, HOST_KEYS, OTHER_PUB, PRIVATE_BODY, PUB, SIGNING_FILE, STABLE_NODE, USERS, machine } from './helpers/machine.ts';
+import { CELLAR_NODE, CHECKOUT, CLAUDE, COMMIT, HOST_KEYS, MAC_PF_CONF, OTHER_PUB, PRIVATE_BODY, PUB, SIGNING_FILE, STABLE_NODE, USERS, machine } from './helpers/machine.ts';
 import { parsePlist } from './helpers/plist.ts';
 import { tempDir } from './helpers/tmp.ts';
 
@@ -24,8 +24,8 @@ const O: InstallOptions = {
 const NODE = STABLE_NODE; const CLOUDFLARED = '/opt/homebrew/bin/cloudflared';
 // A machine with nothing of ours on it: no user, no group, no folder, no owner.
 const NOBODY = { exists: false, uid: null, gid: null, shell: null, home: null, password: null, hidden: null, realName: null };
-const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: CLOUDFLARED, account: NOBODY, groupGid: null, freeId: 401, owner: null, loaded: [], hostKeys: HOST_KEYS,
-  files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n` }, stats: {}, fileFlags: {}, adminHome: null, appDrift: false, firewall: false,
+const HAVE0: Have = { checkout: CHECKOUT, commit: COMMIT, node: NODE, cloudflared: CLOUDFLARED, cloudflaredSha256: 'f'.repeat(64), account: NOBODY, groupGid: null, freeId: 401, owner: null, loaded: [], hostKeys: HOST_KEYS,
+  files: { [SIGNING_FILE]: `${PUB} ${ALEX_EMAIL}\n`, '/etc/pf.conf': MAC_PF_CONF }, stats: {}, fileFlags: {}, acls: [], adminHome: null, appDrift: false, firewall: false, firewallRan: false,
   runner: { account: NOBODY, groupGid: null, freeId: 402, claude: CLAUDE } };
 const CONFIG = `${STATE_DIR}/config.yaml`; const TOKEN_FILE = `${STATE_DIR}/tunnel-token`;
 const CP = 'com.dulystaff.control-plane'; const CF = 'com.dulystaff.cloudflared';
@@ -67,10 +67,12 @@ test('the steps make _dulystaff with no login shell, a 0700 state folder and a r
   assert.ok(t.includes(asUser(NODE, '--version').join(' ')), 'Node is tried as _dulystaff before the job relies on it');
 });
 
-test('the launchd jobs run as _dulystaff and stay alive, and the tunnel token goes in a file, never on the command line', () => {
+// --no-autoupdate: the pinned cloudflared never replaces itself; it changes only with the installer (Cloudflare's run parameters:
+// https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/configure-tunnels/cloudflared-parameters/run-parameters/).
+test('the launchd jobs run as _dulystaff and stay alive, the pinned cloudflared never updates itself, and the tunnel token goes in a file, never on the command line', () => {
   const steps = installSteps(O, HAVE0);
   const cf = plistOf(steps, CF);
-  assert.deepEqual(cf.ProgramArguments.slice(1), ['tunnel', '--metrics', 'localhost:20241', 'run', '--token-file', TOKEN_FILE]);
+  assert.deepEqual(cf.ProgramArguments.slice(1), ['tunnel', '--no-autoupdate', '--metrics', 'localhost:20241', 'run', '--token-file', TOKEN_FILE]);
   assert.equal(cf.ProgramArguments[0], CLOUDFLARED);
   assert.ok(!cf.ProgramArguments.includes('--token'), 'no --token on the command line');
   assert.equal(cf.UserName, '_dulystaff'); assert.equal(cf.Label, CF);
@@ -606,6 +608,23 @@ test("cloudflared's job starts when its token file is there and not before, and 
   assert.deepEqual(cmds.filter((c) => c.includes('launchctl')), [`/bin/launchctl bootout system/${CF}`, `/bin/launchctl bootstrap system ${plistPath(CF)}`]);
   assert.ok(m.writes.some((w) => w.path === plistPath(CF)));
   assert.ok(cmds.indexOf(`/bin/launchctl bootout system/${CF}`) < cmds.indexOf(`/bin/launchctl bootstrap system ${plistPath(CF)}`));
+});
+
+// Spike S7's rewrite: a new cloudflared at the same path left the plist as it was, so the old process kept running and the run said
+// "Nothing to change". The job now names the binary's SHA-256, so a new binary is a new job, and launchd starts it again.
+test("a new cloudflared binary at the same path starts cloudflared's job again; the same binary changes nothing", async () => {
+  const m = machine();
+  await install(O, m.deps);
+  await tunnelToken(async () => ['eyJh', 'IjoiY2Fu'.repeat(12), 'YXJ5'].join(''), m.deps);
+  m.forget();
+  m.files.set(CLOUDFLARED, 'cloudflared, a newer build'); // brew upgrade cloudflared
+  await install(O, m.deps);
+  const cmds = m.changes.map((c) => c.join(' '));
+  assert.deepEqual(cmds.filter((c) => c.includes('launchctl')), [`/bin/launchctl bootout system/${CF}`, `/bin/launchctl bootstrap system ${plistPath(CF)}`]);
+  assert.ok(m.loaded.has(CF));
+  m.forget();
+  await install(O, m.deps);
+  assert.deepEqual(m.changes, [], 'the same binary: nothing to change');
 });
 
 test('the Node in the jobs is the one on the PATH, which survives an upgrade, and not one under a home folder', async () => {

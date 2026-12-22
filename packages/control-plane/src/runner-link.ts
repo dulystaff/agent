@@ -10,7 +10,7 @@ import { RUNNER_MESSAGE_MAX_BYTES, RUNNER_PROTOCOL, encodeRunnerLine, parseRunne
 import { BundleRefused, type Bundles } from './bundles.ts';
 import { RUNNER_ACK_TIMEOUT_MS, RUNNER_RECONNECT_MS } from './constants.ts';
 import type { Decisions } from './decisions.ts';
-import { performApproved } from './effects.ts';
+import { performApproved, scanCommitText } from './effects.ts';
 import type { Log } from './log.ts';
 import type { BranchPublisher, Clock, Effects, Guard, RunnerEvents, RunnerPort } from './ports.ts';
 
@@ -113,9 +113,11 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
       if (!(e instanceof BundleRefused)) log.warn('runner link: a bundle could not be checked, so it is not pushed', { taskId, stepId, commit, error: e });
       return; // a refusal is logged by bundles, with its reason
     }
+    // Each new commit's message and added lines, scanned for a secret's shape: a finding holds the push on a Face ID card (effects.ts).
+    const findings = await bundles.scan(taskId, repo, last ?? base, scanCommitText);
     pushing.set(taskId, commit);
     const r = await performApproved(deps.effects(), deps.decisions, { kind: 'push_branch', repo, ref: `refs/heads/agent/task-${taskId}`, force: false },
-      { taskId, what: `Push ${commit.slice(0, 7)} to agent/task-${taskId}`, undo: 'Not undone by a revert', head: commit }) // head: the commit its card and settling are bound to
+      { taskId, what: `Push ${commit.slice(0, 7)} to agent/task-${taskId}`, undo: 'Not undone by a revert', head: commit, findings }) // head: the commit its card and settling are bound to
       .finally(() => pushing.delete(taskId));
     if (r.status === 'done' && typeof r.data.sha === 'string') {
       const sha = r.data.sha;
@@ -165,6 +167,8 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
       case 'usage': return e.usage(m.weekly, m.fiveHour);
       case 'login': return e.login(m.signedIn, m.until);
       case 'notice': return e.notice(m.kind, m.key, m.text);
+      case 'refusal': return e.refusal(m.stepId, { at: m.at, layer: m.layer, tool: m.tool, target: m.target });
+      case 'refusals_more': return e.refusalsMore(m.stepId, m.more);
     }
   }
 
@@ -174,10 +178,12 @@ export function createRunnerLink(deps: RunnerLinkDeps): RunnerLink {
     if (!r.ok) { log.warn('runner link: dropped a line', { reason: r.reason }); return; }
     const m = r.msg as FromRunner;
     if (m.type === 'ack' || m.type === 'status') return answered(m);
-    // No task's: at once. The runner sends a sign-out, and the usage that stopped a step, before that step's end.
+    // No task's: at once. The runner sends a sign-out, and the usage that stopped a step, before that step's end. A refusal of a known step
+    // at once too: the queue needs only its step's row, and behind a held push it would sit in memory, lost if the control plane restarts.
     if (m.type === 'usage' || m.type === 'login' || m.type === 'notice') return safely(m.type, () => deliver(m));
     const s = tasks.stepOf(m.stepId);
     if (s === null) { log.warn('runner link: dropped a message for a step the control plane does not have', { type: m.type, stepId: m.stepId }); return; }
+    if (m.type === 'refusal' || m.type === 'refusals_more') return safely(m.type, () => deliver(m));
     if ((m.type === 'committed' || m.type === 'checks_ended') && m.taskId !== s.taskId) {
       log.warn('runner link: dropped a message whose task is not its step\'s', { type: m.type, stepId: m.stepId, taskId: m.taskId }); return;
     }

@@ -122,7 +122,8 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
   };
 
   // At start: a write a cut left unfinished goes. A new copy that never took the state file's place is removed. A state file that cannot
-  // be read, left by a cut before writes were flushed, gives way to the newest whole copy, or else goes, and the task's state starts afresh.
+  // be read, left by a cut before writes were flushed, gives way to the newest whole copy, or else is set aside as task-N.json.unreadable,
+  // since a read can fail on a whole file too, and the task's state starts afresh.
   const whole = (file: string) => { try { const v: unknown = JSON.parse(readFileSync(file, 'utf8')); return typeof v === 'object' && v !== null && !Array.isArray(v); } catch { return false; } };
   const names = readdirSync(c.stateDir);
   for (const taskId of [...new Set(names.flatMap((f) => /^task-(\d+)\.json(?:\.[0-9a-f]+\.new)?$/.exec(f)?.slice(1) ?? []).map(Number))].sort((a, b) => a - b)) {
@@ -131,17 +132,17 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
     const ok = whole(stateFile(taskId));
     if (ok && copies.length === 0) continue;
     const best = ok ? undefined : copies.find(whole);
-    if (best !== undefined) renameSync(best, stateFile(taskId)); else if (!ok) rmSync(stateFile(taskId), { force: true });
+    if (best !== undefined) renameSync(best, stateFile(taskId)); else if (!ok && existsSync(stateFile(taskId))) renameSync(stateFile(taskId), `${stateFile(taskId)}.unreadable`);
     for (const f of copies) rmSync(f, { force: true });
     log.warn(ok ? 'removed a write of a task\'s state that a cut left unfinished; the last good copy stays'
       : best !== undefined ? 'a task\'s state file could not be read; its last whole copy, left by a cut, takes its place'
-        : 'a task\'s state file could not be read, and no whole copy is left; its state starts afresh', { taskId });
+        : 'a task\'s state file could not be read, and no whole copy is left; it is set aside as .unreadable, and its state starts afresh', { taskId });
   }
 
   const kept = new Map<string, TaskState['hashes']>(); // the hashes of throwaway and check clones, which never outlive their step
   const stepDirs = new Map<number, string[]>(); // what drop removes
   const seen = new Map<number, Sha>(); // each task's branch tip, as newCommit last settled it
-  const flushed = new Map<number, number>(); // when each task clone's last flush began, or its prepare: what changed after is not on disk yet
+  const flushed = new Map<number, number>(); // when each task clone's last flush began: what changed after is not on disk yet; none: all of it
 
   const taskOf = (dir: string): number | null => { const m = /^task-(\d+)\/repo$/.exec(relative(c.workDir, dir)); return m ? Number(m[1]) : null; };
   const record = async (dir: string) => { const id = taskOf(dir); if (id === null) kept.set(dir, hashesOf(dir)); else await taskState.update(id, { hashes: hashesOf(dir) }); };
@@ -197,7 +198,7 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
   async function prepare(m: StartStep): Promise<string> {
     if (!IN_TASK_CLONE.has(m.step)) return throwaway(m.stepId, join(taskDir(m.taskId), `run-${m.stepId}`), m.taskId, m.inbound, m.fromCommit);
     const dir = taskClone(m.taskId);
-    flushed.set(m.taskId, Date.now()); // what the steps below change goes to the disk with the first commit
+    // No flush time is set here: the first commit flushes what changed since the last flush, and after a start all of .git.
     await withInbound(m.taskId, m.inbound, async (bundle) => { if (existsSync(join(dir, '.git'))) await fetch(dir, bundle); else await fresh(dir, bundle); });
     rmSync(join(dir, '.git/index.lock'), { force: true }); // left by a session stopped in the middle of a git command
     await gitIn(dir, ['checkout', '-q', '-f', '-B', `agent/task-${m.taskId}`, '--end-of-options', m.fromCommit]);
@@ -261,7 +262,7 @@ export function createWorkspace(c: RunnerConfig, log: Log, sandbox: Sandbox, tim
       await removeTree(taskDir(taskId));
       for (const f of readdirSync(c.outboundDir)) if (f.startsWith(`task-${taskId}-`) || f.startsWith(`.task-${taskId}-`)) rmSync(join(c.outboundDir, f), { force: true });
       await writes.get(taskId)?.catch(() => {}); pending.delete(taskId); written.delete(taskId); // a write still going would bring the file back
-      rmSync(stateFile(taskId), { force: true });
+      for (const f of [stateFile(taskId), `${stateFile(taskId)}.unreadable`]) rmSync(f, { force: true });
       seen.delete(taskId);
     },
     gitIn,

@@ -1,16 +1,16 @@
-import type { Agent, AgentState, ChangeKind, ProgressLine, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
+import type { Agent, AgentState, ChangeKind, ProgressLine, RefusalLayer, RunningRow, Sha, StepName, StepState, StepView, TaskDetail, TaskMode, TaskSource, TaskState,
   TaskSummary, TaskType } from '@dulystaff/contract';
-import { cut as cutTo } from '@dulystaff/contract';
-import { noProgressKey, signIn, type Inbound, type Window } from '@dulystaff/contract/runner';
+import { cut as cutTo, redactAndCut } from '@dulystaff/contract';
+import { REFUSAL_TARGET_MAX, REFUSALS_PER_STEP, noProgressKey, signIn, type Inbound, type Window } from '@dulystaff/contract/runner';
 import type { Bus } from './bus.ts';
 import { canonical, sha256hex } from './canonical.ts';
 import { runModel, type AgentHeader } from './charter.ts';
-import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, CHECK_RUNS, LOGIN_WARN_MS, PUSH_RERUNS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, SESSION_MAX_TURNS, STEPS,
+import { BASE_BRANCH, CAP_QUESTION_DEADLINE_MS, CHECK_RUNS, LOGIN_WARN_MS, PR_BODY_MAX_CHARS, PUSH_RERUNS, PACE_SLACK, PLAN_WEEK_MS, PROGRESS_KEEP, REPORT_MAX_BYTES, RUNNER_TEXT_MAX, SESSION_MAX_TURNS, STEPS,
   TASK_TITLE_MAX, TOOL_NAME_MAX, UI_CHECK_FILES_MAX } from './constants.ts';
 import type { Control } from './control.ts';
 import { afterCommit, getState, setState, tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
-import { performApproved } from './effects.ts';
+import { neutralize, performApproved } from './effects.ts';
 import { BadRequestError, NotFoundError, StaleError } from './errors.ts';
 import type { Ledger } from './ledger.ts';
 import type { Log } from './log.ts';
@@ -19,7 +19,7 @@ import { policyTable } from './policy.ts';
 import type { BranchPublisher, CheckResult, Clock, Effect, EffectContext, EffectResult, Effects, PlanUsage, RepoFile, RunnerEvents, RunnerPort, StartStep, StepOutcome } from './ports.ts';
 import { buildPrompt, quote, type Answer } from './prompt.ts';
 import { DiffError, matches, pathOk, pathTooLong } from './repo-file.ts';
-import { counted, criterionLine, cutBytes, parseReport, REPORT_KIND, TAG_LABEL, type ChangeReport, type DirectionsReport, type Handoff, type PlanReport, type Question, type Report } from './reports.ts';
+import { counted, criterionLine, cutBytes, parseReport, REPORT_KIND, TAG_LABEL, withMarks, type ChangeReport, type DirectionsReport, type Handoff, type PlanReport, type Question, type Report } from './reports.ts';
 
 export interface QueueSettings { maxSessions: number; attempts: number; ciReruns: number; weeklyShare: number; budget(step: StepName): { maxPlanShare: number; maxMinutes: number };
   brief(step: StepName): string; // the brief of the step's agent in the Charter: the text under its header
@@ -99,6 +99,7 @@ interface TaskRow {
 interface StepRow {
   id: number; task: number; step: StepName; state: StepState; session_id: string | null; from_commit: Sha | null; last_commit: Sha | null; last_pushed: Sha | null;
   head: Sha | null; started_at: string | null; ended_at: string | null; minutes: number | null; plan_share: number | null; report: string | null; result: string | null; restarted: number;
+  refusals: number;
 }
 // steps.result, as JSON: the findings the step's prompt was given, then what came of it. `failures` become the next step's findings.
 // `tries`: the run's number among the plan's (or the directions') runs; the coder's runs are tasks.attempts. `posted`, on the code checks
@@ -132,6 +133,10 @@ const AGENT: Record<StepName, Agent> = { plan: 'coder', coder: 'coder', code_che
 const LABEL: Record<StepName, string> = { plan: 'The plan', coder: 'The coder', code_checks: 'The code checks', verifier_1: 'Verifier 1', verifier_2: 'Verifier 2',
   designer_review: 'The designer\'s review', designer_directions: 'The designer\'s directions' };
 const TOOL_NAME = new RegExp(`^[A-Za-z0-9_.:-]{1,${TOOL_NAME_MAX}}$`); // a tool name the hook denied: letters, digits and a few separators, nothing that reads as a sentence
+// A refusal's layer: the words its receipt says it with, and who decided.
+const REFUSED_BY: Record<RefusalLayer, { by: string; rule: string }> = { hook: { by: 'the policy hook', rule: 'A rule: the policy hook' },
+  deny_rule: { by: 'a deny rule', rule: 'A rule: a deny rule in the managed settings' }, sandbox: { by: 'the sandbox', rule: 'A rule: the sandbox' } };
+const ISO_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/;
 const isSha = (v: unknown): v is Sha => typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
 const cut = (s: string, n = RUNNER_TEXT_MAX) => cutTo(s, n); // the runner's texts default to RUNNER_TEXT_MAX
 const STOP_INSTRUCTION = 'Stop the task. The branch is kept.';
@@ -159,6 +164,7 @@ export function createQueue(deps: QueueDeps): Queue {
 
   const taskById = db.prepare('SELECT * FROM tasks WHERE id = ?');
   const stepById = db.prepare('SELECT * FROM steps WHERE id = ?');
+  const countRefusal = db.prepare('UPDATE steps SET refusals = ? WHERE id = ?'); // no step event: the receipt is the event
   const stepsOfTask = db.prepare('SELECT * FROM steps WHERE task = ? ORDER BY id');
   const byRequest = db.prepare('SELECT * FROM tasks WHERE request_id = ?');
   const openOnIssue = db.prepare("SELECT 1 FROM tasks WHERE repo = ? AND issue = ? AND state NOT IN ('done', 'stopped', 'failed')");
@@ -176,8 +182,11 @@ export function createQueue(deps: QueueDeps): Queue {
   const working = db.prepare("SELECT * FROM tasks WHERE state = 'working' ORDER BY id");
   const answers = db.prepare(`SELECT a.choice, a.instruction, a.method, d.shows FROM approvals a JOIN decisions d ON d.id = a.decision
     WHERE d.task = ? AND d.kind = 'question' AND json_extract(d.action, '$.kind') IN ('question', 'directions') ORDER BY a.id`);
-  // The PR body's receipts: not the answers and approvals, so a Face ID approval of the PR itself does not change the body it approved.
-  const receiptsOf = db.prepare("SELECT seq, body FROM receipts WHERE task = ? AND kind <> 'decision' ORDER BY seq");
+  // The PR body's receipts: not the answers and approvals, so a Face ID approval of the PR itself does not change the body it approved, and
+  // not the refusals, which stay in the ledger: the body gets one count for each step (refusalCounts), never a target.
+  const receiptsOf = db.prepare("SELECT seq, body FROM receipts WHERE task = ? AND kind <> 'decision' AND json_extract(body, '$.data.refusal') IS NULL ORDER BY seq");
+  const refusalCounts = db.prepare(`SELECT s.id, s.step, COUNT(*) - COUNT(json_extract(r.body, '$.data.refusal.more')) + COALESCE(SUM(json_extract(r.body, '$.data.refusal.more')), 0) AS n
+    FROM receipts r JOIN steps s ON s.id = json_extract(r.body, '$.data.refusal.stepId') WHERE r.task = ? AND json_extract(r.body, '$.data.refusal') IS NOT NULL GROUP BY s.id ORDER BY s.id`);
 
   const taskRow = (id: number) => taskById.get(id) as unknown as TaskRow | undefined;
   const stepRow = (id: unknown) => (Number.isSafeInteger(id) ? stepById.get(id as number) as unknown as StepRow | undefined : undefined); // an ID from the runner may be anything
@@ -321,15 +330,22 @@ export function createQueue(deps: QueueDeps): Queue {
     queueStep(t, first, t.base, []);
   }
 
+  // A refactor is judged by other evidence (docs/design.md, "Evidence by kind of change"), and the plan alone says so.
+  const REFACTOR_LINE = { title: 'Refactor', text: 'Yes, the refactor evidence rule applies: no test file changes, and both verifier runs confirm the behaviour is unchanged.' };
   function planDone(t: TaskRow, plan: PlanReport): void {
     const text = canonical(plan);
     setTask(t.id, { plan: text, plan_hash: sha256hex(text), title: cut(plan.title, TASK_TITLE_MAX) });
     const fresh = taskRow(t.id)!;
     if (t.mode === 'start') return startWork(fresh);
+    // Its lines are what Start sends into every later prompt, whole: the title when the heading cuts it, the approach, each criterion, then
+    // the answers in force, from answersFor, as the coder's prompt will quote them. An option's label alone could hide its instruction.
+    const lines = [...(fresh.title === plan.title ? [] : [{ title: 'The whole title', text: plan.title }]), { title: 'The approach', text: plan.approach },
+      ...plan.acceptance.map((c, i) => ({ title: `Acceptance criterion ${i + 1}`, text: criterionLine(c) })), ...(plan.refactor ? [REFACTOR_LINE] : []),
+      ...answersFor(t.id).map((a) => ({ title: `${a.question} ${a.byDefault ? 'The default' : 'You chose'}: ${a.choice}`, text: a.instruction }))];
     decisions.open({ kind: 'plan_ok', taskId: t.id, head: null, action: { kind: 'plan_ok', task: t.id, plan: fresh.plan_hash },
-      shows: shows(fresh, { title: `Start the work: ${fresh.title}`,
+      shows: { ...shows(fresh, { title: `Start the work: ${fresh.title}`,
         why: t.source === 'label' ? 'This issue was not written and edited only by you, so the plan waits for your OK.' : 'You chose Plan first.',
-        options: [{ id: 'ok', label: 'Start', instruction: 'Start the work as planned.', recommended: true }] }) });
+        options: [{ id: 'ok', label: 'Start', instruction: 'Start the work as planned.', recommended: true }] }), lines } });
     setTask(t.id, { state: 'waiting' });
   }
 
@@ -697,10 +713,7 @@ export function createQueue(deps: QueueDeps): Queue {
     }
     if (!posted.has('pr')) {
       const pr = taskRow(t.id)!.pr;
-      // The control plane's own lines; the receipts, which hold titles a model wrote, only inside a quote.
-      const body = [`Task #${t.id}${t.issue === null ? '' : ` for issue #${t.issue}`}. Made by the coder, judged by the code checks and the reviews below.`, '',
-        '## Evidence', ...signals.map((s) => `- ${s.step}: pass`), '', '## Receipts',
-        quote(receiptsOf.all(t.id).map((r) => `#${String(r['seq'])} ${(JSON.parse(String(r['body'])) as { what: string }).what}`).join('\n'))].join('\n');
+      const body = prBody(t, signals);
       const ctx = { taskId: t.id, what: pr === null ? `Open the PR for: ${t.title}` : `Update PR #${pr} for ${head.slice(0, 7)}`, undo: 'Not undone by a revert', head };
       const r = await post(t, pr === null ? { kind: 'open_pr', repo: t.repo, branch: t.branch!, base: BASE_BRANCH, title: t.title, body }
         : { kind: 'update_pr', repo: t.repo, pr, body }, ctx, pr === null ? 'open the PR' : 'update the PR', 'working');
@@ -719,6 +732,23 @@ export function createQueue(deps: QueueDeps): Queue {
       mark(s.step);
     }
     queue.toMerging(t.id);
+  }
+
+  // The PR body: the control plane's own lines, and the receipts, which hold titles a model wrote, only inside a quote. Each step's refusals
+  // are one count. Over PR_BODY_MAX_CHARS, the oldest receipt lines go first, and one line says how many are in the ledger only.
+  function prBody(t: TaskRow, signals: { step: StepName }[]): string {
+    const refused = refusalCounts.all(t.id).map((r) => `- ${LABEL[r['step'] as StepName]} (step ${String(r['id'])}): ${String(r['n'])} calls refused, listed in the ledger`);
+    let lines = receiptsOf.all(t.id).map((r) => `#${String(r['seq'])} ${(JSON.parse(String(r['body'])) as { what: string }).what}`);
+    let dropped = 0;
+    const build = () => [`Task #${t.id}${t.issue === null ? '' : ` for issue #${t.issue}`}. Made by the coder, judged by the code checks and the reviews below.`, '',
+      '## Evidence', ...signals.map((s) => `- ${s.step}: pass`), '', '## Receipts',
+      quote([...(dropped > 0 ? [`${dropped} earlier receipts are in the ledger only.`] : []), ...lines].join('\n')), ...(refused.length > 0 ? ['', '## Refusals', ...refused] : [])].join('\n');
+    let body = build(), size = neutralize(body).length; // measured as effects sends it: neutralize adds zero-width spaces
+    while (size > PR_BODY_MAX_CHARS && lines.length > 0) {
+      const cut = Math.max(1, Math.ceil(lines.length * (size - PR_BODY_MAX_CHARS) / size)); // about the share that is over
+      lines = lines.slice(cut); dropped += cut; body = build(); size = neutralize(body).length;
+    }
+    return body;
   }
 
   // Every step marked running that the runner no longer runs starts again from its last pushed commit, not as an attempt (the runner
@@ -817,6 +847,9 @@ export function createQueue(deps: QueueDeps): Queue {
     },
     notice(kind, key, text) {
       if (!RUNNER_NOTICES.has(kind) || typeof key !== 'string' || key === '' || typeof text !== 'string' || text === '') return;
+      // a step's no_progress that comes after its task ended, whose end cleared it already: nothing would clear it again
+      const late = kind === 'no_progress' ? stepRow(Number(/^step-(\d+)$/.exec(key)?.[1])) : undefined;
+      if (late !== undefined && FINAL.has(taskRow(late.task)!.state)) return;
       notices.raise(kind, cut(key), cut(text)); // one open notice per kind and key, so a runner that says it twice raises it once
     },
     unknownAction(stepId, tool) {
@@ -829,6 +862,30 @@ export function createQueue(deps: QueueDeps): Queue {
     },
     stepEnded: (e) => tx(db, () => stepEnded(e)),
     checksEnded: (e) => tx(db, () => checksEnded(e)),
+    // Every refusal inside a session is a receipt (the owner's decision of 2026-12-16), of a step that has started, in whatever state it is
+    // now: a step you stopped sends its last refusals after the queue has ended it. steps.refusals counts the receipts, so a runner past its
+    // own cap writes no more than REFUSALS_PER_STEP and one summary. The target is the runner's text: redacted and cut again here. While the
+    // record is broken, none is written (requeueLost).
+    refusal(stepId, r) {
+      tx(db, () => {
+        const s = stepRow(stepId);
+        if (!s?.started_at || control.recordBroken() || s.refusals >= REFUSALS_PER_STEP || typeof r?.layer !== 'string' || !Object.hasOwn(REFUSED_BY, r.layer) || typeof r.tool !== 'string'
+          || !TOOL_NAME.test(r.tool) || typeof r.target !== 'string' || typeof r.at !== 'string' || !ISO_TIME.test(r.at) || Number.isNaN(Date.parse(r.at))) return;
+        const target = redactAndCut(r.target, REFUSAL_TARGET_MAX);
+        countRefusal.run(s.refusals + 1, s.id);
+        entry(s.task, `Refused by ${REFUSED_BY[r.layer].by}: ${r.tool}${target ? ` ${target}` : ''}`, { rule: REFUSED_BY[r.layer].rule, agent: AGENT[s.step],
+          restarted: s.restarted === 1, data: { refusal: { stepId: s.id, at: new Date(Date.parse(r.at)).toISOString(), layer: r.layer, tool: r.tool, target } } });
+      });
+    },
+    refusalsMore(stepId, more) {
+      tx(db, () => {
+        const s = stepRow(stepId);
+        if (!s?.started_at || control.recordBroken() || s.refusals > REFUSALS_PER_STEP || !Number.isSafeInteger(more) || more < 1) return;
+        countRefusal.run(REFUSALS_PER_STEP + 1, s.id); // the summary is the last one
+        entry(s.task, `Refused ${more} more calls in this step, not listed one by one`, { rule: `A rule: at most ${REFUSALS_PER_STEP} refusals of one step are listed`,
+          agent: AGENT[s.step], restarted: s.restarted === 1, data: { refusal: { stepId: s.id, more } } });
+      });
+    },
     login(v, until) {
       if (typeof v !== 'boolean') return;
       tx(db, () => {
@@ -849,9 +906,12 @@ export function createQueue(deps: QueueDeps): Queue {
         if (n.requestId !== undefined) { const same = byRequest.get(n.requestId) as unknown as TaskRow | undefined; if (same) return summaryOf(same); }
         if (n.issue !== undefined && openOnIssue.get(n.repo, n.issue)) return null; // one open task per issue
         const type = n.type ?? 'change';
-        const title = cut((n.text.split('\n')[0] ?? '').trim(), TASK_TITLE_MAX) || `A task in ${n.repo}`;
+        // Your words or someone else's issue, quoted in every step's prompt and shown on the task page: a hidden character becomes a visible mark.
+        // shortcut: a mark is up to 8 times its character's size, so words of mostly such characters grow past ISSUE_TEXT_MAX_BYTES; cut after marking if that matters.
+        const text = withMarks(n.text);
+        const title = cut((text.split('\n')[0] ?? '').trim(), TASK_TITLE_MAX) || `A task in ${n.repo}`;
         const at = iso();
-        const id = Number(insertTask.run(n.repo, n.issue ?? null, type, n.source, n.mode, n.text, n.requestId ?? null, n.issueAuthor ?? null, title,
+        const id = Number(insertTask.run(n.repo, n.issue ?? null, type, n.source, n.mode, text, n.requestId ?? null, n.issueAuthor ?? null, title,
           type === 'revert' ? 'merging' : 'planning', n.pr ?? null, n.revertsMerge ?? null, type === 'revert' && isSha(n.head) ? n.head : null, at, at).lastInsertRowid);
         publishTask(id);
         entry(id, `Started a task: ${title}`, n.source === 'site' ? { owner: `${deps.ownerName}, by tap` } : n.source === 'label' ? { owner: `${deps.ownerName}, by a label on issue #${n.issue}` }

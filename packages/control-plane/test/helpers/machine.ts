@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { APP_DIR, STATE_DIR, type InstallDeps } from '../../src/install.ts';
 import { email } from './example.ts';
@@ -16,6 +17,9 @@ export const HOST_KEYS = ['ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6U
 export const CELLAR_NODE = '/opt/homebrew/Cellar/node/26.14.0/bin/node'; // what the running Node calls itself
 export const STABLE_NODE = '/opt/homebrew/bin/node'; // what the PATH calls it, and survives an upgrade
 export const CLAUDE = '/opt/homebrew/bin/claude'; // where the PATH finds Claude Code
+// macOS's own /etc/pf.conf, as it ships: its anchor point com.apple/* is where the installer's firewall rule goes.
+export const MAC_PF_CONF = '#\n# com.apple anchor point\n#\nscrub-anchor "com.apple/*"\nnat-anchor "com.apple/*"\nrdr-anchor "com.apple/*"\n'
+  + 'dummynet-anchor "com.apple/*"\nanchor "com.apple/*"\nload anchor "com.apple" from "/etc/pf.anchors/com.apple"\n';
 
 interface Meta { mode: number; uid: number; gid: number }
 interface Options {
@@ -37,7 +41,7 @@ interface Options {
   claudeVersion?: string; // what `claude --version` says (default 2.1.345)
   whichClaude?: string | null; // where the PATH finds claude (default CLAUDE); null: not there
 }
-const READ_ONLY = [/^\/sbin\/pfctl (?:-a \S+ )?-s /, /^stat -f %Sf /, /^pgrep /, /^dscl \. -(read|list) /, /^which /, / --version$/, /rev-parse HEAD$/, /status --porcelain$/, /^launchctl print /, /^id -[ug] /, /^find .* -type l -print0$/, /admin\.ts owner --state-dir=/];
+const READ_ONLY = [/^shasum -a 256 /, /^\/sbin\/pfctl (?:-a \S+ )?-s /, /^stat -f %Sf /, /^ls -lde /, /^pgrep /, /^dscl \. -(read|list) /, /^which /, / --version$/, /rev-parse HEAD$/, /status --porcelain$/, /^launchctl print /, /^id -[ug] /, /^find .* -type l -print0$/, /admin\.ts owner --state-dir=/];
 
 export function machine(o: Options = {}) {
   const files = new Map<string, string>([
@@ -48,6 +52,7 @@ export function machine(o: Options = {}) {
   const dirs = new Set<string>(['/', '/usr', '/usr/local', '/usr/local/lib', '/Library', '/Library/LaunchDaemons', '/etc', '/var', '/var/root', CHECKOUT, `${CHECKOUT}/node_modules`, `${CHECKOUT}/packages/site/dist`]);
   const meta = new Map<string, Meta>();
   const fileFlags = new Map<string, string>(); // a path's file flags, as stat's %Sf shows them; the installer sets only uchg, and none is '-'
+  const acls = new Set<string>(); // the paths that have an ACL, as one taken from a folder of dulywork's
   const immutable = (p: string) => fileFlags.get(p) === 'uchg'; // what macOS refuses for it: a write, a rename, a delete, and a new name in a folder
   const link = (path: string, target: string) => { files.set(path, target); links.set(path, target); };
   link(`${CHECKOUT}/node_modules/.bin/tsc`, '../typescript/bin/tsc'); // a link inside the tree, as npm makes
@@ -62,6 +67,7 @@ export function machine(o: Options = {}) {
   const sudoUser = o.sudoUser === undefined ? null : o.sudoUser;
   let owner = o.ownerSet ?? null;
   const loaded = new Set<string>();
+  const exits = new Map<string, string>(); // a loaded job's last exit code, as launchctl print shows it, when it is not 0
   const pf = { enabled: false, anchors: new Map<string, string>() }; // pf's state: on or off, and the rules loaded in each anchor
   const procs: { lives: number }[] = []; // dulywork's processes: each comes back after this many more kills, as one a parent starts again does
   const calls: string[][] = []; const events: string[] = []; const out: string[] = []; const waits: number[] = [];
@@ -71,6 +77,8 @@ export function machine(o: Options = {}) {
   const state = { head: COMMIT, bootstrapFailures: o.bootstrapFailures ?? 0, failNth: o.failNth, changed: 0 };
   if (sudoUser !== null) { dirs.add(`${USERS}/${sudoUser}`); meta.set(`${USERS}/${sudoUser}`, { mode: o.adminHomeMode ?? 0o40755, uid: o.adminHomeOwner ?? 501, gid: 20 }); }
   files.set('/etc/hosts', 'a hosts file'); // somewhere outside any copy that does exist
+  files.set('/etc/pf.conf', MAC_PF_CONF);
+  if (cloudflared !== null) files.set('/opt/homebrew/bin/cloudflared', `cloudflared ${cloudflared}, the binary`);
   if (o.privateKeysWithoutPub || o.emptyPubs) for (const k of ['ledger', 'charter']) files.set(`${STATE_DIR}/${k}-deploy-key`, PRIVATE_BODY);
   if (o.emptyPubs) for (const k of ['ledger', 'charter']) files.set(`${STATE_DIR}/${k}-deploy-key.pub`, '');
 
@@ -81,7 +89,7 @@ export function machine(o: Options = {}) {
   const first = (name: string) => (name === 'dulywork' ? 402 : 401); // the ID a user of ours has before dscl gives it one
   const uidOf = (name: string) => (name === 'root' ? 0 : records[name] ? Number(records[name].user.attrs['UniqueID'] ?? first(name)) : 501);
   const gidOf = (name: string) => (name === 'wheel' || name === 'root' ? 0 : records[name] ? Number(records[name].user.attrs['PrimaryGroupID'] ?? first(name)) : 20);
-  const remove = (root: string) => { for (const p of subtree(root)) { files.delete(p); dirs.delete(p); links.delete(p); meta.delete(p); fileFlags.delete(p); } };
+  const remove = (root: string) => { for (const p of subtree(root)) { files.delete(p); dirs.delete(p); links.delete(p); meta.delete(p); fileFlags.delete(p); acls.delete(p); } };
   const copy = (from: string, to: string) => {
     for (const p of subtree(from)) {
       const q = to + p.slice(from.length);
@@ -145,6 +153,9 @@ export function machine(o: Options = {}) {
     if (line === '/usr/bin/which claude') return o.whichClaude === null ? { code: 1, out: '' } : { code: 0, out: `${o.whichClaude ?? CLAUDE}\n` };
     if (/^\/\S*\/claude --version$/.test(line)) return { code: 0, out: `${o.claudeVersion ?? '2.1.345'} (Claude Code)\n` };
     if (line === '/usr/bin/which node') return o.whichNode === null ? { code: 1, out: '' } : { code: 0, out: `${o.whichNode ?? STABLE_NODE}\n` };
+    const shasum = /^\/usr\/bin\/shasum -a 256 (\S+)$/.exec(line);
+    if (shasum) { const text = files.get(shasum[1]!); return text === undefined ? { code: 1, out: `shasum: ${shasum[1]}: No such file or directory\n` }
+      : { code: 0, out: `${createHash('sha256').update(text).digest('hex')}  ${shasum[1]}\n` }; }
     if (line === '/opt/homebrew/bin/cloudflared --version') return { code: 0, out: `cloudflared version ${cloudflared} (built 2025-04-03-1111 UTC)\n` };
     if (/^\/\S*\/node --version$/.test(line)) return { code: 0, out: `v${o.nodeVersion ?? '26.14.0'}\n` };
     if (line === `/usr/bin/git -C ${CHECKOUT} rev-parse HEAD`) return { code: 0, out: `${state.head}\n` };
@@ -180,6 +191,14 @@ export function machine(o: Options = {}) {
     // chmod -h -N takes any ACL off the path itself, a link too, and macOS refuses it on an immutable file.
     const acl = /^\/bin\/chmod -h -N (.+)$/.exec(line);
     if (acl && (stat(acl[1]!, false) === null || immutable(acl[1]!))) return { code: 1, out: `chmod: Failed to clear ACL on file ${acl[1]}: Operation not permitted` };
+    if (acl) acls.delete(acl[1]!);
+    // ls -lde: the path itself, a link too, then each entry of its ACL on a line of its own
+    const ls = /^\/bin\/ls -lde (.+)$/.exec(line);
+    if (ls) {
+      const s = stat(ls[1]!, false);
+      return s === null ? { code: 1, out: `ls: ${ls[1]}: No such file or directory\n` }
+        : { code: 0, out: `${s.kind === 'dir' ? 'd' : '-'}rw-r--r--  1 root  wheel  3 Dec 16 10:00 ${ls[1]}\n${acls.has(ls[1]!) ? ' 0: user:dulywork allow writesecurity\n' : ''}` };
+    }
     if (line === '/usr/bin/pgrep -U dulywork') return procs.length > 0 ? { code: 0, out: `${procs.map((_, i) => 600 + i).join('\n')}\n` } : { code: 1, out: '' };
     if (line === '/usr/bin/pkill -KILL -U dulywork') {
       if (procs.length === 0) return { code: 1, out: '' };
@@ -225,18 +244,19 @@ export function machine(o: Options = {}) {
       pf.enabled = true; pf.anchors.set(pfLoad[1]!, text); return { code: 0, out: `${altq}pf enabled\nToken : 1\n` };
     }
     const print = /^\/bin\/launchctl print system\/(\S+)$/.exec(line);
-    if (print) return loaded.has(print[1]!) ? { code: 0, out: 'state = running\n' } : { code: 113, out: 'Could not find service\n' };
+    if (print) return loaded.has(print[1]!) ? { code: 0, out: `state = running\nlast exit code = ${exits.get(print[1]!) ?? 0}\n` } : { code: 113, out: 'Could not find service\n' };
     const boot = /^\/bin\/launchctl bootstrap system (\S+)$/.exec(line);
     if (boot) {
       if (!files.has(boot[1]!)) return { code: 1, out: 'no such plist' };
       if (state.bootstrapFailures > 0) { state.bootstrapFailures--; return { code: 5, out: 'Bootstrap failed: 5: Input/output error' }; }
-      loaded.add(labelOf(boot[1]!));
+      loaded.add(labelOf(boot[1]!)); exits.delete(labelOf(boot[1]!));
     }
     if (/^\/bin\/launchctl bootout user\/\d+$/.test(line)) return { code: 3, out: 'Boot-out failed: 3: No such process\n' }; // no user of ours has a launchd domain here
     const out_ = /^\/bin\/launchctl bootout system\/(\S+)$/.exec(line);
     if (out_) loaded.delete(out_[1]!);
     const kick = /^\/bin\/launchctl kickstart -k system\/(\S+)$/.exec(line);
     if (kick && !loaded.has(kick[1]!)) return { code: 113, out: 'Could not find service\n' };
+    if (kick) exits.delete(kick[1]!); // it ran again, and ended well
     return { code: 0, out: '' };
   };
 
@@ -251,7 +271,7 @@ export function machine(o: Options = {}) {
       stat: (path, follow = false) => stat(path, follow),
       write(path, text, mode, who = { uid: 0, gid: 0 }) {
         if (immutable(path) || immutable(dirname(path))) throw Object.assign(new Error(`EPERM: operation not permitted, rename '${path}'`), { code: 'EPERM' });
-        files.set(path, text); meta.set(path, { mode: 0o100000 | mode, uid: who.uid, gid: who.gid }); writes.push({ path, mode, text, owner: who }); events.push(`write: ${path}`); },
+        files.set(path, text); meta.set(path, { mode: 0o100000 | mode, uid: who.uid, gid: who.gid }); acls.delete(path); writes.push({ path, mode, text, owner: who }); events.push(`write: ${path}`); },
       realpath,
       readlink: (path) => links.get(path) ?? null,
       list: (path) => (dirs.has(path) ? subtree(path).filter((p) => dirname(p) === path).map((p) => p.slice(path.length + 1)) : null),
@@ -270,7 +290,7 @@ export function machine(o: Options = {}) {
   for (const p of ['/usr/local/lib', '/usr/local', '/usr', '/']) if (!meta.has(p)) meta.set(p, { mode: 0o40755, uid: 0, gid: 0 });
   const isChange = (args: string[]) => !READ_ONLY.some((re) => re.test(unwrap(args).join(' ').replace(/^\/(usr\/bin|bin|usr\/sbin)\//, '')));
   return {
-    deps, files, links, dirs, meta, fileFlags, loaded, pf, procs, users, group, runnerUser, runnerGroup, calls, events, out, writes, fetched, waits,
+    deps, files, links, dirs, meta, fileFlags, acls, loaded, exits, pf, procs, users, group, runnerUser, runnerGroup, calls, events, out, writes, fetched, waits,
     get changes() { return calls.filter(isChange); },
     get owner() { return owner; },
     // What the machine did so far is forgotten, to look at what the next run does.

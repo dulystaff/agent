@@ -38,6 +38,12 @@ export const LOGIN_POLL_MS = 60_000; // how often the runner runs `claude auth s
 // killed and the login is unknown.
 export const LOGIN_CHECK_TIMEOUT_MS = 5_000;
 export const SESSION_OUTPUT_MAX_BYTES = 8_388_608; // a session's JSON result is kilobytes; past this its output is not kept, and it has no result
+// proposed: the most of a session's transcripts the runner reads, line by line, once the session has exited, for its refusals; past it, it
+// stops with a log line. Also the largest saved output file it reads.
+export const TRANSCRIPT_SCAN_MAX_BYTES = 268_435_456;
+// proposed: of a step's REFUSALS_PER_STEP, the slots the policy hook's denials never take. The hook's come live and the other layers' when
+// the session exits, so without them a busy hook would leave a sandbox refusal only a bare count.
+export const REFUSALS_KEPT_FOR_EXIT = 5;
 export const ORPHAN_CHECK_MS = 100; // at start-up, how often the runner looks whether the sessions a crashed runner left have exited
 // proposed: sessions that run this long, in all, with no usage reading raise one notice: then plan usage is not being read, and the budgets
 // cannot hold. Sessions still start, as with no log at all.

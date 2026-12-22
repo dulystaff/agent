@@ -11,7 +11,7 @@ import { RUNNER_LABEL, signIn } from '@dulystaff/contract/runner';
 import { hasIdentity, loadConfig, type Config } from './config.ts';
 import { dbFile, getState, openDb, openDbReadOnly, setState, tx, type Db } from './db.ts';
 import { CHECK_FETCH_TIMEOUT_MS, COMMAND_OUTPUT_MAX, LAUNCHD_LABELS, LOG_DIR, MANAGED_SETTINGS_FILE, SETUP_LINK_MS, UNKNOWN_UID } from './constants.ts';
-import { PF_LABEL } from './install-runner.ts';
+import { PF_LABEL, lastExit } from './install-runner.ts';
 import { newSetupLink } from './passkeys.ts';
 
 const USAGE = `usage: dulystaff-admin init --config <file> --owner-github-id <id> --owner-access-email <email> --owner-name <name> --signing-key <public key file> --trusted-charter <commit>
@@ -132,11 +132,12 @@ async function wrongOwners(homes: { path: string; uid: number }[], deps: CheckDe
 }
 
 // The firewall rule, by launchd's record of its job's last run: the check runs as _dulystaff, and only root can read pf. pfctl -E -f ends
-// with 0 only once the rule is loaded and pf is on, and the installer runs the job again after each load of its own.
-// shortcut: pf turned off since the job last ran does not show; read pf itself if the check ever runs with root's help.
+// with 0 only once the rule is loaded and pf is on, and the installer runs the job again after each load of its own and after a failed run.
+// shortcut: pf turned off, or the rule removed from the anchor, since the job last ran does not show; read pf itself if the check ever runs
+// with root's help.
 async function firewallLine(deps: CheckDeps): Promise<CheckLine> {
   const r = await deps.run(['/bin/launchctl', 'print', `system/${PF_LABEL}`]);
-  const exit = /^\s*last exit code = (.+)$/m.exec(r.out)?.[1]?.trim();
+  const exit = lastExit(r.out);
   if (r.code !== 0) return { ok: false, line: "The firewall's job is not loaded, so nothing loads the firewall rule at the next start. Run the installer again." };
   if (exit !== '0') {
     return { ok: false, line: `The firewall rule did not load when its job last ran (launchd says: last exit code ${exit ?? 'nothing'}), so other machines may reach a port a code check opens. Its errors are in ${LOG_DIR}/firewall.err. Run the installer again.` };

@@ -96,3 +96,7 @@ test('a git process of this user counts as running', async (t: TestContext) => {
   t.after(() => { child.kill('SIGKILL'); });
   await until(() => gitRunning());
 });
+
+test('with no process of this user by that name, pgrep exits 1, and none counts as running', () => {
+  assert.equal(gitRunning(`no-such-process-${process.pid}`), false);
+});

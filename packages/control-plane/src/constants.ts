@@ -80,6 +80,9 @@ export const REPORT_MAX_BYTES = 64 * 1024; // the most bytes a session's report 
 export const DIRECTIONS_MAX = 3; // the designer proposes 1 to this many directions
 export const PLAN_WEEK_MS = 7 * DAY_MS; // the plan's weekly limit window, for pacing
 export const TASK_TITLE_MAX = 80; // a task's title (the plan's, or before it the first line of your words) is cut at this length; at most 256, GitHub's limit for an issue title
+// proposed: the most characters of a PR body the queue writes, measured as neutralize leaves it. GitHub refuses one over 65,536; the rest
+// is room for the receipt marker. Past it, the oldest receipt lines go, and one line says how many.
+export const PR_BODY_MAX_CHARS = 60_000;
 export const RUNNER_TEXT_MAX = 500; // a check's detail, a progress target or a session ID from the runner is cut at this length
 // The code checks of a head that the runner could not set up (a failing setup line: its clones, the bundle or the sandbox) run again at
 // most this many times, as the runner runs each check command, and use no coder attempt. A setup failure after that fails the task.
@@ -131,6 +134,7 @@ export const SETTLE_MAX_PAGES = 10; // proposed: settling reads at most this man
 // Task 19: the merge gate
 export const UPDATE_BRANCH_WAIT_MS = 10 * 60_000; // proposed: after GitHub took an update of a PR's branch, the gate waits this long for the head to move before it asks again
 export const DESIGNER_PENDING_NOTICE_MS = 2 * 3_600_000; // proposed: active time a designer review may stay pending on a head that passed everything else before a notice
+export const CHECK_SILENT_NOTICE_MS = 60 * 60_000; // proposed: active time a required check may show no run and no status on a PR's head before a notice names it
 
 // Task 21: alerts
 export const ALERT_COMMENT_MIN_MS = 10 * 60_000; // proposed: an alert issue gets at most one comment this often, after its first comment
@@ -200,6 +204,7 @@ export const CODEX_READY = false;
 
 // The runner plan, Task 8: bundles
 export const BUNDLE_MAX_BYTES = 104_857_600; // proposed: the most bytes of an outbound bundle; a bigger one is refused before it is read
+export const SCAN_FINDINGS_MAX = 10; // proposed: the findings a card about a push shows one by one; past it, one line counts the rest
 export const BUNDLE_PRUNE_MS = 10 * 60_000; // proposed: how often the mirrors where a take failed are pruned, on a timer of their own
 export const BUNDLE_GIT_TIMEOUT_MS = 10 * 60_000; // proposed: a fetch or push of a bundle's repo is killed after this, so a hung one cannot hold that repo's queue
 

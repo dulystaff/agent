@@ -23,20 +23,29 @@ const VALUE = String.raw`[^\s'",;&]+`; // an unquoted value ends at a space, a q
 const SCHEME = String.raw`(?:basic|bearer|token|digest)`;
 const AUTHORIZATION = String.raw`authorization["']?[ \t]{0,8}:[ \t]{0,8}["']?(?:${SCHEME}[ \t]{1,8})?`;
 
+// The shapes a real secret has, whatever text is around it. The commit scan before a push looks for these alone (control-plane effects.ts).
+const PRIVATE_KEY = /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)/g; // PEM and PGP keys, also one cut off before its end line
+const GITHUB_TOKEN = /gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}/g; // ghp_, gho_, ghu_, ghs_, ghr_ and fine-grained tokens
+// sk- keys. After a known prefix (Anthropic, OpenAI, OpenRouter, Langfuse, Helicone with its -eu, -rl and -cp forms, and others), a
+// run of 20 or more letters, digits, _ and -. Otherwise the same run with an uppercase letter in its first 65 characters, whole
+// (urlsafe keys), or 20 or more letters, digits and _ up to the first hyphen. So an all-lowercase hyphenated name such as
+// sk-learn-upgrade stays, and one with an uppercase letter is hidden.
+const SK_KEY = /(?<![\w-])sk-(?:(?:ant|proj|svcacct|admin|or-v1|None|lf|helicone)-[\w-]{20,}|(?=[\w-]{0,64}[A-Z])[\w-]{20,}|\w{20,})/g;
+const AWS_ACCESS_KEY = /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g; // AWS access key IDs, lasting and temporary
+const JWT = /(?<![\w-])eyJ[\w-]*\.eyJ[\w-]*\.[\w-]*/g;
+export const SECRET_SHAPES: readonly RegExp[] = [PRIVATE_KEY, GITHUB_TOKEN, SK_KEY, AWS_ACCESS_KEY, JWT];
+// Whether the text holds one of those shapes. search() ignores the g flag's lastIndex, so the shared patterns keep no state between calls.
+export const hasSecretShape = (text: string): boolean => SECRET_SHAPES.some((p) => text.search(p) !== -1);
+
 const PATTERNS = [
-  // PEM and PGP keys, also one cut off before its end line
-  /-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|$)/g,
-  /gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}/g, // GitHub tokens
+  PRIVATE_KEY,
+  GITHUB_TOKEN,
   // The ones below start only where a run of their characters starts, or right after a fixed word (the lookbehinds), so a long run is
   // scanned once, not from every position in it: linear time on text that comes from outside.
-  // sk- keys. After a known prefix (Anthropic, OpenAI, OpenRouter, Langfuse, Helicone with its -eu, -rl and -cp forms, and others), a
-  // run of 20 or more letters, digits, _ and -. Otherwise the same run with an uppercase letter in its first 65 characters, whole
-  // (urlsafe keys), or 20 or more letters, digits and _ up to the first hyphen. So an all-lowercase hyphenated name such as
-  // sk-learn-upgrade stays, and one with an uppercase letter is hidden.
-  /(?<![\w-])sk-(?:(?:ant|proj|svcacct|admin|or-v1|None|lf|helicone)-[\w-]{20,}|(?=[\w-]{0,64}[A-Z])[\w-]{20,}|\w{20,})/g,
+  SK_KEY,
   // AWS access key IDs, lasting and temporary. shortcut: a bare AWS secret access key has no prefix to find it by, so it is hidden only
   // after a secret name (aws_secret_access_key=); add a check of its 40-character shape if one is seen bare.
-  /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g,
+  AWS_ACCESS_KEY,
   /(?<![\w-])xox[abposr]-[A-Za-z0-9-]{10,}/g, // Slack tokens
   /(?<![\w-])xapp-\d+-[A-Za-z0-9-]{10,}/g, // Slack app tokens: xapp-, digits, then the key, so a branch such as xapp-config-loader stays
   /(?<=hooks\.slack\.com\/services\/)[\w/]+/g, // the secret path of a Slack webhook URL
@@ -77,7 +86,7 @@ const PATTERNS = [
   // it looks like -p8080; hide it if a command that takes one shows up in the record.
   new RegExp(String.raw`(?=[^\s'",;&-])(?<=${SPACED}["']?)${VALUE}`, 'gi'),
   new RegExp(String.raw`(?=[^\s'",;&])(?<=${SETTING}["']?)${VALUE}`, 'gi'),
-  /(?<![\w-])eyJ[\w-]*\.eyJ[\w-]*\.[\w-]*/g, // JWTs
+  JWT,
   /(?<![A-Za-z0-9._%+-])(?!git@)[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b/g, // email addresses; git@ is the SSH user, not one
 ];
 

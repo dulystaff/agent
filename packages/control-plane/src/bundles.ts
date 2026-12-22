@@ -8,9 +8,9 @@ import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync } from 'node:fs';
 import { open, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
-import { REPORTED_REPO_PATTERN, type Sha } from '@dulystaff/contract';
+import { REPORTED_REPO_PATTERN, redactAndCut, type Sha } from '@dulystaff/contract';
 import type { BundleRef, Inbound } from '@dulystaff/contract/runner';
-import { BASE_BRANCH, BUNDLE_GIT_TIMEOUT_MS, BUNDLE_MAX_BYTES } from './constants.ts';
+import { BASE_BRANCH, BUNDLE_GIT_TIMEOUT_MS, BUNDLE_MAX_BYTES, SCAN_FINDINGS_MAX } from './constants.ts';
 import { git, GitError } from './git.ts';
 import { GuardRefused } from './github.ts';
 import type { Log } from './log.ts';
@@ -26,6 +26,10 @@ export interface Bundles {
   // that lands while the push waits there holds it (GuardRefused), and nothing is pushed.
   push(taskId: number, repo: string, branch: string, allowed?: () => boolean): Promise<Sha>;
   forget(taskId: number): Promise<void>; // the task's inbound folder, and what was taken for it
+  // The scan before a push: each commit take accepted since `since`, its message and the lines it adds, each run through `hits`. One
+  // finding per message or line with a hit, saying where and what kind, never the text; at most SCAN_FINDINGS_MAX, then a count of the
+  // rest. Commits git cannot list or diff in time, or past its output limit, are one finding: the push then waits for you, never goes out.
+  scan(taskId: number, repo: string, since: Sha, hits: (text: string) => string[]): Promise<string[]>;
   // The branch's head on GitHub when it is past `since` and descends from it: what a push the control plane lost track of left there.
   // Null when it is at `since`, is not there, or does not descend from it.
   ahead(taskId: number, repo: string, branch: string, since: Sha): Promise<Sha | null>;
@@ -45,6 +49,7 @@ export class PushRefused extends Error {
 }
 
 const HEADERS = ['# v2 git bundle\n', '# v3 git bundle\n'];
+const FILE_NAME_SHOWN = 200; // the characters of a file's name a finding keeps
 // The runner's name for its bundle is untrusted: a name in the outbound folder only, with no separator, no `..` and no control character,
 // and at most NAME_MAX bytes (the contract counts characters). A name that could lead elsewhere counts as a link.
 const BAD_NAME = /[/\\\x00-\x1f\x7f-\x9f]|\.\./;
@@ -215,6 +220,48 @@ export function createBundles(deps: { stateDir: string; inboundDir: string; outb
     });
   }
 
+  async function scan(taskId: number, repo: string, since: Sha, hits: (text: string) => string[]): Promise<string[]> {
+    const m = mirrorOf(repo);
+    const range = `${since}..${taken(taskId)}`;
+    const found: string[] = [];
+    const add = (sha: string, where: string, text: string) => { const h = hits(text); if (h.length) found.push(`Commit ${sha.slice(0, 7)}: ${where} ${h.join(', and ')}`); };
+    try {
+      await serial(m, async () => {
+        const local = { cwd: m, timeoutMs };
+        // NUL ends each commit's record: a message may hold any other character. No textconv or external diff: a .gitattributes in a
+        // commit names only drivers this mirror's config has, and it has none, but nothing in a bundle gets to choose.
+        // The author's and committer's names and emails, which git keeps on one line each, go to GitHub too: a session can set them.
+        for (const rec of (await git(['log', '-z', '--format=%H%n%an %ae %cn %ce%n%B', range, '--'], local)).split('\0').filter((r) => r !== '')) {
+          const [sha = '', who = ''] = rec.split('\n', 2);
+          add(sha, 'its author or committer holds', who);
+          add(sha, 'its message holds', rec.slice(sha.length + who.length + 2));
+        }
+        // A file's header runs from its diff line to its first hunk, so an added line that starts with ++ is never taken for one. A merge
+        // commit is diffed against its first parent, so what it adds itself, in a conflict's resolution say, is read too. Each changed file's
+        // name goes to GitHub as well, so its diff line is scanned too.
+        let sha = '', file = '', line = 0, header = false;
+        const diff = await git(['log', '-p', '--diff-merges=first-parent', '--format=%x00%H', '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', range, '--'], local);
+        for (const l of diff.split('\n')) {
+          if (l.startsWith('\0')) { sha = l.slice(1); header = false; continue; }
+          if (l.startsWith('diff --git ')) { // every changed file has this line, an empty or a binary one too, which gets no +++ line
+            header = true;
+            const names = l.slice('diff --git '.length);
+            add(sha, `the name of ${redactAndCut(names.replace(/^"?a\/.*? "?b\//, '').replace(/"$/, ''), FILE_NAME_SHOWN)} holds`, names);
+            continue;
+          }
+          const hunk = /^@@ -\S+ \+(\d+)/.exec(l);
+          if (hunk) { line = Number(hunk[1]); header = false; continue; }
+          if (header) { if (l.startsWith('+++ ')) file = redactAndCut(l.slice(4).replace(/^b\//, ''), FILE_NAME_SHOWN); continue; } // the card shows it
+          if (l.startsWith('+')) add(sha, `${file}, line ${line++}, holds`, l.slice(1));
+        }
+      });
+    } catch (e) {
+      log.warn('the scan before a push failed', { taskId, repo, error: e instanceof Error ? e.name : 'unknown' });
+      return [`The new commits since ${since.slice(0, 7)} could not be scanned`];
+    }
+    return found.length > SCAN_FINDINGS_MAX ? [...found.slice(0, SCAN_FINDINGS_MAX), `And ${found.length - SCAN_FINDINGS_MAX} more`] : found;
+  }
+
   async function forget(taskId: number): Promise<void> {
     rmSync(join(inboundDir, `task-${taskId}`), { recursive: true, force: true });
     const mirrors = existsSync(repos) ? readdirSync(repos).flatMap((o) => readdirSync(join(repos, o)).map((r) => join(repos, o, r))) : [];
@@ -247,5 +294,5 @@ export function createBundles(deps: { stateDir: string; inboundDir: string; outb
     }
   }
 
-  return { inbound, take, push, forget, ahead, prune };
+  return { inbound, take, push, scan, forget, ahead, prune };
 }

@@ -44,6 +44,7 @@ interface Knobs {
   fail: boolean; // the push effect fails, as when GitHub refuses it
   ahead: Sha | null; // what bundles.ahead answers: GitHub's head, past the last pushed commit
   connectedGate: { done: Promise<void>; release(): void } | null; // connected() waits for it, as main's waits for settling
+  findings: string[]; // what the scan of the new commits finds; the effect then asks, as effects does
 }
 
 // A link to a fake runner on a socket of its own. Every call the link makes is written to `order`, in the order made: the bundle checks
@@ -53,10 +54,11 @@ async function setup(t: TestContext, o: { ackMs?: number; socket?: string; befor
   const fake = await serveFakeRunner(join(dir, 'runner.sock'));
   o.before?.(fake);
   const k: Knobs = { steps: new Map([[9, { taskId: 1, step: 'coder', running: true }]]), lastPushed: new Map([[1, C1]]), paused: false, refuse: false, ask: false,
-    duringTake: null, pushGate: null, forgetGate: null, approvals: new Map(), fail: false, ahead: null, connectedGate: null };
+    duringTake: null, pushGate: null, forgetGate: null, approvals: new Map(), fail: false, ahead: null, connectedGate: null, findings: [] };
   let taken: Sha | null = null;
   const order: string[] = []; const logged: string[] = []; const connectedCalls: Status[] = []; const effects: [Effect, EffectContext][] = []; const forgot: number[] = [];
-  const committedArgs: unknown[][] = [];
+  const committedArgs: unknown[][] = []; const scans: [Sha, Sha][] = []; // each scan: from the commit, to the one taken
+  const refusals: unknown[][] = [];
   const keep = (level: string): Log['info'] => (msg, fields) => { logged.push(`${level} ${msg} ${JSON.stringify(fields ?? {})}`); };
   const log: Log = { info: keep('info'), warn: keep('warn'), error: keep('error') };
   let link!: RunnerLink;
@@ -64,7 +66,7 @@ async function setup(t: TestContext, o: { ackMs?: number; socket?: string; befor
     async perform(e, ctx) {
       order.push('push_branch effect'); effects.push([e, ctx]);
       const card = ctx.head === C2 ? 5 : 6; // bound to the commit, as effects binds it
-      if (k.ask && (ctx.approvalId === undefined || ctx.approvalId !== k.approvals.get(card))) return { status: 'needs_approval', rule: 'Rule: commit_in_own_worktree is ask in rules.yaml', decision: card };
+      if ((k.ask || (ctx.findings ?? []).length > 0) && (ctx.approvalId === undefined || ctx.approvalId !== k.approvals.get(card))) return { status: 'needs_approval', rule: 'Rule: commit_in_own_worktree is ask in rules.yaml', decision: card };
       if (k.fail) return { status: 'failed', receipt: 1, error: 'GitHub refused the push' };
       try {
         const p = await link.publisher.publish(ctx.taskId!, e.kind === 'push_branch' ? e.ref.slice('refs/heads/'.length) : '');
@@ -90,6 +92,7 @@ async function setup(t: TestContext, o: { ackMs?: number; socket?: string; befor
         if (allowed && !allowed()) throw new GuardRefused('github_write');
         order.push('push'); k.lastPushed.set(taskId, taken!); return taken!;
       },
+      async scan(taskId, _repo, since) { scans.push([since, taken!]); assert.equal(since, k.lastPushed.get(taskId) ?? BASE); return k.findings; },
       async ahead(taskId, _repo, _branch, since) { order.push('ahead'); assert.equal(since, k.lastPushed.get(taskId)); return k.ahead; },
       async forget(taskId) { await k.forgetGate?.done; forgot.push(taskId); },
       async prune() { order.push('prune'); },
@@ -108,11 +111,13 @@ async function setup(t: TestContext, o: { ackMs?: number; socket?: string; befor
     stepEnded: () => { order.push('events.stepEnded'); },
     checksEnded: () => { order.push('events.checksEnded'); },
     login: () => { order.push('events.login'); },
+    refusal: (...a) => { order.push('events.refusal'); refusals.push(a); },
+    refusalsMore: (...a) => { order.push('events.refusalsMore'); refusals.push(a); },
   };
   link.attach(events);
   t.after(async () => { k.pushGate?.release(); k.forgetGate?.release(); k.connectedGate?.release(); await link.close(); await fake.close(); });
   const ready = () => until(() => connectedCalls.length > 0, 'the link to connect');
-  return { link, fake, k, order, logged, connectedCalls, effects, forgot, committedArgs, ready };
+  return { link, fake, k, order, logged, connectedCalls, effects, forgot, committedArgs, scans, refusals, ready };
 }
 const count = (order: string[], what: string) => order.filter((x) => x === what).length;
 
@@ -360,6 +365,65 @@ test('a push the Charter asks for waits on its card, and goes out with the appro
   assert.deepEqual(effects.map(([, ctx]) => ctx.approvalId), [undefined, undefined, 77]);
 });
 
+// The owner's decision of 2026-12-16: the commits a push carries are scanned once they pass the bundle checks, before the push effect.
+test('each push\'s new commits are scanned after the bundle checks; a finding goes with the push and holds it on its card, and the release pushes that exact commit', async (t) => {
+  const { link, fake, k, order, effects, scans, ready } = await setup(t);
+  await ready();
+  k.findings = [`Commit ${C2.slice(0, 7)}: its message holds a token or a key`];
+  fake.send(committed()); fake.send(progress());
+  await until(() => order.includes('push_branch effect'), 'the card');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(scans, [[C1, C2]], 'from the last pushed commit to the one the runner sent');
+  assert.deepEqual(effects.map(([, ctx]) => [ctx.head, ctx.findings]), [[C2, k.findings]]);
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect'], 'held, and the task\'s later messages wait behind it');
+  k.approvals.set(5, 77); // released with Face ID
+  await link.retryHeld();
+  assert.deepEqual(order.slice(3), ['take', 'push_branch effect', 'push_branch effect', 'push', 'events.committed', 'events.progress']);
+  assert.equal(k.lastPushed.get(1), C2);
+  await until(() => fake.last('pushed') !== undefined, 'pushed');
+  const p = fake.last('pushed');
+  assert.equal(p?.type === 'pushed' && p.commit, C2, 'the exact commit the scan held');
+});
+
+test('a push whose new commits hold no finding goes out at once, with an empty list of findings', async (t) => {
+  const { fake, k, order, effects, ready } = await setup(t);
+  await ready();
+  fake.send(committed());
+  await until(() => order.includes('events.committed'), 'the push');
+  assert.deepEqual(effects.map(([, ctx]) => ctx.findings), [[]]);
+  assert.equal(k.lastPushed.get(1), C2);
+});
+
+// Every refusal inside a session goes on the ledger (the owner's decision of 2026-12-16): checked line by line, then delivered at once, as
+// usage, login and notice are. Behind a held push it would sit in memory, and a restart of the control plane would lose it (review, I3).
+test('a refusal and a refusals_more reach the queue at once, also while a push of their task waits on its card; a refusal with a layer the protocol does not know is dropped', async (t) => {
+  const { link, fake, k, order, logged, refusals, ready } = await setup(t);
+  await ready();
+  fake.write(`${JSON.stringify({ v: 1, type: 'refusal', id: 'r0', stepId: 9, at: T, layer: 'model', tool: 'Edit', target: 'a' })}\n`);
+  k.ask = true;
+  fake.send(committed());
+  await until(() => order.includes('push_branch effect'), 'the card');
+  fake.send({ type: 'refusal', stepId: 9, at: T, layer: 'sandbox', tool: 'Bash', target: 'curl' });
+  fake.send({ type: 'refusals_more', stepId: 9, more: 4 });
+  await until(() => order.includes('events.refusalsMore'), 'the count');
+  assert.deepEqual(order.slice(1), ['take', 'push_branch effect', 'events.refusal', 'events.refusalsMore'], 'before the held push goes out');
+  assert.deepEqual(refusals, [[9, { at: T, layer: 'sandbox', tool: 'Bash', target: 'curl' }], [9, 4]]);
+  assert.ok(logged.some((l) => l.includes('dropped a line') && l.includes('"reason":"field"')));
+  k.approvals.set(5, 77); await link.retryHeld();
+  assert.equal(count(order, 'events.refusal'), 1, 'delivered once');
+});
+
+test('a refusal or a refusals_more for a step the control plane does not have is dropped with a log line', async (t) => {
+  const { fake, order, logged, ready } = await setup(t);
+  await ready();
+  fake.send({ type: 'refusal', stepId: 77, at: T, layer: 'hook', tool: 'Edit', target: 'a' });
+  fake.send({ type: 'refusals_more', stepId: 77, more: 2 });
+  fake.send(progress()); // a line after them, so they have been read
+  await until(() => order.includes('events.progress'), 'the line after');
+  assert.ok(!order.includes('events.refusal') && !order.includes('events.refusalsMore'));
+  assert.deepEqual(logged.filter((l) => l.includes('a step the control plane does not have')).map((l) => /"type":"(\w+)"/.exec(l)?.[1]), ['refusal', 'refusals_more']);
+});
+
 test('a status reply does not wait for a cleanup\'s forget, and the link prunes nothing', async (t) => {
   const { link, k, order, forgot, ready } = await setup(t);
   await ready();
@@ -435,6 +499,27 @@ test('while a connection recovers, no step starts and no checks run: a stop stil
   gate.release();
   await new Promise((r) => setTimeout(r, 20));
   await link.startStep(start());
+});
+
+// Stop on a task ends it, the queue closes its cards (decisions' closeForTask) and asks for a cleanup: the link drops the held push, with a
+// log line, so no later approval of that card pushes it (S6 check 19 (g)).
+test('Stop drops a push held on its card: a log line, no push even once the card is approved, and the task\'s later messages still arrive', async (t) => {
+  const { link, fake, k, order, logged, ready } = await setup(t);
+  await ready();
+  k.ask = true;
+  fake.send(committed()); fake.send(progress());
+  await until(() => order.includes('push_branch effect'), 'the card');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect'], 'held on its card');
+  k.steps.set(9, { taskId: 1, step: 'coder', running: false }); // Stop ended the step
+  await link.cleanup(1);
+  await until(() => order.includes('events.progress'), 'the message behind the push');
+  assert.equal(logged.filter((l) => l.startsWith('warn runner link: a held push is dropped')).length, 1);
+  k.approvals.set(5, 77); // an approval of that card, had it stayed open
+  await link.retryHeld();
+  assert.deepEqual(order, ['connected', 'take', 'push_branch effect', 'events.progress'], 'nothing taken or pushed again');
+  assert.equal(count(order, 'push'), 0); assert.equal(fake.last('pushed'), undefined); assert.equal(k.lastPushed.get(1), C1);
+  assert.equal(fake.last('cleanup')?.type, 'cleanup');
 });
 
 test('a held push whose step the queue has since interrupted or stopped is not pushed when it is tried again', async (t) => {

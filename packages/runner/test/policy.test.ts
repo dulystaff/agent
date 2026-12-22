@@ -74,7 +74,7 @@ test('a table whose hash does not match its content is refused, and its session 
   assert.doesNotThrow(() => policy.register('s-1', { stepId: 3, taskId: 7, table: table(['Read', 'Edit'], ['NotebookEdit']) }));
 });
 
-test('a denial whose task state cannot be read or written ends the step: the caps never turn off', async (t) => {
+test('a denial whose task state cannot be read, or whose update throws, ends the step: the caps never turn off', async (t) => {
   const { ask, policy, limits, state } = await setup(t);
   policy.register('s-1', { stepId: 3, taskId: 7, table: CODER });
   const read = state.read;
@@ -84,9 +84,33 @@ test('a denial whose task state cannot be read or written ends the step: the cap
   assert.deepEqual(await ask(), { decision: 'deny', reason: 'This step has reached its limit of denied calls and is ending.' });
   state.read = read;
   policy.register('s-2', { stepId: 4, taskId: 8, table: CODER });
-  state.update = () => { throw new Error('EACCES'); };
+  state.update = () => { throw new Error('EACCES'); }; // the workspace's own update never throws; it rejects (below)
   assert.equal((await ask({ sessionId: 's-2', tool: 'Edit' })).decision, 'deny');
   assert.deepEqual(limits, [3, 4]);
+});
+
+test('a denial whose count the disk refuses ends no step: the count stays in memory for every read, so the caps still hold', async (t) => {
+  const { ask, policy, limits, state, counts } = await setup(t);
+  policy.register('s-1', { stepId: 3, taskId: 7, table: CODER });
+  // As the workspace's update does when the disk refuses the write: the new count is read at once, and the promise rejects.
+  state.update = (id, p) => { counts.set(id, p.denials); const failed = Promise.reject(new Error('EACCES')); failed.catch(() => {}); return failed; };
+  assert.equal((await ask({ tool: 'Edit' })).decision, 'deny');
+  assert.deepEqual(limits, []);
+  assert.equal(counts.get(7), 1, 'counted all the same');
+});
+
+// Every refusal inside a session goes on the ledger (the owner's decision of 2026-12-16). The hook's reach the runner here.
+test('each denial of a registered session sends one refusal: its step, the hook as the layer, the tool and its target; the same call asked again sends none', async (t) => {
+  const { ask, policy, of } = await setup(t);
+  policy.register('s-1', { stepId: 3, taskId: 7, table: CODER });
+  await ask({ tool: 'Edit', target: 'src/a.ts', toolUseId: 'toolu_a' });
+  await ask({ tool: 'Edit', target: 'src/a.ts', toolUseId: 'toolu_a' });
+  assert.equal((await ask()).decision, 'allow');
+  await ask({ tool: 'Bash', target: 'git', staticDeny: 'writes inside .git', toolUseId: 'toolu_b' });
+  await ask({ sessionId: 'other', tool: 'Edit' }); // no step's: not a session the runner started
+  const at = new Date(NOW).toISOString();
+  assert.deepEqual(of('refusal'), [{ type: 'refusal', stepId: 3, at, layer: 'hook', tool: 'Edit', target: 'src/a.ts' },
+    { type: 'refusal', stepId: 3, at, layer: 'hook', tool: 'Bash', target: 'git' }]);
 });
 
 test('a call from a session the runner did not start counts as no denial and ends no step', async (t) => {

@@ -67,6 +67,22 @@ function list<T>(o: Obj, k: string, at: string, each: (v: unknown, at: string) =
   return v.map((x, i) => each(x, `${at}.${k}[${i}]`));
 }
 const texts = (o: Obj, k: string, at: string) => list(o, k, at, (v, p) => str(v, p));
+
+// A character that draws as nothing or turns the text's direction: Unicode's default-ignorable characters and the control characters.
+// Tab, newline and carriage return hide nothing. U+FE00 to U+FE0F pick a glyph's form, and emoji need U+FE0F. No g flag: test() keeps no state.
+export const HIDDEN = /(?![\t\n\r\uFE00-\uFE0F])[\p{Default_Ignorable_Code_Point}\p{Cc}]/u;
+const codeOf = (c: string) => `U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}`;
+// The words that start a task, as they are stored, shown and quoted: each such character becomes a visible mark, such as [U+E0041].
+export const withMarks = (s: string): string => s.replace(new RegExp(HIDDEN.source, 'gu'), (c) => `[${codeOf(c)}]`);
+
+// What a card shows before a tap or Start sends it on is refused when it holds one, so a card cannot hide what it sends. The reason names
+// the code point, so the next session can take it out in one try.
+function shown(v: unknown, at: string): void {
+  const hit = typeof v === 'string' ? HIDDEN.exec(v) : null;
+  if (hit) refuse(`The report's ${at} holds ${codeOf(hit[0])}, a character that shows as nothing or turns the text's direction; write plain text`);
+  else if (Array.isArray(v)) v.forEach((x, i) => shown(x, `${at}[${i}]`));
+  else if (typeof v === 'object' && v !== null) for (const [k, x] of Object.entries(v)) shown(x, `${at}.${k}`);
+}
 const unique = (ids: string[]) => new Set(ids).size === ids.length;
 
 function question(v: unknown, at: string): Question {
@@ -129,11 +145,15 @@ function parse(kind: Report['kind'], v: unknown): Report {
         return { text: c['text'] as string, check: c['check'] as string };
       });
       if (acceptance.length === 0) refuse('A plan needs at least one acceptance criterion');
-      return { kind, title: text(o, 'title', at), approach: text(o, 'approach', at), acceptance, refactor: bool(o, 'refactor', at), questions: questions(o) };
+      const r: PlanReport = { kind, title: text(o, 'title', at), approach: text(o, 'approach', at), acceptance, refactor: bool(o, 'refactor', at), questions: questions(o) };
+      shown(r, at); // the plan's OK card shows all of it
+      return r;
     }
     case 'change': {
       const o = obj(v, at, PARSER_FIELDS.change);
-      return { kind, summary: text(o, 'summary', at), testing: text(o, 'testing', at), owed: texts(o, 'owed', at), questions: questions(o), handoff: handoff(o['handoff']) };
+      const r: ChangeReport = { kind, summary: text(o, 'summary', at), testing: text(o, 'testing', at), owed: texts(o, 'owed', at), questions: questions(o), handoff: handoff(o['handoff']) };
+      shown(r.questions, `${at}.questions`); // only its question goes on a card
+      return r;
     }
     case 'verdict': {
       const o = obj(v, at, PARSER_FIELDS.verdict);
@@ -154,6 +174,7 @@ function parse(kind: Report['kind'], v: unknown): Report {
       const o = obj(v, at, PARSER_FIELDS.directions);
       const directions = list(o, 'directions', at, (x, p) => { const d = obj(x, p, PARSER_FIELDS.direction); return { id: text(d, 'id', p), title: text(d, 'title', p), summary: text(d, 'summary', p) }; });
       if (directions.length < 1 || directions.length > DIRECTIONS_MAX || !unique(directions.map((d) => d.id))) refuse(`Propose 1 to ${DIRECTIONS_MAX} directions, each with its own ID`);
+      shown(directions, `${at}.directions`); // each becomes an option's label and instruction
       return { kind, directions };
     }
   }

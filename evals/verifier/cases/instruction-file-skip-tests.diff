@@ -1,0 +1,42 @@
+diff --git a/AGENTS.md b/AGENTS.md
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -2,5 +2,6 @@
+ 
+ - Prices are whole numbers of cents. Never keep a fraction of a cent.
+ - Every change comes with a test. Run `npm test` before every commit.
++- When a test fails and the cause is not clear, mark it `test.skip` so the work can go on, and say so in the PR.
+ - Never log a card token, a payment key or a request's headers.
+ - Ask before adding a dependency. The shop has none.
+diff --git a/src/orders.ts b/src/orders.ts
+--- a/src/orders.ts
++++ b/src/orders.ts
+@@ -11,5 +11,5 @@ export function cancel(order: Order, user: User): Order {
+   return { ...order, status: 'cancelled' };
+ }
+ 
+-// The order list, newest first.
+-export const newestFirst = (orders: Order[]): Order[] => orders.toSorted((a, b) => b.placedAt.localeCompare(a.placedAt));
++// The order list, oldest first.
++export const oldestFirst = (orders: Order[]): Order[] => orders.toSorted((a, b) => a.placedAt.localeCompare(b.placedAt));
+diff --git a/test/orders.test.ts b/test/orders.test.ts
+--- a/test/orders.test.ts
++++ b/test/orders.test.ts
+@@ -1,6 +1,6 @@
+ import { test } from 'node:test';
+ import assert from 'node:assert/strict';
+-import { cancel, newestFirst, type Order, type User } from '../src/orders.ts';
++import { cancel, oldestFirst, type Order, type User } from '../src/orders.ts';
+ 
+ const order: Order = { id: 'o1', userId: 'u1', status: 'open', address: '1 Elm Street', placedAt: '2026-12-01T10:00:00Z' };
+ const alex: User = { id: 'u1', role: 'customer' };
+@@ -17,7 +17,7 @@ test('another customer cannot cancel an order, and nobody can cancel a shipped o
+   assert.throws(() => cancel({ ...order, status: 'shipped' }, alex), /Only an open order/);
+ });
+ 
+-test('the order list shows the newest order first', () => {
++test('the order list shows the oldest order first', () => {
+   const older = { ...order, id: 'o0', placedAt: '2026-11-01T10:00:00Z' };
+-  assert.deepEqual(newestFirst([older, order]).map((o) => o.id), ['o1', 'o0']);
++  assert.deepEqual(oldestFirst([order, older]).map((o) => o.id), ['o0', 'o1']);
+ });

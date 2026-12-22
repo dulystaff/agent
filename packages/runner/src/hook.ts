@@ -157,15 +157,24 @@ function searchDeny(cwd: string, b: Bounds, path: string | undefined, pattern: s
   return searchReach(views(resolve(cwd, from), lead), b, pattern);
 }
 
-// What the question names (never a command's arguments), and the denial that needs no table.
+// What a call names, never a command's arguments: a command's name, a subagent's type, or a file tool's path, relative to cwd. `get` reads a
+// field: the hook's throws on one that is not text, so the call is denied; a refusal read after the session (sessions.ts) takes it as none.
+export function targetOf(tool: string, i: Record<string, unknown>, cwd: string,
+  get = (k: string): string | undefined => { const v = i[k]; return typeof v === 'string' ? v : undefined; }): string {
+  if (tool === 'Bash') return commandName(get('command') ?? '');
+  if (tool === 'Agent') return get('subagent_type') ?? '';
+  const p = ['Read', 'Edit', 'Write'].includes(tool) ? get('file_path') : ['Grep', 'Glob'].includes(tool) ? get('path') : undefined;
+  return p === undefined ? '' : relative(cwd, resolve(cwd, p));
+}
+
+// What the question names, and the denial that needs no table.
 function judge(c: Call, env: HookIO['env'], workDir: string): { target: string; staticDeny: string | null } {
   const i = c.input;
-  const rel = (p: string | undefined) => (p === undefined ? '' : relative(c.cwd, resolve(c.cwd, p)));
   const file = ['Read', 'Edit', 'Write'].includes(c.tool) ? text(i['file_path']) : undefined;
   const path = ['Grep', 'Glob'].includes(c.tool) ? maybe(i['path']) : undefined;
   const pattern = c.tool === 'Glob' ? text(i['pattern']) : undefined;
   const command = c.tool === 'Bash' ? text(i['command']) : '';
-  const target = c.tool === 'Bash' ? commandName(command) : c.tool === 'Agent' ? (maybe(i['subagent_type']) ?? '') : rel(file ?? path);
+  const target = targetOf(c.tool, i, c.cwd, (k) => maybe(i[k]));
   const b = bounds(workDir, env[CLONE_ENV], env['HOME'] ?? '');
   if (b === null) return { target, staticDeny: 'no clone named for this session' };
   if (!KNOWN_TOOLS.includes(c.tool)) return { target, staticDeny: `${UNKNOWN}${c.tool}` };

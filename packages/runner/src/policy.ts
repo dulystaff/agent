@@ -1,7 +1,8 @@
 // The policy socket the hook asks about every tool call (docs/design.md, "The policy hook"). One JSON question per line, from hook.ts;
 // one answer per line, {"decision":"allow"} or {"decision":"deny","reason":"..."}. The hook asks even when it will deny anyway, so every
 // denial of a registered session is counted here. It decides from the table of the step the session runs (start_step's policy), and
-// the hook's own staticDeny stands, apart from the one an allowance lifts. The control plane checks every effect again itself.
+// the hook's own staticDeny stands, apart from the one an allowance lifts. The control plane checks every effect again itself. Each denial
+// of a registered session is also a refusal on the ledger (refusals.ts), and the registry keeps those for Sessions to add the other layers'.
 import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
@@ -12,6 +13,7 @@ import { DENIALS_IN_A_ROW, DENIALS_PER_TASK, POLICY_LINE_MAX_CHARS } from './con
 import type { PolicyQuestion } from './hook.ts';
 import type { Link } from './link.ts';
 import type { Log } from './log.ts';
+import { createRefusals, type Refusals } from './refusals.ts';
 
 export interface PolicyOptions {
   socket: string; send: Link['send']; log: Log; clock: Pick<Clock, 'now'>;
@@ -26,6 +28,7 @@ export interface PolicyRegistry {
   unregister(sessionId: string): void;
   // Called once for a step, when it reaches a denial cap: Sessions ends it as denied (Task 13). From then on every call of that session is denied.
   onLimit(f: (stepId: number) => void): void;
+  refusals: Refusals; // every step's refusals: the hook's go in here, and Sessions adds a deny rule's and the sandbox's
   close(): Promise<void>;
 }
 
@@ -71,6 +74,7 @@ export async function servePolicy(o: PolicyOptions): Promise<PolicyRegistry> {
   const sessions = new Map<string, Session>();
   const memory = new Map<number, StepMemory>();
   const listeners: ((stepId: number) => void)[] = [];
+  const refusals = createRefusals(o.send, o.clock);
 
   function allowed(s: Session, q: PolicyQuestion): Answer {
     s.inRow = 0;
@@ -80,7 +84,7 @@ export async function servePolicy(o: PolicyOptions): Promise<PolicyRegistry> {
 
   // A denial of a registered session. At a cap the step ends, and the task's count starts again: a denied step is followed only by the
   // owner's Stop (the task ends) or "Try more" (a new step that gets the full cap again), so the reset needs no field in start_step.
-  // A task state that cannot be read or written ends the step too: the caps never turn off.
+  // A task state that cannot be read ends the step too, and a count the disk refuses stays in memory: the caps never turn off.
   function denied(s: Session, why: string): Answer {
     s.inRow += 1;
     let cap: 'in_a_row' | 'per_task' | 'no_state' | null;
@@ -103,6 +107,11 @@ export async function servePolicy(o: PolicyOptions): Promise<PolicyRegistry> {
   function decide(q: PolicyQuestion): Answer {
     const s = sessions.get(q.sessionId);
     if (s === undefined) return deny(NOT_STARTED); // not counted: it belongs to no step
+    const a = judge(s, q);
+    if (a.decision === 'deny') refusals.add(s.stepId, q.toolUseId, 'hook', q.tool, q.target);
+    return a;
+  }
+  function judge(s: Session, q: PolicyQuestion): Answer {
     if (s.limited) return deny(ENDING);
     const mem = memory.get(s.stepId) ?? { used: new Map(), told: new Set() };
     memory.set(s.stepId, mem);
@@ -173,6 +182,7 @@ export async function servePolicy(o: PolicyOptions): Promise<PolicyRegistry> {
     },
     unregister: (sessionId) => { sessions.delete(sessionId); },
     onLimit: (f) => { listeners.push(f); },
+    refusals,
     close: () => (closing ??= new Promise<void>((resolve) => { for (const c of connections) c.destroy(); server.close(() => resolve()); })), // closing the server removes the socket file
   };
 }

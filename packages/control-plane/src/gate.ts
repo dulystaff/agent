@@ -6,13 +6,13 @@
 import type { ChangeKind, EvidenceItem, Sha, Signal } from '@dulystaff/contract';
 import { canonical, sha256hex } from './canonical.ts';
 import type { Charter } from './charter.ts';
-import { BASE_BRANCH, DESIGNER_PENDING_NOTICE_MS, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, REVERT_MERGE_REFUSALS_MAX, UPDATE_BRANCH_WAIT_MS } from './constants.ts';
+import { BASE_BRANCH, CHECK_SILENT_NOTICE_MS, DESIGNER_PENDING_NOTICE_MS, GITHUB_MAX_PAGES, GITHUB_PAGE_SIZE, REVERT_MERGE_REFUSALS_MAX, UPDATE_BRANCH_WAIT_MS } from './constants.ts';
 import type { Control } from './control.ts';
 import { tx, type Db } from './db.ts';
 import type { Decisions, Shows } from './decisions.ts';
 import { noMergeNow } from './effects.ts';
 import { RefusedError } from './errors.ts';
-import type { GitHub } from './github.ts';
+import { AppNotInstalled, GitHubError, type GitHub } from './github.ts';
 import type { Notices } from './notices.ts';
 import { decide, IRREVERSIBLE_ASKS, irreversibleFor, type PolicyAnswer } from './policy.ts';
 import type { Clock, Effect, EffectContext, Effects, MergeFacts } from './ports.ts';
@@ -55,7 +55,8 @@ interface Protection { checks: RequiredCheck[]; review: boolean; strict: boolean
 // runs: the newest failing run of each failing required check, which the watch runs once more; null when one failed through a commit status,
 // which cannot be run again.
 export interface FailedRun { id: number; name: string }
-interface Ci { result: Signal; failing: string[]; runs: FailedRun[] | null }
+// waiting: the required checks with no result yet, running or not; silent: those with no run and no status at all.
+interface Ci { result: Signal; failing: string[]; runs: FailedRun[] | null; waiting: string[]; silent: string[] }
 type Pack = EvidencePack & { added: string[] }; // added: the kinds the Charter put in the irreversible set, which no file line names
 
 const obj = (v: unknown): Json => (typeof v === 'object' && v !== null ? v as Json : {});
@@ -64,6 +65,11 @@ const short = (s: Sha) => s.slice(0, 7);
 const PASSES = new Set(['success', 'neutral', 'skipped']); // as GitHub's branch protection counts a check run
 const UNMATCHED = (r: string) => `GitHub did not give the repo ID the agent knows for ${r}, so the merge gate merges nothing there. The next repo check finds out which repo it is, and pauses if it cannot.`;
 const NO_CHECKS = (r: string) => `${r} has no required checks on ${BASE_BRANCH}, so CI cannot pass there and its tasks stop before the merge. Make a check required in its branch protection or in a ruleset, then start the task again.`;
+const listed = (names: string[]) => (names.length === 1 ? names[0]! : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
+// The owner's decisions of 2026-12-16, from spike S6's review: a required check bound to no App, and one that never reports.
+const UNBOUND = (r: string, names: string[]) => `The required check${names.length === 1 ? '' : 's'} ${listed(names)} on ${BASE_BRANCH} of ${r} name${names.length === 1 ? 's' : ''} no GitHub App, so a check run of that name from any App, or a commit status, counts for ${names.length === 1 ? 'it' : 'them'}. Bind ${names.length === 1 ? 'it' : 'each'} to the App that runs it, in the branch protection or the ruleset.`;
+const CHECK_SILENT = (r: string, pr: number | null, names: string[], head: Sha) => `PR #${pr} in ${r} waits on the required check${names.length === 1 ? '' : 's'} ${listed(names)} at ${short(head)}, which ${names.length === 1 ? 'has' : 'have'} not reported for ${CHECK_SILENT_NOTICE_MS / 60_000} minutes. Check that ${names.length === 1 ? 'it runs' : 'they run'} on pull requests, or stop the task.`;
+const STATUSES_DENIED = (r: string) => `GitHub refused the agent the commit statuses of ${r} (HTTP 403), so the merge gate cannot judge CI there and nothing merges. Give the agent's GitHub identity the permission Commit statuses: read; an App made earlier asks you to approve it in its installation settings.`;
 const OWN_APP = (r: string) => `A required check on ${BASE_BRANCH} of ${r} names the agent's check-run App. Those check runs are the agent's own verdicts, never CI, so that check can never pass and nothing merges in ${r}. Require the CI check itself instead.`;
 // Why a revert did not land, and what to do: one sentence each, with at most one "so".
 const REVERT_WHY = {
@@ -95,7 +101,7 @@ export function createGate(deps: GateDeps): Gate {
   const unrecorded = (status: 'done' | 'unknown') => db.prepare(`SELECT i.seq, i.task, i.body AS intended FROM receipts i JOIN receipts d ON d.settles = i.seq
     AND d.status = '${status}' WHERE ${MERGES} AND json_extract(i.body, '$.data.effect.repo') = ? AND NOT EXISTS (SELECT 1 FROM merges m WHERE m.receipt = i.seq) ORDER BY i.seq`);
   const doneQ = unrecorded('done'), unknownQ = unrecorded('unknown');
-  const designerNoticesQ = db.prepare("SELECT key FROM notices WHERE kind = 'designer_pending' AND cleared_at IS NULL"); // the gate's own notices, by key
+  const waitNoticesQ = db.prepare("SELECT kind, key FROM notices WHERE kind IN ('designer_pending', 'check_silent') AND cleared_at IS NULL"); // the gate's own waits, by PR
   const settledQ = db.prepare('SELECT status, body, at FROM receipts WHERE settles = ? ORDER BY seq LIMIT 1'); // effects' own; a revert settles it again later
   const intendedQ = db.prepare('SELECT task, body FROM receipts WHERE seq = ?');
   const recordedQ = db.prepare('SELECT 1 FROM merges WHERE receipt = ?');
@@ -118,6 +124,7 @@ export function createGate(deps: GateDeps): Gate {
   // each once more (and raises its notice again if it was dismissed).
   const judged = new Set<number>();
   const designerSince = new Map<number, { head: Sha; since: number }>(); // by task: when the designer's review was first seen pending on this head
+  const silentSince = new Map<number, { head: Sha; since: number }>(); // by task: when a required check was first seen with no signal on this head
 
   const acting = () => control.allows('github_write'); // asked again after every await: a Pause stops the gate, not only its writes
   const rowOf = (repo: string) => repoQ.get(repo) as unknown as RepoRow | undefined;
@@ -128,10 +135,10 @@ export function createGate(deps: GateDeps): Gate {
   type Unrecorded = { seq: number; task: number | null; intended: string };
   const effectOf = (u: Unrecorded) => (JSON.parse(u.intended) as { data: { effect: Merge } }).data.effect;
   const unknowns = (repo: string) => (unknownQ.all(repo) as unknown as Unrecorded[]).filter((u) => !judged.has(u.seq));
-  // Open designer notices of the repo whose PR has no task in merging any more, whatever took it out.
-  const staleDesigner = (repo: string) => {
+  // Open designer and silent-check notices of the repo whose PR has no task in merging any more, whatever took it out.
+  const staleWaits = (repo: string) => {
     const live = new Set((mergingQ.all(repo) as unknown as TaskRow[]).map((t) => `${repo}#${t.pr}`));
-    return designerNoticesQ.all().map((r) => String(r['key'])).filter((k) => k.startsWith(`${repo}#`) && !live.has(k));
+    return waitNoticesQ.all().map((r) => ({ kind: String(r['kind']), key: String(r['key']) })).filter((n) => n.key.startsWith(`${repo}#`) && !live.has(n.key));
   };
   // Right before every write: the repo row again, since a repo refresh or the watch may have changed it during the awaits, and no merge
   // of the repo may be open.
@@ -139,14 +146,14 @@ export function createGate(deps: GateDeps): Gate {
 
   // ---- reading GitHub
 
-  const get = (path: string, repo: string) => gh.request<unknown>('GET', path, { repo, etag: true });
-  // Every item of a paged list; `items` picks the list out of a page.
-  async function list(path: string, repo: string, items: (d: unknown) => unknown = (d) => d): Promise<Json[]> {
+  const get = (path: string, repo: string, as?: 'app') => gh.request<unknown>('GET', path, { repo, etag: true, ...(as ? { as } : {}) });
+  // Every item of a paged list; `items` picks the list out of a page. `as`: 'app' for check runs, which the check-run App reads (github.ts).
+  async function list(path: string, repo: string, items: (d: unknown) => unknown = (d) => d, as?: 'app'): Promise<Json[]> {
     const out: Json[] = [];
     let next: string | null = `${path}${path.includes('?') ? '&' : '?'}per_page=${GITHUB_PAGE_SIZE}`;
     for (let n = 0; next !== null; n++) {
       if (n === GITHUB_MAX_PAGES) throw new Error(`GitHub had more than ${GITHUB_MAX_PAGES} pages of ${path.split('?')[0]}`);
-      const r: { data: unknown; next: string | null } = await get(next, repo);
+      const r: { data: unknown; next: string | null } = await get(next, repo, as);
       const page = items(r.data);
       if (!Array.isArray(page)) throw new Error(`GitHub did not send a list for ${path.split('?')[0]}`);
       out.push(...page.map(obj));
@@ -215,11 +222,19 @@ export function createGate(deps: GateDeps): Gate {
   // CI on exactly this head: every required check, met by a check run (not the check-run App's, and the required app's when it names one;
   // each app's newest run counts) or a commit status of that name. None yet is pending. No required check at all is a fail.
   async function judge(repo: string, head: Sha, required: RequiredCheck[]): Promise<Ci> {
-    if (required.length === 0) return { result: 'fail', failing: [], runs: null };
-    const runs = (await list(`/repos/${repo}/commits/${head}/check-runs?filter=all`, repo, (d) => obj(d)['check_runs']))
+    if (required.length === 0) return { result: 'fail', failing: [], runs: null, waiting: [], silent: [] };
+    // The check-run App reads the runs, as no fine-grained token may. Where it is not installed, Otto's token: a classic one may.
+    const read = (as?: 'app') => list(`/repos/${repo}/commits/${head}/check-runs?filter=all`, repo, (d) => obj(d)['check_runs'], as);
+    const runs = (await read('app').catch((e: unknown) => { if (e instanceof AppNotInstalled) return read(); throw e; }))
       .filter((r) => r['head_sha'] === head && Number.isSafeInteger(obj(r['app'])['id']) && obj(r['app'])['id'] !== deps.appId);
-    const statuses = await list(`/repos/${repo}/commits/${head}/status`, repo, (d) => obj(d)['statuses']);
-    const failing: string[] = []; const failed: FailedRun[] = []; let pending = false, statusFailed = false;
+    let statuses: Json[];
+    try { statuses = await list(`/repos/${repo}/commits/${head}/status`, repo, (d) => obj(d)['statuses']); } catch (e) {
+      // A private repo's statuses need Commit statuses: read. Without it every judgement throws: a notice says so, not a silent stall.
+      if (e instanceof GitHubError && e.status === 403 && !/rate limit/i.test(e.message)) notices.raise('statuses_unreadable', repo, STATUSES_DENIED(repo));
+      throw e;
+    }
+    notices.clear('statuses_unreadable', repo);
+    const failing: string[] = []; const failed: FailedRun[] = []; const waiting: string[] = []; const silent: string[] = []; let statusFailed = false;
     for (const { context, appId } of required) {
       const newest = new Map<unknown, Json>();
       for (const r of runs) {
@@ -236,9 +251,12 @@ export function createGate(deps: GateDeps): Gate {
         const runs = [...newest.values()].filter((r) => r['status'] === 'completed' && !PASSES.has(String(r['conclusion'])));
         if (runs.length === 0) statusFailed = true;
         for (const r of runs) if (Number.isSafeInteger(r['id']) && !failed.some((x) => x.id === r['id'])) failed.push({ id: r['id'] as number, name: context });
-      } else if (signals.length === 0 || signals.includes('pending')) pending = true;
+      } else if (signals.length === 0 || signals.includes('pending')) {
+        waiting.push(context);
+        if (signals.length === 0) silent.push(context);
+      }
     }
-    return { result: failing.length > 0 ? 'fail' : pending ? 'pending' : 'pass', failing, runs: statusFailed ? null : failed };
+    return { result: failing.length > 0 ? 'fail' : waiting.length > 0 ? 'pending' : 'pass', failing, runs: statusFailed ? null : failed, waiting, silent };
   }
 
   // ---- the evidence pack
@@ -259,7 +277,7 @@ export function createGate(deps: GateDeps): Gate {
     const on = short(pull.head);
     const items: EvidenceItem[] = names.map((name) => {
       if (name === 'ci') {
-        return { name, result: ci.result, detail: ci.result === 'pass' ? `every required check passed on ${on}` : ci.result === 'pending' ? `required checks still running on ${on}`
+        return { name, result: ci.result, detail: ci.result === 'pass' ? `every required check passed on ${on}` : ci.result === 'pending' ? `waiting on ${ci.waiting.join(', ')} at ${on}`
           : ci.failing.length > 0 ? `failing on ${on}: ${ci.failing.join(', ')}` : `no required checks on ${BASE_BRANCH}` };
       }
       const s = at.get(name);
@@ -432,8 +450,18 @@ export function createGate(deps: GateDeps): Gate {
     const last = pack.items.every((i) => (i.name === 'designer_review' ? i.result === 'pending' : i.result === 'pass')) && pack.items.some((i) => i.name === 'designer_review');
     if (!last) { designerSince.delete(t.id); notices.clear('designer_pending', key); return; }
     let seen = designerSince.get(t.id);
-    if (seen?.head !== pack.head) designerSince.set(t.id, seen = { head: pack.head, since: control.activeNow() });
+    if (seen?.head !== pack.head) { designerSince.set(t.id, seen = { head: pack.head, since: control.activeNow() }); notices.clear('designer_pending', key); } // it named the old head
     if (control.activeNow() - seen.since >= DESIGNER_PENDING_NOTICE_MS) notices.raise('designer_pending', key, DESIGNER_PENDING(t.repo, t.pr, pack.head));
+  }
+
+  // A required check with no run and no status on the head: a notice that names it once it has waited CHECK_SILENT_NOTICE_MS of active
+  // time, since it may not run on pull requests at all. It goes when every required check has reported, and the wait starts again on a new head.
+  function checkWait(t: TaskRow, head: Sha, ci: Ci): void {
+    const key = `${t.repo}#${t.pr}`;
+    if (ci.silent.length === 0) { silentSince.delete(t.id); notices.clear('check_silent', key); return; }
+    let seen = silentSince.get(t.id);
+    if (seen?.head !== head) { silentSince.set(t.id, seen = { head, since: control.activeNow() }); notices.clear('check_silent', key); } // it named the old head
+    if (control.activeNow() - seen.since >= CHECK_SILENT_NOTICE_MS) notices.raise('check_silent', key, CHECK_SILENT(t.repo, t.pr, ci.silent, head));
   }
 
   // One task's turn, in the brief's order. True when it merged.
@@ -457,6 +485,7 @@ export function createGate(deps: GateDeps): Gate {
     }
     const ci = await judge(t.repo, head, p.checks);
     if (!acting()) return false;
+    checkWait(t, head, ci);
     if (ci.result === 'fail' && t.type === 'revert') { await revertFailed(t, 'ci'); return false; } // no coder fixes a revert
     if (ci.result === 'fail') { tx(db, () => { for (const id of cardIds(t.id)) decisions.close(id); queue.ciFailed(t.id, head, ci.failing); }); return false; }
     if (ci.result !== 'pass') return false;
@@ -487,10 +516,10 @@ export function createGate(deps: GateDeps): Gate {
     return merge(t, head, row, c, p, pull, pack, clean);
   }
 
-  // Designer notices of PRs that left merging go, as do the waits of tasks no longer in merging.
+  // Wait notices of PRs that left merging go, as do the waits of tasks no longer in merging.
   function tidy(repo: string): void {
-    for (const k of staleDesigner(repo)) notices.clear('designer_pending', k);
-    for (const id of designerSince.keys()) if ((taskQ.get(id) as { state?: unknown } | undefined)?.state !== 'merging') designerSince.delete(id);
+    for (const n of staleWaits(repo)) notices.clear(n.kind, n.key);
+    for (const since of [designerSince, silentSince]) for (const id of since.keys()) if ((taskQ.get(id) as { state?: unknown } | undefined)?.state !== 'merging') since.delete(id);
   }
 
   async function run(repo: string): Promise<void> {
@@ -508,6 +537,8 @@ export function createGate(deps: GateDeps): Gate {
     if (p.checks.length > 0) notices.clear('no_required_checks', repo);
     if (p.checks.some((x) => x.appId === deps.appId)) notices.raise('required_check_unpassable', repo, OWN_APP(repo));
     else notices.clear('required_check_unpassable', repo);
+    const unbound = p.checks.filter((x) => x.appId === null).map((x) => x.context);
+    if (unbound.length > 0) notices.raise('required_check_unbound', repo, UNBOUND(repo, unbound)); else notices.clear('required_check_unbound', repo);
     const tasks = mergingQ.all(repo) as unknown as TaskRow[];
     const errors: unknown[] = [];
     let merged = false;
@@ -553,6 +584,6 @@ export function createGate(deps: GateDeps): Gate {
       if (!isSha(p.head)) throw new Error(`GitHub did not give the head of ${BASE_BRANCH} of ${repo}`);
       return { head: p.head, strict: p.strict, ...(await judge(repo, p.head, p.checks)) };
     },
-    owes: (repo) => doneQ.get(repo) !== undefined || unknowns(repo).length > 0 || staleDesigner(repo).length > 0,
+    owes: (repo) => doneQ.get(repo) !== undefined || unknowns(repo).length > 0 || staleWaits(repo).length > 0,
   };
 }

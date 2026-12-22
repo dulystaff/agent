@@ -5,7 +5,7 @@
 // In a folder that dulywork owns, root runs nothing on a path: dulywork could put a link there, which chown, chmod or install -d would
 // follow. dulywork makes its own folders there, and root writes a file only where the folder it is in cannot be swapped (writeFileSafe).
 // The locked settings files are the one exception: there root runs chflags -h, mv -h and chmod -h -N, which follow no link at the path,
-// while nothing runs as dulywork.
+// while nothing runs as dulywork. Root looks inside ~/.claude only once it is a folder of root's (install.ts, inspect).
 import { dirname } from 'node:path';
 import { CLAUDE_CONFIG_DIR, CONFIG_SETTINGS, CONTROL_PLANE_STATE_DIR, HOME_CLAUDE, HOME_CLAUDE_JSON, HOME_SETTINGS, HOOK_CONFIG_FILE, HOOK_ENTRY, HOOK_LOG_DIR,
   INBOUND_DIR, LOCKED_FILES, OUTBOUND_DIR, POLICY_SOCKET, RUNNER_CONFIG_FILE, RUNNER_DIR, RUNNER_LABEL, RUNNER_LOG_DIR, RUNNER_LOG_ROOT, RUNNER_RUN_DIR, RUNNER_SOCKET,
@@ -38,6 +38,12 @@ pass in quick on ! lo0 proto udp from any port 547 to any port 546
 block in quick on ! lo0 proto { tcp, udp } all
 `;
 const PF_LOAD = [T.pfctl, '-E', '-a', PF_ANCHOR, '-f', PF_FILE];
+// pf evaluates an anchor under com.apple only where /etc/pf.conf names macOS's anchor point. Without that line the rule would load and
+// block nothing, so the installer stops before it changes anything: it fails closed.
+const PF_CONF = '/etc/pf.conf';
+const APPLE_ANCHOR = /^[ \t]*anchor[ \t]+"com\.apple\/\*"[ \t]*(?:#.*)?$/m;
+// A job's last exit code as `launchctl print` shows it: a number, or (never exited). admin check reads the firewall's job by it.
+export const lastExit = (printed: string): string | undefined => /^\s*last exit code = (.+)$/m.exec(printed)?.[1]?.trim();
 // What inspect reads, as root: pf is on, and the anchor holds the rule's block line as pfctl prints it back.
 // shortcut: it looks for the block line only, not every rule; compare the whole set if pfctl's print-back proves stable across macOS versions.
 export async function firewallLoaded(run: InstallDeps['run']): Promise<boolean> {
@@ -50,7 +56,7 @@ const HOME_CLAUDE_NEW = `${dirname(RUNNER_DIR)}/dulywork-claude.new`; // ~/.clau
 export const RUNNER_STATS = [RUNNER_DIR, RUNNER_STATE_DIR, RUNNER_WORK_DIR, RUNNER_RUN_DIR, SHARE_DIR, OUTBOUND_DIR, INBOUND_DIR, RUNNER_LOG_DIR, HOOK_LOG_DIR,
   USAGE_LOG_DIR, RUNNER_ERR, MANAGED_DIR, SHARED_DIR, CLAUDE_CONFIG_DIR, ...LOCKED_FILES, HOME_CLAUDE_NEW];
 export const RUNNER_FILES = [RUNNER_CONFIG_FILE, HOOK_CONFIG_FILE, MANAGED_SETTINGS_FILE, MANAGED_MCP_FILE, plistFile(RUNNER_LABEL), CONFIG_SETTINGS, HOME_SETTINGS, HOME_CLAUDE_JSON,
-  PF_FILE, plistFile(PF_LABEL)];
+  PF_FILE, plistFile(PF_LABEL), PF_CONF];
 
 // The tools the agent files list, and Agent for the subagent checks: the policy hook's KNOWN_TOOLS, which a runner test holds equal.
 const TOOLS = ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash', 'Agent'];
@@ -100,6 +106,7 @@ export const runnerConfigText = (node: string, claude: string): string => json({
 export const HOOK_CONFIG_TEXT = json({ policySocket: POLICY_SOCKET, workDir: RUNNER_WORK_DIR, logDir: HOOK_LOG_DIR });
 
 export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
+  if (!APPLE_ANCHOR.test(have.files[PF_CONF] ?? '')) throw new Error(`${PF_CONF} has no line anchor "com.apple/*", macOS's own anchor point, so pf would not use the firewall rule that keeps other machines away from the code checks' ports. Nothing was changed. Put the line back as macOS ships it, then run this again.`);
   if (!PLAIN_PATH.test(have.node)) throw new Error(`Node is at ${have.node}, a path that is not plain, and the policy hook's command would break on it. Install Node at a plain path, such as /opt/homebrew/bin/node, and run this with it.`);
   const { steps, run, say, file, is, folder, errors } = stepper(have);
   const R = RUNNER_USER;
@@ -132,21 +139,25 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   // While the locks are set nothing runs as dulywork: the runner's job is stopped, and every process of dulywork's is killed, so nobody can
   // put a hard link to another file at a name between its rename and its chflags. The job starts again at the end, once the runner's own check
   // passes on every lock. A lock's ACL goes before its flag: one a file took from dulywork's folder could let dulywork take the flag off.
+  // A lock set before that rule keeps its ACL, so a lock with one is set again: its flag off, its ACL off, its flag on.
   const EMPTY = json({});
   const uchg = (p: string) => (have.fileFlags[p] ?? '-').split(',').includes('uchg');
+  const acl = (p: string) => have.acls.includes(p);
   const locked = (p: string) => is(p, 'file', 0o644, 0, 0) && have.files[p] === EMPTY && uchg(p);
   const lock = (p: string, ...how: string[]) => { run(T.chmod, '-h', '-N', p); run(T.chflags, ...how, 'uchg', p); };
+  const relock = (p: string) => { if (uchg(p)) run(T.chflags, '-h', 'nouchg', p); lock(p, '-h'); };
   const home = have.stats[HOME_CLAUDE];
   const homeMade = home?.kind === 'dir' && home.uid === 0 && locked(HOME_SETTINGS); // the installer's own ~/.claude, flagged or not yet
   if (home !== undefined && !homeMade) throw new Error(`${HOME_CLAUDE} is there and is not the folder the installer locks, so Claude Code could read a settings file dulywork can change. Nothing was changed. Move it out of the home, then run this again.`);
   const loaded = have.loaded.includes(RUNNER_LABEL);
-  let running = loaded;
-  if (!locked(CONFIG_SETTINGS) || !locked(HOME_CLAUDE_JSON) || !homeMade || !uchg(HOME_CLAUDE)) {
+  const app = `${APP_DIR}/${have.commit}`;
+  let running = loaded && have.files[`${APP_DIR}/current`] === app; // on an upgrade, installSteps booted it out before current moved
+  if (!locked(CONFIG_SETTINGS) || !locked(HOME_CLAUDE_JSON) || !homeMade || !uchg(HOME_CLAUDE) || LOCKED_FILES.some(acl)) {
     if (running) { run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`); running = false; }
     // Whether the job was loaded or not: a run that stopped after the bootout, or a sign-in, can leave a process of dulywork's.
     steps.push({ endProcesses: R, uid });
     for (const p of [CONFIG_SETTINGS, HOME_CLAUDE_JSON]) {
-      if (locked(p)) continue;
+      if (locked(p) && !acl(p)) continue;
       if (uchg(p)) run(T.chflags, '-h', 'nouchg', p);
       steps.push({ file: p, mode: 0o644, owner: 'root', text: EMPTY });
       lock(p, '-h');
@@ -157,8 +168,8 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
       steps.push({ file: `${HOME_CLAUDE_NEW}/settings.json`, mode: 0o644, owner: 'root', text: EMPTY });
       lock(`${HOME_CLAUDE_NEW}/settings.json`);
       run(T.mv, '-h', HOME_CLAUDE_NEW, HOME_CLAUDE);
-    }
-    if (!uchg(HOME_CLAUDE)) lock(HOME_CLAUDE, '-h'); // also after a run that stopped right after the move
+    } else if (acl(HOME_SETTINGS)) relock(HOME_SETTINGS);
+    if (!uchg(HOME_CLAUDE) || acl(HOME_CLAUDE)) relock(HOME_CLAUDE); // also after a run that stopped right after the move
     steps.push({ checkLocks: true });
   }
 
@@ -170,7 +181,8 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
 
   // The firewall rule, loaded now, before the runner starts any check. Its job, root's, loads it again at every start. pfctl -E holds a
   // reference to pf, so another program's -X with its own reference leaves pf on. admin check, which cannot read pf as _dulystaff, reads
-  // launchd's record of the job's last run: so the job is loaded now, which runs it once, and run again after a load here.
+  // launchd's record of the job's last run: so the job is loaded now, which runs it once, and run again after a load here, or when its
+  // last run failed, so a run of the installer clears what admin check says.
   const pfJob = plistFile(PF_LABEL);
   file(PF_FILE, 0o644, 'root', PF_RULES);
   file(pfJob, 0o644, 'root', job(PF_LABEL, PF_LOAD, have.node, `${LOG_DIR}/firewall.err`, { RunAtLoad: true, KeepAlive: false },
@@ -178,11 +190,10 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   const pfLoad = !have.firewall || have.files[PF_FILE] !== PF_RULES;
   if (pfLoad) run(...PF_LOAD);
   if (!have.loaded.includes(PF_LABEL)) run(T.launchctl, 'bootstrap', 'system', pfJob);
-  else if (pfLoad) run(T.launchctl, 'kickstart', '-k', `system/${PF_LABEL}`);
+  else if (pfLoad || !have.firewallRan) run(T.launchctl, 'kickstart', '-k', `system/${PF_LABEL}`);
 
   // A daemon, as S1 check 7 found starts signed-in sessions after the FileVault unlock with no login of dulywork. It starts in run/, a
   // folder that holds no clone, since the sandbox runtime closes some writes under the working folder.
-  const app = `${APP_DIR}/${have.commit}`;
   const plist = job(RUNNER_LABEL, [have.node, `${RUNNER_SRC}/main.ts`, RUNNER_CONFIG_FILE], have.node, RUNNER_ERR,
     { RunAtLoad: true, KeepAlive: true, SessionCreate: true }, { user: R, home: RUNNER_DIR, cwd: RUNNER_RUN_DIR });
   const path = plistFile(RUNNER_LABEL);
@@ -190,7 +201,7 @@ export function runnerSteps(_o: InstallOptions, have: Have): Step[] {
   if (running && plistNew) run(T.launchctl, 'bootout', `system/${RUNNER_LABEL}`);
   file(path, 0o644, 'root', plist);
   if (!running || plistNew) run(T.launchctl, 'bootstrap', 'system', path);
-  else if (have.files[RUNNER_CONFIG_FILE] !== config || have.files[`${APP_DIR}/current`] !== app) run(T.launchctl, 'kickstart', '-k', `system/${RUNNER_LABEL}`); // it read its config at start
+  else if (have.files[RUNNER_CONFIG_FILE] !== config) run(T.launchctl, 'kickstart', '-k', `system/${RUNNER_LABEL}`); // it read its config at start
   if (!loaded) say(`The runner is installed and started. Sign Claude in for it once, on this machine: ${signIn(have.runner.claude)}`);
   return steps;
 }

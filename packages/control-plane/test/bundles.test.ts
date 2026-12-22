@@ -8,6 +8,7 @@ import type { Sha } from '@dulystaff/contract';
 import type { BundleRef } from '@dulystaff/contract/runner';
 import { BundleRefused, createBundles, PushRefused, type Bundles } from '../src/bundles.ts';
 import { BUNDLE_MAX_BYTES } from '../src/constants.ts';
+import { scanCommitText } from '../src/effects.ts';
 import { git } from '../src/git.ts';
 import { GuardRefused } from '../src/github.ts';
 import type { Log } from '../src/log.ts';
@@ -319,4 +320,99 @@ test('ahead gives the branch\'s head on GitHub when it is past the last pushed c
   await git(['update-ref', 'refs/heads/agent/task-1', AMENDED], { cwd: remote.dir }); // rewritten by someone else: never adopted
   assert.equal(await bundles.ahead(1, R, 'agent/task-1', C1), null);
   await assert.rejects(bundles.ahead(1, R, 'agent/task-2', C1), /works on agent\/task-1/); // only the task's own branch
+});
+
+// ---- the scan before a push (the owner's decisions of 2026-12-16): each new commit's message and the lines it adds, for real secret
+// shapes only. A finding says where, never what: the site shows it on the card.
+const TOKEN = 'ghp_' + 'A1b2'.repeat(9);
+// A commit on `parent`, made in the work clone with `files` written.
+async function commitOn(parent: Sha, files: Record<string, string>, message: string): Promise<Sha> {
+  await git(['checkout', '-q', '--detach', parent], { cwd: work });
+  for (const [p, text] of Object.entries(files)) writeFileSync(join(work, p), text);
+  await git(['add', '-A'], { cwd: work }); await git(['commit', '-q', '-m', message], { cwd: work, env: identity });
+  return rev('HEAD');
+}
+// The commits since `since`, taken as the runner's bundle, then scanned.
+async function scanOf(commit: Sha, since: Sha = C1): Promise<string[]> {
+  const b = await bundle({ 'refs/heads/agent/task-1': commit }, [since]);
+  await bundles.take(1, R, b, commit, BASE, since);
+  return bundles.scan(1, R, since, scanCommitText);
+}
+
+test('the scan finds a token in a new commit\'s message, and says where without saying what', async () => {
+  const c = await commitOn(C1, { 'site.txt': 'three\n' }, `Use the deploy token ${TOKEN}`);
+  const found = await scanOf(c);
+  assert.deepEqual(found, [`Commit ${c.slice(0, 7)}: its message holds a token or a key`]);
+  assert.ok(!found.join('\n').includes(TOKEN));
+});
+
+// A session can set its author and committer (`git -c user.name=...`, `--author`), and both go to GitHub with the commit.
+test('the scan finds a token in a new commit\'s author or committer name or email, and says where without saying what', async () => {
+  const found: string[][] = [];
+  for (const who of [{ GIT_AUTHOR_NAME: TOKEN }, { GIT_AUTHOR_EMAIL: `${TOKEN}@example.com` }, { GIT_COMMITTER_NAME: TOKEN }, { GIT_COMMITTER_EMAIL: `${TOKEN}@example.com` }]) {
+    await git(['checkout', '-q', '--detach', C1], { cwd: work });
+    writeFileSync(join(work, 'site.txt'), `${Object.keys(who)[0]}\n`);
+    await git(['add', '-A'], { cwd: work }); await git(['commit', '-q', '-m', 'Plain'], { cwd: work, env: { ...identity, ...who } });
+    const c = await rev('HEAD');
+    found.push(await scanOf(c));
+    assert.deepEqual(found.at(-1), [`Commit ${c.slice(0, 7)}: its author or committer holds a token or a key`], Object.keys(who)[0]);
+  }
+  assert.ok(!found.flat().join('\n').includes(TOKEN));
+});
+
+test('the scan finds a token on a line a new commit adds, in every commit since the last push, also one a later commit takes out', async () => {
+  const a = await commitOn(C1, { 'config.ts': `const a = 1;\nexport const t = '${TOKEN}';\n` }, 'Add the config');
+  const b = await commitOn(a, { 'config.ts': 'const a = 1;\n' }, 'Take the line out again');
+  assert.deepEqual(await scanOf(b), [`Commit ${a.slice(0, 7)}: config.ts, line 2, holds a token or a key`]);
+});
+
+// The review of this wave (I1): git log -p shows no diff for a merge commit unless told to, so a token a merge adds went out unscanned.
+test('a token that a merge commit adds itself is a finding too', async () => {
+  const side = await commitOn(C1, { 'side.txt': 'side\n' }, 'Side');
+  await commitOn(C1, { 'main.txt': 'main\n' }, 'Main');
+  await git(['merge', '-q', '--no-ff', '--no-commit', side], { cwd: work, env: identity });
+  writeFileSync(join(work, 'merged.txt'), `${TOKEN}\n`); await git(['add', '-A'], { cwd: work });
+  await git(['commit', '-q', '-m', 'Merge the side'], { cwd: work, env: identity });
+  const m = await rev('HEAD');
+  assert.deepEqual(await scanOf(m), [`Commit ${m.slice(0, 7)}: merged.txt, line 1, holds a token or a key`]);
+});
+
+// The review of this wave (Minor 5): a file's name goes to GitHub too.
+test('a token in a changed file\'s name is a finding, which shows the name redacted', async () => {
+  const c = await commitOn(C1, { [`key-${TOKEN}.txt`]: 'plain\n' }, 'Add a file');
+  assert.deepEqual(await scanOf(c), [`Commit ${c.slice(0, 7)}: the name of key-[redacted].txt holds a token or a key`]);
+});
+
+// The re-review: an empty file and a binary file get no +++ line, only diff --git, so their names were not scanned.
+test('a token in the name of an empty file or a binary file is a finding too', async () => {
+  const c = await commitOn(C1, { [`empty-${TOKEN}.txt`]: '', [`blob-${TOKEN}.bin`]: '\0\x01\x02 binary' }, 'Add two files');
+  assert.deepEqual((await scanOf(c)).sort(), [`Commit ${c.slice(0, 7)}: the name of blob-[redacted].bin holds a token or a key`,
+    `Commit ${c.slice(0, 7)}: the name of empty-[redacted].txt holds a token or a key`]);
+});
+
+test('a finding never shows a token in a file\'s name either: the card shows it', async () => {
+  const c = await commitOn(C1, { [`${TOKEN}.txt`]: `${TOKEN}\n` }, 'Add a file');
+  assert.deepEqual(await scanOf(c), [`Commit ${c.slice(0, 7)}: the name of [redacted].txt holds a token or a key`, `Commit ${c.slice(0, 7)}: [redacted].txt, line 1, holds a token or a key`]);
+});
+
+test('each secret shape is a finding: GitHub tokens, sk- keys, AWS access keys, private key blocks and JWTs', async () => {
+  const jwt = ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiIxIn0', 'c2lnbmF0dXJl'].join('.');
+  const shapes = [...['ghp', 'gho', 'ghu', 'ghs', 'ghr'].map((p) => `${p}_${'A1b2'.repeat(9)}`), `github_pat_${'11AAAAAA0abc_'.repeat(5)}`,
+    `sk-ant-${'a1B2c3D4e5'.repeat(3)}`, `AKIA${'ABCD1234EFGH5678'}`, `-----BEGIN ${'OPENSSH'} PRIVATE KEY-----`, jwt];
+  const c = await commitOn(C1, { 'shapes.txt': `${shapes.join('\n')}\n` }, 'Shapes');
+  assert.deepEqual(await scanOf(c), shapes.map((_, i) => `Commit ${c.slice(0, 7)}: shapes.txt, line ${i + 1}, holds a token or a key`)); // ten: the most a card lists
+});
+
+test('a named value, an email address and a local path are no finding in a commit: only secret shapes are', async () => {
+  const lines = ['const password = req.body.password;', 'token: string;', `author: ${['alex', 'example.com'].join('@')}`, `const dir = "${['', 'Users', 'alex', 'work'].join('/')}";`,
+    'export API_KEY=$FROM_THE_VAULT'];
+  const c = await commitOn(C1, { 'plain.ts': `${lines.join('\n')}\n` }, `Plain\n\nReported by ${['alex', 'example.com'].join('@')}`);
+  assert.deepEqual(await scanOf(c), []);
+});
+
+test('a clean commit has no finding, a co-author line with a no-reply address is not one, and planted attributes run nothing', async () => {
+  const c = await commitOn(C1, { 'site.txt': 'three\n' }, `Three\n\nCo-Authored-By: Claude <${['noreply', 'anthropic.com'].join('@')}>`);
+  assert.deepEqual(await scanOf(c), []);
+  assert.deepEqual(await scanOf(PLANTED), [], 'its .gitattributes names a diff driver');
+  assert.equal(existsSync(marker), false);
 });

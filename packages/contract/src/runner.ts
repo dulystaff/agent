@@ -3,7 +3,7 @@
 // One JSON message per line, at most RUNNER_MESSAGE_MAX_BYTES. A line with another version, an unknown type for its sender, a missing or
 // extra field, or a field of the wrong type is refused with its reason, and the caller logs the reason, never the line.
 
-import type { ChangeKind, Sha, StepName } from './index.ts';
+import type { ChangeKind, RefusalLayer, Sha, StepName } from './index.ts';
 
 // Where things are, for the runner and for the control plane's installer. The control plane's own folders stay in its constants.ts and
 // install.ts; the two below repeat theirs, because the sandbox must close them, and a test in the runner holds them equal.
@@ -24,16 +24,17 @@ export const HOOK_LOG_DIR = `${RUNNER_LOG_ROOT}/hook`;
 export const USAGE_LOG_DIR = `${RUNNER_LOG_ROOT}/usage`;
 export const CLAUDE_CONFIG_DIR = '/Library/Application Support/dulystaff/claude'; // dulywork's Claude config folder (docs/design.md, "Processes and users")
 // The settings files Claude Code reads (spike S1, check 3): the config folder's, and in dulywork's home the ones a `claude` started without
-// CLAUDE_CONFIG_DIR reads. The installer locks them and the runner checks them before every session: each is root's, immutable and an
-// empty object, and ~/.claude is a folder of root's, immutable, holding only its settings.json.
+// CLAUDE_CONFIG_DIR reads. The installer locks them and the runner checks them before every session: each is root's, immutable, with no
+// ACL and an empty object, and ~/.claude is a folder of root's, immutable, holding only its settings.json.
 export const CONFIG_SETTINGS = `${CLAUDE_CONFIG_DIR}/settings.json`;
 export const HOME_CLAUDE = `${RUNNER_DIR}/.claude`;
 export const HOME_SETTINGS = `${HOME_CLAUDE}/settings.json`;
 export const HOME_CLAUDE_JSON = `${RUNNER_DIR}/.claude.json`;
 export const LOCKED_FILES = [CONFIG_SETTINGS, HOME_CLAUDE, HOME_SETTINGS, HOME_CLAUDE_JSON];
-// What a look finds at a locked path: its owner's name, its flags as stat's %Sf shows them, and its kind. A folder's text is its names,
-// sorted, one per line; a file's is null when it is too big to be {}. The runner looks before every session, the installer after it locks.
-export interface Seen { owner: string; flags: string; text: string | null; kind: 'file' | 'dir' }
+// What a look finds at a locked path: its owner's name, its flags as stat's %Sf shows them, its kind, and whether it has an ACL, which
+// could let a user who is not its owner take its flag off. A folder's text is its names, sorted, one per line; a file's is null when it is
+// too big to be {}. The runner looks before every session, the installer after it locks.
+export interface Seen { owner: string; flags: string; text: string | null; kind: 'file' | 'dir'; acl: boolean }
 // Each problem in one sentence that names its path; none when every lock is in place. `c` holds the folder the runner would pass as
 // CLAUDE_CONFIG_DIR. `look` returns null for a path that is not there, and throws for one it cannot look at.
 export function lockProblems(c: { claude: { configDir: string } }, look: (path: string) => Seen | null): string[] {
@@ -52,6 +53,7 @@ function lockProblem(path: string, look: (path: string) => Seen | null): string 
   if (s.kind !== (dir ? 'dir' : 'file')) return dir ? 'is not a folder' : 'is not a file';
   if (s.owner !== 'root') return "is not root's";
   if (!s.flags.split(',').includes('uchg')) return 'is not immutable';
+  if (s.acl) return 'has an ACL';
   if (dir) return s.text === 'settings.json' ? null : 'holds something other than settings.json';
   try { const v: unknown = JSON.parse(s.text ?? ''); return typeof v === 'object' && v !== null && !Array.isArray(v) && Object.keys(v).length === 0 ? null : 'is not an empty object'; }
   catch { return 'is not an empty object'; }
@@ -79,6 +81,10 @@ export const SANDBOX_DENY_READ = [CLAUDE_CONFIG_DIR, '~/.claude', '~/Library/Key
 
 export const RUNNER_PROTOCOL = 1;
 export const RUNNER_MESSAGE_MAX_BYTES = 1_048_576; // proposed
+// Every refusal inside a session goes on the ledger. proposed: a step's first REFUSALS_PER_STEP each get a refusal message and a receipt;
+// past it the runner counts them, and one refusals_more says how many when the step ends. A target is cut to REFUSAL_TARGET_MAX characters.
+export const REFUSALS_PER_STEP = 20;
+export const REFUSAL_TARGET_MAX = 200;
 type Envelope<T extends string> = { v: typeof RUNNER_PROTOCOL; type: T; id: string }; // id: 1 to 64 of [A-Za-z0-9-]
 export type ReportKind = 'plan' | 'change' | 'verdict' | 'directions';
 // usage_unreadable: no session starts until a reading comes. usage_missing: sessions ran a long time with no reading, so budgets cannot hold.
@@ -115,7 +121,9 @@ export type FromRunner =
   | Envelope<'step_ended'> & { stepId: number; outcome: Outcome; report: string; lastCommit: Sha | null; planShare: number | null }
   | Envelope<'checks_ended'> & { stepId: number; taskId: number; head: Sha; checks: CheckLine[]; testsWeakened: boolean; files: string[] }
   | Envelope<'login'> & { signedIn: boolean; until: string | null }
-  | Envelope<'notice'> & { kind: RunnerNoticeKind; key: string; text: string };
+  | Envelope<'notice'> & { kind: RunnerNoticeKind; key: string; text: string }
+  | Envelope<'refusal'> & { stepId: number; at: string; layer: RefusalLayer; tool: string; target: string }
+  | Envelope<'refusals_more'> & { stepId: number; more: number };
 
 export type AckReason = 'signed_out' | 'wrong_login' | 'locks'; // a start_step for a step that already runs is acked ok (Task 13)
 export interface Ack { ok: boolean; reason: AckReason | null }
@@ -198,6 +206,8 @@ const FROM_RUNNER: Table<FromRunner> = {
   checks_ended: { stepId: id, taskId: id, head: sha, checks: list(checkLine), testsWeakened: bool, files: list(str) },
   login: { signedIn: bool, until: nul(iso) },
   notice: { kind: oneOf<RunnerNoticeKind>({ wrong_login: true, locks_broken: true, no_progress: true, usage_unreadable: true, usage_missing: true }), key: text, text: text },
+  refusal: { stepId: id, at: iso, layer: oneOf<RefusalLayer>({ hook: true, deny_rule: true, sandbox: true }), tool: text, target: str },
+  refusals_more: { stepId: id, more: positive },
 };
 // A whole message's checker: the envelope's three fields and the type's own.
 const checkers = (table: Record<string, Record<string, Check<unknown>>>): Record<string, Check<unknown>> => Object.fromEntries(Object.entries(table).map(([type, fields]) =>

@@ -2,11 +2,12 @@ import { before, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import type { Sha } from '@dulystaff/contract';
-import { HOME_CLAUDE, encodeRunnerLine, signIn, type FromRunner, type Inbound, type StartStep, type Unenveloped } from '@dulystaff/contract/runner';
+import { HOME_CLAUDE, REFUSALS_PER_STEP, encodeRunnerLine, signIn, type FromRunner, type Inbound, type StartStep, type Unenveloped } from '@dulystaff/contract/runner';
 import { git } from '@dulystaff/control-plane/src/git.ts';
 import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
 import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
@@ -17,7 +18,7 @@ import type { Log } from '../src/log.ts';
 import { watchLogin } from '../src/login.ts';
 import { servePolicy } from '../src/policy.ts';
 import { CHECK_MARK } from '../src/sandbox.ts';
-import { createSessions, endOrphans, sampler, type Sample, type Sessions } from '../src/sessions.ts';
+import { createSessions, endOrphans, sampler, transcriptRefusals, type Sample, type Sessions } from '../src/sessions.ts';
 import type { Login } from '../src/start.ts';
 import { createUsage } from '../src/usage.ts';
 import { createWorkspace } from '../src/workspace.ts';
@@ -147,6 +148,204 @@ test('a start sends step_started, then step_ended with the structured report, th
   assert.equal(s.last('committed')!.commit, end.lastCommit);
   assert.equal(s.last('step_started')!.sessionId, s.fake.all()[0]!.sessionId);
   assert.deepEqual(s.sessions.running(), []);
+});
+
+// Every refusal inside a session goes on the ledger (the owner's decision of 2026-12-16). A deny rule's and the sandbox's never reach the
+// hook: the runner reads them from the session's result and its transcripts once the session has exited, before its step_ended.
+test('a deny rule\'s refusal, from the result, and the sandbox\'s, from the transcript and a subagent\'s, go out before step_ended, each naming its tool and target', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [deny-rule] [sandbox]` }));
+  await s.ended();
+  assert.deepEqual(s.types(), ['step_started', 'refusal', 'refusal', 'refusal', 'step_ended']);
+  assert.deepEqual(s.of('refusal').map((r) => [r.stepId, r.layer, r.tool, r.target]), [[9, 'deny_rule', 'Read', '.env'], [9, 'sandbox', 'Bash', 'curl'], [9, 'sandbox', 'Bash', 'curl']]);
+  assert.ok(s.of('refusal').every((r) => r.at === new Date(s.clock.now()).toISOString()));
+});
+
+// A session the runner stops leaves no result, so its deny-rule refusals are read from its transcript, as the sandbox's are.
+test('a session stopped before its result still sends its deny-rule refusal, read from the transcript, before step_ended', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [deny-transcript] [stall]` }));
+  const projects = join(s.config.claude.configDir, 'projects');
+  await until(() => existsSync(projects) && readdirSync(projects, { recursive: true, encoding: 'utf8' }).some((f) => f.endsWith('.jsonl')
+    && readFileSync(join(projects, f), 'utf8').includes('has been denied'))); // the session has written it, and now stalls
+  await s.sessions.stop(9, 'stop');
+  await s.ended();
+  assert.deepEqual(s.of('refusal').map((r) => [r.layer, r.tool, r.target]), [['deny_rule', 'Read', '.env']]);
+  assert.deepEqual(s.types().slice(-2), ['refusal', 'step_ended']);
+});
+
+// The review of this wave (I2), and its re-review: a Bash result over Claude Code's inline limit is kept in the transcript as a short preview.
+// The line's toolUseResult holds the first 30,000 characters only, and the sandbox's note comes at the end of the output, so the whole
+// output is read from the file Claude Code itself names in toolUseResult.persistedOutputPath. These lines copy the shape of real Claude Code
+// 2.1.x transcript lines (keys, types, the cut at 30,000), with made-up text.
+const NOTE = '\n<sandbox_violations>\ndeny(1) network-outbound registry.example.com:443\n</sandbox_violations>\n';
+function largeResults(t: TestContext) {
+  const configDir = tempDir(); t.after(() => rmSync(configDir, { recursive: true, force: true }));
+  const sid = randomUUID(); const folder = join(configDir, 'projects', '-var-db-dulywork-work-task-1-repo');
+  const saved = join(folder, sid, 'tool-results'); mkdirSync(saved, { recursive: true });
+  const lines: string[] = [];
+  const meta = (type: string) => ({ parentUuid: randomUUID(), isSidechain: false, userType: 'external', cwd: '/var/db/dulywork/work/task-1/repo', sessionId: sid,
+    version: '2.1.349', gitBranch: 'agent/task-1', type, uuid: randomUUID(), timestamp: '2026-12-16T10:00:00.000Z' });
+  // A Bash call, and its result as Claude Code keeps one over its inline limit: `output` is the whole output, `file` where it was saved.
+  const large = (id: string, output: string, file: string, o: { toolUseResult?: boolean; textPath?: string } = {}) => {
+    lines.push(JSON.stringify({ ...meta('assistant'), message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command: 'npm ci', description: 'Install' } }] } }));
+    const preview = `<persisted-output>\nOutput too large (${(output.length / 1024).toFixed(1)}KB). Full output saved to: ${o.textPath ?? file}\n\nPreview (first 2KB):\n${output.slice(0, 2048)}\n...\n</persisted-output>`;
+    lines.push(JSON.stringify({ ...meta('user'), message: { role: 'user', content: [{ tool_use_id: id, type: 'tool_result', content: preview, is_error: true }] },
+      ...(o.toolUseResult === false ? {} : { toolUseResult: { stdout: output.slice(0, 30_000), stderr: '', interrupted: false, isImage: false, noOutputExpected: false,
+        persistedOutputPath: file, persistedOutputSize: output.length } }), sourceToolAssistantUUID: randomUUID() }));
+  };
+  const write = () => writeFileSync(join(folder, `${sid}.jsonl`), `${lines.join('\n')}\n`);
+  const logged: string[] = [];
+  const log: Log = { info: () => {}, warn: (msg) => { logged.push(msg); }, error: (msg) => { logged.push(msg); } };
+  return { configDir, sid, folder, saved, lines, large, write, logged, log, unread: () => logged.filter((m) => m === 'a large tool result could not be read for refusals').length };
+}
+
+test('a sandbox refusal at the end of a large result is read from the file Claude Code names, past the cut toolUseResult holds', async (t) => {
+  const x = largeResults(t);
+  const output = `${'added 1 package\n'.repeat(2_000)}npm ERR! network${NOTE}`; // about 32,000 characters: the note is past the first 30,000
+  const file = join(x.saved, 'b1.txt'); writeFileSync(file, output);
+  x.large('toolu_1', output, file);
+  x.large('toolu_2', 'short, and the whole of it', join(x.saved, 'gone.txt')); // no file, and nothing cut: toolUseResult holds it all, with no note
+  x.write();
+  const found = await transcriptRefusals(x.configDir, x.sid, x.log);
+  assert.deepEqual(found.sandbox.map((c) => [c.id, c.tool]), [['toolu_1', 'Bash']]);
+  assert.equal(x.unread(), 0);
+});
+
+test('with the saved file gone, the cut toolUseResult is not trusted: a line is logged; an uncut one is read', async (t) => {
+  const x = largeResults(t);
+  x.large('toolu_cut', `${'y'.repeat(40_000)}${NOTE}`, join(x.saved, 'gone-1.txt'));
+  x.large('toolu_whole', `npm ERR! network${NOTE}`, join(x.saved, 'gone-2.txt'));
+  x.write();
+  const found = await transcriptRefusals(x.configDir, x.sid, x.log);
+  assert.deepEqual(found.sandbox.map((c) => c.id), ['toolu_whole']);
+  assert.equal(x.unread(), 1, 'the cut one, never lost silently');
+});
+
+test('a saved file is read only when it is a plain file inside the config folder, under the cap: never a link, a FIFO, or a path from the output\'s text', async (t) => {
+  const x = largeResults(t);
+  const elsewhere = join(tempDir(), 'out.txt'); writeFileSync(elsewhere, `npm ERR!${NOTE}`);
+  const output = `${'z'.repeat(31_000)}${NOTE}`;
+  const linked = join(x.saved, 'link.txt'); symlinkSync(elsewhere, linked);
+  const fifo = join(x.saved, 'fifo.txt'); execFileSync('/usr/bin/mkfifo', [fifo]);
+  const inside = join(x.saved, 'inside.txt'); writeFileSync(inside, output);
+  x.large('toolu_out', output, elsewhere); // outside the config folder
+  x.large('toolu_link', output, linked);
+  x.large('toolu_fifo', output, fifo); // a read would wait for a writer for ever
+  x.large('toolu_text', output, join(x.saved, 'none.txt'), { toolUseResult: false, textPath: inside }); // a path only the session's own text names
+  x.write();
+  const found = await transcriptRefusals(x.configDir, x.sid, x.log);
+  assert.deepEqual(found.sandbox, []);
+  assert.equal(x.unread(), 4);
+});
+
+test('a tool result repeated in api-request-blob lines is judged once, so a result that cannot be read gives one log line', async (t) => {
+  const x = largeResults(t);
+  x.large('toolu_cut', `${'y'.repeat(40_000)}${NOTE}`, join(x.saved, 'gone.txt'));
+  const result = JSON.parse(x.lines.at(-1)!) as { message: unknown };
+  for (let i = 0; i < 3; i++) x.lines.push(JSON.stringify({ type: 'api-request-blob', hash: `h${i}`, sessionId: x.sid, message: result.message }));
+  x.write();
+  await transcriptRefusals(x.configDir, x.sid, x.log);
+  assert.equal(x.unread(), 1);
+});
+
+// The review's Minor 7: a transcript over the cap was skipped whole. It is read line by line now, up to a total cap that logs when hit.
+test('transcripts are read line by line up to a total cap: a refusal before the cap is found, and reaching the cap logs one line', async (t) => {
+  const x = largeResults(t);
+  const filler = (n: number) => { for (let i = 0; i < n; i++) x.lines.push(JSON.stringify({ type: 'user', message: { role: 'user', content: 'p'.repeat(1_000) } })); };
+  filler(30); // about 30 KB
+  x.lines.push(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_s', name: 'Bash', input: { command: 'curl' } }] } }));
+  x.lines.push(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_s', is_error: true, content: `curl: (7)${NOTE}` }] } }));
+  filler(100); // about 100 KB more
+  x.lines.push(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_late', name: 'Bash', input: { command: 'curl' } }] } }));
+  x.lines.push(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_late', is_error: true, content: `curl: (7)${NOTE}` }] } }));
+  x.write();
+  const found = await transcriptRefusals(x.configDir, x.sid, x.log, 64_000);
+  assert.deepEqual(found.sandbox.map((c) => c.id), ['toolu_s']);
+  assert.deepEqual(x.logged, ['the transcripts are past the cap read for refusals'], 'once');
+  assert.deepEqual((await transcriptRefusals(x.configDir, x.sid, x.log)).sandbox.map((c) => c.id), ['toolu_s', 'toolu_late'], 'under the real cap, all');
+});
+
+// ---- the second re-review's Minors
+
+test('a saved file swapped between the lstat and the open is not read: the open file must be the one lstat saw', async (t) => {
+  const x = largeResults(t);
+  const output = `${'z'.repeat(31_000)}${NOTE}`;
+  const file = join(x.saved, 'swap.txt'); writeFileSync(file, 'z'.repeat(31_000)); // as lstat sees it: no note
+  x.large('toolu_swap', output, file);
+  x.write();
+  const real = fs.openSync;
+  fs.openSync = ((p: string, ...rest: unknown[]) => { // the swap, right before the open
+    if (p === file) { rmSync(file); writeFileSync(file, output); }
+    return (real as (...a: unknown[]) => number)(p, ...rest);
+  }) as typeof fs.openSync;
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual((await transcriptRefusals(x.configDir, x.sid, x.log)).sandbox, []);
+  } finally { fs.openSync = real; syncBuiltinESMExports(); }
+  assert.equal(x.unread(), 1);
+});
+
+test('each saved file read counts toward the total cap, which then logs once and stops reading them', async (t) => {
+  const x = largeResults(t);
+  for (const n of [1, 2]) {
+    const output = `${String(n).repeat(40_000)}${NOTE}`;
+    const file = join(x.saved, `big-${n}.txt`); writeFileSync(file, output);
+    x.large(`toolu_big${n}`, output, file);
+  }
+  x.write();
+  const cap = statSync(join(x.folder, `${x.sid}.jsonl`)).size + 45_000; // the transcript and the first file fit; the second does not
+  const found = await transcriptRefusals(x.configDir, x.sid, x.log, cap);
+  assert.deepEqual(found.sandbox.map((c) => c.id), ['toolu_big1']);
+  assert.deepEqual([x.logged.filter((m) => m === 'the transcripts are past the cap read for refusals').length, x.unread()], [1, 1]);
+});
+
+test('a large result of a tool other than Bash, which does not run in the sandbox, is not judged and logs nothing', async (t) => {
+  const x = largeResults(t);
+  x.lines.push(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_web', name: 'WebFetch', input: { url: 'https://example.com' } }] } }));
+  x.lines.push(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_web', content: '<persisted-output>\nOutput too large (90.0KB).\n</persisted-output>' }] },
+    toolUseResult: { bytes: 92_160, code: 200, codeText: 'OK', result: 'page text', durationMs: 120, url: 'https://example.com' } }));
+  x.write();
+  await transcriptRefusals(x.configDir, x.sid, x.log);
+  assert.deepEqual(x.logged, []);
+});
+
+test('a transcript that cannot be opened is skipped with a log line, and the others are still read', async (t) => {
+  const x = largeResults(t);
+  x.lines.push(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_s', name: 'Bash', input: { command: 'curl' } }] } }));
+  x.lines.push(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_s', is_error: true, content: `curl: (7)${NOTE}` }] } }));
+  x.write();
+  mkdirSync(join(x.configDir, 'projects', '-another-folder', `${x.sid}.jsonl`), { recursive: true }); // a folder where a transcript would be: EISDIR
+  const found = await transcriptRefusals(x.configDir, x.sid, x.log);
+  assert.deepEqual(found.sandbox.map((c) => c.id), ['toolu_s']);
+  assert.deepEqual(x.logged, ['a transcript could not be read for refusals']);
+});
+
+test('the cap counts bytes, not characters: text of two-byte characters reaches it at half the characters', async (t) => {
+  const x = largeResults(t);
+  for (let i = 0; i < 30; i++) x.lines.push(JSON.stringify({ type: 'user', message: { role: 'user', content: 'é'.repeat(1_000) } })); // 30,000 characters, 60,000 bytes
+  x.lines.push(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_s', name: 'Bash', input: { command: 'curl' } }] } }));
+  x.lines.push(JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_s', is_error: true, content: `curl: (7)${NOTE}` }] } }));
+  x.write();
+  assert.deepEqual((await transcriptRefusals(x.configDir, x.sid, x.log, 45_000)).sandbox, []);
+  assert.deepEqual(x.logged, ['the transcripts are past the cap read for refusals']);
+});
+
+// The review's Minor 3: permission_denials may list the main thread only, so a subagent's deny-rule refusal in a transcript counts too.
+test('a session that ends with a result sends the deny-rule refusals of both the result and the transcripts, each once', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [deny-rule] [deny-transcript]` }));
+  await s.ended();
+  assert.deepEqual(s.of('refusal').map((r) => [r.layer, r.tool, r.target]), [['deny_rule', 'Read', '.env'], ['deny_rule', 'Read', '.env']]);
+});
+
+test('past the cap a step\'s refusals are counted, and one refusals_more says how many, before step_ended', async (t) => {
+  const s = await setup(t);
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [sandbox-many]` }));
+  await s.ended();
+  assert.equal(s.of('refusal').length, REFUSALS_PER_STEP);
+  assert.deepEqual(s.of('refusals_more'), [{ type: 'refusals_more', stepId: 9, more: 25 - REFUSALS_PER_STEP }]);
+  assert.deepEqual(s.types().slice(-2), ['refusals_more', 'step_ended']);
 });
 
 test('the prompt reaches claude on standard input, never on its command line, in the task\'s clone, which the environment names', async (t) => {
@@ -378,7 +577,8 @@ test('signed out or on another login method, a start is refused with its reason 
 
 test('a start is refused when the CLAUDE_CONFIG_DIR it would pass is not the config folder: acked with locks, one locks_broken notice naming it, and nothing starts', async (t) => {
   const s = await setup(t);
-  const locked = (p: string): Seen => (p === HOME_CLAUDE ? { owner: 'root', flags: 'uchg', text: 'settings.json', kind: 'dir' } : { owner: 'root', flags: 'uchg', text: '{}\n', kind: 'file' });
+  const locked = (p: string): Seen => (p === HOME_CLAUDE ? { owner: 'root', flags: 'uchg', text: 'settings.json', kind: 'dir', acl: false }
+    : { owner: 'root', flags: 'uchg', text: '{}\n', kind: 'file', acl: false });
   s.setLocks(() => lockProblems(s.config, locked)); // every file locked, but the test's config passes a folder of its own
   assert.deepEqual(await s.sessions.start(s.step()), { ok: false, reason: 'locks' });
   assert.deepEqual(s.of('notice').map((n) => [n.kind, n.key]), [['locks_broken', 'locks']]);
@@ -529,6 +729,15 @@ test('restarts on: an interrupted session is restarted once with --resume and ma
   assert.deepEqual(s.of('committed').map((m) => m.restarted), [false, true]);
   assert.equal(end.lastCommit, s.last('committed')!.commit);
   assert.equal(s.workspace.taskState.read(1).restarted, true);
+});
+
+test('restarts on: the locks are checked again before a restart, so a lock broken while the session ran ends the step stopped, with the notice, and starts nothing', async (t) => {
+  const s = await setup(t);
+  s.hooks.onSend = (m) => { if (m.type === 'step_started') s.setLocks(() => ['/var/db/dulywork/.claude.json is not immutable.']); };
+  await s.sessions.start(s.step({ prompt: `${PROMPT} [crash-once]`, restartSessions: true }));
+  assert.equal((await s.ended()).outcome, 'stopped');
+  assert.equal(s.fake.starts(), 1);
+  assert.deepEqual(s.of('notice').map((n) => [n.kind, n.key]), [['locks_broken', 'locks']]);
 });
 
 test('restarts on: a stalled session gets its notice and is restarted once', async (t) => {

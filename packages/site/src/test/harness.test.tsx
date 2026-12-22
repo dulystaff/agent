@@ -132,6 +132,9 @@ describe('the fixtures', () => {
     walk(fixtures, 'fixtures');
     expect(found.length).toBeGreaterThan(20); // the walk really reaches heads, bases, charters and step commits
     for (const [where, sha] of found) expect(sha, where).toMatch(FULL);
+    // The walk goes through a card's lines too: a line's title is a heading, never read as a commit.
+    expect(fixtures.planOk16.lines.length).toBeGreaterThan(0);
+    expect(found.filter(([where]) => where.includes('.lines['))).toEqual([]);
     expect(fixtures.approval12.head).toMatch(/^4e1c9a2/); // the short form a screen shows is still its start
   });
   it('hold the two tasks', () => {

@@ -6,12 +6,14 @@
 // read, so a runner that starts after a crash ends what the last one left running (endOrphans).
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, constants, createReadStream, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { noProgressKey, REPORT_SCHEMAS, RUNNER_MESSAGE_MAX_BYTES, signIn, type Ack, type Outcome, type StartStep, type StopWhy } from '@dulystaff/contract/runner';
 import type { Clock } from './clock.ts';
 import type { RunnerConfig } from './config.ts';
-import { COMMIT_POLL_MS, NO_PROGRESS_MS, ORPHAN_CHECK_MS, PROGRESS_SAMPLE_MS, SESSION_OUTPUT_MAX_BYTES, STOP_GRACE_MS } from './constants.ts';
+import { COMMIT_POLL_MS, NO_PROGRESS_MS, ORPHAN_CHECK_MS, PROGRESS_SAMPLE_MS, SESSION_OUTPUT_MAX_BYTES, STOP_GRACE_MS, TRANSCRIPT_SCAN_MAX_BYTES } from './constants.ts';
+import { targetOf } from './hook.ts';
 import type { Link } from './link.ts';
 import type { Log } from './log.ts';
 import type { PolicyRegistry } from './policy.ts';
@@ -162,6 +164,16 @@ export function createSessions(deps: SessionsDeps): Sessions {
     return ['failed', r?.report ?? ''];
   }
 
+  // No session starts while a lock is broken, a restart neither: a settings file anyone but root can change could open the sandbox.
+  // Says so in the log and in one notice.
+  function refusedForLocks(): boolean {
+    const broken = deps.locks();
+    if (broken.length === 0) return false;
+    log.warn('a settings file Claude Code reads is not locked', { problems: broken.length });
+    send({ type: 'notice', kind: 'locks_broken', key: 'locks', text: locksBroken(broken) });
+    return true;
+  }
+
   // The step after its ack: the clone, the checks, the session and any restart. Throws only for a failure before the session.
   async function steps(run: Run): Promise<End> {
     const { m } = run;
@@ -176,14 +188,31 @@ export function createSessions(deps: SessionsDeps): Sessions {
     try {
       for (let resume = false; ; resume = true) {
         if (run.stopping !== null) return run.stopping.end; // stopped while its clone was made, or before a restart
+        if (resume && refusedForLocks()) return ['stopped', '']; // a restart starts a session too
         const out = await session(run, resume);
         if (inTaskClone) { await run.polling; await poll(run); } // one last look, after the exit
+        await noteRefusals(run, out);
         const end = await outcome(run, out);
         if (end !== 'restart') return end;
         void workspace.taskState.update(m.taskId, { restarted: true }); // a read sees it at once
         log.info('session restarted', { stepId: m.stepId, taskId: m.taskId });
       }
     } finally { stopPolling(); }
+  }
+
+  // The refusals Claude Code makes itself, which never reach the hook: a deny rule's, listed in the result, and the sandbox's, noted in the
+  // tool results of the transcripts, where the deny rule's are too: a session the runner stopped (Stop, Pause, no progress, a budget)
+  // leaves no result, and the result may list the main thread's only. Each names what the call named, as the hook does. Never throws.
+  async function noteRefusals(run: Run, out: Buffer | null): Promise<void> {
+    try {
+      const add = (layer: 'deny_rule' | 'sandbox', c: Call) => policy.refusals.add(run.m.stepId, c.id, layer, c.tool, targetOf(c.tool, c.input, run.dir));
+      // Both lists: the result may name the main thread's only. The result's first, so a transcript that fails takes none of them with it;
+      // a call in both is sent once (refusals.ts).
+      for (const c of (out === null ? null : parseResult(out))?.denials ?? []) add('deny_rule', c);
+      const seen = await transcriptRefusals(config.claude.configDir, run.sessionId, log);
+      for (const c of seen.denied) add('deny_rule', c);
+      for (const c of seen.sandbox) add('sandbox', c);
+    } catch (e) { log.error('could not read a session\'s refusals', { stepId: run.m.stepId, error: e instanceof Error ? e.name : 'unknown' }); }
   }
 
   // The step's plan share: the readings up to its end count for it first. Never throws.
@@ -206,6 +235,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
     } catch (e) { log.error('could not clear a step', { stepId: run.m.stepId, error: e instanceof Error ? e.name : 'unknown' }); }
     runs.delete(run.m.stepId);
     try {
+      policy.refusals.end(run.m.stepId); // the count past the cap, before the end
       if (closing) log.info('step ended at shutdown, with no step_ended', { stepId: run.m.stepId, taskId: run.m.taskId });
       else {
         send({ type: 'step_ended', stepId: run.m.stepId, outcome: end[0], report: fit(end[1]), lastCommit: run.lastCommit, planShare });
@@ -223,12 +253,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
       if (problem === 'wrong_login') send({ type: 'notice', kind: 'wrong_login', key: 'login', text: wrongLogin(config.claude.bin) });
       if (problem !== null) return { ok: false, reason: problem === 'unknown' ? null : problem }; // unknown: not done, so the queue tries again
       if (runs.has(m.stepId)) return OK;
-      const broken = deps.locks(); // refused before the ack (pre-flight ruling P2): a settings file anyone but root can change could open the sandbox
-      if (broken.length > 0) {
-        log.warn('a settings file Claude Code reads is not locked', { problems: broken.length });
-        send({ type: 'notice', kind: 'locks_broken', key: 'locks', text: locksBroken(broken) });
-        return { ok: false, reason: 'locks' };
-      }
+      if (refusedForLocks()) return { ok: false, reason: 'locks' }; // before the ack
       if (!deps.usage.check().readable) return { ok: false, reason: null }; // fail closed: not done, so the queue tries again; no start as if usage were zero
       const run: Run = { m, sessionId: randomUUID(), dir: '', startedAt: clock.now(), stopping: null, changed: false, kill: null, lastCommit: null, polling: null,
         ended: Promise.withResolvers<void>() };
@@ -288,14 +313,118 @@ async function isRecorded(pid: number, record: string): Promise<boolean> {
   return check ? args.includes(record) : args.includes('claude') && (args.includes(`--session-id ${record}`) || args.includes(`--resume ${record}`));
 }
 
+// A tool call as the runner reads it after a session: its ID, its tool and its input.
+interface Call { id: string; tool: string; input: Record<string, unknown> }
+const isMap = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
 // The fields of claude's result the runner reads, and nothing else. The report is the structured output as JSON, or the result's text.
-export function parseResult(out: Buffer): { subtype: unknown; isError: boolean; report: string } | null {
+// denials: the calls permission_denials lists, the authoritative record of what Claude Code's permissions refused (a deny rule's, and the
+// hook's, which refusals.ts sends once). https://code.claude.com/docs/en/agent-sdk/typescript#sdkpermissiondenial
+export function parseResult(out: Buffer): { subtype: unknown; isError: boolean; report: string; denials: Call[] } | null {
   let v: unknown;
   try { v = JSON.parse(out.toString('utf8')); } catch { return null; }
-  if (typeof v !== 'object' || v === null || Array.isArray(v)) return null;
-  const r = v as Record<string, unknown>;
+  if (!isMap(v)) return null;
+  const r = v;
   const report = r['structured_output'] !== undefined ? JSON.stringify(r['structured_output']) : typeof r['result'] === 'string' ? r['result'] : '';
-  return { subtype: r['subtype'], isError: r['is_error'] === true, report };
+  const denials = (Array.isArray(r['permission_denials']) ? r['permission_denials'] : []).flatMap((d: unknown): Call[] =>
+    isMap(d) && typeof d['tool_use_id'] === 'string' && typeof d['tool_name'] === 'string' && d['tool_name'] !== ''
+      ? [{ id: d['tool_use_id'], tool: d['tool_name'], input: isMap(d['tool_input']) ? d['tool_input'] : {} }] : []);
+  return { subtype: r['subtype'], isError: r['is_error'] === true, report, denials };
+}
+
+// The refusals in the session's transcripts, its subagents' included, each with the call it answers. sandbox: a tool result that holds the
+// note Claude Code adds when the sandbox refused something the command did. denied: an error result in the words Claude Code answers a deny
+// rule with ("Permission to use Read has been denied.", https://code.claude.com/docs/en/permissions). Both matches are plain text, so
+// output that prints them counts too.
+// - A result over Claude Code's inline limit is kept as a <persisted-output> preview, and the line's toolUseResult holds only the output's
+//   first 30,000 characters, while the note comes at its end. So the whole output is read from the file Claude Code names in
+//   toolUseResult.persistedOutputPath, never from a path in the output's own text: a plain file only, not a link or a FIFO, inside the
+//   config folder's projects, under TRANSCRIPT_SCAN_MAX_BYTES. toolUseResult alone counts only when persistedOutputSize shows it was not
+//   cut. A result neither holds is logged, never lost silently.
+// - A tool result is judged once by its ID, the line with a toolUseResult first: api-request-blob lines repeat results without one.
+// - Only the .jsonl transcripts are read, line by line, up to `cap` bytes in all; reaching it logs one line. A saved output file is no
+//   transcript, and a line in it must not name a call.
+const SANDBOX_NOTE = '<sandbox_violations>';
+const PERSISTED = '<persisted-output>';
+const DENIED = /^Permission to [^\n]{1,400} has been denied\./;
+type Line = Record<string, unknown>;
+export async function transcriptRefusals(configDir: string, sessionId: string, log: Log, cap = TRANSCRIPT_SCAN_MAX_BYTES): Promise<{ sandbox: Call[]; denied: Call[] }> {
+  const calls = new Map<string, Omit<Call, 'id'>>();
+  const results = new Map<string, { block: Line; line: Line }>(); // by tool-use ID, in the order first seen
+  const projects = join(configDir, 'projects');
+  // The bytes read so far, the transcripts' and the saved files', against `cap`. Reaching it logs once, and nothing more is read.
+  const budget = { read: 0, hit: false };
+  const spend = (bytes: number): boolean => {
+    if (budget.hit || budget.read + bytes > cap) { if (!budget.hit) log.warn('the transcripts are past the cap read for refusals', { cap }); budget.hit = true; return false; }
+    budget.read += bytes; return true;
+  };
+  for (const file of transcripts(projects, sessionId).filter((f) => f.endsWith('.jsonl'))) {
+    if (budget.hit) break;
+    if (sizeOf(file) === 0) continue;
+    const stream = createReadStream(file, { encoding: 'utf8' });
+    const lines = createInterface({ input: stream, crlfDelay: Infinity });
+    try {
+      for await (const text of lines) {
+        if (!spend(Buffer.byteLength(text) + 1)) break;
+        take(text);
+      }
+    } catch (e) { // one that cannot be read (ENOENT, EISDIR) is skipped: the others still count
+      log.warn('a transcript could not be read for refusals', { code: (e as NodeJS.ErrnoException).code ?? 'unknown' });
+    } finally { lines.close(); stream.destroy(); } // an early stop closes its descriptor too
+  }
+  function take(text: string): void { // one transcript line: the calls it names, and its tool results
+    if (!text.includes('"tool_')) return;
+    let v: unknown;
+    try { v = JSON.parse(text); } catch { return; }
+    const content = isMap(v) && isMap(v['message']) ? v['message']['content'] : undefined;
+    for (const b of Array.isArray(content) ? content : []) {
+      if (!isMap(b)) continue;
+      if (b['type'] === 'tool_use' && typeof b['id'] === 'string' && typeof b['name'] === 'string' && b['name'] !== '') calls.set(b['id'], { tool: b['name'], input: isMap(b['input']) ? b['input'] : {} });
+      if (b['type'] !== 'tool_result' || typeof b['tool_use_id'] !== 'string' || !isMap(v)) continue;
+      const had = results.get(b['tool_use_id']);
+      if (had === undefined || (had.line['toolUseResult'] === undefined && v['toolUseResult'] !== undefined)) results.set(b['tool_use_id'], { block: b, line: v });
+    }
+  }
+  const refused: string[] = []; const denied: string[] = [];
+  for (const [id, { block: b, line }] of results) {
+    const said = typeof b['content'] === 'string' ? b['content'] : Array.isArray(b['content']) && isMap(b['content'][0]) ? b['content'][0]['text'] : undefined;
+    const shown = JSON.stringify(b['content'] ?? '');
+    if (shown.includes(SANDBOX_NOTE)) refused.push(id);
+    else if (shown.includes(PERSISTED) && calls.get(id)?.tool === 'Bash') { // only shell commands run in the sandbox
+      const full = wholeOutput(line['toolUseResult'], projects, spend);
+      if (full === null) log.warn('a large tool result could not be read for refusals', { toolUseId: id.slice(0, 64) });
+      else if (full.includes(SANDBOX_NOTE)) refused.push(id);
+    }
+    if (b['is_error'] === true && typeof said === 'string' && DENIED.test(said)) denied.push(id);
+  }
+  const of = (id: string, tool: string) => ({ id, ...(calls.get(id) ?? { tool, input: {} }) });
+  return { sandbox: refused.map((id) => of(id, 'Bash')), denied: denied.flatMap((id) => (calls.has(id) ? [of(id, '')] : [])) }; // only shell commands run in the sandbox
+}
+
+// A large result's whole output: the file toolUseResult names, when it is safe to read, or else toolUseResult itself, when it was not cut.
+// Null when neither holds it.
+function wholeOutput(result: unknown, projects: string, spend: (bytes: number) => boolean): string | null {
+  if (!isMap(result)) return null;
+  const path = result['persistedOutputPath'];
+  if (typeof path === 'string') { const text = savedOutput(path, projects, spend); if (text !== null) return text; }
+  const kept = `${typeof result['stdout'] === 'string' ? result['stdout'] : ''}${typeof result['stderr'] === 'string' ? result['stderr'] : ''}`;
+  const size = result['persistedOutputSize'];
+  return typeof size === 'number' && size <= kept.length ? kept : null;
+}
+// The saved file, read only when lstat finds a plain file, neither a link nor a FIFO, inside the projects folder, its folder by its real path
+// too, and its size fits what is left of the read cap. It is opened with O_NOFOLLOW and O_NONBLOCK, and the open file must be the one lstat
+// saw (its device and inode), so a swap in between is caught.
+function savedOutput(path: string, projects: string, spend: (bytes: number) => boolean): string | null {
+  const inside = (p: string, root: string) => p.startsWith(`${root}/`);
+  let fd: number | undefined;
+  try {
+    const st = lstatSync(path);
+    if (!st.isFile() || !inside(resolve(path), projects) || !inside(join(realpathSync(dirname(path)), basename(path)), realpathSync(projects))) return null;
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const again = fstatSync(fd);
+    if (!again.isFile() || again.dev !== st.dev || again.ino !== st.ino || again.size !== st.size || !spend(st.size)) return null;
+    return readFileSync(fd, 'utf8');
+  } catch { return null; } finally { if (fd !== undefined) closeSync(fd); }
 }
 
 // The report as one message can carry it. A real one is a few kilobytes; one too long is cut, so its step_ended still goes out.
@@ -316,15 +445,16 @@ export function sampler(configDir: string): SessionsDeps['sample'] {
 const entries = (dir: string, recursive = false) => { try { return readdirSync(dir, { withFileTypes: true, recursive }); } catch { return []; } };
 const sizeOf = (file: string) => { try { return statSync(file).size; } catch { return 0; } };
 // Claude Code keeps <projects>/<folder>/<session>.jsonl, and its subagents' transcripts under <projects>/<folder>/<session>/.
-function transcriptBytes(projects: string, sessionId: string): number {
-  let total = 0;
+function transcripts(projects: string, sessionId: string): string[] {
+  const files: string[] = [];
   for (const p of entries(projects)) {
     if (!p.isDirectory()) continue;
-    total += sizeOf(join(projects, p.name, `${sessionId}.jsonl`));
-    for (const f of entries(join(projects, p.name, sessionId), true)) if (f.isFile()) total += sizeOf(join(f.parentPath, f.name));
+    files.push(join(projects, p.name, `${sessionId}.jsonl`));
+    for (const f of entries(join(projects, p.name, sessionId), true)) if (f.isFile()) files.push(join(f.parentPath, f.name));
   }
-  return total;
+  return files;
 }
+const transcriptBytes = (projects: string, sessionId: string): number => transcripts(projects, sessionId).reduce((n, f) => n + sizeOf(f), 0);
 
 async function childCpuMs(pid: number): Promise<number> {
   const out = await new Promise<string>((resolve, reject) => {

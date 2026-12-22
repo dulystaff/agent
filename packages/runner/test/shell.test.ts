@@ -37,7 +37,7 @@ for (const c of ['echo \'[filter "x"]\' >> .git/config', 'git config filter.x.sm
   test(`denies a write inside .git: ${c}`, () => { assert.equal(writesGitDir(c), true); });
 
 for (const c of ['git status', 'git commit -m "edit .git/config"', 'git config --get user.name', 'cat .gitignore', 'ls .github/workflows',
-  // The git commands sessions need (preflight ruling P4).
+  // The git commands sessions need.
   'git add -A', 'git add .', 'git add src/a.ts', 'git diff', 'git diff --cached HEAD~1..HEAD', 'git log --oneline -5', 'git config --list', 'git config -l',
   'git config --get-all remote.origin.url', heredoc('Edit .git/config by hand'), 'env A=1 git config --get user.name', "sh -c 'git status'",
   'git log -- config', 'eval eval git status', "eval 'git config --get x'"])

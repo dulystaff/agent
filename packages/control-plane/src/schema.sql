@@ -22,7 +22,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_open_task_per_issue ON tasks(repo, issue)
   WHERE issue IS NOT NULL AND state NOT IN ('done', 'stopped', 'failed');
 CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks, step TEXT NOT NULL, state TEXT NOT NULL,
   session_id TEXT, from_commit TEXT, last_commit TEXT, last_pushed TEXT, head TEXT, started_at TEXT, ended_at TEXT, minutes REAL, plan_share REAL,
-  report TEXT, result TEXT, restarted INTEGER NOT NULL DEFAULT 0);  -- last_pushed: the last commit of the step that is on GitHub, where a restart continues from; report: the session's raw report; result: parsed JSON or check results; restarted: 1 once the runner restarted the step's session
+  report TEXT, result TEXT, restarted INTEGER NOT NULL DEFAULT 0, refusals INTEGER NOT NULL DEFAULT 0);  -- last_pushed: the last commit of the step that is on GitHub, where a restart continues from; report: the session's raw report; result: parsed JSON or check results; restarted: 1 once the runner restarted the step's session
+  -- refusals: the refusal receipts written for the step; past REFUSALS_PER_STEP, one more counts the rest, then none. db.ts adds it to an older database.
 CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY, cookie_hash TEXT UNIQUE NOT NULL, passkey INTEGER NOT NULL REFERENCES passkeys,
   created_at TEXT NOT NULL, expires_at TEXT NOT NULL, ended_at TEXT);
 CREATE TABLE IF NOT EXISTS passkeys (id INTEGER PRIMARY KEY, credential_id TEXT UNIQUE NOT NULL, public_key BLOB NOT NULL,

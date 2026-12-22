@@ -5,11 +5,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, promises, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { FromControlPlane, Inbound } from '@dulystaff/contract/runner';
+import { git } from '@dulystaff/control-plane/src/git.ts';
 import { policyTable } from '@dulystaff/control-plane/src/policy.ts';
+import { identity } from '@dulystaff/control-plane/test/helpers/git-fixtures.ts';
 import type { RunnerConfig } from '../src/config.ts';
 import { start } from '../src/main.ts';
 import { PUSH_WAIT_MS } from '../src/constants.ts';
-import { connectPeer, fakeAuth, installFakeClaude, me, tempDir, testClock, testConfig, until, writeConfig, type Peer } from './helpers.ts';
+import type { Clock } from '../src/clock.ts';
+import { connectPeer, fakeAuth, installFakeClaude, me, tempDir, testClock, testConfig, until, writeConfig, type Peer, type TestClock } from './helpers.ts';
 
 // A runner started from a config in a temp folder, with the fake claude signed in and every lock in place, since a test's config cannot have
 // root's files: `o` can put the real lock check back. The test process's working folder is put back after. `before` runs after the fake is
@@ -242,11 +245,12 @@ test('with nothing to recover, the state folder is flushed at start all the same
 // Durable commits: a commit the runner sent again at its start gets up to PUSH_WAIT_MS to be pushed, so its task's next step starts from it.
 // The clone's reset to the commit a start_step names is prepare's (workspace.test.ts). Its clone is never made here: each delete fails.
 const [C1, C2] = ['1'.repeat(40), '2'.repeat(40)];
-async function unpushedAtStart(t: TestContext) {
+// `wall`: the clock the runner gets, made from the test's clock, so a test can set the wall clock apart from the timers.
+async function unpushedAtStart(t: TestContext, wall = (c: TestClock): Clock => c) {
   const reported = { stepId: 8, taskId: 1, commit: C2, bundle: { file: `task-1-${C2}.bundle`, sha256: 'b'.repeat(64), size: 10 }, restarted: false };
   const clock = testClock();
   const { cfg } = await started(t, (c) => { mkdirSync(c.stateDir, { recursive: true }); writeFileSync(join(c.stateDir, 'task-1.json'), JSON.stringify({ lastPushed: C1, reported })); },
-    { clock });
+    { clock: wall(clock) });
   holdDeletes(t, { fail: true }).release();
   const cp = await connectPeer(cfg.socket);
   assert.deepEqual((await cp.take(2)).map((m) => m.type), ['committed', 'login']); // the commit sent again, at the start
@@ -272,6 +276,68 @@ test('with no pushed, the runner waits 60 seconds, then the next start_step star
   assert.deepEqual(await ack(step('st2', C1)), [false, null]);
   await clock.advance(1);
   assert.deepEqual(await ack(step('st3', C1)), [true, null]);
+});
+
+// A machine's wall clock is often set back just after it starts, when it first reads the time from the network.
+test('the 60 seconds are timed on a clock that never goes back: a wall clock set back an hour after the start does not make them longer', async (t) => {
+  let back = 0;
+  const { clock, ack, step } = await unpushedAtStart(t, (c) => ({ ...c, now: () => c.now() - back }));
+  back = 3_600_000;
+  assert.deepEqual(await ack(step('st1', C1)), [false, null]);
+  await clock.advance(PUSH_WAIT_MS);
+  assert.deepEqual(await ack(step('st2', C1)), [true, null]);
+});
+
+test('stop waits for a cleanup whose delete still runs, so the delete is not cut short and nothing of it is logged after the stop', async (t) => {
+  const { cfg, runner } = await started(t);
+  mkdirSync(join(cfg.workDir, 'task-3', 'repo'), { recursive: true });
+  const { held, release } = holdDeletes(t);
+  const cp = await connectPeer(cfg.socket);
+  await cp.next(); // login
+  cp.send({ v: 1, type: 'cleanup', id: 'c3', taskId: 3 });
+  assert.equal((await cp.next()).type, 'ack');
+  let stopping: Promise<void> | undefined;
+  try { // released whatever fails here: a held delete would hold runner.stop() for ever
+    await until(() => held.includes(join(cfg.workDir, 'task-3')));
+    stopping = runner.stop();
+    assert.equal(await settles(stopping), false); // waiting on the delete
+  } finally { release(); }
+  await stopping;
+  assert.equal(existsSync(join(cfg.workDir, 'task-3')), false);
+});
+
+// The leftovers review (Minor 1): stop() ends the code checks' commands before it waits for a long delete, so a delete never keeps them alive.
+test('stop kills a running code check command at once, while it still waits for a cleanup\'s delete', async (t) => {
+  const { cfg, runner } = await started(t, () => {}, { sandbox: async () => [] }); // the stand-in sandbox: the command runs as it is
+  const src = tempDir();
+  await git(['init', '-q', '-b', 'main'], { cwd: src });
+  writeFileSync(join(src, 'a.txt'), 'a\n'); await git(['add', '-A'], { cwd: src }); await git(['commit', '-q', '-m', 'Base'], { cwd: src, env: identity });
+  const base = (await git(['rev-parse', 'HEAD'], { cwd: src })).trim();
+  writeFileSync(join(src, 'a.txt'), 'b\n'); await git(['commit', '-q', '-am', 'Head'], { cwd: src, env: identity });
+  const head = (await git(['rev-parse', 'HEAD'], { cwd: src })).trim();
+  const made = join(tempDir(), 'in.bundle'); await git(['bundle', 'create', '-q', made, 'refs/heads/main'], { cwd: src });
+  const bytes = readFileSync(made); const sha256 = createHash('sha256').update(bytes).digest('hex');
+  mkdirSync(join(cfg.inboundDir, 'task-1'), { recursive: true }); writeFileSync(join(cfg.inboundDir, 'task-1', `${sha256}.bundle`), bytes);
+  mkdirSync(join(cfg.workDir, 'task-3', 'repo'), { recursive: true });
+  const cp = await connectPeer(cfg.socket);
+  await cp.next(); // login
+  cp.send({ v: 1, type: 'run_checks', id: 'r1', stepId: 30, taskId: 1, base, head, kind: 'refactor', tests: [],
+    inbound: { file: `${sha256}.bundle`, sha256, size: bytes.length, base, branch: 'agent/task-1', tip: null }, repo: { install: null, test: 'sleep 60', newTests: null, docsBuild: null } });
+  const records = join(cfg.stateDir, 'sessions');
+  const pid = await until(() => (existsSync(records) ? readdirSync(records).map(Number).find((n) => n > 0) : undefined));
+  assert.equal(alive(pid), true, 'the check command runs');
+  const { held, release } = holdDeletes(t);
+  cp.send({ v: 1, type: 'cleanup', id: 'c3', taskId: 3 });
+  let stopping: Promise<void> | undefined;
+  try { // released whatever fails here: a held delete would hold runner.stop() for ever
+    await until(() => held.includes(join(cfg.workDir, 'task-3')));
+    stopping = runner.stop();
+    await until(() => !alive(pid), 3_000);
+    assert.equal(await settles(stopping), false, 'the command is gone while the delete still runs');
+  } finally { release(); }
+  await stopping;
+  // The killed checks end on their own after the stop and delete their clones: wait for that, or the test's own cleanup races them.
+  await until(() => !readdirSync(join(cfg.workDir, 'task-1')).some((n) => n.startsWith('checks-30-')));
 });
 
 test('a start_step reaches the sessions: signed out at start, it is acked with that reason and starts nothing', async (t) => {

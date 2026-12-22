@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { RUNNER_MESSAGE_MAX_BYTES, encodeRunnerLine, type Ack, type FromControlPlane } from '@dulystaff/contract/runner';
 import { RUNNER_OUTBOX_MAX } from '../src/constants.ts';
-import { serveLink } from '../src/link.ts';
+import { serveLink, type Link } from '../src/link.ts';
 import { createLog } from '../src/log.ts';
 import { createWorkspace } from '../src/workspace.ts';
 import { connectPeer, tempDir, testConfig, until } from './helpers.ts';
@@ -247,10 +247,16 @@ const committed = (taskId: number, commit: string) => ({ type: 'committed', step
 const statusLine = (id: string) => encodeRunnerLine({ v: 1, type: 'status', id });
 const pushed = (id: string, taskId: number, commit: string): FromControlPlane => ({ v: 1, type: 'pushed', id, taskId, commit });
 const shown = (m: { type: string; taskId?: number; commit?: string }) => (m.type === 'committed' ? `${m.taskId}:${m.commit}` : m.type);
+// A commit as the workspace and the sessions report it: recorded in its task's state, on disk, then sent.
+const report = async (state: ReturnType<typeof stateIn>, link: Link, taskId: number, commit: string) => {
+  const { type: _, ...reported } = committed(taskId, commit);
+  await state.update(taskId, { reported });
+  link.send(committed(taskId, commit));
+};
 
 test('on every new connection, the newest commit of each task with no pushed is sent again before the status answer', async (t) => {
-  const { socket, link } = await setup(t);
-  link.send(committed(1, C1)); link.send(committed(1, C2)); link.send(committed(2, C3));
+  const { socket, link, state } = await setup(t);
+  for (const [taskId, commit] of [[1, C1], [1, C2], [2, C3]] as const) await report(state, link, taskId, commit);
   const first = await connectPeer(socket);
   assert.deepEqual((await first.take(3)).map(shown), [`1:${C1}`, `1:${C2}`, `2:${C3}`], 'each goes out once, from the outbox');
   assert.equal(await first.nothingFor(200), true);
@@ -261,7 +267,7 @@ test('on every new connection, the newest commit of each task with no pushed is 
 
 test('a commit a pushed has named is not sent again, and one still in the outbox goes out once', async (t) => {
   const { socket, link, state } = await setup(t);
-  link.send(committed(1, C1)); link.send(committed(1, C2)); link.send(committed(2, C3));
+  for (const [taskId, commit] of [[1, C1], [1, C2], [2, C3]] as const) await report(state, link, taskId, commit);
   const first = await connectPeer(socket);
   await first.take(3);
   first.send(pushed('p1', 1, C1)); // an older commit of task 1: its newest, C2, is still not pushed
@@ -279,16 +285,18 @@ test('a commit a pushed has named is not sent again, and one still in the outbox
   assert.equal(await last.nothingFor(200), true);
 });
 
-test('a committed the workspace has recorded already is not written again, so the copy flushed to disk stays in place', async (t) => {
-  const { dir, link } = await setup(t);
+// The workspace records a commit on disk before committed goes out. A write by the link would come after the send, the wrong order.
+test('the link never writes a committed to the task\'s state: the copy flushed to disk stays in place, and one sent with no record is logged', async (t) => {
+  const { dir, link, logText } = await setup(t);
   const reported = { stepId: 9, taskId: 1, commit: '2'.repeat(40), bundle: { file: 'b.bundle', sha256: 'b'.repeat(64), size: 10 }, restarted: false };
   await stateIn(dir).update(1, { reported }); // as newCommit writes it, before committed goes out
   const file = join(testConfig(dir).stateDir, 'task-1.json'); const before = statSync(file).ino;
   link.send({ type: 'committed', ...reported });
   assert.equal(statSync(file).ino, before);
-  link.send({ type: 'committed', ...reported, commit: '3'.repeat(40) }); // one it has not recorded is
+  link.send({ type: 'committed', ...reported, commit: '3'.repeat(40) }); // one the workspace has not recorded
   await link.close(); // which waits for the state writes
-  assert.equal(stateIn(dir).read(1).reported?.commit, '3'.repeat(40));
+  assert.equal(stateIn(dir).read(1).reported?.commit, '2'.repeat(40));
+  assert.match(logText(), /a commit was sent with no record of it/);
 });
 
 // The commit a connection gets again comes only from state that is on disk: one a cut could still lose was never safe to report.
@@ -338,8 +346,9 @@ test('after a runner restart, its first connection sends the unpushed commit aga
   const socket = join(dir, 'share', 'runner.sock');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const options = () => ({ socket, log: createLog(null), state: stateIn(dir), handle: async () => OK, status: () => ({ running: [9], signedIn: true }) });
-  const before = await serveLink(options());
-  before.send(committed(1, C2)); // no control plane connected: it waits in the outbox, which the restart loses
+  const o = options();
+  const before = await serveLink(o);
+  await report(o.state, before, 1, C2); // no control plane connected: it waits in the outbox, which the restart loses
   await before.close();
   const after = await serveLink(options());
   t.after(() => after.close());
